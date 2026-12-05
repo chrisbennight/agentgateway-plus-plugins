@@ -11,6 +11,8 @@ This project is an LLM gateway made of three parts:
   policies. The companion service calls it over AuthZEN (the OpenID Authorization API 1.0), so the
   policy engine can be replaced later without changing the companion service.
 
+Both services will be written in Rust (see [Language](#language)).
+
 agentgateway calls the companion service using Envoy's external authorization protocol (gRPC
 `ext_authz`). Because that protocol is widely used and stable, the companion service can later run
 behind Envoy or another gateway that supports it.
@@ -26,7 +28,8 @@ on 2026-12-04 and 2026-12-05.
 | OAuth sign-in | Token validation: signature, issuer, audience, expiry, key rotation | Configuration and tests |
 | Token exchange | OAuth token exchange (RFC 8693) per server group | Configuration and tests |
 | Cedar model access | Calls to an external authorization service on the route and on every server attempt | The Cedar policy service, the policy check, the audit log, and the policy-filtered model list |
-| Dollar budgets per user, team, and organization | Cost and token counts per request; dollar budgets per API key only | The spend ledger, user and team records, and spend metrics |
+| Dollar budgets per user, team, and organization | Cost and token counts per request; custom prices; dollar budgets per API key only | The spend ledger with overlapping budget periods, our price list, user and team records, and spend metrics |
+| Admin interface | An admin port with no sign-in, kept on localhost | An admin API and web interface in the companion service |
 | KServe v2 | Routing and failover | Per-request pricing and tests verifying each outcome for KServe |
 
 ## What agentgateway already provides
@@ -64,9 +67,11 @@ on 2026-12-04 and 2026-12-05.
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
-| Dollar budgets | The companion service reserves the maximum possible cost on each server attempt and settles the actual cost from agentgateway's cost reports. |
+| Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
+| Price overrides | Our price list, keyed by model name, replaces agentgateway's built-in price for each model it names. It is applied to agentgateway as custom prices, so agentgateway's reported cost already includes it. |
+| Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
-| KServe pricing | The companion service prices each `/infer` call using its own price table. |
+| KServe pricing | The companion service prices each `/infer` call from our price list. |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes (tested). |
 
 ## How a request flows
@@ -76,12 +81,31 @@ on 2026-12-04 and 2026-12-05.
    write the audit record.
 3. agentgateway selects a model server. Before each attempt, including retries and fallbacks, the
    server check calls the companion service again to get the Cedar decision for that server,
-   reserve budget at that server's price, and write the audit record.
+   check that every budget that applies has money left, and write the audit record.
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server.
-5. After the response, agentgateway reports the request's cost. The companion service settles the
-   reservation from that report, links it to the audit records, and releases reservations for any
-   failed attempts.
+5. After the response, agentgateway reports the request's cost. The companion service charges it to
+   every budget that applies and links it to the audit records.
+
+## Budgets
+
+- **Periods.** Each budget has a dollar amount, an owner (a user, team, or organization, or the
+  default for new ones), and a period: hour, day, week, month, or a custom length. Periods start at
+  fixed boundaries, such as the top of the hour or Monday, in a configured time zone (UTC by
+  default), and spending resets to zero when a period ends.
+- **Overlapping budgets.** One owner can have several budgets, for example $5 per hour and $100 per
+  week. Every request counts toward every budget that applies to the caller, including those of
+  their team and organization. Each budget resets on its own schedule.
+- **Check first, charge after.** A request is refused with a 429 when any budget that applies is
+  used up. Nothing is reserved in advance, so requests need no output limit and the request body is
+  not read. Budgets are therefore approximate: a caller can go over by at most the cost of the
+  requests they already had in flight when the budget ran out. Tests measure and report this
+  overspend.
+- **Prices.** Our price list overrides agentgateway's built-in prices by model name; other models
+  use agentgateway's price. A model with no price at all raises an alert and is refused after its
+  first cost report. An optional strict setting refuses every model that is not in our own list.
+- **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
+  model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 
 ## agentgateway behaviours the design must account for
 
@@ -90,7 +114,8 @@ on 2026-12-04 and 2026-12-05.
   database write every 5 seconds. Pull request 4314, which proposed sharing one budget across keys,
   was closed without merging. Because of this, the companion service maintains its own ledger.
 - **Models without a price are not charged** against a dollar budget (agentgateway issue 4143; the
-  documentation now states this). The companion service rejects calls to unpriced models.
+  documentation now states this). The companion service refuses unpriced models, as described in
+  [Budgets](#budgets).
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. The companion service writes the audit log itself; the
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
@@ -116,31 +141,44 @@ service with OPA, access control for the management interface, and long-term-sup
 tool modes, including Code Mode, are also Enterprise-only. This project assumes those features will
 remain Enterprise-only and builds what it needs in its own services.
 
+## Language
+
+Both services will be written in Rust.
+
+- Cedar's main implementation is the Rust `cedar-policy` crate, including its policy validator. The
+  Cedar policy service validates policies against a schema at startup. In Go's `cedar-go`, schema
+  validation is still experimental (`x/exp/schema/validate`, with no API stability promise), and
+  policy templates are not supported.
+- agentgateway itself is written in Rust.
+- The companion service limits throughput under load (see [Speed](#speed)), which favours a
+  compiled language without a garbage collector.
+
 ## Speed
 
 Measured on a laptop VM against an instant fake model server: agentgateway adds about 0.06 ms per
 request and handled about 59,000 requests per second on 2 CPUs. Each authorization call to the
 companion service added about 1.1 ms; the route and server checks together, including all companion
 work, added about 2.5 ms. The slowest 1% of requests has not been measured yet. Under load, the
-companion service rather than the gateway limits throughput, so it is written in a compiled
-language and batches its database writes.
+companion service rather than the gateway limits throughput, so it will be written in Rust and
+batch its database writes.
 
 ## Order of work
 
-1. Choose Go or Rust for both services, and turn the agentgateway behaviours listed above into
-   tests.
+1. Set up the repository, and turn the agentgateway behaviours listed above into tests.
 2. Prototype the spend ledger and audit log, and measure them under load with two gateway
    instances.
 3. Build a first end-to-end slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record.
-4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, and KServe.
+4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin interface,
+   and KServe.
 5. Add release images, upgrade checks, examples, and documentation.
 
 ## Evidence
 
 - Khan, "Token Budgets: An Empirical Catalog of 63 LLM-Agent Budget-Overrun Incidents",
   arXiv:2606.04056, 2026: concurrent requests overshot an unprotected budget in 30 of 30 runs and
-  disciplined approaches in 0 of 30.
+  disciplined approaches in 0 of 30. This project accepts a bounded overshoot instead, and measures
+  it.
 - Shaw, "No Decision Without a Record", arXiv:2611.40782, 2026: writing the audit record before
   answering lost no decisions under injected faults; an asynchronous write lost 7 acknowledged
   decisions in 5 of 5 runs.
@@ -151,3 +189,5 @@ language and batches its database writes.
 - agentgateway budget documentation:
   https://agentgateway.dev/docs/standalone/latest/llm/cost-controls/budget-limits/
 - OpenID Foundation, "Authorization API 1.0": https://openid.net/specs/authorization-api-1_0.html
+- cedar-go, "Comparison to the Rust implementation":
+  https://github.com/cedar-policy/cedar-go#comparison-to-the-rust-implementation

@@ -1,7 +1,7 @@
 # agentgateway-plus-plugins
 
 A ready-to-run LLM gateway built on open-source
-[agentgateway](https://github.com/agentgateway/agentgateway), with two small services that add
+[agentgateway](https://github.com/agentgateway/agentgateway), with two small Rust services that add
 features not included in the open-source build.
 
 - **OAuth sign-in.** Callers authenticate with an OAuth 2.0 / OpenID Connect access token from their
@@ -13,10 +13,14 @@ features not included in the open-source build.
   control which users, teams, and organizations can use which models. The gateway checks policy
   before every model call and again for each server it tries. It denies the request if the answer is
   no, or if the policy service is slow or unreachable. Every decision is recorded in an audit log.
-- **Dollar budgets per user, team, and organization.** The companion service reserves the maximum
-  cost of a request before the call and settles the actual cost afterward, so concurrent requests
-  cannot exceed a limit. Metrics report token and dollar usage by user, team, organization, and
-  model.
+- **Dollar budgets per user, team, and organization.** Each budget has its own period, such as
+  hourly or weekly, and several can apply at once: every request counts toward all of them, and
+  each resets on its own schedule. A request is refused when any budget that applies is used up.
+  Budgets are approximate: a caller can go over by at most the cost of requests already in flight.
+  Our own price list overrides agentgateway's prices by model name. Metrics report token and dollar
+  usage by user, team, organization, and model.
+- **Admin interface.** Admins manage budgets, users, teams, and organizations through an API and a
+  web interface, and every change is recorded in the audit log.
 - **KServe v2 inference.** Clients call `POST /v2/models/{name}/infer` (the KServe Open Inference
   Protocol) through the same gateway, using the same sign-in, Cedar checks, budgets, failover,
   logging, and per-request pricing.
@@ -33,12 +37,13 @@ project builds, and the agentgateway behaviours the design relies on.
 
 ## Planned order of work
 
-1. Choose the language for the two services and turn the agentgateway behaviours the design relies
-   on into tests that run on every upgrade.
+1. Set up the repository and turn the agentgateway behaviours the design relies on into tests that
+   run on every upgrade.
 2. Build a prototype of the spend ledger and measure it under load before building the rest.
 3. Build a first working slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record, tested end to end.
-4. Finish each area: OAuth sign-in, token exchange, Cedar model access, dollar budgets, and KServe.
+4. Finish each area: OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin
+   interface, and KServe.
 5. Add release images, upgrade checks, examples, and documentation.
 
 ## Not in scope
