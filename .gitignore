@@ -1,0 +1,26 @@
+# Build output
+/target/
+/bin/
+/dist/
+/build/
+
+# Test and coverage output
+coverage.out
+*.coverprofile
+*.profraw
+/coverage/
+
+# Local secrets for the Compose stack. Commit placeholder values in .env.example instead.
+.env
+.env.*
+!.env.example
+
+# Local working folders for parallel branches and notes
+.worktrees/
+.scratch/
+
+# Editor and operating system files
+.idea/
+.vscode/
+*.swp
+.DS_Store
