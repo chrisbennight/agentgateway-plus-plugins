@@ -83,7 +83,8 @@ on 2026-12-04 and 2026-12-05.
    server check calls the companion service again to get the Cedar decision for that server,
    check that every budget that applies has money left, and write the audit record.
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
-   server.
+   server. A failed exchange refuses the request. API-key callers have no token to exchange, so
+   their requests to such servers are refused.
 5. After the response, agentgateway reports the request. The companion service charges its cost to
    every budget that applies and links it to the audit records. For chat and embeddings the cost
    comes from the report; KServe calls carry no cost in the report, so the companion service charges
@@ -171,7 +172,8 @@ batch its database writes.
 
 1. Set up the repository, and turn the agentgateway behaviours listed above into tests.
 2. Prototype the spend ledger and audit log, and measure them under load with two gateway
-   instances.
+   instances. If the prototype misses its speed or overspend targets, change the design before
+   building further.
 3. Build a first end-to-end slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record.
 4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin interface,

@@ -41,7 +41,8 @@ project builds, and the agentgateway behaviours the design relies on.
 
 1. Set up the repository and turn the agentgateway behaviours the design relies on into tests that
    run on every upgrade.
-2. Build a prototype of the spend ledger and measure it under load before building the rest.
+2. Build a prototype of the spend ledger and measure it under load. If it misses its speed or
+   overspend targets, change the design before building the rest.
 3. Build a first working slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record, tested end to end.
 4. Finish each area: OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin
