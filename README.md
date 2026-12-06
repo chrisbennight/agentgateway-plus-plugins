@@ -42,3 +42,7 @@ MCP and agent-to-agent traffic (agentgateway supports them, but this deployment 
 Kubernetes and Helm for now (Docker Compose is the reference deployment), conditions attached to an
 "allow" decision, and request types agentgateway does not route for models, such as batches and
 files.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
