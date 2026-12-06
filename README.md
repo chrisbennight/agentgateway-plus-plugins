@@ -54,3 +54,7 @@ MCP and agent-to-agent traffic (agentgateway supports them, but this deployment 
 Mode for MCP tools is in the backlog), Kubernetes and Helm for now (Docker Compose is the reference
 deployment), conditions attached to an "allow" decision, model request types that agentgateway does
 not route (such as batches and files), and policy engines other than Cedar.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
