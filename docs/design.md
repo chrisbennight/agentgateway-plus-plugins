@@ -49,7 +49,7 @@ on 2026-12-04 and 2026-12-05.
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
   timeout is 2 seconds; this deployment uses 300 ms. (Tested.)
-- **OAuth token exchange** (RFC 8693) per model server, each with its own audience. (Tested.)
+- **OAuth token exchange** (RFC 8693) per server group, each with its own audience. (Tested.)
 - **Token rate limits per user** through an external rate-limit service. These count tokens, not
   dollars.
 - **Prices.** Includes a built-in price list fixed at build time, a downloadable list of about 1,150
