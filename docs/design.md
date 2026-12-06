@@ -2,8 +2,9 @@
 
 This project is an LLM gateway made of three parts:
 
-- **agentgateway**, run unmodified from its signed open-source release image. It handles routing,
-  retries, fallbacks, OAuth token checks, API keys, token exchange, pricing, logs, and metrics.
+- **agentgateway**, run unmodified from its signed open-source release image, pinned by digest
+  with its signature verified before use. It handles routing, retries, fallbacks, OAuth token
+  checks, API keys, token exchange, pricing, logs, and metrics.
 - **The companion service**, which we write. agentgateway calls it before each request and before
   each server attempt. It manages users and teams, the audit log, dollar budgets, spend metrics, and
   pricing for KServe calls.
@@ -63,7 +64,7 @@ on 2026-12-04 and 2026-12-05.
 
 | Need | How |
 |---|---|
-| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with `at+jwt`). |
+| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with `at+jwt`). The check is set per identity provider, because some providers do not set the token type. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
