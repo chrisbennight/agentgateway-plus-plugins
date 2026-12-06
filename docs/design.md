@@ -1,119 +1,203 @@
 # Design
 
-This project is an LLM gateway made of two parts:
+This project is an LLM gateway made of three parts:
 
-- **agentgateway**, run unmodified from its signed release image. It handles routing, retries,
-  fallbacks, JWT checks, API keys, token exchange, pricing, logs and metrics.
-- **The companion service** (called "the service" below), which we write. It handles everything
-  agentgateway's open-source build does not: users and teams, policy decisions, the audit log,
-  spend limits per user and team, and pricing for KServe calls.
+- **agentgateway**, run unmodified from its signed open-source release image, pinned by digest
+  with its signature verified before use. It handles routing, retries, fallbacks, OAuth token
+  checks, API keys, token exchange, pricing, logs, and metrics.
+- **The companion service**, which we write. agentgateway calls it before each request and before
+  each server attempt. It manages users and teams, the audit log, dollar budgets, spend metrics, and
+  pricing for KServe calls.
+- **The Cedar policy service**, which we write. It evaluates [Cedar](https://www.cedarpolicy.com/)
+  policies. The companion service calls it over AuthZEN (the OpenID Authorization API 1.0), so the
+  policy engine can be replaced later without changing the companion service.
 
-agentgateway calls the service over Envoy's external authorization protocol (gRPC `ext_authz`).
-That protocol is widely used and stable, so the service could later sit behind Envoy or another
-Envoy-compatible gateway if needed.
+Both services will be written in Rust (see [Language](#language)).
 
-Facts marked **tested** were checked on agentgateway v1.8.1
+agentgateway calls the companion service using Envoy's external authorization protocol (gRPC
+`ext_authz`). Because that protocol is widely used and stable, the companion service can later run
+behind Envoy or another gateway that supports it.
+
+Items marked **tested** were verified on agentgateway v1.8.1
 (`ghcr.io/agentgateway/agentgateway@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695`)
 on 2026-12-04 and 2026-12-05.
 
+## Outcomes
+
+| Outcome | agentgateway provides | We build |
+|---|---|---|
+| OAuth sign-in | Token validation: signature, issuer, audience, expiry, key rotation | Configuration and tests |
+| Token exchange | OAuth token exchange (RFC 8693) per server group | Configuration and tests |
+| Cedar model access | Calls to an external authorization service on the route and on every server attempt | The Cedar policy service, the policy check, the audit log, and the policy-filtered model list |
+| Dollar budgets per user, team, and organization | Cost and token counts per request; custom prices; dollar budgets per API key only | The spend ledger with overlapping budget periods, our price list, user and team records, and spend metrics |
+| Admin interface | An admin port with no sign-in, kept on localhost | An admin API and web interface in the companion service |
+| KServe v2 | Routing and failover | Per-request pricing and tests verifying each outcome for KServe |
+
 ## What agentgateway already provides
 
-- **Model routing.** Chat completions, embeddings, Anthropic `/v1/messages`, the Responses API and
-  rerank, with translation between those formats. Providers include OpenAI, Anthropic, Bedrock,
-  Vertex, Gemini, Azure and any OpenAI-compatible server through the `custom` provider.
-  (Tested: chat, streaming, embeddings, `/v1/messages`.)
-- **Retries and fallback** between priority groups of model servers. (Tested.)
-- **JWT checks**: JWKS keys refreshed every 15 minutes, only asymmetric keys accepted, issuer and
-  audience required, and a strict mode that refuses requests without a token. (Tested: strict mode.)
-- **API keys** stored in Postgres, with dollar or token budgets per key. (Tested.)
-- **External authorization calls** at two points: once per request on the route, and again for
-  every server attempt, including retries and fallbacks. A slow (300 ms limit) or unreachable
-  authorization service makes the gateway refuse the request. (Tested.)
-- **OAuth token exchange** (RFC 8693) per model server, with its own audience. (Tested.)
-- **A price list** of about 1,140 models, refreshed daily upstream, plus custom prices. Each
-  request's cost is available to logs, OpenTelemetry and Prometheus. (Tested: custom prices.)
-- **High availability**: several copies can share one Postgres database, and configuration changes
-  reach every copy. Configuration files reload without a restart. (Tested: reload in about 3 s.)
-- **Signed releases**: images are signed with cosign by the project's release workflow. (Tested.)
+- **Model routing.** Supports chat completions, embeddings, Anthropic `/v1/messages`, the Responses
+  API, and rerank, with translation between those formats. Supported providers include OpenAI,
+  Anthropic, Bedrock, Vertex, Gemini, Azure, and any OpenAI-compatible server via the `custom`
+  provider. (Tested: chat, streaming, embeddings, `/v1/messages`.)
+- **Retries and fallback** across priority groups of model servers. (Tested.)
+- **Token checks.** Fetches signing keys from the identity provider and refreshes them every 15
+  minutes by default, checks issuer and audience, and rejects requests without a token in strict
+  mode. The default mode is optional, which allows requests without a token. (Tested: strict mode.)
+- **API keys** stored in Postgres, with per-key dollar or token budgets, in standalone mode only.
+  (Tested.)
+- **External authorization calls** on the listener, route, and backend. The backend call runs on
+  every server attempt, including retries and fallbacks; this is not documented. By default, the
+  gateway rejects the request if the authorization service is slow or unreachable. The default
+  timeout is 2 seconds; this deployment uses 300 ms. (Tested.)
+- **OAuth token exchange** (RFC 8693) per server group, each with its own audience. (Tested.)
+- **Token rate limits per user** through an external rate-limit service. These count tokens, not
+  dollars.
+- **Prices.** Includes a built-in price list fixed at build time, a downloadable list of about 1,150
+  models regenerated from the main branch, and custom prices. Per-request costs are sent to logs,
+  OpenTelemetry, and Prometheus. (Tested: custom prices.)
+- **High availability.** Multiple instances can share one Postgres database. Configuration files
+  reload without a restart. (Tested: reload takes about 3 seconds.)
+- **Signed releases.** Release images are signed with cosign by the project's release workflow.
+  (Tested.)
 
-## What the service adds
+## What we build
 
-| Need | How the service provides it |
+| Need | How |
 |---|---|
-| `at+jwt` token type check | A rule in agentgateway's own configuration decodes the token header (tested); the service repeats the check. |
-| Token introspection (RFC 7662) | The service calls the identity provider until agentgateway supports it (open pull request #3064 upstream). |
-| Users, teams and organizations | Created by the service the first time their claims are seen. |
-| Policy decisions | The service calls an AuthZEN policy service on every route check and every server attempt. |
-| Audit log | The service writes a record of every decision before it answers. |
-| Spend limits per user, team and organization | The service reserves an estimated cost before the call and settles the real cost from agentgateway's per-request cost reports. |
-| KServe pricing | The service prices each `/infer` call from its own price table. |
-| Policy-filtered model list | The service answers `/v1/models` and `/models` through an exact-path route (tested). |
+| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with `at+jwt`). The check is set per identity provider, because some providers do not set the token type. |
+| Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
+| Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
+| Audit log | The companion service records every decision before responding. |
+| Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
+| Price overrides | Our price list, keyed by model name, replaces agentgateway's built-in price for each model it names. It is applied to agentgateway as custom prices, so agentgateway's reported cost already includes it. |
+| Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
+| Spend metrics | Tokens and dollars by user, team, organization, and model. |
+| KServe pricing | The companion service prices each `/infer` call from our price list. |
+| Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes (tested). |
 
 ## How a request flows
 
-1. agentgateway checks the access token or API key.
-2. The route check calls the service: identity, policy decision, budget reservation, audit record.
-3. agentgateway picks a model server. Before each attempt, including retries and fallbacks, the
-   backend check calls the service again for a decision about that exact server.
-4. If the server needs the caller's identity, agentgateway exchanges the token for one issued to
-   that server.
-5. After the response, agentgateway reports the request's cost. The service settles the
-   reservation from that report and links it to the audit record.
+1. agentgateway validates the access token or API key.
+2. The route check calls the companion service to resolve identity, get the Cedar decision, and
+   write the audit record.
+3. agentgateway selects a model server. Before each attempt, including retries and fallbacks, the
+   server check calls the companion service again to get the Cedar decision for that server,
+   check that every budget that applies has money left, and write the audit record.
+4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
+   server. A failed exchange refuses the request. API-key callers have no token to exchange, so
+   their requests to such servers are refused.
+5. After the response, agentgateway reports the request. The companion service charges its cost to
+   every budget that applies and links it to the audit records. For chat and embeddings the cost
+   comes from the report; KServe inference calls carry no cost in the report, so the companion
+   service charges the price from our price list. KServe metadata, readiness, and health calls are
+   checked but not charged.
+
+## Budgets
+
+- **Periods.** Each budget has a dollar amount, an owner (a user, team, or organization, or the
+  default for new ones), and a period: hour, day, week, month, or a custom length. Periods start at
+  fixed boundaries, such as the top of the hour or Monday, in a configured time zone (UTC by
+  default), and spending resets to zero when a period ends.
+- **Overlapping budgets.** One owner can have several budgets, for example $5 per hour and $100 per
+  week. Every request counts toward every budget that applies to the caller, including those of
+  their team and organization. Each budget resets on its own schedule. A charge counts in the
+  period in which the request started, even if the response arrives after that period ends.
+- **Check first, charge after.** A request is refused with a 429 when any budget that applies is
+  used up. Nothing is reserved in advance, so requests need no output limit and the request body is
+  not read. Budgets are therefore approximate: a caller can go over by the cost of their requests
+  not yet charged when the budget ran out, meaning requests still running or finished requests
+  whose cost report is still in the collector's queue. A lost report is found when the ledger is
+  compared with agentgateway's cost metric, which raises an alert. Tests measure and report this
+  overspend.
+- **Prices.** Our price list overrides agentgateway's built-in prices by model name; other models
+  use agentgateway's price. A model with no price at all raises an alert and is refused after its
+  first cost report. An optional strict setting refuses every model that is not in our own list.
+- **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
+  model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 
 ## agentgateway behaviours the design must account for
 
-- **Budgets are per API key only**, and are approximate when several copies run: each copy counts
-  in memory and writes to the database every 5 seconds. The service therefore keeps its own ledger.
-- **A model with no price skips dollar budgets silently** (upstream issue #4143). The service
-  refuses calls to models without a price.
-- **Logs and OpenTelemetry exports can drop entries** under load. The audit log is written by the
-  service itself, and the ledger is reconciled against agentgateway's cost metric.
-- **The decision cache skips both the decision and the audit record**, so it stays off.
-- **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`** (since
-  1.7). OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
-- **A plain route with several backends does not fail over** to a second backend (tested). KServe
-  server groups are configured as AI providers that forward requests unchanged, which does fail
-  over and keeps the path and body byte-for-byte (tested).
-- **Unsafe defaults to avoid**: token checks default to optional mode, an authorization check can be
-  set to allow on failure, and the admin port has no login. The deployment sets strict mode,
-  refusal on failure, and keeps the admin port local.
-- **Fast change**: a minor release every 4–6 weeks, several breaking changes since September 2026,
-  and no long-term-support releases in the open-source build. Every upgrade runs the behaviour
-  tests first.
+- **Budgets apply to API keys only.** They work in standalone mode only, charge after the response
+  (so the request that crosses the limit still completes), and track counts in memory with a
+  database write every 5 seconds. Pull request 4314, which proposed sharing one budget across keys,
+  was closed without merging. Because of this, the companion service maintains its own ledger.
+- **Models without a price are not charged** against a dollar budget (agentgateway issue 4143; the
+  documentation now states this). The companion service refuses unpriced models, as described in
+  [Budgets](#budgets).
+- **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
+  can deliver a report more than once. The companion service writes the audit log itself; the
+  ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
+- **The decision cache skips both the decision and the audit record**, so it stays disabled.
+- **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
+  (since 1.6). OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
+- **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
+  server groups are configured as AI providers that pass requests through unchanged, which enables
+  failover and preserves the path and body byte for byte (tested). According to agentgateway's
+  documentation, the first request to a failing server still returns its error and failover applies
+  from the next request; #13 decides whether retries cover that first request, and tests it.
+- **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
+  configured to allow requests on failure, and the admin port has no authentication. This
+  deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.
+- **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
+  breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
+  Every upgrade runs the behaviour tests first.
 
 ## Open-source and paid features
 
-Solo.io sells an Enterprise edition. Per its comparison page, budgets by user or group, the cost
-management interface, built-in OPA, login control for the admin interface and long-term-support
-releases are Enterprise-only. This project assumes they stay that way and builds what it needs in
-the service.
+Solo.io sells an Enterprise edition. Its comparison page lists these features as Enterprise-only:
+budgets on Kubernetes by user or group, the cost management interface, a built-in authorization
+service with OPA, access control for the management interface, and long-term-support releases. MCP
+tool modes, including Code Mode, are also Enterprise-only. This project assumes those features will
+remain Enterprise-only and builds what it needs in its own services.
+
+## Language
+
+Both services will be written in Rust.
+
+- Cedar's main implementation is the Rust `cedar-policy` crate, including its policy validator. The
+  Cedar policy service validates policies against a schema at startup. In Go's `cedar-go`, schema
+  validation is still experimental (`x/exp/schema/validate`, with no API stability promise), and
+  policy templates are not supported.
+- agentgateway itself is written in Rust.
+- The companion service limits throughput under load (see [Speed](#speed)), which favours a
+  compiled language without a garbage collector.
 
 ## Speed
 
-Measured on a laptop VM with an instant fake model server: agentgateway adds about 0.06 ms per
+Measured on a laptop VM against an instant fake model server: agentgateway adds about 0.06 ms per
 request and handled about 59,000 requests per second on 2 CPUs. Each authorization call to the
-service added about 1.1 ms; route and backend checks together with the full service work added
-about 2.5 ms. The service, not the gateway, limits throughput under load, so it is written in a
-compiled language and batches its database writes.
+companion service added about 1.1 ms; the route and server checks together, including all companion
+work, added about 2.5 ms. The slowest 1% of requests has not been measured yet. Under load, the
+companion service rather than the gateway limits throughput, so it will be written in Rust and
+batch its database writes.
 
 ## Order of work
 
-1. Behaviour tests for the agentgateway features above.
-2. A prototype of the spend ledger and audit log, measured under load with two gateway copies.
-3. Identity, policy decisions, audit log and model list.
-4. The full spend ledger.
-5. KServe v2 and token exchange.
+1. Set up the repository, and turn the agentgateway behaviours listed above into tests.
+2. Prototype the spend ledger and audit log, and measure them under load with two gateway
+   instances. If the prototype misses its speed or overspend targets, change the design before
+   building further.
+3. Build a first end-to-end slice: a signed-in caller, one chat model, one KServe model, one Cedar
+   rule, one dollar budget, and an audit record.
+4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin interface,
+   and KServe.
+5. Add release images, upgrade checks, examples, and documentation.
 
 ## Evidence
 
 - Khan, "Token Budgets: An Empirical Catalog of 63 LLM-Agent Budget-Overrun Incidents",
-  arXiv:2606.04056, 2026: checking a budget and charging afterwards overspends under concurrency;
-  reserving first does not.
+  arXiv:2606.04056, 2026: concurrent requests overshot an unprotected budget in 30 of 30 runs and
+  disciplined approaches in 0 of 30. This project accepts a bounded overshoot instead, and measures
+  it.
 - Shaw, "No Decision Without a Record", arXiv:2611.40782, 2026: writing the audit record before
-  answering lost no decisions under injected faults; writing it afterwards did.
-- Sasidharan et al., "Governing Enterprise AI Traffic at Scale", arXiv:2610.35509, 2026: a
-  production gateway with the same split between proxy and policy service.
+  answering lost no decisions under injected faults; an asynchronous write lost 7 acknowledged
+  decisions in 5 of 5 runs.
+- Sasidharan et al., "Governing Enterprise AI Traffic at Scale", arXiv:2610.35509, 2026: a production
+  gateway on Envoy with the same split between proxy and policy service.
 - Solo.io, "Differences from open source":
   https://docs.solo.io/agentgateway/kubernetes/latest/documentation/about/overview/
 - agentgateway budget documentation:
   https://agentgateway.dev/docs/standalone/latest/llm/cost-controls/budget-limits/
+- OpenID Foundation, "Authorization API 1.0": https://openid.net/specs/authorization-api-1_0.html
+- cedar-go, "Comparison to the Rust implementation":
+  https://github.com/cedar-policy/cedar-go#comparison-to-the-rust-implementation
