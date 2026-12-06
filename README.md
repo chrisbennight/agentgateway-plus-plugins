@@ -17,9 +17,10 @@ features not included in the open-source build.
 - **Dollar budgets per user, team, and organization.** Each budget has its own period, such as
   hourly or weekly, and several can apply at once: every request counts toward all of them, and
   each resets on its own schedule. A request is refused when any budget that applies is used up.
-  Budgets are approximate: a caller can go over by at most the cost of requests already in flight.
-  Our own price list overrides agentgateway's prices by model name. Metrics report token and dollar
-  usage by user, team, organization, and model.
+  Budgets are approximate: a caller can go over by the cost of their requests not yet charged,
+  meaning requests still running or finished requests whose cost report has not arrived. Our own
+  price list overrides agentgateway's prices by model name. Metrics report token and dollar usage
+  by user, team, organization, and model.
 - **Admin interface.** Admins manage budgets, users, teams, and organizations through an API and a
   web interface, and every change is recorded in the audit log.
 - **KServe v2 inference.** Clients call `POST /v2/models/{name}/infer` (the KServe Open Inference

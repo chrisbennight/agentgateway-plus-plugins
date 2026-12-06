@@ -64,7 +64,7 @@ on 2026-12-04 and 2026-12-05.
 | Need | How |
 |---|---|
 | Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with `at+jwt`). |
-| Users, teams, and organizations | The companion service creates them from token claims when first seen. |
+| Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
@@ -101,10 +101,11 @@ on 2026-12-04 and 2026-12-05.
   period in which the request started, even if the response arrives after that period ends.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit and the request body is
-  not read. Budgets are therefore approximate: a caller can go over by the cost of the requests
-  they already had in flight when the budget ran out, plus any charges whose cost reports are
-  delayed in the collector's queue. A lost report is found when the ledger is compared with
-  agentgateway's cost metric, which raises an alert. Tests measure and report this overspend.
+  not read. Budgets are therefore approximate: a caller can go over by the cost of their requests
+  not yet charged when the budget ran out, meaning requests still running or finished requests
+  whose cost report is still in the collector's queue. A lost report is found when the ledger is
+  compared with agentgateway's cost metric, which raises an alert. Tests measure and report this
+  overspend.
 - **Prices.** Our price list overrides agentgateway's built-in prices by model name; other models
   use agentgateway's price. A model with no price at all raises an alert and is refused after its
   first cost report. An optional strict setting refuses every model that is not in our own list.
