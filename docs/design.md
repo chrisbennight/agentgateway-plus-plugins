@@ -88,8 +88,9 @@ on 2026-12-04 and 2026-12-05.
    their requests to such servers are refused.
 5. After the response, agentgateway reports the request. The companion service charges its cost to
    every budget that applies and links it to the audit records. For chat and embeddings the cost
-   comes from the report; KServe calls carry no cost in the report, so the companion service charges
-   the price from our price list.
+   comes from the report; KServe inference calls carry no cost in the report, so the companion
+   service charges the price from our price list. KServe metadata, readiness, and health calls are
+   checked but not charged.
 
 ## Budgets
 
@@ -131,8 +132,9 @@ on 2026-12-04 and 2026-12-05.
   (since 1.6). OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
 - **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
   server groups are configured as AI providers that pass requests through unchanged, which enables
-  failover and preserves the path and body byte for byte (tested). The first request to a failing
-  server still returns its error; failover applies starting with the next request.
+  failover and preserves the path and body byte for byte (tested). According to agentgateway's
+  documentation, the first request to a failing server still returns its error and failover applies
+  from the next request; #13 decides whether retries cover that first request, and tests it.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. This
   deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.
