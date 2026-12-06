@@ -69,7 +69,7 @@ on 2026-12-04 and 2026-12-05.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
 | Price overrides | Our price list, keyed by model name, replaces agentgateway's built-in price for each model it names. It is applied to agentgateway as custom prices, so agentgateway's reported cost already includes it. |
-| Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. |
+| Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes (tested). |
@@ -84,8 +84,10 @@ on 2026-12-04 and 2026-12-05.
    check that every budget that applies has money left, and write the audit record.
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server.
-5. After the response, agentgateway reports the request's cost. The companion service charges it to
-   every budget that applies and links it to the audit records.
+5. After the response, agentgateway reports the request. The companion service charges its cost to
+   every budget that applies and links it to the audit records. For chat and embeddings the cost
+   comes from the report; KServe calls carry no cost in the report, so the companion service charges
+   the price from our price list.
 
 ## Budgets
 
@@ -95,12 +97,14 @@ on 2026-12-04 and 2026-12-05.
   default), and spending resets to zero when a period ends.
 - **Overlapping budgets.** One owner can have several budgets, for example $5 per hour and $100 per
   week. Every request counts toward every budget that applies to the caller, including those of
-  their team and organization. Each budget resets on its own schedule.
+  their team and organization. Each budget resets on its own schedule. A charge counts in the
+  period in which the request started, even if the response arrives after that period ends.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit and the request body is
-  not read. Budgets are therefore approximate: a caller can go over by at most the cost of the
-  requests they already had in flight when the budget ran out. Tests measure and report this
-  overspend.
+  not read. Budgets are therefore approximate: a caller can go over by the cost of the requests
+  they already had in flight when the budget ran out, plus any charges whose cost reports are
+  delayed in the collector's queue. A lost report is found when the ledger is compared with
+  agentgateway's cost metric, which raises an alert. Tests measure and report this overspend.
 - **Prices.** Our price list overrides agentgateway's built-in prices by model name; other models
   use agentgateway's price. A model with no price at all raises an alert and is refused after its
   first cost report. An optional strict setting refuses every model that is not in our own list.

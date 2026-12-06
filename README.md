@@ -7,8 +7,9 @@ features not included in the open-source build.
 - **OAuth sign-in.** Callers authenticate with an OAuth 2.0 / OpenID Connect access token from their
   identity provider, or with a gateway API key. agentgateway validates the tokens itself; this
   project configures and tests those checks.
-- **Token exchange.** Each model server gets a token issued only for that server that identifies the
-  caller, rather than a shared key. agentgateway's built-in OAuth token exchange handles this.
+- **Token exchange.** Model servers in groups with token exchange enabled get a token issued only
+  for that server that identifies the caller, rather than a shared key. Other groups keep their own
+  credentials. agentgateway's built-in OAuth token exchange handles this.
 - **Cedar model access.** Policy owners write [Cedar](https://www.cedarpolicy.com/) policies to
   control which users, teams, and organizations can use which models. The gateway checks policy
   before every model call and again for each server it tries. It denies the request if the answer is
