@@ -17,6 +17,7 @@ You need:
 - **Rust**, installed with [rustup](https://rustup.rs/). The repository's `rust-toolchain.toml`
   selects the exact toolchain, and rustup installs it the first time you run `cargo`.
 - **cargo-deny**, for the dependency checks: `cargo install --locked cargo-deny`.
+- **Docker**, for the behaviour tests, which run the pinned agentgateway image.
 
 ## Run the checks
 
@@ -25,11 +26,21 @@ These are the same checks CI runs on every pull request:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --locked --exclude behaviour-tests
 cargo deny check
 ```
 
 To fix formatting, run `cargo fmt --all`.
+
+The behaviour tests check the agentgateway features this project relies on, using the image
+pinned in `deploy/agentgateway.image` against fake servers, so they need no accounts and, once the
+image has been pulled on the first run, no internet access. They need Docker:
+
+```sh
+cargo test -p behaviour-tests --locked
+```
+
+See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for what each test covers.
 
 ## Submit a change
 
