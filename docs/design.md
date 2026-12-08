@@ -19,7 +19,7 @@ agentgateway calls the companion service using Envoy's external authorization pr
 behind Envoy or another gateway that supports it.
 
 Items marked **tested** were verified on agentgateway v1.8.1, the image pinned in
-[`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04 and 2026-12-05. The
+[`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04, 2026-12-05, and 2026-12-07. The
 behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) recheck the items
 listed in that README against the pinned image; the remaining behaviour-test issues add tests for
 the other items, such as token exchange and custom prices.
@@ -45,8 +45,8 @@ the other items, such as token exchange and custom prices.
 - **Token checks.** Fetches signing keys from the identity provider and refreshes them every 15
   minutes by default, checks issuer and audience, and rejects requests without a token in strict
   mode. The default mode is optional, which allows requests without a token. (Tested: strict mode.)
-- **API keys** stored in Postgres, with per-key dollar or token budgets, in standalone mode only.
-  (Tested.)
+- **API keys** with metadata, written in the configuration file or (standalone mode only) stored in
+  Postgres, with per-key dollar or token budgets. (Tested.)
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
@@ -68,10 +68,11 @@ the other items, such as token exchange and custom prices.
 |---|---|
 | Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with both values). The check is set per identity provider, because some providers do not set the token type. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
+| API keys | Each key is written in agentgateway's configuration file under the route-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, keyed by model name, replaces agentgateway's built-in price for each model it names. It is applied to agentgateway as custom prices, so agentgateway's reported cost already includes it. |
+| Price overrides | Our price list, keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry becomes a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. |
 | Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
@@ -81,15 +82,17 @@ the other items, such as token exchange and custom prices.
 
 1. agentgateway validates the access token or API key.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
-   write the audit record.
+   write the audit record. It allows the request with a new request id in the header
+   `x-agw-plus-request-id`, replacing any value the caller sent.
 3. agentgateway selects a model server. Before each attempt, including retries and fallbacks, the
    server check calls the companion service again to get the Cedar decision for that server,
    check that every budget that applies has money left, and write the audit record.
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server. A failed exchange refuses the request. API-key callers have no token to exchange, so
    their requests to such servers are refused.
-5. After the response, agentgateway reports the request. The companion service charges its cost to
-   every budget that applies and links it to the audit records. For chat and embeddings the cost
+5. After the response, agentgateway reports the request; the access log copies the request id from
+   the header. The companion service charges the cost to every budget that applies and links it to
+   the audit records by that id. For chat and embeddings the cost
    comes from the report; KServe inference calls carry no cost in the report, so the companion
    service charges the price from our price list. KServe metadata, readiness, and health calls are
    checked but not charged.
@@ -111,8 +114,9 @@ the other items, such as token exchange and custom prices.
   whose cost report is still in the collector's queue. A lost report is found when the ledger is
   compared with agentgateway's cost metric, which raises an alert. Tests measure and report this
   overspend.
-- **Prices.** Our price list overrides agentgateway's built-in prices by model name; other models
-  use agentgateway's price. A model with no price at all raises an alert and is refused after its
+- **Prices.** Our price list overrides agentgateway's built-in prices by provider and model name
+  (the `custom` provider is looked up as `custom`, `openAI` as `openai`); other models use
+  agentgateway's price. Reports give the cost as text, such as `"0.025"`. A model with no price at all raises an alert and is refused after its
   first cost report. An optional strict setting refuses every model that is not in our own list.
 - **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
   model traffic is refused while Postgres or the companion service is unavailable. This is intended.
@@ -129,11 +133,44 @@ the other items, such as token exchange and custom prices.
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. The companion service writes the audit log itself; the
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
+- **Cost reports carry our prices** (tested). A price in our list, applied as a
+  `config.modelCatalog` entry without `metadata`, replaces agentgateway's built-in price for that
+  provider and model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
+  OpenTelemetry export (written as text, such as `"0.025"`) and in the
+  `agentgateway_gen_ai_client_cost_usd_total` metric, which the ledger is compared with. A model
+  with no price is reported with its token counts and no cost field, adds nothing to the cost
+  metric, and counts as `Missing` in `agentgateway_cost_catalog_lookups_total`, so the companion
+  service can recognise it.
+- **Cost reports are matched to checks by an id the route check hands out** (tested). agentgateway
+  has no request id that both the checks and the report carry and a caller cannot influence: the
+  check's `id` field is new for every check, and the trace id is shared only with tracing on and is
+  chosen by any caller that sends a `traceparent` header. So the companion service's route check
+  allows the request with a header `x-agw-plus-request-id: <new random id>` that replaces any
+  caller-sent header of that name. The backend check before each attempt sees that header, and the
+  access log copies it into the field `agw_plus.request_id` with the CEL expression
+  `request.headers["x-agw-plus-request-id"]`, which the OpenTelemetry export also carries.
+- **Refusals reach the caller unchanged** (tested). A check denied with 429, a body, and a
+  `retry-after` header gives the caller exactly that, from the route check and from the backend
+  check, and the model server is not called.
+- **The recorded user is set explicitly** (tested). Since 1.8 agentgateway records the token's email
+  as the user by default; `config.standardAttributes.user` (for example
+  `jwt.iss + '#' + jwt.sub`) makes the access log and its export record the chosen value instead.
+- **API key metadata reaches the check only when the policy sends it** (tested). With the
+  `extAuthz` policy setting `protocol.grpc.metadata` to `{'apiKey': apiKey}`, the check carries the
+  key's metadata, including its team, with the key itself redacted; the key's header is removed
+  before the check.
+- **Keys in agentgateway's database get no check before each server attempt** (tested). Keys stored
+  in Postgres work only with the `apiKey` policy of the `llm` section, which has no backend-level
+  check, and its models cannot use a backend that has one. So API keys are written in the
+  configuration file under the route-level `apiKey` policy, where both checks see their metadata
+  (tested). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
+  agentgateway also expands `${VAR}` references from its environment in the configuration file
+  (documented, not yet tested).
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
-  the body was converted but the caller's `/v1/messages` path was kept when checked by hand. OpenAI-compatible servers such as
-  vLLM are configured as `custom` providers instead.
+  the body was converted but the caller's `/v1/messages` path was kept when checked by hand.
+  OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
 - **The token type is not available to CEL directly.** `jwt` holds only the verified claims, so the
   token type rule decodes the header from `jwt.rawToken` (tested; see
   `crates/behaviour-tests/README.md`).

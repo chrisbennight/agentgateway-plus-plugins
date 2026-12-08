@@ -1,8 +1,9 @@
 //! A fake Envoy external authorization (ext_authz) service, spoken over gRPC.
 //!
 //! agentgateway calls it before a request (route-level policy) or before each server attempt
-//! (backend-level policy). Each test chooses the answer (allow, or deny with a chosen HTTP status
-//! and body) and an optional delay before answering, and can read every check request received.
+//! (backend-level policy). Each test chooses the answer (allow, possibly adding headers to the
+//! request, or deny with a chosen HTTP status, body, and headers) and an optional delay before
+//! answering, and can read every check request received and every id the service handed out.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,6 +12,10 @@ use envoy_types::ext_authz::v3::pb::{
     Authorization, AuthorizationServer, CheckRequest, CheckResponse, DeniedHttpResponse,
     HttpResponse, HttpStatus, OkHttpResponse,
 };
+use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
 use envoy_types::pb::google::rpc;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -26,6 +31,18 @@ pub enum Decision {
     Allow,
     /// Deny the request; the gateway answers the caller with this HTTP status and body.
     Deny { status: u16, body: String },
+    /// Deny the request; the gateway answers the caller with this HTTP status, body, and these
+    /// response headers.
+    DenyWithHeaders {
+        status: u16,
+        body: String,
+        headers: Vec<(String, String)>,
+    },
+    /// Allow the request and set these headers on it, replacing any the caller sent.
+    AllowWithHeaders(Vec<(String, String)>),
+    /// Allow the request and set the header named here to a new random id for each check,
+    /// replacing any value the caller sent. [`ExtAuthzServer::issued_ids`] lists the ids.
+    AllowWithNewId { header: String },
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +55,7 @@ struct Behaviour {
 struct Service {
     behaviour: Arc<Mutex<Behaviour>>,
     checks: Recorder<CheckRequest>,
+    issued_ids: Recorder<String>,
 }
 
 impl Service {
@@ -64,33 +82,81 @@ impl Authorization for Service {
         if !behaviour.delay.is_zero() {
             tokio::time::sleep(behaviour.delay).await;
         }
-        Ok(Response::new(check_response(&behaviour.decision)))
+        let response = match &behaviour.decision {
+            Decision::AllowWithNewId { header } => {
+                let id = new_id().map_err(|error| Status::internal(error.to_string()))?;
+                self.issued_ids.push(id.clone());
+                allowed(&[(header.clone(), id)])
+            }
+            decision => check_response(decision),
+        };
+        Ok(Response::new(response))
     }
 }
 
 fn check_response(decision: &Decision) -> CheckResponse {
+    match decision {
+        Decision::Allow => allowed(&[]),
+        Decision::AllowWithHeaders(headers) => allowed(headers),
+        // Answered in `check`, which generates the id; an empty value never matches one.
+        Decision::AllowWithNewId { header } => allowed(&[(header.clone(), String::new())]),
+        Decision::Deny { status, body } => denied(*status, body, &[]),
+        Decision::DenyWithHeaders {
+            status,
+            body,
+            headers,
+        } => denied(*status, body, headers),
+    }
+}
+
+fn allowed(headers: &[(String, String)]) -> CheckResponse {
+    let mut ok = OkHttpResponse::default();
+    ok.headers = header_options(headers);
     let mut response = CheckResponse::default();
     let mut status = rpc::Status::default();
-    match decision {
-        Decision::Allow => {
-            status.code = tonic::Code::Ok.into();
-            response.http_response = Some(HttpResponse::OkResponse(OkHttpResponse::default()));
-        }
-        Decision::Deny {
-            status: http_status,
-            body,
-        } => {
-            status.code = tonic::Code::PermissionDenied.into();
-            let mut code = HttpStatus::default();
-            code.code = i32::from(*http_status);
-            let mut denied = DeniedHttpResponse::default();
-            denied.status = Some(code);
-            denied.body = body.clone();
-            response.http_response = Some(HttpResponse::DeniedResponse(denied));
-        }
-    }
+    status.code = tonic::Code::Ok.into();
     response.status = Some(status);
+    response.http_response = Some(HttpResponse::OkResponse(ok));
     response
+}
+
+fn denied(http_status: u16, body: &str, headers: &[(String, String)]) -> CheckResponse {
+    let mut code = HttpStatus::default();
+    code.code = i32::from(http_status);
+    let mut denied = DeniedHttpResponse::default();
+    denied.status = Some(code);
+    denied.body = body.to_owned();
+    denied.headers = header_options(headers);
+    let mut response = CheckResponse::default();
+    let mut status = rpc::Status::default();
+    status.code = tonic::Code::PermissionDenied.into();
+    response.status = Some(status);
+    response.http_response = Some(HttpResponse::DeniedResponse(denied));
+    response
+}
+
+/// Headers that replace any existing header of the same name, so a caller cannot slip in its own
+/// value next to the service's.
+fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
+    headers
+        .iter()
+        .map(|(key, value)| {
+            let mut header = HeaderValue::default();
+            header.key = key.clone();
+            header.value = value.clone();
+            let mut option = HeaderValueOption::default();
+            option.header = Some(header);
+            option.append_action = HeaderAppendAction::OverwriteIfExistsOrAdd.into();
+            option
+        })
+        .collect()
+}
+
+/// A random 128-bit id written as 32 lowercase hexadecimal digits.
+fn new_id() -> std::result::Result<String, getrandom::Error> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// A running fake authorization service. It stops when dropped.
@@ -112,6 +178,7 @@ impl ExtAuthzServer {
         let service = Service {
             behaviour: Arc::new(Mutex::new(Behaviour { decision, delay })),
             checks: Recorder::default(),
+            issued_ids: Recorder::default(),
         };
         let server = Server::builder().add_service(AuthorizationServer::new(service.clone()));
         let task = tokio::spawn(async move {
@@ -153,6 +220,11 @@ impl ExtAuthzServer {
         self.service.checks.all()
     }
 
+    /// Every id handed out by [`Decision::AllowWithNewId`] so far, oldest first.
+    pub fn issued_ids(&self) -> Vec<String> {
+        self.service.issued_ids.all()
+    }
+
     /// The number of check requests received so far.
     pub fn check_count(&self) -> usize {
         self.service.checks.len()
@@ -165,6 +237,44 @@ impl ExtAuthzServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         change(&mut behaviour);
+    }
+}
+
+/// Returns the value of a request header as the check saw it, if present. agentgateway sends
+/// header names in lowercase.
+pub fn checked_header<'a>(check: &'a CheckRequest, name: &str) -> Option<&'a str> {
+    let http = check.attributes.as_ref()?.request.as_ref()?.http.as_ref()?;
+    http.headers.get(name).map(String::as_str)
+}
+
+/// Returns the metadata the gateway sent under `namespace` in `metadata_context.filter_metadata`,
+/// as JSON. The gateway fills it from the `protocol.grpc.metadata` CEL expressions of the policy.
+pub fn checked_metadata(check: &CheckRequest, namespace: &str) -> Option<serde_json::Value> {
+    let metadata = check.attributes.as_ref()?.metadata_context.as_ref()?;
+    metadata.filter_metadata.get(namespace).map(struct_to_json)
+}
+
+fn struct_to_json(fields: &Struct) -> serde_json::Value {
+    serde_json::Value::Object(
+        fields
+            .fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value_to_json(value)))
+            .collect(),
+    )
+}
+
+fn value_to_json(value: &ProtoValue) -> serde_json::Value {
+    match &value.kind {
+        None | Some(Kind::NullValue(_)) => serde_json::Value::Null,
+        Some(Kind::NumberValue(number)) => serde_json::json!(number),
+        Some(Kind::StringValue(text)) => serde_json::Value::String(text.clone()),
+        Some(Kind::BoolValue(flag)) => serde_json::Value::Bool(*flag),
+        Some(Kind::StructValue(fields)) => struct_to_json(fields),
+        Some(Kind::ListValue(list)) => list.values.iter().map(value_to_json).collect(),
+        // The protobuf type may gain kinds later; make any such value visible in a failed
+        // assertion rather than silently null.
+        Some(other) => serde_json::Value::String(format!("unsupported protobuf value: {other:?}")),
     }
 }
 

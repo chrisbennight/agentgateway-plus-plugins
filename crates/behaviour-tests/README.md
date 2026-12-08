@@ -31,7 +31,9 @@ Docker must be running. From the repository root:
 cargo test -p behaviour-tests --locked
 ```
 
-The first run pulls the image. Every test uses its own container, fake servers, and ports, so the
+Some tests also run the official Postgres image, pinned in
+[`deploy/postgres-test.image`](../../deploy/postgres-test.image) and used only by the tests. The
+first run pulls both images. Every test uses its own container, fake servers, and ports, so the
 tests run in parallel. Containers are removed when each test ends, including when it fails; a
 failing test prints the gateway's logs. If a run is interrupted, find leftover containers with
 `docker ps -a --filter label=agentgateway-plus-plugins.behaviour-tests=true`.
@@ -54,9 +56,94 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 4 | With a 300 ms timeout and the default failure mode, a slow or unreachable authorization service gets the request refused (403) at the route level. | `ext_authz_failure::route_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
 | 4 | The same at the backend level. | `ext_authz_failure::backend_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
 | 5 | A route with the exact path `/v1/models` takes priority over agentgateway's own model list. | `routing::exact_v1_models_route_takes_priority_over_the_built_in_model_list` |
+| 6 | A custom price set in `config.modelCatalog` is the request cost in the access log and its OTLP export (`agw.ai.usage.cost.total`, as text) and in `agentgateway_gen_ai_client_cost_usd_total`, and the report carries the id the checks saw. | `cost_reports::custom_price_is_the_reported_cost_with_an_id_the_checks_saw` |
+| 7 | A custom price for a model name replaces the built-in price for that model. | `cost_reports::custom_price_replaces_the_built_in_price` |
+| 7 | A model with no price is reported with token counts but no cost field and no cost metric; its price lookup counts as `Missing`. | `cost_reports::model_without_a_price_is_reported_without_a_cost` |
+| 8 | An API key created through the admin API is stored in Postgres, and its metadata, including its team, reaches the `extAuthz` check. | `api_key_metadata::api_key_metadata_from_postgres_reaches_ext_authz` |
+| 8 | Keys can only be stored in Postgres for the `apiKey` policy of the `llm` section. | `api_key_metadata::postgres_api_keys_need_the_llm_section_api_key_policy` |
+| 8 | A model in the `llm` section cannot use a backend that carries a check, so requests with a Postgres-stored key get no backend-level check. If this test fails after an upgrade, revisit the API key decision in the design. | `api_key_metadata::llm_section_models_cannot_use_a_backend_with_a_check` |
+| 8 | Metadata of keys written in the configuration file, as `key` or as `keyHash: sha256:<hex>`, reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
+| 8 | Without `protocol.grpc.metadata`, the checks carry no key metadata. | `api_key_metadata::api_key_metadata_is_not_sent_without_the_metadata_setting` |
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |
 | 13 | Changes to the configuration file take effect without a restart. | `config_reload::configuration_file_changes_apply_without_a_restart` |
+| | A 429 denial with a body and a `retry-after` header reaches the caller unchanged from the route-level and the backend-level check, and the model server is not called. | `budget_refusals::route_level_budget_refusal_reaches_the_caller_unchanged`, `budget_refusals::backend_level_budget_refusal_reaches_the_caller_unchanged` |
+| | The request id handed out by the route-level check cannot be chosen by the caller; the trace id can. | `cost_reports::caller_cannot_choose_the_request_id_but_chooses_the_trace_id` |
+| | An explicit `config.standardAttributes.user` is the user (`agentgateway.user`) in the access log and its OTLP export; without it, the token's email is used. | `cost_reports::explicit_standard_user_attribute_is_the_recorded_user` |
+
+### Matching a cost report to its checks
+
+agentgateway does not give the checks and the cost report a shared id of its own that a caller
+cannot influence. The `id` field of the check request (`attributes.request.http.id`) is a new
+random value for every check, even for two checks of the same request. With tracing turned on, the
+checks see a `traceparent` header and the OTLP record carries the same trace id, but a caller that
+sends its own `traceparent` header chooses that trace id, so two requests can share it.
+
+So the route-level check hands out the id. It allows the request with an `OkHttpResponse` header
+that replaces any header of the same name the caller sent:
+
+```text
+x-agw-plus-request-id: <new random id from the authorization service>
+```
+
+agentgateway adds the header to the request before the backend runs, so the backend-level check
+before each attempt sees it, and the model server receives it. The access log copies it into a
+field, which the OTLP export also carries because `otlp.fields` is not set:
+
+```yaml
+frontendPolicies:
+  accessLog:
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+    otlp:
+      host: <collector>:4317
+```
+
+### Cost reports
+
+- The access log and its OTLP export write `agw.ai.usage.cost.total` as text (for example
+  `"0.025"`), not as a number. Token counts are numbers (`gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`).
+- A custom price is a `config.modelCatalog` entry without `metadata`, which agentgateway applies on
+  top of its built-in catalog. Prices are looked up by provider id and model name: the `openAI`
+  provider is `openai`, and a `custom` provider is `custom` unless `providerOverride` is set.
+- The OTLP record has no trace id unless tracing is turned on.
+
+### API keys and their metadata
+
+Keys live in Postgres when the gateway has `config.database.url` set to a Postgres URL and
+`config.storage.mode: hybrid`, and the `llm` section has an `apiKey` policy (it may list no keys).
+A key is created with `PUT /api/config/resources/llm.apiKey` on the admin API, with a body such as
+`{"resources": [{"value": {"key": "...", "metadata": {"name": "...", "team": "blue"}}}]}`. It is
+stored as a row of kind `llm.apiKey` in the `agw_config_resources` table and reaches the traffic
+path a moment later. The tests run the official `postgres` image, pinned by digest in
+[`deploy/postgres-test.image`](../../deploy/postgres-test.image), without publishing a port.
+
+The check request carries no key metadata by default: without `protocol.grpc.metadata`, the checks
+of an API-key request have an empty `metadata_context.filter_metadata` (tested). According to
+agentgateway's source, it holds only `envoy.filters.http.jwt_authn` with the token's claims when a
+token was verified. The policy adds the key's metadata with a CEL expression:
+
+```yaml
+extAuthz:
+  host: <companion service>
+  protocol:
+    grpc:
+      metadata:
+        agw_plus: "{'apiKey': apiKey}"
+```
+
+The check then has `metadata_context.filter_metadata["agw_plus"].apiKey` with each metadata field
+of the key (`name`, `team`, `user`; keys created through the admin API also have agentgateway's own
+`agentgateway.dev/id` and `agentgateway.dev/createdAt`) and `key: "<redacted>"`. The `authorization` header holding the key is
+removed before the check, so the authorization service never sees the key itself.
+
+agentgateway 1.8.1 stores keys in Postgres only for the `llm` section's `apiKey` policy; with only a
+route-level `apiKey` policy the admin API answers `409 DB-backed API keys require
+llm.policies.apiKey`. The `llm` section has a request-level `extAuthz` policy but no backend-level
+one, so requests with a Postgres-stored key get the request-level check but no check before each
+server attempt. Keys written in the configuration file under a route's `apiKey` policy do get both,
+so the deployment uses those (see the design).
 
 ### Reading the token type from CEL
 
@@ -92,8 +179,14 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
   `typ`, with key rotation and retirement.
 - `ext_authz::ExtAuthzServer`: an Envoy external authorization service over gRPC whose answer
-  (allow, or deny with a chosen status and body) and delay each test controls; it records each
-  check request.
+  (allow, possibly adding headers or a new random id to the request, or deny with a chosen status,
+  body, and headers) and delay each test controls; it records each check request and each id it
+  handed out.
 - `otlp::OtlpLogsReceiver`: an OpenTelemetry log receiver over gRPC that stores log records.
 - `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
   it is ready, can rewrite its configuration, and removes the container when dropped.
+  It also publishes the metrics port and the admin port (the admin API is reachable only when the
+  configuration sets `config.adminAddr: 0.0.0.0:15000`).
+- `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
+  agentgateway's database, and removes it when dropped.
+- `metrics`: fetches the gateway's Prometheus metrics and picks out samples.
