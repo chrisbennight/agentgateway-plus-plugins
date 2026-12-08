@@ -62,6 +62,7 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
       # Pull before the tests start, so a slow download does not count against their timeouts.
       - run: docker pull "$(cat deploy/agentgateway.image)"
+      - run: docker pull "$(cat deploy/postgres-test.image)"
       - run: cargo test -p behaviour-tests --locked
 
   dependencies:

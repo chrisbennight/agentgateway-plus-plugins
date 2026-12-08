@@ -31,7 +31,9 @@ Docker must be running. From the repository root:
 cargo test -p behaviour-tests --locked
 ```
 
-The first run pulls the image. Every test uses its own container, fake servers, and ports, so the
+Some tests also run the official Postgres image, pinned in
+[`deploy/postgres-test.image`](../../deploy/postgres-test.image) and used only by the tests. The
+first run pulls both images. Every test uses its own container, fake servers, and ports, so the
 tests run in parallel. Containers are removed when each test ends, including when it fails; a
 failing test prints the gateway's logs. If a run is interrupted, find leftover containers with
 `docker ps -a --filter label=agentgateway-plus-plugins.behaviour-tests=true`.
@@ -115,7 +117,7 @@ A key is created with `PUT /api/config/resources/llm.apiKey` on the admin API, w
 `{"resources": [{"value": {"key": "...", "metadata": {"name": "...", "team": "blue"}}}]}`. It is
 stored as a row of kind `llm.apiKey` in the `agw_config_resources` table and reaches the traffic
 path a moment later. The tests run the official `postgres` image, pinned by digest in
-[`src/postgres.rs`](src/postgres.rs), without publishing a port.
+[`deploy/postgres-test.image`](../../deploy/postgres-test.image), without publishing a port.
 
 The check request carries no key metadata by default: without `protocol.grpc.metadata`, the checks
 of an API-key request have an empty `metadata_context.filter_metadata` (tested). According to

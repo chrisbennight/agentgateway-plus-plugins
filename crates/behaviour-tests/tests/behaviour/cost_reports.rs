@@ -12,6 +12,7 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header};
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::metrics::{samples, scrape};
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS};
 use behaviour_tests::otlp::{OtlpLogsReceiver, attribute, int_attribute, string_attribute};
 use reqwest::StatusCode;
@@ -250,10 +251,14 @@ async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
             Some(json!(model_name)),
             "upstream requests arrived out of order"
         );
-        assert_eq!(
-            request.header(REQUEST_ID_HEADER),
-            Some(issued[index].as_str())
-        );
+        // Exactly one value: the caller's own value must not survive next to the issued one.
+        let values: Vec<_> = request
+            .headers
+            .get_all(REQUEST_ID_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap_or("<not text>"))
+            .collect();
+        assert_eq!(values, vec![issued[index].as_str()], "{model_name}");
     }
 
     let records = wait_for_otlp_records(&otlp, 2).await;
@@ -376,6 +381,9 @@ async fn model_without_a_price_is_reported_without_a_cost() {
     .await
     .expect("start gateway");
 
+    let before = scrape(&gateway)
+        .await
+        .expect("scrape metrics before the request");
     let reply = chat(&gateway, UNPRICED_MODEL, &[]).await;
     assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
 
@@ -412,6 +420,37 @@ async fn model_without_a_price_is_reported_without_a_cost() {
     );
     assert_eq!(lookups.len(), 1, "{lookups:?}");
     assert_eq!(lookups[0].labels["status"], "Missing");
+    assert_eq!(
+        missing_lookups(&metrics) - missing_lookups(&before),
+        1.0,
+        "the request should add one `Missing` lookup"
+    );
+    assert_cost(
+        total(&metrics, COST_METRIC),
+        total(&before, COST_METRIC),
+        "the total of all cost series across the unpriced request",
+    );
+}
+
+/// The number of `Missing` price lookups for the unpriced model; none when the series is absent.
+fn missing_lookups(metrics: &str) -> f64 {
+    model_samples(
+        metrics,
+        "agentgateway_cost_catalog_lookups_total",
+        UNPRICED_MODEL,
+    )
+    .iter()
+    .filter(|sample| sample.labels.get("status").map(String::as_str) == Some("Missing"))
+    .map(|sample| sample.value)
+    .sum()
+}
+
+/// The sum of every sample of metric `name`, whatever its labels.
+fn total(metrics: &str, name: &str) -> f64 {
+    samples(metrics, name)
+        .iter()
+        .map(|sample| sample.value)
+        .sum()
 }
 
 /// Since 1.8 the recorded user prefers the token's email. Setting `standardAttributes.user`

@@ -182,7 +182,7 @@ impl Gateway {
             Err(error) => {
                 return Err(format!(
                     "could not find the gateway's ports: {error}\n--- agentgateway logs ---\n{}",
-                    gateway.logs()
+                    gateway.logs_now().await
                 )
                 .into());
             }

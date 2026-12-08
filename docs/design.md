@@ -72,7 +72,7 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, keyed by model name, replaces agentgateway's built-in price for each model it names. It is applied to agentgateway as custom prices, so agentgateway's reported cost already includes it. |
+| Price overrides | Our price list, keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry becomes a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. |
 | Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
@@ -135,7 +135,7 @@ the other items, such as token exchange and custom prices.
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
 - **Cost reports carry our prices** (tested). A price in our list, applied as a
   `config.modelCatalog` entry without `metadata`, replaces agentgateway's built-in price for that
-  model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
+  provider and model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
   OpenTelemetry export (written as text, such as `"0.025"`) and in the
   `agentgateway_gen_ai_client_cost_usd_total` metric, which the ledger is compared with. A model
   with no price is reported with its token counts and no cost field, adds nothing to the cost

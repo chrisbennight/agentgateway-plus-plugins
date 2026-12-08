@@ -13,8 +13,12 @@ use crate::gateway::{CONTAINER_LABEL, run_docker, unique_name};
 use crate::wait::poll_until;
 
 /// The official Postgres image, pinned by digest so every run uses the same database server.
-pub const IMAGE: &str =
-    "postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f";
+///
+/// It is read from `deploy/postgres-test.image`, the only place the reference is written down, so
+/// CI can pull the same image before the tests start.
+pub fn image() -> &'static str {
+    include_str!("../../../deploy/postgres-test.image").trim()
+}
 
 /// The database and user agentgateway connects as.
 const DATABASE: &str = "agentgateway";
@@ -50,7 +54,7 @@ impl Postgres {
                 &format!("POSTGRES_USER={DATABASE}"),
                 "--env",
                 &format!("POSTGRES_DB={DATABASE}"),
-                IMAGE,
+                image(),
             ]
             .map(str::to_owned)
             .to_vec(),
