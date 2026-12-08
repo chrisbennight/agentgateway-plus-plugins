@@ -56,6 +56,11 @@ Mode for MCP tools is in the backlog), Kubernetes and Helm for now (Docker Compo
 deployment), conditions attached to an "allow" decision, model request types that agentgateway does
 not route (such as batches and files), and policy engines other than Cedar.
 
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development environment, run the checks, and
+submit a change. Report security problems privately as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
