@@ -46,6 +46,11 @@ jobs:
       - name: Verify the agentgateway image signature
         run: |
           image="$(cat deploy/agentgateway.image)"
+          # The digest is what Docker runs; without it a moved tag could run an unverified image.
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "deploy/agentgateway.image must pin a digest, such as ...:v1.8.1@sha256:..." >&2; exit 1 ;;
+          esac
           version="${image%@*}"
           version="${version##*:}"
           case "$version" in
