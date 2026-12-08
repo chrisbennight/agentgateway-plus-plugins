@@ -1,0 +1,879 @@
+//! Loads the Cedar schema and policies, validates them, and answers access questions.
+//!
+//! Loading is all or nothing: any read, parse, or validation problem is reported with the file,
+//! the line and column, and the policy id where known, and the service does not start.
+
+use std::fmt;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use cedar_policy::{
+    Authorizer, Decision as CedarDecision, EntityTypeName, PolicyId, PolicySet, Schema,
+    ValidationMode, Validator,
+};
+use miette::Diagnostic;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::authzen::{Decision, Evaluation};
+use crate::mapping::{self, ACTIONS};
+
+/// The file extension of policy files read from a policy directory.
+pub const POLICY_EXTENSION: &str = "cedar";
+
+/// Whether a directory entry is a policy file: its name ends in `.cedar`. The check works on the
+/// raw bytes of the name, so a file named exactly `.cedar`, or one whose name is not valid UTF-8,
+/// is still loaded (and then fails loudly if it cannot be read) rather than silently skipped.
+fn is_policy_file_name(path: &Path) -> bool {
+    let suffix = format!(".{POLICY_EXTENSION}");
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
+}
+
+/// The contents of one input file.
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    /// Where the file was read from, as shown in error messages.
+    pub path: String,
+    /// The file name. Policy files are sorted by it, it is part of the policy version, and it
+    /// names policies that have no `@id` annotation.
+    pub name: String,
+    pub text: String,
+}
+
+impl SourceFile {
+    fn read(path: &Path) -> Result<Self, LoadError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| LoadError(format!("{}: cannot read: {error}", path.display())))?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Ok(Self {
+            path: path.display().to_string(),
+            name,
+            text,
+        })
+    }
+}
+
+/// Why the schema or policies could not be loaded. The message names every problem found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadError(pub String);
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Reads the schema file and the policy file or directory. A directory contributes every entry
+/// directly inside it whose name ends in `.cedar`. Each one must be readable: a broken link, a
+/// subdirectory, or an unreadable file stops loading rather than being skipped, so the service
+/// never starts with only part of the policy set.
+pub fn read_sources(
+    schema_path: &Path,
+    policies_path: &Path,
+) -> Result<(SourceFile, Vec<SourceFile>), LoadError> {
+    let schema = SourceFile::read(schema_path)?;
+    let policy_paths: Vec<PathBuf> = if policies_path.is_dir() {
+        let entries = std::fs::read_dir(policies_path).map_err(|error| {
+            LoadError(format!(
+                "{}: cannot list directory: {error}",
+                policies_path.display()
+            ))
+        })?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|error| {
+                    LoadError(format!(
+                        "{}: cannot list directory: {error}",
+                        policies_path.display()
+                    ))
+                })?
+                .path();
+            if is_policy_file_name(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    } else {
+        vec![policies_path.to_path_buf()]
+    };
+    let policies = policy_paths
+        .iter()
+        .map(|path| SourceFile::read(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((schema, policies))
+}
+
+/// A validated schema and policy set, ready to answer requests.
+pub struct PolicyStore {
+    schema: Schema,
+    policies: PolicySet,
+    version: String,
+    authorizer: Authorizer,
+    warnings: Vec<String>,
+}
+
+impl fmt::Debug for PolicyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyStore")
+            .field("version", &self.version)
+            .field("policies", &self.policies.policies().count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PolicyStore {
+    /// Reads and validates the schema and policies from disk.
+    pub fn load(schema_path: &Path, policies_path: &Path) -> Result<Self, LoadError> {
+        let (schema, policies) = read_sources(schema_path, policies_path)?;
+        Self::from_sources(schema, policies)
+    }
+
+    /// Parses and validates already-read sources.
+    pub fn from_sources(
+        schema_file: SourceFile,
+        mut policy_files: Vec<SourceFile>,
+    ) -> Result<Self, LoadError> {
+        policy_files.sort_by(|a, b| a.name.cmp(&b.name));
+        if policy_files.is_empty() {
+            return Err(LoadError(
+                "no policy files found; a policy directory must contain at least one *.cedar file"
+                    .to_owned(),
+            ));
+        }
+        let version = policy_version(&schema_file, &policy_files);
+        let mut warnings = Vec::new();
+
+        let (schema, schema_warnings) = Schema::from_cedarschema_str(&schema_file.text)
+            .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
+        warnings.extend(schema_warnings.map(|warning| describe(&schema_file, None, &warning)));
+        check_schema_vocabulary(&schema, &schema_file)?;
+        mapping::check_schema_accepts_mapped_entities(&schema).map_err(|message| {
+            LoadError(format!(
+                "{}: the schema does not accept the entities this service builds from requests: {message}",
+                schema_file.path
+            ))
+        })?;
+
+        // Each file is parsed on its own so that errors point at the right file. Policies are then
+        // renamed to their `@id` annotation, or to "<file name>#<position>", so ids are unique
+        // across files and stable when other files change.
+        let mut problems = Vec::new();
+        let mut policies = PolicySet::new();
+        // Which file each policy came from, to name it in validation errors.
+        let mut origin: Vec<(PolicyId, usize)> = Vec::new();
+        for (file_index, file) in policy_files.iter().enumerate() {
+            let parsed: PolicySet = match file.text.parse() {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    problems.push(describe(file, None, &error));
+                    continue;
+                }
+            };
+            if let Some(template) = parsed.templates().next() {
+                problems.push(format!(
+                    "{}: policy templates are not supported (found template {})",
+                    file.path,
+                    template.id()
+                ));
+                continue;
+            }
+            for (position, policy) in parsed.policies().enumerate() {
+                let id = policy
+                    .annotation("id")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}#{}", file.name, position + 1));
+                let id = PolicyId::new(id);
+                if let Err(error) = policies.add(policy.new_id(id.clone())) {
+                    problems.push(format!("{}: policy {id}: {error}", file.path));
+                    continue;
+                }
+                origin.push((id, file_index));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(LoadError(problems.join("\n")));
+        }
+
+        let file_of = |id: &PolicyId| {
+            origin
+                .iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, index)| &policy_files[*index])
+        };
+        let result = Validator::new(schema.clone()).validate(&policies, ValidationMode::Strict);
+        for error in result.validation_errors() {
+            let id = error.policy_id();
+            match file_of(id) {
+                Some(file) => problems.push(describe(file, Some(id), error)),
+                None => problems.push(format!("policy {id}: {error}")),
+            }
+        }
+        for warning in result.validation_warnings() {
+            let id = warning.policy_id();
+            match file_of(id) {
+                Some(file) => warnings.push(describe(file, Some(id), warning)),
+                None => warnings.push(format!("policy {id}: {warning}")),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(LoadError(problems.join("\n")));
+        }
+
+        Ok(Self {
+            schema,
+            policies,
+            version,
+            authorizer: Authorizer::new(),
+            warnings,
+        })
+    }
+
+    /// The version of the loaded schema and policies, returned with every decision.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Ids of the loaded policies.
+    pub fn policy_ids(&self) -> impl Iterator<Item = &str> {
+        self.policies.policies().map(|policy| policy.id().as_ref())
+    }
+
+    /// Validator and schema warnings found while loading. They do not stop startup.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Answers one access question. Anything other than a clean Cedar permit is a denial: a
+    /// request that cannot be mapped, a policy that fails to evaluate, or no permitting policy.
+    /// Every decision carries the policy version and a reason code.
+    pub fn decide(&self, request: Evaluation<'_>) -> Decision {
+        let query = match mapping::to_cedar(request, &self.schema) {
+            Ok(query) => query,
+            // Only the fixed message is returned; Cedar's detail can quote request values.
+            Err(error) => {
+                return self.decision(false, "unmappable_request", Vec::new(), Some(error.message));
+            }
+        };
+        let response =
+            self.authorizer
+                .is_authorized(&query.request, &self.policies, &query.entities);
+        let diagnostics = response.diagnostics();
+
+        // Cedar skips a policy that fails to evaluate and decides with the rest. That could
+        // turn a failing forbid into an allow, so any evaluation error denies the request.
+        let mut failed: Vec<String> = diagnostics
+            .errors()
+            .map(|error| match error {
+                cedar_policy::AuthorizationError::PolicyEvaluationError(error) => {
+                    error.policy_id().to_string()
+                }
+            })
+            .collect();
+        if !failed.is_empty() {
+            failed.sort();
+            failed.dedup();
+            return self.decision(
+                false,
+                "evaluation_error",
+                failed,
+                Some("a policy failed to evaluate".to_owned()),
+            );
+        }
+
+        let mut determining: Vec<String> = diagnostics.reason().map(ToString::to_string).collect();
+        determining.sort();
+        match response.decision() {
+            CedarDecision::Allow => self.decision(true, "permitted", determining, None),
+            CedarDecision::Deny if determining.is_empty() => {
+                self.decision(false, "no_permitting_policy", determining, None)
+            }
+            CedarDecision::Deny => self.decision(false, "forbidden", determining, None),
+        }
+    }
+
+    fn decision(
+        &self,
+        allowed: bool,
+        reason: &str,
+        policies: Vec<String>,
+        message: Option<String>,
+    ) -> Decision {
+        let mut context = Map::new();
+        context.insert(
+            "policy_version".to_owned(),
+            Value::String(self.version.clone()),
+        );
+        context.insert("reason".to_owned(), Value::String(reason.to_owned()));
+        if !policies.is_empty() {
+            context.insert(
+                "policies".to_owned(),
+                Value::Array(policies.into_iter().map(Value::String).collect()),
+            );
+        }
+        if let Some(message) = message {
+            context.insert("message".to_owned(), Value::String(message));
+        }
+        Decision {
+            decision: allowed,
+            context,
+        }
+    }
+}
+
+/// A SHA-256 digest over the schema and the policy files, sorted by name. Each part is written
+/// with its length so that moving text between files changes the version.
+pub fn policy_version(schema: &SourceFile, policies: &[SourceFile]) -> String {
+    let mut sorted: Vec<&SourceFile> = policies.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut hasher = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    part(b"schema");
+    part(schema.text.as_bytes());
+    for file in sorted {
+        part(b"policy");
+        part(file.name.as_bytes());
+        part(file.text.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut version = String::with_capacity(7 + digest.len() * 2);
+    version.push_str("sha256:");
+    for byte in digest.iter() {
+        // Writing to a String cannot fail.
+        let _ = write!(version, "{byte:02x}");
+    }
+    version
+}
+
+/// Refuses a schema that does not declare the entity types and actions the mapping produces, so
+/// a typo in the schema stops startup instead of denying every request.
+fn check_schema_vocabulary(schema: &Schema, file: &SourceFile) -> Result<(), LoadError> {
+    let declared: Vec<String> = schema.entity_types().map(ToString::to_string).collect();
+    let mut missing: Vec<String> = [
+        mapping::USER,
+        mapping::TEAM,
+        mapping::ORGANIZATION,
+        mapping::MODEL,
+    ]
+    .into_iter()
+    .filter(|name| !declared.iter().any(|declared| declared == name))
+    .map(|name| format!("entity type {name}"))
+    .collect();
+    if missing.is_empty() {
+        let user: EntityTypeName = mapping::USER.parse().map_err(|error| {
+            LoadError(format!("internal error: invalid type name User: {error}"))
+        })?;
+        let model: EntityTypeName = mapping::MODEL.parse().map_err(|error| {
+            LoadError(format!("internal error: invalid type name Model: {error}"))
+        })?;
+        let applicable: Vec<String> = schema
+            .actions_for_principal_and_resource(&user, &model)
+            .map(|action| action.id().unescaped().to_owned())
+            .collect();
+        missing.extend(
+            ACTIONS
+                .iter()
+                .filter(|action| !applicable.iter().any(|known| known == *action))
+                .map(|action| {
+                    format!("action {action:?} applying to principal User and resource Model")
+                }),
+        );
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(LoadError(format!(
+            "{}: the schema does not declare: {}",
+            file.path,
+            missing.join(", ")
+        )))
+    }
+}
+
+/// Formats a Cedar diagnostic as "path:line:column: policy id: message (help)", followed by any
+/// related diagnostics on their own lines.
+fn describe(file: &SourceFile, policy: Option<&PolicyId>, diagnostic: &dyn Diagnostic) -> String {
+    let mut lines = vec![describe_one(file, policy, diagnostic)];
+    if let Some(related) = diagnostic.related() {
+        lines.extend(related.map(|related| describe_one(file, policy, related)));
+    }
+    lines.join("\n")
+}
+
+fn describe_one(
+    file: &SourceFile,
+    policy: Option<&PolicyId>,
+    diagnostic: &dyn Diagnostic,
+) -> String {
+    let mut text = file.path.clone();
+    if let Some(offset) = diagnostic
+        .labels()
+        .and_then(|mut labels| labels.next())
+        .map(|label| label.offset())
+    {
+        let (line, column) = line_and_column(&file.text, offset);
+        let _ = write!(text, ":{line}:{column}");
+    }
+    if let Some(policy) = policy {
+        let _ = write!(text, ": policy {policy}");
+    }
+    let _ = write!(text, ": {diagnostic}");
+    if let Some(help) = diagnostic.help() {
+        let _ = write!(text, " ({help})");
+    }
+    text
+}
+
+/// Converts a byte offset into a 1-based line and column.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset.min(text.len())).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |s| s.chars().count()) + 1;
+    (line, column)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SCHEMA: &str = include_str!("../tests/fixtures/schema.cedarschema");
+    const GENERAL: &str = include_str!("../tests/fixtures/policies/general.cedar");
+    const EXPENSIVE: &str = include_str!("../tests/fixtures/policies/expensive.cedar");
+    const KSERVE: &str = include_str!("../tests/fixtures/policies/kserve.cedar");
+
+    fn file(name: &str, text: &str) -> SourceFile {
+        SourceFile {
+            path: format!("policies/{name}"),
+            name: name.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn schema_file() -> SourceFile {
+        SourceFile {
+            path: "schema.cedarschema".to_owned(),
+            name: "schema.cedarschema".to_owned(),
+            text: SCHEMA.to_owned(),
+        }
+    }
+
+    fn fixture_files() -> Vec<SourceFile> {
+        vec![
+            file("general.cedar", GENERAL),
+            file("expensive.cedar", EXPENSIVE),
+            file("kserve.cedar", KSERVE),
+        ]
+    }
+
+    fn store() -> PolicyStore {
+        PolicyStore::from_sources(schema_file(), fixture_files()).expect("fixtures load")
+    }
+
+    fn ask(
+        store: &PolicyStore,
+        team: &str,
+        roles: &[&str],
+        action: &str,
+        model: &str,
+        group: &str,
+        server: Option<&str>,
+    ) -> Decision {
+        let mut resource = json!({"type": "model", "id": model, "properties": {"group": group}});
+        if let Some(server) = server {
+            resource["properties"]["server"] = json!(server);
+        }
+        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
+            "subject": {"type": "user", "id": "issuer|someone",
+                        "properties": {"team": team, "organization": "acme", "roles": roles}},
+            "action": {"name": action},
+            "resource": resource,
+        }))
+        .expect("request");
+        store.decide(request.view())
+    }
+
+    fn reason(decision: &Decision) -> &str {
+        decision.context["reason"].as_str().expect("reason")
+    }
+
+    #[test]
+    fn example_policies_decide_as_documented() {
+        let store = store();
+        // Everyone may chat with general models.
+        let d = ask(
+            &store,
+            "sales",
+            &[],
+            "chat",
+            "general-small",
+            "general",
+            None,
+        );
+        assert!(d.decision);
+        assert_eq!(reason(&d), "permitted");
+        assert_eq!(d.context["policies"], json!(["general-models"]));
+        // Only ml-platform may use the expensive model.
+        assert!(
+            !ask(
+                &store,
+                "sales",
+                &[],
+                "chat",
+                "frontier-large",
+                "premium",
+                None
+            )
+            .decision
+        );
+        assert!(
+            ask(
+                &store,
+                "ml-platform",
+                &[],
+                "chat",
+                "frontier-large",
+                "premium",
+                None
+            )
+            .decision
+        );
+        // Only researchers may run inference on the KServe model.
+        let d = ask(
+            &store,
+            "sales",
+            &[],
+            "infer",
+            "llama-kserve",
+            "kserve",
+            None,
+        );
+        assert!(!d.decision);
+        assert_eq!(reason(&d), "no_permitting_policy");
+        assert!(
+            ask(
+                &store,
+                "sales",
+                &["researcher"],
+                "infer",
+                "llama-kserve",
+                "kserve",
+                Some("kserve-a")
+            )
+            .decision
+        );
+        // A forbid wins over a permit and is named in the decision.
+        let d = ask(
+            &store,
+            "sales",
+            &["researcher"],
+            "infer",
+            "llama-kserve",
+            "kserve",
+            Some("kserve-legacy"),
+        );
+        assert!(!d.decision);
+        assert_eq!(reason(&d), "forbidden");
+        assert_eq!(d.context["policies"], json!(["kserve-no-legacy-server"]));
+    }
+
+    #[test]
+    fn every_decision_includes_the_policy_version() {
+        let store = store();
+        let allowed = ask(
+            &store,
+            "sales",
+            &[],
+            "chat",
+            "general-small",
+            "general",
+            None,
+        );
+        let denied = ask(
+            &store,
+            "sales",
+            &[],
+            "chat",
+            "frontier-large",
+            "premium",
+            None,
+        );
+        let unmappable = ask(
+            &store,
+            "sales",
+            &[],
+            "delete",
+            "general-small",
+            "general",
+            None,
+        );
+        for decision in [allowed, denied, unmappable] {
+            assert_eq!(decision.context["policy_version"], json!(store.version()));
+        }
+        assert!(store.version().starts_with("sha256:"));
+        assert_eq!(store.version().len(), "sha256:".len() + 64);
+    }
+
+    #[test]
+    fn unmappable_request_is_denied_with_a_reason() {
+        let d = ask(
+            &store(),
+            "sales",
+            &[],
+            "delete",
+            "general-small",
+            "general",
+            None,
+        );
+        assert!(!d.decision);
+        assert_eq!(reason(&d), "unmappable_request");
+        assert_eq!(
+            d.context["message"],
+            json!("action is not supported; expected chat, embeddings, messages, infer, or list")
+        );
+    }
+
+    #[test]
+    fn evaluation_error_denies_even_when_a_permit_matches() {
+        // Integer overflow fails at evaluation time, which Cedar would otherwise skip, letting
+        // the permit through.
+        let overflow = r#"
+            @id("broken-forbid")
+            forbid (principal, action, resource) when { 9223372036854775807 + 1 > 0 };
+        "#;
+        let mut files = fixture_files();
+        files.push(file("broken.cedar", overflow));
+        let store = PolicyStore::from_sources(schema_file(), files).expect("valid policies");
+        let d = ask(
+            &store,
+            "sales",
+            &[],
+            "chat",
+            "general-small",
+            "general",
+            None,
+        );
+        assert!(!d.decision);
+        assert_eq!(reason(&d), "evaluation_error");
+        assert_eq!(d.context["policies"], json!(["broken-forbid"]));
+    }
+
+    #[test]
+    fn version_is_deterministic_and_tracks_every_input() {
+        let base = policy_version(&schema_file(), &fixture_files());
+        let mut reversed = fixture_files();
+        reversed.reverse();
+        assert_eq!(base, policy_version(&schema_file(), &reversed));
+
+        let mut edited = fixture_files();
+        edited[0].text.push(' ');
+        assert_ne!(base, policy_version(&schema_file(), &edited));
+
+        let mut renamed = fixture_files();
+        renamed[0].name = "everyone.cedar".to_owned();
+        assert_ne!(base, policy_version(&schema_file(), &renamed));
+
+        let mut schema = schema_file();
+        schema.text.push('\n');
+        assert_ne!(base, policy_version(&schema, &fixture_files()));
+    }
+
+    #[test]
+    fn policies_without_an_id_are_named_by_file_and_position() {
+        let mut files = fixture_files();
+        files.push(file(
+            "plain.cedar",
+            "permit (principal, action == Action::\"list\", resource);\n\
+             forbid (principal, action == Action::\"infer\", resource);",
+        ));
+        let store = PolicyStore::from_sources(schema_file(), files).expect("valid");
+        let mut ids: Vec<&str> = store.policy_ids().collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "expensive-model-ml-platform",
+                "general-models",
+                "kserve-no-legacy-server",
+                "kserve-researchers",
+                "plain.cedar#1",
+                "plain.cedar#2",
+            ]
+        );
+    }
+
+    fn load_error(files: Vec<SourceFile>) -> String {
+        PolicyStore::from_sources(schema_file(), files)
+            .expect_err("loading must fail")
+            .0
+    }
+
+    #[test]
+    fn validation_error_names_file_line_and_policy() {
+        let mut files = fixture_files();
+        files.push(file(
+            "bad.cedar",
+            "@id(\"team-check\")\npermit (principal, action == Action::\"chat\", resource)\n  when { principal.team == \"x\" };",
+        ));
+        let error = load_error(files);
+        assert!(
+            error.starts_with("policies/bad.cedar:3:10: policy team-check: "),
+            "{error}"
+        );
+        assert!(error.contains("optional attribute `team`"), "{error}");
+    }
+
+    #[test]
+    fn unknown_action_in_a_policy_stops_loading() {
+        let error = load_error(vec![file(
+            "typo.cedar",
+            "permit (principal, action == Action::\"chatt\", resource);",
+        )]);
+        assert!(error.starts_with("policies/typo.cedar:1:"), "{error}");
+        assert!(error.contains("policy typo.cedar#1"), "{error}");
+        assert!(error.contains("unrecognized action"), "{error}");
+    }
+
+    #[test]
+    fn parse_error_names_the_file() {
+        let error = load_error(vec![file(
+            "broken.cedar",
+            "permit (principal, action, resource",
+        )]);
+        assert!(error.starts_with("policies/broken.cedar:"), "{error}");
+    }
+
+    #[test]
+    fn every_problem_is_reported() {
+        let error = load_error(vec![
+            file("a.cedar", "permit (principal, action, resource"),
+            file("b.cedar", "forbid (principal, action, resource"),
+        ]);
+        assert!(error.contains("policies/a.cedar:"), "{error}");
+        assert!(error.contains("policies/b.cedar:"), "{error}");
+    }
+
+    #[test]
+    fn templates_duplicate_ids_and_empty_sets_are_refused() {
+        let error = load_error(vec![file(
+            "template.cedar",
+            "permit (principal == ?principal, action, resource);",
+        )]);
+        assert!(
+            error.contains("policy templates are not supported"),
+            "{error}"
+        );
+
+        let error = load_error(vec![
+            file(
+                "one.cedar",
+                "@id(\"same\") permit (principal, action, resource);",
+            ),
+            file(
+                "two.cedar",
+                "@id(\"same\") forbid (principal, action, resource);",
+            ),
+        ]);
+        assert!(
+            error.starts_with("policies/two.cedar: policy same:"),
+            "{error}"
+        );
+
+        assert!(load_error(Vec::new()).starts_with("no policy files found"));
+    }
+
+    #[test]
+    fn schema_problems_stop_loading() {
+        let mut broken = schema_file();
+        broken.text = "entity User {".to_owned();
+        let error = PolicyStore::from_sources(broken, fixture_files())
+            .expect_err("invalid schema")
+            .0;
+        assert!(error.starts_with("schema.cedarschema:"), "{error}");
+
+        let mut missing_action = schema_file();
+        missing_action.text = SCHEMA.replace("infer, ", "");
+        let error = PolicyStore::from_sources(missing_action, vec![file("g.cedar", GENERAL)])
+            .expect_err("schema lacks an action")
+            .0;
+        assert_eq!(
+            error,
+            "schema.cedarschema: the schema does not declare: action \"infer\" applying to principal User and resource Model"
+        );
+    }
+
+    #[test]
+    fn reads_the_cedar_files_from_a_directory() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let (schema, policies) = read_sources(
+            &fixtures.join("schema.cedarschema"),
+            &fixtures.join("policies"),
+        )
+        .expect("fixtures readable");
+        assert_eq!(schema.name, "schema.cedarschema");
+        let mut names: Vec<&str> = policies.iter().map(|file| file.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["expensive.cedar", "general.cedar", "kserve.cedar"]);
+
+        let missing = read_sources(
+            &fixtures.join("nope.cedarschema"),
+            &fixtures.join("policies"),
+        )
+        .expect_err("missing schema");
+        assert!(
+            missing.0.contains("nope.cedarschema: cannot read"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn every_name_ending_in_cedar_is_a_policy_file() {
+        for name in ["a.cedar", ".cedar", ".hidden.cedar"] {
+            assert!(is_policy_file_name(Path::new(name)), "{name}");
+        }
+        for name in ["a.cedarschema", "cedar", "a.cedar.bak", "README.md"] {
+            assert!(!is_policy_file_name(Path::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_name_that_is_not_utf8_is_still_a_policy_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"forbid-\xff.cedar");
+        assert!(name.to_str().is_none(), "the name must not be valid UTF-8");
+        assert!(is_policy_file_name(Path::new(name)));
+    }
+
+    #[test]
+    fn schema_the_mapping_cannot_satisfy_stops_loading() {
+        let mut schema = schema_file();
+        schema.text = SCHEMA.replace("group: String,", "group: String,\n  tier: String,");
+        let error = PolicyStore::from_sources(schema, vec![file("g.cedar", GENERAL)])
+            .expect_err("schema requires an attribute the mapping never sets")
+            .0;
+        assert!(
+            error.starts_with(
+                "schema.cedarschema: the schema does not accept the entities this service builds from requests: "
+            ),
+            "{error}"
+        );
+        assert!(error.contains("tier"), "{error}");
+    }
+
+    #[test]
+    fn line_and_column_are_one_based() {
+        assert_eq!(line_and_column("ab\ncd", 0), (1, 1));
+        assert_eq!(line_and_column("ab\ncd", 4), (2, 2));
+        assert_eq!(line_and_column("ab", 99), (1, 3));
+    }
+}
