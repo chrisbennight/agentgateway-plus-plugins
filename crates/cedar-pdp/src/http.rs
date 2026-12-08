@@ -23,7 +23,7 @@ use serde_json::json;
 
 use crate::authzen::{
     Evaluation, EvaluationRequest, EvaluationsRequest, EvaluationsResponse, EvaluationsSemantic,
-    ExpandedRequest, Metadata, check_shape,
+    ExpandedRequest, Metadata, check_batch_shape, check_single_shape,
 };
 use crate::policy::PolicyStore;
 
@@ -64,7 +64,7 @@ async fn evaluation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request: EvaluationRequest = match parse_json(&headers, &body) {
+    let request: EvaluationRequest = match parse_json(&headers, &body, check_single_shape) {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -78,7 +78,7 @@ async fn evaluations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request: EvaluationsRequest = match parse_json(&headers, &body) {
+    let request: EvaluationsRequest = match parse_json(&headers, &body, check_batch_shape) {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -120,7 +120,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Checks the content type and parses the body. On failure returns the error response to send.
-fn parse_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T, Response> {
+/// `check_shape` is the endpoint's own shape rule, applied before the typed parse.
+fn parse_json<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: &[u8],
+    check_shape: fn(&serde_json::Value) -> Result<(), String>,
+) -> Result<T, Response> {
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -142,8 +147,8 @@ fn parse_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T
         );
         bad_request(format!("invalid request body: {error}"))
     })?;
-    // Every object the specification defines must be a JSON object; checked once here so no
-    // endpoint can read an array by position instead.
+    // The endpoint's shape rule runs once here, so no field the specification defines as an
+    // object can arrive as an array read by position or as a null read as absent.
     check_shape(&value)
         .map_err(|message| bad_request(format!("invalid request body: {message}")))?;
     serde_json::from_value(value)

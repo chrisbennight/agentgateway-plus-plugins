@@ -465,3 +465,77 @@ async fn fields_given_as_arrays_are_400() {
         "invalid request body: evaluations[0] must be a JSON object"
     );
 }
+
+#[tokio::test]
+async fn decisions_never_echo_request_values_so_batch_responses_stay_small() {
+    let (app, _) = app();
+    // Every entry fails mapping on a large value; the response must not repeat it.
+    let marker = "M".repeat(900);
+    let entries: Vec<Value> = (0..1000)
+        .map(|_| json!({"resource": {"type": marker, "id": "m"}}))
+        .collect();
+    let body = json!({"subject": alice(), "action": {"name": "chat"}, "evaluations": entries});
+    let reply = send(&app, post_json("/access/v1/evaluations", &body)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let text = reply.text();
+    assert!(
+        !text.contains(&marker[..20]),
+        "response echoes the request value"
+    );
+    let evaluations = reply.json()["evaluations"].as_array().expect("array").len();
+    assert_eq!(evaluations, 1000);
+    // Each decision is a fixed-size denial, far smaller than the entry that caused it.
+    assert!(text.len() < 1000 * 300, "response is {} bytes", text.len());
+
+    for (field, value) in [
+        ("subject", json!({"type": marker, "id": "a"})),
+        ("action", json!({"name": marker})),
+        ("resource", json!({"type": marker, "id": "m"})),
+    ] {
+        let mut single = json!({"subject": alice(), "action": {"name": "chat"},
+                                "resource": model("general-small", "general")});
+        single[field] = value;
+        let reply = send(&app, post_json("/access/v1/evaluation", &single)).await;
+        assert_eq!(reply.json()["decision"], json!(false), "{field}");
+        assert!(!reply.text().contains(&marker[..20]), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn single_endpoint_ignores_batch_only_and_unknown_fields() {
+    let (app, _) = app();
+    let body = json!({"subject": alice(), "action": {"name": "chat"},
+                      "resource": model("general-small", "general"),
+                      "options": "anything", "evaluations": 5, "extra": [1]});
+    let reply = send(&app, post_json("/access/v1/evaluation", &body)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["decision"], json!(true));
+}
+
+#[tokio::test]
+async fn explicit_null_is_400_and_never_inherits_a_default() {
+    let (app, _) = app();
+    for field in ["subject", "action", "resource", "context"] {
+        let mut single = json!({"subject": alice(), "action": {"name": "chat"},
+                                "resource": model("general-small", "general")});
+        single[field] = Value::Null;
+        let reply = send(&app, post_json("/access/v1/evaluation", &single)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "single {field}");
+    }
+    // The top-level resource would be permitted; a null in the entry must not fall back to it.
+    let batch = json!({"subject": alice(), "action": {"name": "chat"},
+                       "resource": model("general-small", "general"),
+                       "evaluations": [{"resource": null}]});
+    let reply = send(&app, post_json("/access/v1/evaluations", &batch)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.text(),
+        "invalid request body: evaluations[0].resource must be a JSON object"
+    );
+    // Leaving the field out still inherits the default.
+    let inherit = json!({"subject": alice(), "action": {"name": "chat"},
+                         "resource": model("general-small", "general"),
+                         "evaluations": [{}]});
+    let reply = send(&app, post_json("/access/v1/evaluations", &inherit)).await;
+    assert_eq!(reply.json()["evaluations"][0]["decision"], json!(true));
+}

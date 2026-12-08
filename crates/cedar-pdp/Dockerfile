@@ -20,7 +20,10 @@ COPY --from=build /cedar-pdp /usr/local/bin/cedar-pdp
 USER nonroot:nonroot
 # Mount the schema and policies here, or point these variables elsewhere. CEDAR_PDP_URL has no
 # default and must be set.
-ENV CEDAR_PDP_SCHEMA=/etc/cedar-pdp/schema.cedarschema \
+# Inside a container the service must listen on all of the container's interfaces to be
+# reachable at all; keep the container itself on a private network (see the README).
+ENV CEDAR_PDP_LISTEN=0.0.0.0:8180 \
+    CEDAR_PDP_SCHEMA=/etc/cedar-pdp/schema.cedarschema \
     CEDAR_PDP_POLICIES=/etc/cedar-pdp/policies
 EXPOSE 8180
 ENTRYPOINT ["/usr/local/bin/cedar-pdp"]

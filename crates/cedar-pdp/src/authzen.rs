@@ -4,6 +4,7 @@
 //! requires. A body that lacks a field the specification marks as required is rejected as a bad
 //! request rather than turned into a decision.
 
+use http::Uri;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -201,40 +202,50 @@ impl EvaluationsRequest {
     }
 }
 
-/// Fields that the specification defines as JSON objects, checked by [`check_shape`].
+/// Fields that the specification defines as JSON objects.
 const OBJECT_FIELDS: [&str; 4] = ["subject", "action", "resource", "context"];
 
-/// Checks that the body and every field the specification defines as an object really are JSON
-/// objects. Serde's derived parsers would also accept a JSON array in place of a struct, reading
-/// fields by position, so this runs before them.
-pub fn check_shape(body: &Value) -> Result<(), String> {
+/// Checks the shape of a single-evaluation body: it and its `subject`, `action`, `resource`, and
+/// `context` must be JSON objects when present. Serde's derived parsers would also accept a JSON
+/// array in place of a struct, reading fields by position, and would read `null` as absent, so
+/// this runs before them. Other fields are ignored, as the specification requires.
+pub fn check_single_shape(body: &Value) -> Result<(), String> {
     let Value::Object(top) = body else {
         return Err("expected a JSON object".to_owned());
     };
-    check_object_fields(top, "")?;
-    if !matches!(
-        top.get("options"),
-        None | Some(Value::Null | Value::Object(_))
-    ) {
+    check_object_fields(top, "")
+}
+
+/// Checks the shape of a batch body: the single-evaluation rules, plus `options` and every
+/// `evaluations` entry must be objects, and each entry's fields follow the same rules. An entry
+/// that leaves a field out inherits the default; an explicit `null` is refused rather than
+/// treated the same way.
+pub fn check_batch_shape(body: &Value) -> Result<(), String> {
+    check_single_shape(body)?;
+    let Value::Object(top) = body else {
+        return Err("expected a JSON object".to_owned());
+    };
+    if !matches!(top.get("options"), None | Some(Value::Object(_))) {
         return Err("options must be a JSON object".to_owned());
     }
-    if let Some(Value::Array(items)) = top.get("evaluations") {
-        for (index, item) in items.iter().enumerate() {
-            let Value::Object(item) = item else {
-                return Err(format!("evaluations[{index}] must be a JSON object"));
-            };
-            check_object_fields(item, &format!("evaluations[{index}]."))?;
+    match top.get("evaluations") {
+        None => {}
+        Some(Value::Array(items)) => {
+            for (index, item) in items.iter().enumerate() {
+                let Value::Object(item) = item else {
+                    return Err(format!("evaluations[{index}] must be a JSON object"));
+                };
+                check_object_fields(item, &format!("evaluations[{index}]."))?;
+            }
         }
+        Some(_) => return Err("evaluations must be a JSON array".to_owned()),
     }
     Ok(())
 }
 
 fn check_object_fields(object: &Map<String, Value>, prefix: &str) -> Result<(), String> {
     for field in OBJECT_FIELDS {
-        if !matches!(
-            object.get(field),
-            None | Some(Value::Null | Value::Object(_))
-        ) {
+        if !matches!(object.get(field), None | Some(Value::Object(_))) {
             return Err(format!("{prefix}{field} must be a JSON object"));
         }
     }
@@ -267,44 +278,60 @@ impl Metadata {
     /// Builds the metadata from the PDP identifier, the base URL callers use to reach this
     /// service. The specification requires an `https` URL with no query or fragment; plain `http`
     /// is accepted for private networks, and the caller is expected to warn about it.
+    ///
+    /// Error messages name the rule that failed but never repeat the URL or any part of it,
+    /// because a rejected URL could carry a credential and the messages are logged.
     pub fn new(pdp_url: &str) -> Result<Self, String> {
-        // User information such as "user:password@" would be published in the metadata and
-        // could end up in logs, so it is refused. The message does not repeat the URL for the
-        // same reason. An "@" anywhere else would be in a path, query, or fragment, which are
-        // refused anyway.
-        if pdp_url.contains('@') {
+        let uri: Uri = pdp_url
+            .parse()
+            .map_err(|_| "PDP URL is not a valid absolute URL".to_owned())?;
+        let scheme = match uri.scheme_str() {
+            Some("https") => "https",
+            Some("http") => "http",
+            _ => return Err("PDP URL must start with https:// or http://".to_owned()),
+        };
+        let authority = uri
+            .authority()
+            .ok_or_else(|| "PDP URL has no host".to_owned())?;
+        // User information such as "user:password@" would be published in the metadata.
+        if authority.as_str().contains('@') {
             return Err(
-                "PDP URL must not contain user information (a user name or password before @)"
-                    .to_owned(),
+                "PDP URL must not contain user information (a user name or password)".to_owned(),
             );
         }
-        let base = pdp_url.trim_end_matches('/');
-        let rest = base
-            .strip_prefix("https://")
-            .or_else(|| base.strip_prefix("http://"))
-            .ok_or_else(|| format!("PDP URL {pdp_url:?} must start with https:// or http://"))?;
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err(format!("PDP URL {pdp_url:?} has no host"));
+        if authority.host().is_empty() {
+            return Err("PDP URL has no host".to_owned());
+        }
+        // `Uri` accepts any text after the host's colon, so the port is checked here.
+        let after_host = authority
+            .as_str()
+            .strip_prefix(authority.host())
+            .unwrap_or(":");
+        let port_ok = after_host.is_empty()
+            || after_host.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit())
+                    && port.parse::<u16>().is_ok()
+            });
+        if !port_ok {
+            return Err("PDP URL port must be a number from 0 to 65535".to_owned());
         }
         // The endpoints and the metadata document are served at the root, so a path in the
         // identifier would advertise URLs this service does not answer.
-        if rest.contains('/') {
-            return Err(format!(
-                "PDP URL {pdp_url:?} must not have a path; use the scheme, host, and port only"
-            ));
+        if !matches!(uri.path(), "" | "/") {
+            return Err(
+                "PDP URL must not have a path; use the scheme, host, and port only".to_owned(),
+            );
         }
-        if rest.contains(['?', '#']) {
-            return Err(format!(
-                "PDP URL {pdp_url:?} must not have a query or fragment"
-            ));
+        // `Uri` drops a fragment silently, so it is looked for in the text.
+        if uri.query().is_some() || pdp_url.contains('#') {
+            return Err("PDP URL must not have a query or fragment".to_owned());
         }
-        if rest.contains(char::is_whitespace) {
-            return Err(format!("PDP URL {pdp_url:?} must not contain spaces"));
-        }
+        let base = format!("{scheme}://{authority}");
         Ok(Self {
-            policy_decision_point: base.to_owned(),
             access_evaluation_endpoint: format!("{base}/access/v1/evaluation"),
             access_evaluations_endpoint: format!("{base}/access/v1/evaluations"),
+            policy_decision_point: base,
         })
     }
 }
@@ -461,37 +488,57 @@ mod tests {
         let ok = json!({
             "subject": {"type": "user", "id": "alice"}, "action": {"name": "chat"},
             "resource": {"type": "model", "id": "m"}, "context": {}, "options": {},
-            "evaluations": [{"context": null}, {"resource": {"type": "model", "id": "n"}}]
+            "evaluations": [{}, {"resource": {"type": "model", "id": "n"}}]
         });
-        assert_eq!(check_shape(&ok), Ok(()));
-        assert_eq!(
-            check_shape(&json!([])),
-            Err("expected a JSON object".to_owned())
-        );
-        for field in ["subject", "action", "resource", "context", "options"] {
+        assert_eq!(check_batch_shape(&ok), Ok(()));
+        for check in [check_single_shape, check_batch_shape] {
+            assert_eq!(check(&json!([])), Err("expected a JSON object".to_owned()));
+        }
+        for field in ["subject", "action", "resource", "context"] {
+            for bad in [json!(["user", "alice"]), Value::Null] {
+                let mut top = ok.clone();
+                top[field] = bad;
+                let expected = Err(format!("{field} must be a JSON object"));
+                assert_eq!(check_single_shape(&top), expected, "single {field}");
+                assert_eq!(check_batch_shape(&top), expected, "batch {field}");
+            }
+        }
+        for bad in [json!(["execute_all"]), Value::Null] {
             let mut top = ok.clone();
-            top[field] = json!(["user", "alice"]);
+            top["options"] = bad;
             assert_eq!(
-                check_shape(&top),
-                Err(format!("{field} must be a JSON object")),
-                "top-level {field}"
+                check_batch_shape(&top),
+                Err("options must be a JSON object".to_owned())
             );
         }
         for field in ["subject", "action", "resource", "context"] {
-            let mut nested = ok.clone();
-            nested["evaluations"][1][field] = json!(["model", "n"]);
-            assert_eq!(
-                check_shape(&nested),
-                Err(format!("evaluations[1].{field} must be a JSON object")),
-                "nested {field}"
-            );
+            // An explicit null must not fall back to the top-level default.
+            for bad in [json!(["model", "n"]), Value::Null] {
+                let mut nested = ok.clone();
+                nested["evaluations"][1][field] = bad;
+                assert_eq!(
+                    check_batch_shape(&nested),
+                    Err(format!("evaluations[1].{field} must be a JSON object")),
+                    "nested {field}"
+                );
+            }
         }
         let mut item_array = ok.clone();
         item_array["evaluations"][0] = json!([{"type": "model", "id": "m"}]);
         assert_eq!(
-            check_shape(&item_array),
+            check_batch_shape(&item_array),
             Err("evaluations[0] must be a JSON object".to_owned())
         );
+    }
+
+    #[test]
+    fn single_shape_ignores_batch_only_and_unknown_fields() {
+        let single = json!({
+            "subject": {"type": "user", "id": "alice"}, "action": {"name": "chat"},
+            "resource": {"type": "model", "id": "m"},
+            "options": "not an object", "evaluations": 7, "extra": [1, 2]
+        });
+        assert_eq!(check_single_shape(&single), Ok(()));
     }
 
     #[test]
@@ -532,8 +579,34 @@ mod tests {
             "https://pdp.example.com/?x=1",
             "https://pdp.example.com/#top",
             "https://pdp.example.com/pdp",
+            "https://pdp.example.com:abc",
+            "https://pdp.example.com:99999",
+            "https://pdp.example.com:8180?token=secret",
+            "https://pdp example.com",
+            "https://pdp.example.com:",
         ] {
-            assert!(Metadata::new(bad).is_err(), "{bad} should be rejected");
+            let error = Metadata::new(bad).expect_err(bad);
+            // The message names the rule, never any part of the URL.
+            assert!(
+                !error.contains("example") && !error.contains("secret"),
+                "{error}"
+            );
         }
+        assert_eq!(
+            Metadata::new("https://pdp.example.com:abc").unwrap_err(),
+            "PDP URL port must be a number from 0 to 65535"
+        );
+        assert_eq!(
+            Metadata::new("https://[::1]:8443/")
+                .unwrap()
+                .policy_decision_point,
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            Metadata::new("http://pdp.internal:8180")
+                .unwrap()
+                .policy_decision_point,
+            "http://pdp.internal:8180"
+        );
     }
 }

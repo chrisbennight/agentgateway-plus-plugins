@@ -12,12 +12,12 @@ policy engine can be swapped later without changing the companion service.
 cargo run --release -p cedar-pdp -- \
   --schema crates/cedar-pdp/tests/fixtures/schema.cedarschema \
   --policies crates/cedar-pdp/tests/fixtures/policies \
-  --pdp-url http://localhost:8180
+  --pdp-url http://127.0.0.1:8180
 ```
 
 | Flag | Environment variable | Meaning |
 |---|---|---|
-| `--listen` | `CEDAR_PDP_LISTEN` | Address and port to listen on. Default `0.0.0.0:8180`. |
+| `--listen` | `CEDAR_PDP_LISTEN` | Address and port to listen on. Default `127.0.0.1:8180` (this machine only); the container image sets `0.0.0.0:8180`. |
 | `--schema` | `CEDAR_PDP_SCHEMA` | Cedar schema file, in Cedar schema syntax. Required. |
 | `--policies` | `CEDAR_PDP_POLICIES` | A policy file, or a directory whose entries ending in `.cedar` are all loaded (subdirectories are not searched). Required. |
 | `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only: no path, and no user name or password. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
@@ -78,11 +78,13 @@ An `X-Request-ID` request header is copied to the response.
 - If any policy fails while being evaluated, the request is denied with reason
   `evaluation_error`, even if another policy permits it. (Cedar on its own skips the failing
   policy, which could let a request through that a broken `forbid` was meant to stop.)
-- A body that is not JSON, is not a JSON object, has `subject`, `action`, `resource`, `context`,
-  `options`, or an `evaluations` entry that is not a JSON object, or lacks a field AuthZEN requires (`subject`,
-  `action`, `resource`, `type`, `id`, `name`) is `400` with a plain-text message. A content type
-  other than `application/json` is `415`. A body over 1 MiB is `413`. None of these is ever an
-  allow.
+- A body that is not JSON or not a JSON object is `400` with a plain-text message. So is a
+  `subject`, `action`, `resource`, or `context` that is present but not a JSON object (`null`
+  included), and a missing required field (`subject`, `action`, `resource`, `type`, `id`,
+  `name`). On the batch endpoint the same rules apply to each `evaluations` entry, and `options`
+  and each entry must be objects; an entry that leaves a field out inherits the top-level value.
+  The single endpoint ignores fields it does not use. A content type other than
+  `application/json` is `415`. A body over 1 MiB is `413`. None of these is ever an allow.
 
 ### Decision context
 
@@ -93,7 +95,7 @@ Every decision's `context` has:
 | `policy_version` | The version of the loaded policies (see above). |
 | `reason` | `permitted`, `no_permitting_policy`, `forbidden`, `evaluation_error`, or `unmappable_request`. |
 | `policies` | When relevant, the ids of the policies that decided: the permits for `permitted`, the forbids for `forbidden`, the failing policies for `evaluation_error`. |
-| `message` | A short explanation, for `unmappable_request` and `evaluation_error`. |
+| `message` | A short fixed explanation, for `unmappable_request` and `evaluation_error`. It never repeats values from the request, so a decision stays small whatever the request contains. |
 
 ### Batches
 
@@ -140,7 +142,7 @@ only users with the `researcher` role may run inference on a KServe model.
 ### Example
 
 ```sh
-curl -s localhost:8180/access/v1/evaluation -H 'content-type: application/json' -d '{
+curl -s 127.0.0.1:8180/access/v1/evaluation -H 'content-type: application/json' -d '{
   "subject": {"type": "user", "id": "https://idp.example|alice",
               "properties": {"team": "ml-platform", "organization": "acme", "roles": []}},
   "action": {"name": "chat"},

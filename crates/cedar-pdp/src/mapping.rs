@@ -47,18 +47,50 @@ pub struct CedarQuery {
     pub entities: Entities,
 }
 
-/// Maps an AuthZEN request to Cedar and checks the result against the schema. The error is a
-/// short explanation that is safe to return to the caller.
-pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, String> {
+/// Why a request could not be mapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingError {
+    /// A fixed explanation built only from constants, never from request values, so every
+    /// decision stays small whatever the request contains.
+    pub message: String,
+    /// Cedar's explanation of a schema mismatch. It can quote request values, so it is only shown
+    /// by the startup check, which builds its own sample requests.
+    pub schema_detail: Option<String>,
+}
+
+impl From<&str> for MappingError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            schema_detail: None,
+        }
+    }
+}
+
+impl From<String> for MappingError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            schema_detail: None,
+        }
+    }
+}
+
+fn schema_mismatch(message: &str, error: &dyn std::error::Error) -> MappingError {
+    MappingError {
+        message: message.to_owned(),
+        schema_detail: Some(with_causes(error)),
+    }
+}
+
+/// Maps an AuthZEN request to Cedar and checks the result against the schema.
+pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, MappingError> {
     let subject = request.subject;
     if subject.kind != SUBJECT_TYPE {
-        return Err(format!(
-            "subject type {:?} is not supported; expected {SUBJECT_TYPE:?}",
-            subject.kind
-        ));
+        return Err("subject type must be \"user\"".into());
     }
     if subject.id.is_empty() {
-        return Err("subject id is empty".to_owned());
+        return Err("subject id is empty".into());
     }
     let subject_props = subject.properties.as_ref();
     let team = optional_string(subject_props, "subject", "team")?;
@@ -67,18 +99,17 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
 
     let action_name = request.action.name.as_str();
     if !ACTIONS.contains(&action_name) {
-        return Err(format!("action {action_name:?} is not supported"));
+        return Err(
+            "action is not supported; expected chat, embeddings, messages, infer, or list".into(),
+        );
     }
 
     let resource = request.resource;
     if resource.kind != RESOURCE_TYPE {
-        return Err(format!(
-            "resource type {:?} is not supported; expected {RESOURCE_TYPE:?}",
-            resource.kind
-        ));
+        return Err("resource type must be \"model\"".into());
     }
     if resource.id.is_empty() {
-        return Err("resource id is empty".to_owned());
+        return Err("resource id is empty".into());
     }
     let resource_props = resource.properties.as_ref();
     let group = optional_string(resource_props, "resource", "group")?
@@ -123,7 +154,7 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
     }
     entities.push(
         Entity::new(user_uid.clone(), user_attrs, user_parents)
-            .map_err(|error| format!("cannot build the user entity: {error}"))?,
+            .map_err(|error| schema_mismatch("cannot build the user entity", &error))?,
     );
 
     let mut model_attrs = HashMap::from([(
@@ -138,13 +169,13 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
     }
     entities.push(
         Entity::new(model_uid.clone(), model_attrs, HashSet::new())
-            .map_err(|error| format!("cannot build the model entity: {error}"))?,
+            .map_err(|error| schema_mismatch("cannot build the model entity", &error))?,
     );
 
     // Passing the schema checks every attribute type and adds the action entities, so policies
     // can rely on the schema's action groups.
     let entities = Entities::from_entities(entities, Some(schema))
-        .map_err(|error| format!("entities do not match the schema: {}", with_causes(&error)))?;
+        .map_err(|error| schema_mismatch("entities do not match the schema", &error))?;
     let request = Request::new(
         user_uid,
         uid("Action", action_name),
@@ -152,7 +183,7 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
         Context::empty(),
         Some(schema),
     )
-    .map_err(|error| format!("request does not match the schema: {}", with_causes(&error)))?;
+    .map_err(|error| schema_mismatch("request does not match the schema", &error))?;
     Ok(CedarQuery { request, entities })
 }
 
@@ -209,8 +240,13 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
                 resource: &resource,
                 context: None,
             };
-            to_cedar(request, schema)
-                .map_err(|error| format!("action {name:?} with {description}: {error}"))?;
+            to_cedar(request, schema).map_err(|error| {
+                let detail = error.schema_detail.unwrap_or_default();
+                format!(
+                    "action {name:?} with {description}: {}: {detail}",
+                    error.message
+                )
+            })?;
         }
     }
     Ok(())
@@ -395,7 +431,7 @@ mod tests {
             (
                 "subject type",
                 |v| v["subject"]["type"] = json!("service"),
-                "subject type \"service\" is not supported",
+                "subject type must be \"user\"",
             ),
             (
                 "empty subject id",
@@ -420,12 +456,12 @@ mod tests {
             (
                 "unknown action",
                 |v| v["action"]["name"] = json!("delete"),
-                "action \"delete\" is not supported",
+                "action is not supported",
             ),
             (
                 "resource type",
                 |v| v["resource"]["type"] = json!("server"),
-                "resource type \"server\" is not supported",
+                "resource type must be \"model\"",
             ),
             (
                 "empty resource id",
@@ -448,7 +484,7 @@ mod tests {
             let mut value = full_request();
             change(&mut value);
             let error = to_cedar(request(value).view(), &schema).expect_err(name);
-            assert!(error.starts_with(expected), "{name}: got {error:?}");
+            assert!(error.message.starts_with(expected), "{name}: got {error:?}");
         }
     }
 
@@ -506,8 +542,8 @@ mod tests {
         value["action"]["name"] = json!("chat");
         let error = to_cedar(request(value).view(), &narrow).expect_err("does not match");
         assert!(
-            error.starts_with("request does not match the schema"),
-            "{error}"
+            error.message == "request does not match the schema",
+            "{error:?}"
         );
     }
 }

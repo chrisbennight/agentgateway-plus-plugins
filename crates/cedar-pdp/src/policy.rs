@@ -247,8 +247,9 @@ impl PolicyStore {
     pub fn decide(&self, request: Evaluation<'_>) -> Decision {
         let query = match mapping::to_cedar(request, &self.schema) {
             Ok(query) => query,
-            Err(message) => {
-                return self.decision(false, "unmappable_request", Vec::new(), Some(message));
+            // Only the fixed message is returned; Cedar's detail can quote request values.
+            Err(error) => {
+                return self.decision(false, "unmappable_request", Vec::new(), Some(error.message));
             }
         };
         let response =
@@ -628,7 +629,7 @@ mod tests {
         assert_eq!(reason(&d), "unmappable_request");
         assert_eq!(
             d.context["message"],
-            json!("action \"delete\" is not supported")
+            json!("action is not supported; expected chat, embeddings, messages, infer, or list")
         );
     }
 

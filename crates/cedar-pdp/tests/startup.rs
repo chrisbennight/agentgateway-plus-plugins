@@ -110,3 +110,25 @@ fn unreadable_policy_entry_stops_startup_naming_the_path() {
         "{stderr}"
     );
 }
+
+#[test]
+fn rejected_pdp_url_is_not_logged() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cedar-pdp"))
+        .arg("--schema")
+        .arg(fixtures().join("schema.cedarschema"))
+        .arg("--policies")
+        .arg(fixtures().join("policies"))
+        .args(["--pdp-url", "https://pdp.example.com/?token=s3cr3t-value"])
+        .output()
+        .expect("binary runs");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("must not have a query or fragment"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("s3cr3t") && !stderr.contains("example"),
+        "{stderr}"
+    );
+}

@@ -16,8 +16,9 @@ use tracing::Level;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Address and port to listen on.
-    #[arg(long, env = "CEDAR_PDP_LISTEN", default_value = "0.0.0.0:8180")]
+    /// Address and port to listen on. The default is loopback only, because the service has no
+    /// authentication of its own; the container image sets 0.0.0.0:8180.
+    #[arg(long, env = "CEDAR_PDP_LISTEN", default_value = "127.0.0.1:8180")]
     listen: SocketAddr,
 
     /// Cedar schema file, in Cedar schema syntax.
