@@ -1,0 +1,6 @@
+# The toolchain used for development and CI. The minimum supported version is `rust-version` in
+# Cargo.toml.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
