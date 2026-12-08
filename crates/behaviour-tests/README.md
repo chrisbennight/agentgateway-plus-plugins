@@ -67,7 +67,7 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | 8 | Metadata of keys written in the configuration file, as `key` or as `keyHash: sha256:<hex>`, reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
 | 8 | Without `protocol.grpc.metadata`, the checks carry no key metadata. | `api_key_metadata::api_key_metadata_is_not_sent_without_the_metadata_setting` |
 | 9 | `/v1/embeddings` requests reach the model server, and a priced model's cost appears in the OpenTelemetry log record and the standard output access log; an unpriced model gets no cost. | `embeddings::embedding_requests_are_routed_and_priced` |
-| 10 | KServe server groups configured as `ai` providers with `routes: {"*": "passthrough"}` fail over from a failing group (503) to a working one within the same request when the route retries, and every attempt, at the failing group and the working one, receives the path, body, `Content-Type`, and `Inference-Header-Content-Length` byte for byte, for a JSON body and a binary tensor body (each on its own gateway). | `kserve::kserve_groups_fail_over_and_pass_requests_through_unchanged` |
+| 10 | KServe server groups configured as `ai` providers with `routes: {"*": "passthrough"}` fail over from a failing group (503) to a working one within the same request when the route retries twice (two attempts at the failing group, then the working one), and every attempt, at the failing group and the working one, receives the path, body, `Content-Type`, and `Inference-Header-Content-Length` byte for byte, for a JSON body and a binary tensor body (each on its own gateway). | `kserve::kserve_groups_fail_over_and_pass_requests_through_unchanged` |
 | 10 | Without retries, the first request to a failing group gets that group's error, and later requests go to the next group (see below). | `kserve::without_retries_the_first_request_to_a_failing_kserve_group_gets_its_error` |
 | 10 | Each KServe group exchanges the caller's token (RFC 8693, read from `jwt.rawToken`) for one with its own audience; the caller's token never reaches a KServe server. | `kserve::kserve_groups_exchange_the_caller_token_for_their_own_audience` |
 | 10 | With the plain, redacted `jwt.rawToken` as the subject token, agentgateway refuses the request with 400 and never calls the token endpoint. | `kserve::token_exchange_from_the_redacted_raw_token_refuses_the_request` |
@@ -77,8 +77,9 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | A 429 denial with a body and a `retry-after` header reaches the caller unchanged from the route-level and the backend-level check, and the model server is not called. | `budget_refusals::route_level_budget_refusal_reaches_the_caller_unchanged`, `budget_refusals::backend_level_budget_refusal_reaches_the_caller_unchanged` |
 | | The request id handed out by the route-level check cannot be chosen by the caller; the trace id can. | `cost_reports::caller_cannot_choose_the_request_id_but_chooses_the_trace_id` |
 | | An explicit `config.standardAttributes.user` is the user (`agentgateway.user`) in the access log and its OTLP export; without it, the token's email is used. | `cost_reports::explicit_standard_user_attribute_is_the_recorded_user` |
-| | A listener-level `extAuthz` runs before a route is chosen and a header set by its allowing answer chooses the route, so two models sent to one address reach two server groups; a group header sent by the caller is replaced; a model without a group is refused before any server is called. | `model_groups::each_model_reaches_its_own_server_group_through_one_entry_point` |
+| | A listener-level `extAuthz` runs before a route is chosen and a header set by its allowing answer chooses the route, so two models sent to one address reach two server groups; a group header sent by the caller is replaced; a model without a group is refused before any server is called, even with a forged valid group header. | `model_groups::each_model_reaches_its_own_server_group_through_one_entry_point` |
 | | The backend-level `extAuthz` on each server of an `ai` backend runs before every attempt, including a retry and a failover to the next priority group within the same request (with `attempts: 2`), with the server's label and the model; the listener-level check runs once per request, and the request id it hands out reaches every attempt's check and the request's one OTLP record. | `model_groups::server_check_runs_before_every_attempt_including_retries_and_failover` |
+| | A request that names no model cannot reach a server group, even with a forged group header: `GET /v1/foo` and a chat request without a model are refused, and `/v1/models` and `/models` reach only the exact-path model list route, with the caller's group header removed. | `model_groups::requests_without_a_model_cannot_reach_a_server_group` |
 | | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
 | | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
 
@@ -210,7 +211,8 @@ gateways:
     port: 3000
     # Runs before a route is chosen. The companion service maps the model to its server group
     # and answers with `x-agw-plus-model-group` and a new `x-agw-plus-request-id`, replacing any
-    # value the caller sent.
+    # value the caller sent. It refuses a model in no group, and a request without a model
+    # unless its exact path is /v1/models or /models; for those it removes both headers.
     extAuthz:
       host: companion:9000
       protocol: {grpc: {metadata: {agw-plus: "{'model': json(request.body).model}"}}}
@@ -220,7 +222,7 @@ routes:
   - path: {pathPrefix: /v1/}
     headers: [{name: x-agw-plus-model-group, value: {exact: group-a}}]
   policies:
-    retry: {attempts: 2, codes: [503]}
+    retry: {attempts: 2, codes: [500, 502, 503, 504]}
     # Without these, an `ai` backend on a route parses every request as a chat completion.
     ai: {routes: {/v1/chat/completions: completions, /v1/embeddings: embeddings}}
   backends:
@@ -239,11 +241,12 @@ routes:
 ```
 
 Each `extAuthz` also sets the deployment's 300 ms timeout (`policies: {http: {requestTimeout: 300ms}}`).
-A failing server is still chosen for the first retry and is taken out of rotation after its
-second failed attempt in a row, so with `attempts: 2` the request fails over within itself: two
-tries on the failing server, then the next priority group. With `attempts: 1` the caller gets the
-error and the next request goes to the next group (8 of 8 runs by hand, with or without a retry
-backoff). Other mechanisms checked by hand are described in [the design](../../docs/design.md#sending-each-model-to-its-own-server-group).
+After an attempt fails, the server is out of rotation for later requests and for the second and
+later retries, but the first retry of the same request still goes to it (with or without a retry
+backoff). So with no retry policy the caller gets the error and later requests go to the next
+group; with `attempts: 1` the retry goes to the same server, the caller gets its error, and the
+next request goes to the next group (8 of 8 runs by hand); with `attempts: 2` the failing server
+is tried twice and the request succeeds at the next group (tested for KServe and chat). Other mechanisms checked by hand are described in [the design](../../docs/design.md#sending-each-model-to-its-own-server-group).
 
 ### Configuration reload on macOS
 

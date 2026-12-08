@@ -14,7 +14,7 @@
 //! backend-level check carrying the server's label.
 
 use behaviour_tests::ext_authz::{
-    Decision, ExtAuthzServer, checked_header, checked_metadata, context_value,
+    Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, REPLY_TEXT};
@@ -63,18 +63,42 @@ const E_ONLY: &str = "e-only";
 /// The body the gateway check refuses an unknown model with.
 const UNKNOWN_MODEL_BODY: &str = "no server group serves this model";
 
+/// The body the gateway check refuses a request that names no model with, unless its path is one
+/// of `PATHS_WITHOUT_A_MODEL`.
+const NO_MODEL_BODY: &str = "this request names no model";
+
+/// The exact paths a request may use without naming a model. Each has an exact-path route to the
+/// companion service, which serves the policy-filtered model list.
+const PATHS_WITHOUT_A_MODEL: [&str; 2] = ["/v1/models", "/models"];
+
 /// What the gateway check does: map the requested model to its server group and name the group
 /// in a header, replacing any value the caller sent, and give the request a new id; or refuse a
 /// model that has no group.
+///
+/// A request that names no model is allowed only on the exact paths in `PATHS_WITHOUT_A_MODEL`,
+/// and then with the group and request id headers removed, so a group header the caller forged
+/// can never choose a group route.
 fn route_by_model(check: &CheckRequest) -> Decision {
     let group = match checked_model(check).as_deref() {
         Some(MODEL_A) => GROUP_A,
         Some(MODEL_B) => GROUP_B,
         Some(MODEL_E) => GROUP_E,
-        _ => {
+        Some(_) => {
             return Decision::Deny {
                 status: 404,
                 body: UNKNOWN_MODEL_BODY.to_owned(),
+            };
+        }
+        None if checked_path(check).is_some_and(|path| PATHS_WITHOUT_A_MODEL.contains(&path)) => {
+            return Decision::AllowRemovingHeaders(vec![
+                GROUP_HEADER.to_owned(),
+                REQUEST_ID_HEADER.to_owned(),
+            ]);
+        }
+        None => {
+            return Decision::Deny {
+                status: 400,
+                body: NO_MODEL_BODY.to_owned(),
             };
         }
     };
@@ -150,7 +174,7 @@ fn group_route(group: &str, priorities: Vec<Vec<Value>>) -> Value {
         // Two retries, because a failed server is still chosen for the first retry; see
         // `server_check_runs_before_every_attempt_including_retries_and_failover`.
         "policies": {
-            "retry": {"attempts": 2, "codes": [503]},
+            "retry": {"attempts": 2, "codes": [500, 502, 503, 504]},
             // Without these, an `ai` backend on a route parses every request as a chat
             // completion. Keys are path suffixes.
             "ai": {"routes": {
@@ -172,6 +196,8 @@ struct Setup {
     a_fallback: ModelServer,
     b_only: ModelServer,
     e_only: ModelServer,
+    /// Stands in for the companion service's model list, behind exact-path routes.
+    model_list: ModelServer,
 }
 
 impl Setup {
@@ -191,6 +217,7 @@ impl Setup {
         let a_fallback = ModelServer::start().await.expect("start a-fallback");
         let b_only = ModelServer::start().await.expect("start b-only");
         let e_only = ModelServer::start().await.expect("start e-only");
+        let model_list = ModelServer::start().await.expect("start model list server");
         let logs = OtlpLogsReceiver::start().await.expect("start log receiver");
         // Every request's log record carries the id the gateway check gave it.
         frontend_policies["accessLog"] = json!({
@@ -219,6 +246,12 @@ impl Setup {
                 ),
             }},
             "routes": [
+                {
+                    "name": "model-list",
+                    "matches": PATHS_WITHOUT_A_MODEL
+                        .map(|path| json!({"path": {"exact": path}})),
+                    "backends": [{"host": model_list.address_from_gateway()}],
+                },
                 group_route(GROUP_A, vec![
                     vec![provider(A_PRIMARY, &a_primary, &server_checks)],
                     vec![provider(A_FALLBACK, &a_fallback, &server_checks)],
@@ -247,6 +280,7 @@ impl Setup {
             a_fallback,
             b_only,
             e_only,
+            model_list,
         }
     }
 
@@ -332,8 +366,9 @@ fn assert_reply(status: StatusCode, body: &str, what: &str) {
 
 /// Two models sent to the same address reach two different server groups, each server attempt
 /// is checked once with the server's label and the model, and a model that belongs to no group
-/// is refused before any server is called. A group header sent by the caller is replaced, so a
-/// caller cannot pick another model's servers.
+/// is refused before any server is called, even with a valid group header forged by the caller.
+/// A group header sent by the caller is replaced, so a caller cannot pick another model's
+/// servers.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
     let setup = Setup::start().await;
@@ -370,13 +405,13 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
         "the caller's group header was kept alongside the check's"
     );
 
-    let (status, body) = setup.chat("model-without-a-group", None).await;
+    let (status, body) = setup.chat("model-without-a-group", Some(GROUP_A)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "unknown model; body: {body}");
     assert_eq!(body, UNKNOWN_MODEL_BODY);
     assert_eq!(
         setup.server_requests(),
         [1, 0, 2, 0],
-        "a model without a group reached a server"
+        "a model without a group reached a server through a forged group header"
     );
 
     // One gateway check per request, each seeing the model the caller asked for.
@@ -414,16 +449,65 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
     );
 }
 
+/// A request that names no model cannot reach a server group, even with a valid group header
+/// forged by the caller: the gateway check refuses it unless its exact path is one of the model
+/// list paths, and for those it removes the caller's group header, so only the exact-path model
+/// list route matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_without_a_model_cannot_reach_a_server_group() {
+    let setup = Setup::start().await;
+
+    // Paths under the group routes' prefix, with no body and with a body that names no model.
+    let forged = [
+        setup.gateway.client().get(setup.gateway.url("/v1/foo")),
+        setup
+            .gateway
+            .client()
+            .post(setup.gateway.url("/v1/chat/completions"))
+            .json(&json!({"messages": [{"role": "user", "content": "Hello"}]})),
+    ];
+    for request in forged {
+        let (status, body) = send(request.header(GROUP_HEADER, GROUP_A)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body, NO_MODEL_BODY);
+    }
+    assert_eq!(
+        setup.server_requests(),
+        [0, 0, 0, 0],
+        "a request without a model reached a server group"
+    );
+    assert_eq!(setup.server_checks.check_count(), 0);
+    assert_eq!(setup.model_list.request_count(), 0);
+
+    // The model list is allowed without a model, and the forged header is removed on the way.
+    for path in PATHS_WITHOUT_A_MODEL {
+        let request = setup.gateway.client().get(setup.gateway.url(path));
+        let (status, body) = send(request.header(GROUP_HEADER, GROUP_A)).await;
+        assert_eq!(status, StatusCode::OK, "{path}; body: {body}");
+    }
+    let listed = setup.model_list.requests();
+    let paths: Vec<&str> = listed.iter().map(|request| request.path.as_str()).collect();
+    assert_eq!(paths, PATHS_WITHOUT_A_MODEL.to_vec());
+    assert!(
+        listed
+            .iter()
+            .all(|request| request.header(GROUP_HEADER).is_none()),
+        "the caller's group header reached the model list"
+    );
+    assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
+    assert_eq!(setup.server_checks.check_count(), 0);
+    assert_eq!(setup.gateway_checks.check_count(), 4);
+}
+
 /// The server check runs before every attempt, not once per request: a retry to the same server
 /// is checked again, and so is a failover to the group's fallback server, each time with that
 /// server's label and the model. The gateway check still runs once per request, and the id it
 /// gives the request reaches every attempt's check and the request's log record, so the cost
 /// charged after a failover links to the audit records of all its attempts.
 ///
-/// A server that fails is still chosen for the first retry; it is taken out of rotation after
-/// its second failed attempt in a row, so the second retry goes to the next priority group. This
-/// held in every run, with or without a retry backoff, which is why the group routes allow two
-/// retries.
+/// After an attempt fails, the server is out of rotation for the second and later retries and
+/// for later requests, but the first retry of the same request still goes to it. This held in
+/// every run, with or without a retry backoff, which is why the group routes allow two retries.
 #[tokio::test(flavor = "multi_thread")]
 async fn server_check_runs_before_every_attempt_including_retries_and_failover() {
     let setup = Setup::start().await;
@@ -550,7 +634,7 @@ async fn embedding_requests_reach_their_group_with_a_server_check_and_a_cost() {
 /// The gateway check reads the model from the request body, which the gateway holds only up to
 /// its frontend buffer limit (`frontendPolicies.http.maxBufferSize`, 2 MiB by default) before a
 /// route is chosen. A larger body leaves the model unknown to the check, so the request is refused
-/// as a model without a group. The limit must therefore be at least the largest request body the
+/// as one that names no model. The limit must therefore be at least the largest request body the
 /// deployment accepts. This test uses a 64 KiB limit to keep the bodies small.
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
@@ -566,8 +650,12 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
     let (status, body) = setup
         .chat_with_message(MODEL_A, &"x".repeat(LIMIT * 2), None)
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body over the limit: {body}");
-    assert_eq!(body, UNKNOWN_MODEL_BODY);
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "body over the limit: {body}"
+    );
+    assert_eq!(body, NO_MODEL_BODY);
     let checked_models: Vec<_> = setup
         .gateway_checks
         .checks()

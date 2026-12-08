@@ -42,6 +42,8 @@ pub enum Decision {
     },
     /// Allow the request and set these headers on it, replacing any the caller sent.
     AllowWithHeaders(Vec<(String, String)>),
+    /// Allow the request and remove these headers from it, whatever the caller sent.
+    AllowRemovingHeaders(Vec<String>),
     /// Allow the request and set the header named here to a new random id for each check,
     /// replacing any value the caller sent. [`ExtAuthzServer::issued_ids`] lists the ids.
     AllowWithNewId { header: String },
@@ -133,6 +135,13 @@ fn check_response(decision: &Decision) -> CheckResponse {
     match decision {
         Decision::Allow => allowed(&[]),
         Decision::AllowWithHeaders(headers) => allowed(headers),
+        Decision::AllowRemovingHeaders(names) => {
+            let mut response = allowed(&[]);
+            if let Some(HttpResponse::OkResponse(ok)) = response.http_response.as_mut() {
+                ok.headers_to_remove = names.clone();
+            }
+            response
+        }
         // Answered in `check`, which generates the id; an empty value never matches one.
         Decision::AllowWithNewId { header } => allowed(&[(header.clone(), String::new())]),
         Decision::AllowWithHeadersAndNewId { headers, id_header } => {

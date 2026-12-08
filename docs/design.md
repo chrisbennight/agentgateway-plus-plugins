@@ -86,7 +86,9 @@ the other items, such as token exchange and custom prices.
    chosen, and agentgateway sends it the requested model, read from the request body. The
    companion service allows the request with two headers, replacing any value the caller sent: a
    new request id in `x-agw-plus-request-id`, and `x-agw-plus-model-group` naming the model's
-   server group. It refuses a model that belongs to no group (tested).
+   server group. It refuses a model that belongs to no group. A request that names no model is
+   allowed only on the model list paths, with those headers removed, and refused elsewhere
+   (tested; see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 3. The route matching that header sends the request to its server group: an `ai` backend that
    lists the group's servers in priority order. agentgateway selects a server. Before each
    attempt, including retries and fallbacks, the server check calls the companion service again
@@ -185,17 +187,20 @@ the other items, such as token exchange and custom prices.
   `crates/behaviour-tests/README.md`).
 - **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
   server groups are configured as AI providers that pass requests through unchanged, which enables
-  failover and preserves the path and body byte for byte (tested). According to agentgateway's
-  documentation, the first request to a failing server still returns its error and failover applies
-  from the next request. Without a retry policy, the first request got the error, and failover
-  applied within a few requests in testing (usually the very next one, but not always). With a
-  route `retry` policy for 5xx answers, the first request fails over within the same request and
-  succeeds (tested), so KServe routes retry 5xx answers. The rule, for an `ai` backend with
-  several priority groups: a failing server is still chosen for the first retry, and is taken out
-  of rotation after its second failed attempt in a row. So `attempts: 2` fails over within the
-  request (two tries on the failing server, then the next group; tested for KServe and chat),
-  while with `attempts: 1` the caller gets the error and the next request goes to the next group
-  (8 of 8 runs by hand; a retry backoff made no difference).
+  failover and preserves the path and body byte for byte (tested). The failover rule for an `ai`
+  backend with several priority groups: after an attempt fails, the server is out of rotation for
+  later requests and for the second and later retries of the same request, but the first retry
+  still goes to it. A retry backoff made no difference. So:
+  - With no retry policy, the caller gets the error, and later requests go to the next group
+    (tested; the test allows a few requests for this because the very next one failed once in a
+    full-suite run).
+  - With `attempts: 1`, the retry goes to the same failing server and the caller gets its error;
+    the next request goes to the next group (8 of 8 runs by hand).
+  - With `attempts: 2`, the failing server is tried twice and the second retry goes to the next
+    group, so the request succeeds (tested for KServe and chat).
+
+  KServe routes and model group routes therefore retry 5xx answers (500, 502, 503, 504) with
+  `attempts: 2`.
 - **Every provider in an `ai` backend has the same backend name**, so the backend-level check
   cannot tell servers apart by itself. Each provider gets its own `extAuthz` policy with a fixed
   server label in `protocol.grpc.context` (sent as `context_extensions`), and the requested model is
@@ -227,9 +232,9 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   backend is an `ai` backend whose `groups` list the servers in priority order. Each server has a
   backend-level `extAuthz` with `protocol.grpc.context: {server: <label>}` and
   `protocol.grpc.metadata` set to `{'model': llm.requestModel}`.
-- The route carries the retry policy, with `attempts: 2` for 5xx answers, so a failing server
-  is tried twice and the request then fails over to the next priority group (tested; see the
-  rule under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
+- The route carries the retry policy, `attempts: 2` for 500, 502, 503, and 504, so a failing
+  server is tried twice and the request then fails over to the next priority group (tested; see
+  the rule under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
 - The route sets `policies.ai.routes` for each API path it serves, for example
   `/v1/embeddings: embeddings`; without it, an `ai` backend on a route parses every request as a
   chat completion (tested for embeddings).
@@ -237,9 +242,17 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   log record, so the cost charged after a failover links to the audit records of all attempts
   (tested).
 
-The companion service owns the mapping from model to server group. Requests that carry no model,
-such as `GET /v1/models`, must still be allowed by the route check without the header so that
-their exact-path routes match.
+The companion service owns the mapping from model to server group. The group header must only
+ever come from the route check, because the group routes match any path under `/v1/`:
+
+- A request that names a model in a group is allowed with the group header, replacing any value
+  the caller sent.
+- A request that names a model in no group is refused, whatever header it carries (tested).
+- A request that names no model is allowed only on a fixed list of exact paths, `/v1/models` and
+  `/models`, whose exact-path routes go to the companion service. The check removes any group and
+  request id header the caller sent (`headers_to_remove` in the allowing answer), so only those
+  routes can match. Any other request that names no model is refused (tested, with a forged group
+  header, for `GET /v1/foo` and for a chat request without a model).
 
 **Cost.** The route check was already planned, so the design adds no call. Measured on a laptop
 VM over 2,000 sequential requests against instant fakes, with the server check in every case:
@@ -291,7 +304,8 @@ request and handled about 59,000 requests per second on 2 CPUs. Each authorizati
 companion service added about 1.1 ms; the route and server checks together, including all companion
 work, added about 2.5 ms. Running the route check before route selection, to choose each model's
 server group, costs nothing measurable over a route-level check (see
-[Sending each model to its own server group](#sending-each-model-to-its-own-server-group)). The slowest 1% of requests has not been measured yet. Under load, the
+[Sending each model to its own server group](#sending-each-model-to-its-own-server-group)), which
+also gives the slowest 1% of requests in that measurement. Under load, the
 companion service rather than the gateway limits throughput, so it will be written in Rust and
 batch its database writes.
 

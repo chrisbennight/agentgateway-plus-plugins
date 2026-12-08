@@ -129,10 +129,13 @@ async fn check_failover_keeps_the_request_unchanged(request: InferenceRequest) {
     let (status, body) = send(call.body(request.body.clone())).await;
     assert_inference_reply(status, &body, what);
 
+    // The first retry still goes to the server that just failed; the second goes to the next
+    // group.
     let primary_attempts = primary.requests();
-    assert!(
-        !primary_attempts.is_empty(),
-        "{what}: the failing primary group was never tried"
+    assert_eq!(
+        primary_attempts.len(),
+        2,
+        "{what}: the failing primary group should be tried twice before failover"
     );
     let fallback_attempts = fallback.requests();
     assert_eq!(
