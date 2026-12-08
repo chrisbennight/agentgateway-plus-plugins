@@ -37,7 +37,9 @@ To fix formatting, run `cargo fmt --all`.
 2. Keep the change to what the issue asks for. Add or update tests for the behaviour you change,
    and update the documentation it affects.
 3. Write commit messages that explain why the change is needed.
-4. Open a pull request that links the issue (for example, `Closes #12`) and fill in the template.
+4. Open a pull request that links the issue and fill in the template. Write `Part of #12`, or
+   `Closes #12` only when the pull request meets every acceptance criterion of the issue, because
+   GitHub closes the issue when a pull request with `Closes` is merged.
 5. CI must pass before a pull request is merged.
 
 By contributing, you agree that your contribution is licensed under the
