@@ -19,8 +19,8 @@ cargo run --release -p cedar-pdp -- \
 |---|---|---|
 | `--listen` | `CEDAR_PDP_LISTEN` | Address and port to listen on. Default `0.0.0.0:8180`. |
 | `--schema` | `CEDAR_PDP_SCHEMA` | Cedar schema file, in Cedar schema syntax. Required. |
-| `--policies` | `CEDAR_PDP_POLICIES` | A policy file, or a directory whose `*.cedar` files are all loaded (not subdirectories or hidden files). Required. |
-| `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only, with no path. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
+| `--policies` | `CEDAR_PDP_POLICIES` | A policy file, or a directory whose entries ending in `.cedar` are all loaded (subdirectories are not searched). Required. |
+| `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only: no path, and no user name or password. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
 | `--log-level` | `CEDAR_PDP_LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, or `trace`. |
 | `--check` | | Validate the schema and policies, print the policy version, and exit. Useful in CI for policy repositories. |
 
@@ -30,12 +30,17 @@ The schema and every policy are loaded and checked before the service listens. A
 following stops startup with exit code 1 and a message that names the file, line and column, and
 policy id:
 
-- a file that cannot be read, or a policy directory with no `*.cedar` files;
+- a file that cannot be read, or a policy directory with no `*.cedar` files. Every entry ending in
+  `.cedar` is read, so a broken link or a subdirectory with that name stops startup instead of
+  being skipped;
 - a schema or policy that does not parse;
 - a policy that fails Cedar's validator in strict mode against the schema;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `embeddings`, `messages`, `infer`, `list` applying to `User` and
   `Model`;
+- a schema that does not accept the entities the service builds from requests, for example one
+  that requires a `Model` attribute the mapping never sets (checked for every action, with and
+  without the optional team, organization, roles, and server);
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
@@ -73,7 +78,8 @@ An `X-Request-ID` request header is copied to the response.
 - If any policy fails while being evaluated, the request is denied with reason
   `evaluation_error`, even if another policy permits it. (Cedar on its own skips the failing
   policy, which could let a request through that a broken `forbid` was meant to stop.)
-- A body that is not JSON, is not a JSON object, or lacks a field AuthZEN requires (`subject`,
+- A body that is not JSON, is not a JSON object, has `subject`, `action`, `resource`, `context`,
+  `options`, or an `evaluations` entry that is not a JSON object, or lacks a field AuthZEN requires (`subject`,
   `action`, `resource`, `type`, `id`, `name`) is `400` with a plain-text message. A content type
   other than `application/json` is `415`. A body over 1 MiB is `413`. None of these is ever an
   allow.
@@ -158,7 +164,7 @@ the subject's identity or properties.
 
 ```sh
 docker build -f crates/cedar-pdp/Dockerfile -t cedar-pdp .
-docker run --rm -p 8180:8180 \
+docker run --rm -p 127.0.0.1:8180:8180 \
   -v "$PWD/crates/cedar-pdp/tests/fixtures/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro" \
   -v "$PWD/crates/cedar-pdp/tests/fixtures/policies:/etc/cedar-pdp/policies:ro" \
   -e CEDAR_PDP_URL=http://cedar-pdp:8180 \
@@ -170,6 +176,13 @@ The build runs from the repository root. The final image is `gcr.io/distroless/c
 from `/etc/cedar-pdp/schema.cedarschema` and policies from `/etc/cedar-pdp/policies` unless
 `CEDAR_PDP_SCHEMA` and `CEDAR_PDP_POLICIES` say otherwise. The image has no shell, so health
 checks should call `GET /healthz` from outside the container.
+
+### Exposure
+
+The service has no authentication of its own, and its decisions name the policies that matched.
+It must be reachable only by the companion service, on a private network. In the Docker Compose
+deployment, put it on an internal network with no published port. The example above publishes it
+on the loopback address only, for local testing.
 
 ## Latency
 

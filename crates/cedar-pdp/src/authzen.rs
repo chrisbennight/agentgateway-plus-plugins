@@ -98,37 +98,69 @@ pub struct EvaluationsRequest {
     pub options: Option<EvaluationsOptions>,
 }
 
+/// One access question, borrowing its parts from the parsed body. Batch entries share the
+/// top-level defaults through these references instead of copying them, so a large default
+/// context costs nothing per entry.
+#[derive(Debug, Clone, Copy)]
+pub struct Evaluation<'a> {
+    pub subject: &'a Subject,
+    pub action: &'a Action,
+    pub resource: &'a Resource,
+    pub context: Option<&'a Map<String, Value>>,
+}
+
+impl EvaluationRequest {
+    /// Borrows this request as an [`Evaluation`].
+    pub fn view(&self) -> Evaluation<'_> {
+        Evaluation {
+            subject: &self.subject,
+            action: &self.action,
+            resource: &self.resource,
+            context: self.context.as_ref(),
+        }
+    }
+}
+
 /// What the batch endpoint was asked to do once defaults are applied.
 #[derive(Debug, Clone)]
-pub enum ExpandedRequest {
+pub enum ExpandedRequest<'a> {
     /// No `evaluations` array, or an empty one: behave exactly like the single endpoint.
-    Single(Box<EvaluationRequest>),
-    /// One request per entry, in the order given.
+    Single(Evaluation<'a>),
+    /// One question per entry, in the order given.
     Batch {
-        requests: Vec<EvaluationRequest>,
+        entries: Vec<Evaluation<'a>>,
         semantic: EvaluationsSemantic,
     },
 }
 
 impl EvaluationsRequest {
-    /// Applies the top-level defaults to every entry. Returns a message suitable for a 400
-    /// response when an entry is missing a required field and no default supplies it.
-    pub fn expand(self) -> Result<ExpandedRequest, String> {
+    /// Applies the top-level defaults to every entry without copying them. Returns a message
+    /// suitable for a 400 response when an entry is missing a required field and no default
+    /// supplies it; every entry is checked before any is evaluated, because such a request is
+    /// malformed as a whole.
+    pub fn expand(&self) -> Result<ExpandedRequest<'_>, String> {
         let semantic = self
             .options
+            .as_ref()
             .and_then(|options| options.evaluations_semantic)
             .unwrap_or_default();
-        let items = self.evaluations.unwrap_or_default();
+        let items = self.evaluations.as_deref().unwrap_or_default();
         if items.is_empty() {
-            let subject = self.subject.ok_or("missing required field: subject")?;
-            let action = self.action.ok_or("missing required field: action")?;
-            let resource = self.resource.ok_or("missing required field: resource")?;
-            return Ok(ExpandedRequest::Single(Box::new(EvaluationRequest {
-                subject,
-                action,
-                resource,
-                context: self.context,
-            })));
+            return Ok(ExpandedRequest::Single(Evaluation {
+                subject: self
+                    .subject
+                    .as_ref()
+                    .ok_or("missing required field: subject")?,
+                action: self
+                    .action
+                    .as_ref()
+                    .ok_or("missing required field: action")?,
+                resource: self
+                    .resource
+                    .as_ref()
+                    .ok_or("missing required field: resource")?,
+                context: self.context.as_ref(),
+            }));
         }
         if items.len() > MAX_EVALUATIONS {
             return Err(format!(
@@ -136,8 +168,8 @@ impl EvaluationsRequest {
                 items.len()
             ));
         }
-        let requests = items
-            .into_iter()
+        let entries = items
+            .iter()
             .enumerate()
             .map(|(index, item)| {
                 let missing = |field: &str| {
@@ -145,25 +177,68 @@ impl EvaluationsRequest {
                         "evaluations[{index}] has no {field} and the request has no top-level {field}"
                     )
                 };
-                Ok(EvaluationRequest {
+                Ok(Evaluation {
                     subject: item
                         .subject
-                        .or_else(|| self.subject.clone())
+                        .as_ref()
+                        .or(self.subject.as_ref())
                         .ok_or_else(|| missing("subject"))?,
                     action: item
                         .action
-                        .or_else(|| self.action.clone())
+                        .as_ref()
+                        .or(self.action.as_ref())
                         .ok_or_else(|| missing("action"))?,
                     resource: item
                         .resource
-                        .or_else(|| self.resource.clone())
+                        .as_ref()
+                        .or(self.resource.as_ref())
                         .ok_or_else(|| missing("resource"))?,
-                    context: item.context.or_else(|| self.context.clone()),
+                    context: item.context.as_ref().or(self.context.as_ref()),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(ExpandedRequest::Batch { requests, semantic })
+        Ok(ExpandedRequest::Batch { entries, semantic })
     }
+}
+
+/// Fields that the specification defines as JSON objects, checked by [`check_shape`].
+const OBJECT_FIELDS: [&str; 4] = ["subject", "action", "resource", "context"];
+
+/// Checks that the body and every field the specification defines as an object really are JSON
+/// objects. Serde's derived parsers would also accept a JSON array in place of a struct, reading
+/// fields by position, so this runs before them.
+pub fn check_shape(body: &Value) -> Result<(), String> {
+    let Value::Object(top) = body else {
+        return Err("expected a JSON object".to_owned());
+    };
+    check_object_fields(top, "")?;
+    if !matches!(
+        top.get("options"),
+        None | Some(Value::Null | Value::Object(_))
+    ) {
+        return Err("options must be a JSON object".to_owned());
+    }
+    if let Some(Value::Array(items)) = top.get("evaluations") {
+        for (index, item) in items.iter().enumerate() {
+            let Value::Object(item) = item else {
+                return Err(format!("evaluations[{index}] must be a JSON object"));
+            };
+            check_object_fields(item, &format!("evaluations[{index}]."))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_object_fields(object: &Map<String, Value>, prefix: &str) -> Result<(), String> {
+    for field in OBJECT_FIELDS {
+        if !matches!(
+            object.get(field),
+            None | Some(Value::Null | Value::Object(_))
+        ) {
+            return Err(format!("{prefix}{field} must be a JSON object"));
+        }
+    }
+    Ok(())
 }
 
 /// The answer to one access question.
@@ -193,6 +268,16 @@ impl Metadata {
     /// service. The specification requires an `https` URL with no query or fragment; plain `http`
     /// is accepted for private networks, and the caller is expected to warn about it.
     pub fn new(pdp_url: &str) -> Result<Self, String> {
+        // User information such as "user:password@" would be published in the metadata and
+        // could end up in logs, so it is refused. The message does not repeat the URL for the
+        // same reason. An "@" anywhere else would be in a path, query, or fragment, which are
+        // refused anyway.
+        if pdp_url.contains('@') {
+            return Err(
+                "PDP URL must not contain user information (a user name or password before @)"
+                    .to_owned(),
+            );
+        }
         let base = pdp_url.trim_end_matches('/');
         let rest = base
             .strip_prefix("https://")
@@ -246,18 +331,18 @@ mod tests {
                 {"subject": {"type": "user", "id": "bob"}, "resource": {"type": "model", "id": "m3"}}
             ]
         }));
-        let ExpandedRequest::Batch { requests, semantic } = request.expand().unwrap() else {
+        let ExpandedRequest::Batch { entries, semantic } = request.expand().unwrap() else {
             panic!("expected a batch");
         };
         assert_eq!(semantic, EvaluationsSemantic::ExecuteAll);
-        let summary: Vec<_> = requests
+        let summary: Vec<_> = entries
             .iter()
             .map(|r| {
                 (
                     r.subject.id.as_str(),
                     r.action.name.as_str(),
                     r.resource.id.as_str(),
-                    r.context.clone().map(Value::Object),
+                    r.context.cloned().map(Value::Object),
                 )
             })
             .collect();
@@ -339,6 +424,90 @@ mod tests {
         let unknown: Result<EvaluationsRequest, _> =
             serde_json::from_value(json!({"options": {"evaluations_semantic": "maybe"}}));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn batch_entries_borrow_defaults_instead_of_copying_them() {
+        // A large default context shared by many entries must not be copied per entry: every
+        // entry points at the single parsed copy.
+        let big_context: Map<String, Value> = (0..1000)
+            .map(|i| (format!("key{i}"), json!("x".repeat(100))))
+            .collect();
+        let request = parse(json!({
+            "subject": {"type": "user", "id": "alice", "properties": {"roles": ["a", "b"]}},
+            "action": {"name": "chat"},
+            "context": big_context,
+            "evaluations": vec![json!({"resource": {"type": "model", "id": "m"}}); MAX_EVALUATIONS],
+        }));
+        let ExpandedRequest::Batch { entries, .. } = request.expand().unwrap() else {
+            panic!("expected a batch");
+        };
+        assert_eq!(entries.len(), MAX_EVALUATIONS);
+        let top_context = request.context.as_ref().expect("context");
+        let top_subject = request.subject.as_ref().expect("subject");
+        let items = request.evaluations.as_ref().expect("evaluations");
+        for (entry, item) in entries.iter().zip(items) {
+            assert!(std::ptr::eq(entry.context.expect("context"), top_context));
+            assert!(std::ptr::eq(entry.subject, top_subject));
+            assert!(std::ptr::eq(
+                entry.resource,
+                item.resource.as_ref().expect("resource")
+            ));
+        }
+    }
+
+    #[test]
+    fn shape_check_requires_objects_where_the_specification_says_object() {
+        let ok = json!({
+            "subject": {"type": "user", "id": "alice"}, "action": {"name": "chat"},
+            "resource": {"type": "model", "id": "m"}, "context": {}, "options": {},
+            "evaluations": [{"context": null}, {"resource": {"type": "model", "id": "n"}}]
+        });
+        assert_eq!(check_shape(&ok), Ok(()));
+        assert_eq!(
+            check_shape(&json!([])),
+            Err("expected a JSON object".to_owned())
+        );
+        for field in ["subject", "action", "resource", "context", "options"] {
+            let mut top = ok.clone();
+            top[field] = json!(["user", "alice"]);
+            assert_eq!(
+                check_shape(&top),
+                Err(format!("{field} must be a JSON object")),
+                "top-level {field}"
+            );
+        }
+        for field in ["subject", "action", "resource", "context"] {
+            let mut nested = ok.clone();
+            nested["evaluations"][1][field] = json!(["model", "n"]);
+            assert_eq!(
+                check_shape(&nested),
+                Err(format!("evaluations[1].{field} must be a JSON object")),
+                "nested {field}"
+            );
+        }
+        let mut item_array = ok.clone();
+        item_array["evaluations"][0] = json!([{"type": "model", "id": "m"}]);
+        assert_eq!(
+            check_shape(&item_array),
+            Err("evaluations[0] must be a JSON object".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_refuses_user_information_without_repeating_it() {
+        for url in [
+            "https://user:secret@pdp.example.com",
+            "https://user@pdp.example.com",
+            "http://user:secret@pdp.example.com:8180/",
+        ] {
+            let error = Metadata::new(url).expect_err(url);
+            assert!(error.contains("user information"), "{error}");
+            assert!(
+                !error.contains("secret") && !error.contains("user@"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

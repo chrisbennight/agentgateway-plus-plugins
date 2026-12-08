@@ -40,9 +40,9 @@ fn main() {
     });
 
     let request: EvaluationRequest = serde_json::from_value(single.clone()).expect("request");
-    assert!(store.decide(&request).decision);
+    assert!(store.decide(request.view()).decision);
     let decide = measure(SAMPLES, || {
-        std::hint::black_box(store.decide(std::hint::black_box(&request)));
+        std::hint::black_box(store.decide(std::hint::black_box(request.view())));
     });
     report("decision only (mapping + Cedar)", &decide);
 

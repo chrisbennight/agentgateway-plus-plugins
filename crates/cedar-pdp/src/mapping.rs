@@ -25,7 +25,7 @@ use cedar_policy::{
 };
 use serde_json::{Map, Value};
 
-use crate::authzen::EvaluationRequest;
+use crate::authzen::{Action, Evaluation, Resource, Subject};
 
 /// The AuthZEN subject type the service accepts.
 pub const SUBJECT_TYPE: &str = "user";
@@ -49,8 +49,8 @@ pub struct CedarQuery {
 
 /// Maps an AuthZEN request to Cedar and checks the result against the schema. The error is a
 /// short explanation that is safe to return to the caller.
-pub fn to_cedar(request: &EvaluationRequest, schema: &Schema) -> Result<CedarQuery, String> {
-    let subject = &request.subject;
+pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, String> {
+    let subject = request.subject;
     if subject.kind != SUBJECT_TYPE {
         return Err(format!(
             "subject type {:?} is not supported; expected {SUBJECT_TYPE:?}",
@@ -70,7 +70,7 @@ pub fn to_cedar(request: &EvaluationRequest, schema: &Schema) -> Result<CedarQue
         return Err(format!("action {action_name:?} is not supported"));
     }
 
-    let resource = &request.resource;
+    let resource = request.resource;
     if resource.kind != RESOURCE_TYPE {
         return Err(format!(
             "resource type {:?} is not supported; expected {RESOURCE_TYPE:?}",
@@ -144,7 +144,7 @@ pub fn to_cedar(request: &EvaluationRequest, schema: &Schema) -> Result<CedarQue
     // Passing the schema checks every attribute type and adds the action entities, so policies
     // can rely on the schema's action groups.
     let entities = Entities::from_entities(entities, Some(schema))
-        .map_err(|error| format!("entities do not match the schema: {error}"))?;
+        .map_err(|error| format!("entities do not match the schema: {}", with_causes(&error)))?;
     let request = Request::new(
         user_uid,
         uid("Action", action_name),
@@ -152,8 +152,83 @@ pub fn to_cedar(request: &EvaluationRequest, schema: &Schema) -> Result<CedarQue
         Context::empty(),
         Some(schema),
     )
-    .map_err(|error| format!("request does not match the schema: {error}"))?;
+    .map_err(|error| format!("request does not match the schema: {}", with_causes(&error)))?;
     Ok(CedarQuery { request, entities })
+}
+
+/// Checks at startup that the schema accepts every shape of request the mapping can produce.
+/// Policy validation alone does not catch a schema that, for example, requires a `Model`
+/// attribute the mapping never sets; such a schema would deny every request. Each action is tried
+/// with the fewest values the mapping allows (no team, organization, roles, or server) and with
+/// all of them.
+pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), String> {
+    let text_map = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect()
+    };
+    let cases = [
+        (
+            "a user with no team, organization, or roles, and a model with no server",
+            text_map(&[]),
+            text_map(&[("group", Value::from("example-group"))]),
+        ),
+        (
+            "a user with a team, organization, and roles, and a model with a server",
+            text_map(&[
+                ("team", Value::from("example-team")),
+                ("organization", Value::from("example-organization")),
+                ("roles", Value::from(vec!["example-role"])),
+            ]),
+            text_map(&[
+                ("group", Value::from("example-group")),
+                ("server", Value::from("example-server")),
+            ]),
+        ),
+    ];
+    for (description, subject_properties, resource_properties) in cases {
+        let subject = Subject {
+            kind: SUBJECT_TYPE.to_owned(),
+            id: "example-user".to_owned(),
+            properties: Some(subject_properties),
+        };
+        let resource = Resource {
+            kind: RESOURCE_TYPE.to_owned(),
+            id: "example-model".to_owned(),
+            properties: Some(resource_properties),
+        };
+        for name in ACTIONS {
+            let action = Action {
+                name: name.to_owned(),
+                properties: None,
+            };
+            let request = Evaluation {
+                subject: &subject,
+                action: &action,
+                resource: &resource,
+                context: None,
+            };
+            to_cedar(request, schema)
+                .map_err(|error| format!("action {name:?} with {description}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Joins an error with its underlying causes, which carry the detail such as the attribute name.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        let inner_text = inner.to_string();
+        if !text.ends_with(&inner_text) {
+            text.push_str(": ");
+            text.push_str(&inner_text);
+        }
+        cause = inner.source();
+    }
+    text
 }
 
 fn uid(type_name: &str, id: &str) -> EntityUid {
@@ -210,7 +285,7 @@ mod tests {
             .0
     }
 
-    fn request(value: Value) -> EvaluationRequest {
+    fn request(value: Value) -> crate::authzen::EvaluationRequest {
         serde_json::from_value(value).expect("well-formed AuthZEN request")
     }
 
@@ -230,7 +305,7 @@ mod tests {
 
     #[test]
     fn maps_subject_action_and_resource_with_attributes_and_hierarchy() {
-        let query = to_cedar(&request(full_request()), &schema()).expect("mappable");
+        let query = to_cedar(request(full_request()).view(), &schema()).expect("mappable");
         let principal = query.request.principal().expect("known principal");
         assert_eq!(
             principal.to_string(),
@@ -285,12 +360,13 @@ mod tests {
     #[test]
     fn optional_properties_may_be_absent_or_empty() {
         let query = to_cedar(
-            &request(json!({
+            request(json!({
                 "subject": {"type": "user", "id": "bob"},
                 "action": {"name": "chat"},
                 "resource": {"type": "model", "id": "general-small",
                              "properties": {"group": "general", "server": ""}}
-            })),
+            }))
+            .view(),
             &schema(),
         )
         .expect("mappable");
@@ -371,8 +447,46 @@ mod tests {
         for (name, change, expected) in cases {
             let mut value = full_request();
             change(&mut value);
-            let error = to_cedar(&request(value), &schema).expect_err(name);
+            let error = to_cedar(request(value).view(), &schema).expect_err(name);
             assert!(error.starts_with(expected), "{name}: got {error:?}");
+        }
+    }
+
+    #[test]
+    fn startup_check_accepts_the_example_schema() {
+        assert_eq!(check_schema_accepts_mapped_entities(&schema()), Ok(()));
+    }
+
+    #[test]
+    fn startup_check_refuses_attributes_the_mapping_cannot_supply() {
+        let base = include_str!("../tests/fixtures/schema.cedarschema");
+        let cases = [
+            // A required attribute the mapping never sets.
+            (
+                base.replace("group: String,", "group: String,\n  tier: String,"),
+                "with a user with no team",
+            ),
+            // A user attribute the mapping only sometimes sets, declared as required.
+            (
+                base.replace("team?: String,", "team: String,"),
+                "with a user with no team",
+            ),
+            // No room for the server attribute the mapping sets on server checks.
+            (
+                base.replace("server?: String,", ""),
+                "with a user with a team",
+            ),
+        ];
+        for (text, expected) in cases {
+            let schema = Schema::from_cedarschema_str(&text)
+                .expect("schema parses")
+                .0;
+            let error = check_schema_accepts_mapped_entities(&schema).expect_err(&text);
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains("entities do not match the schema"),
+                "{error}"
+            );
         }
     }
 
@@ -390,7 +504,7 @@ mod tests {
         .0;
         let mut value = full_request();
         value["action"]["name"] = json!("chat");
-        let error = to_cedar(&request(value), &narrow).expect_err("does not match");
+        let error = to_cedar(request(value).view(), &narrow).expect_err("does not match");
         assert!(
             error.starts_with("request does not match the schema"),
             "{error}"

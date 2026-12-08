@@ -22,8 +22,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::authzen::{
-    EvaluationRequest, EvaluationsRequest, EvaluationsResponse, EvaluationsSemantic,
-    ExpandedRequest, Metadata,
+    Evaluation, EvaluationRequest, EvaluationsRequest, EvaluationsResponse, EvaluationsSemantic,
+    ExpandedRequest, Metadata, check_shape,
 };
 use crate::policy::PolicyStore;
 
@@ -68,8 +68,8 @@ async fn evaluation(
         Ok(request) => request,
         Err(response) => return response,
     };
-    let decision = state.store.decide(&request);
-    log_decision(&request, decision.decision, &decision.context);
+    let decision = state.store.decide(request.view());
+    log_decision(request.view(), decision.decision, &decision.context);
     Json(decision).into_response()
 }
 
@@ -85,13 +85,14 @@ async fn evaluations(
     match request.expand() {
         Err(message) => bad_request(message),
         Ok(ExpandedRequest::Single(request)) => {
-            let decision = state.store.decide(&request);
-            log_decision(&request, decision.decision, &decision.context);
+            let decision = state.store.decide(request);
+            log_decision(request, decision.decision, &decision.context);
             Json(decision).into_response()
         }
-        Ok(ExpandedRequest::Batch { requests, semantic }) => {
-            let mut evaluations = Vec::with_capacity(requests.len());
-            for request in &requests {
+        Ok(ExpandedRequest::Batch { entries, semantic }) => {
+            // Entries are evaluated one at a time, stopping as soon as the semantic allows.
+            let mut evaluations = Vec::with_capacity(entries.len());
+            for request in entries {
                 let decision = state.store.decide(request);
                 log_decision(request, decision.decision, &decision.context);
                 let allowed = decision.decision;
@@ -131,17 +132,7 @@ fn parse_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T
             "Content-Type must be application/json".to_owned(),
         ));
     }
-    // Serde would also accept a JSON array for a struct; the specification requires an object.
-    let starts_with_brace = body
-        .iter()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| *byte == b'{');
-    if !starts_with_brace {
-        return Err(bad_request(
-            "invalid request body: expected a JSON object".to_owned(),
-        ));
-    }
-    serde_json::from_slice(body).map_err(|error| {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
         // The parse error goes back to the caller but is not logged, because it can quote the
         // body.
         tracing::debug!(
@@ -150,7 +141,13 @@ fn parse_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T
             "rejected a malformed request body"
         );
         bad_request(format!("invalid request body: {error}"))
-    })
+    })?;
+    // Every object the specification defines must be a JSON object; checked once here so no
+    // endpoint can read an array by position instead.
+    check_shape(&value)
+        .map_err(|message| bad_request(format!("invalid request body: {message}")))?;
+    serde_json::from_value(value)
+        .map_err(|error| bad_request(format!("invalid request body: {error}")))
 }
 
 fn bad_request(message: String) -> Response {
@@ -168,7 +165,7 @@ fn plain_text(status: StatusCode, message: String) -> Response {
 
 /// Records one decision without the subject's identity or any properties.
 fn log_decision(
-    request: &EvaluationRequest,
+    request: Evaluation<'_>,
     allowed: bool,
     context: &serde_json::Map<String, serde_json::Value>,
 ) {

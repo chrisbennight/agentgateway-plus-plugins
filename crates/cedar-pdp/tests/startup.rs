@@ -84,3 +84,29 @@ fn serving_without_a_pdp_url_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--pdp-url"), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_policy_entry_stops_startup_naming_the_path() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dangling-policy-link");
+    // Start from an empty directory so earlier runs leave nothing behind.
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("clear temporary directory");
+    }
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    std::fs::copy(
+        fixtures().join("policies/general.cedar"),
+        dir.join("general.cedar"),
+    )
+    .expect("copy policy");
+    let link = dir.join("missing.cedar");
+    std::os::unix::fs::symlink(dir.join("does-not-exist.cedar"), &link).expect("symlink");
+
+    let output = run(&dir);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8");
+    assert!(
+        stderr.contains(&format!("{}: cannot read", link.display())),
+        "{stderr}"
+    );
+}

@@ -414,3 +414,54 @@ async fn oversized_body_is_rejected() {
     let reply = send(&app, post("/access/v1/evaluation", huge)).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn fields_given_as_arrays_are_400() {
+    let (app, _) = app();
+    let single = json!({"subject": alice(), "action": {"name": "chat"},
+                        "resource": model("general-small", "general"), "context": {}});
+    let positional = |field: &str| match field {
+        "subject" => json!(["user", "https://idp.example|alice"]),
+        "action" => json!(["chat"]),
+        "resource" => json!(["model", "general-small"]),
+        _ => json!([]),
+    };
+    for path in ["/access/v1/evaluation", "/access/v1/evaluations"] {
+        for field in ["subject", "action", "resource", "context"] {
+            let mut body = single.clone();
+            body[field] = positional(field);
+            let reply = send(&app, post_json(path, &body)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path} {field}");
+            assert_eq!(
+                reply.text(),
+                format!("invalid request body: {field} must be a JSON object"),
+                "{path} {field}"
+            );
+        }
+    }
+
+    let batch = json!({"subject": alice(), "action": {"name": "chat"},
+                       "evaluations": [{"resource": model("general-small", "general")}]});
+    for field in ["subject", "action", "resource", "context"] {
+        let mut body = batch.clone();
+        body["evaluations"][0][field] = positional(field);
+        let reply = send(&app, post_json("/access/v1/evaluations", &body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "evaluations[0].{field}"
+        );
+        assert_eq!(
+            reply.text(),
+            format!("invalid request body: evaluations[0].{field} must be a JSON object")
+        );
+    }
+    let mut item_array = batch.clone();
+    item_array["evaluations"][0] = json!([alice(), {"name": "chat"}, model("m", "general")]);
+    let reply = send(&app, post_json("/access/v1/evaluations", &item_array)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.text(),
+        "invalid request body: evaluations[0] must be a JSON object"
+    );
+}

@@ -15,7 +15,7 @@ use miette::Diagnostic;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::authzen::{Decision, EvaluationRequest};
+use crate::authzen::{Decision, Evaluation};
 use crate::mapping::{self, ACTIONS};
 
 /// The file extension of policy files read from a policy directory.
@@ -60,8 +60,10 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Reads the schema file and the policy file or directory. A directory contributes every
-/// `*.cedar` file directly inside it, except hidden files, sorted by name.
+/// Reads the schema file and the policy file or directory. A directory contributes every entry
+/// directly inside it whose name ends in `.cedar`. Each one must be readable: a broken link, a
+/// subdirectory, or an unreadable file stops loading rather than being skipped, so the service
+/// never starts with only part of the policy set.
 pub fn read_sources(
     schema_path: &Path,
     policies_path: &Path,
@@ -84,11 +86,7 @@ pub fn read_sources(
                     ))
                 })?
                 .path();
-            let hidden = path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-            let is_policy = path.extension().is_some_and(|ext| ext == POLICY_EXTENSION);
-            if is_policy && !hidden && path.is_file() {
+            if path.extension().is_some_and(|ext| ext == POLICY_EXTENSION) {
                 paths.push(path);
             }
         }
@@ -147,6 +145,12 @@ impl PolicyStore {
             .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
         warnings.extend(schema_warnings.map(|warning| describe(&schema_file, None, &warning)));
         check_schema_vocabulary(&schema, &schema_file)?;
+        mapping::check_schema_accepts_mapped_entities(&schema).map_err(|message| {
+            LoadError(format!(
+                "{}: the schema does not accept the entities this service builds from requests: {message}",
+                schema_file.path
+            ))
+        })?;
 
         // Each file is parsed on its own so that errors point at the right file. Policies are then
         // renamed to their `@id` annotation, or to "<file name>#<position>", so ids are unique
@@ -240,7 +244,7 @@ impl PolicyStore {
     /// Answers one access question. Anything other than a clean Cedar permit is a denial: a
     /// request that cannot be mapped, a policy that fails to evaluate, or no permitting policy.
     /// Every decision carries the policy version and a reason code.
-    pub fn decide(&self, request: &EvaluationRequest) -> Decision {
+    pub fn decide(&self, request: Evaluation<'_>) -> Decision {
         let query = match mapping::to_cedar(request, &self.schema) {
             Ok(query) => query,
             Err(message) => {
@@ -478,14 +482,14 @@ mod tests {
         if let Some(server) = server {
             resource["properties"]["server"] = json!(server);
         }
-        let request: EvaluationRequest = serde_json::from_value(json!({
+        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
             "subject": {"type": "user", "id": "issuer|someone",
                         "properties": {"team": team, "organization": "acme", "roles": roles}},
             "action": {"name": action},
             "resource": resource,
         }))
         .expect("request");
-        store.decide(&request)
+        store.decide(request.view())
     }
 
     fn reason(decision: &Decision) -> &str {
@@ -798,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_visible_cedar_files_from_a_directory() {
+    fn reads_the_cedar_files_from_a_directory() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let (schema, policies) = read_sources(
             &fixtures.join("schema.cedarschema"),
@@ -819,6 +823,22 @@ mod tests {
             missing.0.contains("nope.cedarschema: cannot read"),
             "{missing}"
         );
+    }
+
+    #[test]
+    fn schema_the_mapping_cannot_satisfy_stops_loading() {
+        let mut schema = schema_file();
+        schema.text = SCHEMA.replace("group: String,", "group: String,\n  tier: String,");
+        let error = PolicyStore::from_sources(schema, vec![file("g.cedar", GENERAL)])
+            .expect_err("schema requires an attribute the mapping never sets")
+            .0;
+        assert!(
+            error.starts_with(
+                "schema.cedarschema: the schema does not accept the entities this service builds from requests: "
+            ),
+            "{error}"
+        );
+        assert!(error.contains("tier"), "{error}");
     }
 
     #[test]
