@@ -21,12 +21,13 @@ use crate::mapping::{self, ACTIONS};
 /// The file extension of policy files read from a policy directory.
 pub const POLICY_EXTENSION: &str = "cedar";
 
-/// Whether a directory entry is a policy file: its name ends in `.cedar`. A file named exactly
-/// `.cedar` counts too, so no policy file in the directory can be skipped by its name.
+/// Whether a directory entry is a policy file: its name ends in `.cedar`. The check works on the
+/// raw bytes of the name, so a file named exactly `.cedar`, or one whose name is not valid UTF-8,
+/// is still loaded (and then fails loudly if it cannot be read) rather than silently skipped.
 fn is_policy_file_name(path: &Path) -> bool {
+    let suffix = format!(".{POLICY_EXTENSION}");
     path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(&format!(".{POLICY_EXTENSION}")))
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
 }
 
 /// The contents of one input file.
@@ -842,6 +843,15 @@ mod tests {
         for name in ["a.cedarschema", "cedar", "a.cedar.bak", "README.md"] {
             assert!(!is_policy_file_name(Path::new(name)), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_name_that_is_not_utf8_is_still_a_policy_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"forbid-\xff.cedar");
+        assert!(name.to_str().is_none(), "the name must not be valid UTF-8");
+        assert!(is_policy_file_name(Path::new(name)));
     }
 
     #[test]

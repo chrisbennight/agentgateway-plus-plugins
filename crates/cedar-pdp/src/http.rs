@@ -5,8 +5,8 @@
 //! body that is not a JSON object of the right shape is `400` with a plain-text message, and a
 //! request with another content type is `415`. A request is never allowed because of an error.
 //!
-//! Logs record the method, path, status, time taken, and request id. They never contain request
-//! bodies or headers other than `X-Request-ID`.
+//! Logs record the method and route name (standard values only), status, and time taken. They
+//! never contain request bodies, headers, or any other text the caller chose.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -183,7 +183,7 @@ fn log_decision(allowed: bool, context: &serde_json::Map<String, serde_json::Val
 /// ID or any other text the caller chose.
 async fn request_id_and_log(request: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = request.method().clone();
+    let method = known_method(request.method());
     let route = known_route(request.uri().path());
     let request_id: Option<HeaderValue> = request.headers().get(&REQUEST_ID).cloned();
     let mut response = next.run(request).await;
@@ -192,8 +192,23 @@ async fn request_id_and_log(request: Request, next: Next) -> Response {
     if let Some(value) = request_id {
         response.headers_mut().insert(REQUEST_ID.clone(), value);
     }
-    tracing::debug!(%method, route, status, elapsed_us, "request");
+    tracing::debug!(method, route, status, elapsed_us, "request");
     response
+}
+
+/// The method to log: a standard HTTP method, or `other` for an extension method the caller named.
+fn known_method(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::HEAD => "HEAD",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::PATCH => "PATCH",
+        _ => "other",
+    }
 }
 
 /// The route name to log for a request path: one of this service's routes, or `other`.

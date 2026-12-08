@@ -158,9 +158,10 @@ curl -s 127.0.0.1:8180/access/v1/evaluation -H 'content-type: application/json' 
 ## Logs
 
 Logs go to standard error. At `info` the service logs startup, the policy version, and shutdown.
-At `debug` it logs one line per request (method, path, status, time taken, request id) and one
-line per decision (action, model, decision, reason). Logs never contain request bodies, tokens, or
-the subject's identity or properties.
+At `debug` it logs one line per request (method, route name, status, time taken) and one line per
+decision (decision and reason). Methods and routes that are not this service's own are logged as
+`other`. Logs never contain request bodies, tokens, request IDs, or any other value from the
+request, because a caller can put any text in those.
 
 ## Container image
 
