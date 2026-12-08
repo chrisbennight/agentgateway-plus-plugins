@@ -57,6 +57,7 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |
 | 13 | Changes to the configuration file take effect without a restart. | `config_reload::configuration_file_changes_apply_without_a_restart` |
+| | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
 
 ### Reading the token type from CEL
 
@@ -86,7 +87,8 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 
 - `model_server::ModelServer`: an OpenAI-compatible model server (chat completions, embeddings,
   Responses API, Anthropic messages, model list) that reports token usage, records each request,
-  and can be told to fail with a chosen status.
+  and can be told to fail with a chosen status. Its replies come from the
+  [`mock-model-server`](../mock-model-server) crate, which the examples also run.
 - `kserve::KServeServer`: a minimal KServe v2 server (health, metadata, readiness, inference)
   that records each request.
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
@@ -95,5 +97,6 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
   (allow, or deny with a chosen status and body) and delay each test controls; it records each
   check request.
 - `otlp::OtlpLogsReceiver`: an OpenTelemetry log receiver over gRPC that stores log records.
-- `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
-  it is ready, can rewrite its configuration, and removes the container when dropped.
+- `gateway::Gateway`: starts the pinned agentgateway image with a given configuration (as JSON,
+  or as a file's text with extra files such as secrets), waits until it is ready, can rewrite its
+  configuration, and removes the container when dropped.

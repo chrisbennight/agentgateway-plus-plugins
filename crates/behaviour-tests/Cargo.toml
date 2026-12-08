@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 envoy-types = "0.8.0"
+mock-model-server = { path = "../mock-model-server", version = "0.1.0" }
 # The operating system's random number generator, used to create RSA signing keys.
 getrandom = { version = "0.4.4", features = ["sys_rng"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }

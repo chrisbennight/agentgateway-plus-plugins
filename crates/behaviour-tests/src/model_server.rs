@@ -1,8 +1,10 @@
 //! A fake OpenAI-compatible model server.
 //!
-//! It answers chat completions, embeddings, Responses API, Anthropic messages, and model list
-//! requests with fixed replies that report token usage, answers any other path with a plain
-//! success, and records every request so tests can check exactly what the gateway sent upstream.
+//! Its replies come from the `mock-model-server` crate, which the examples also run: chat
+//! completions, embeddings, Responses API, Anthropic messages, and model list requests get fixed
+//! replies that report token usage, and any other path gets a plain success. This wrapper records
+//! every request so tests can check exactly what the gateway sent upstream, and can be told to
+//! fail.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -13,17 +15,13 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::recording::{RecordedRequest, Recorder};
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 
-/// Input tokens reported in every reply.
-pub const INPUT_TOKENS: u64 = 11;
-/// Output tokens reported in every reply.
-pub const OUTPUT_TOKENS: u64 = 7;
-/// The text of every generated reply.
-pub const REPLY_TEXT: &str = "Reply from the fake model server.";
+pub use mock_model_server::{INPUT_TOKENS, OUTPUT_TOKENS, REPLY_TEXT};
+
 /// The only model in this server's own model list, so tests can tell its list apart from one
 /// the gateway builds.
 pub const LISTED_MODEL: &str = "fake-model-server-listed-model";
@@ -108,11 +106,7 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request = RecordedRequest::new(method.clone(), &uri, headers, body);
-    let requested_model = request
-        .json()
-        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| "fake-model".to_owned());
+    let request = RecordedRequest::new(method.clone(), &uri, headers, body.clone());
     let path = request.path.clone();
     state.recorder.push(request);
 
@@ -123,92 +117,5 @@ async fn handle(
         return (status, Json(body)).into_response();
     }
 
-    let reply = if path.ends_with("/chat/completions") {
-        chat_completion(&requested_model)
-    } else if path.ends_with("/embeddings") {
-        embeddings(&requested_model)
-    } else if path.ends_with("/responses") {
-        responses(&requested_model)
-    } else if path.ends_with("/messages") {
-        anthropic_message(&requested_model)
-    } else if path.ends_with("/models") && method == Method::GET {
-        model_list()
-    } else {
-        // Any other path gets a plain success, so the server can also stand in for an ordinary
-        // HTTP backend.
-        json!({"server": "fake model server", "path": path})
-    };
-    Json(reply).into_response()
-}
-
-fn chat_completion(model: &str) -> Value {
-    json!({
-        "id": "chatcmpl-fake",
-        "object": "chat.completion",
-        "created": 0,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": REPLY_TEXT},
-            "finish_reason": "stop"
-        }],
-        "usage": {
-            "prompt_tokens": INPUT_TOKENS,
-            "completion_tokens": OUTPUT_TOKENS,
-            "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS
-        }
-    })
-}
-
-fn embeddings(model: &str) -> Value {
-    json!({
-        "object": "list",
-        "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75]}],
-        "model": model,
-        "usage": {"prompt_tokens": INPUT_TOKENS, "total_tokens": INPUT_TOKENS}
-    })
-}
-
-fn responses(model: &str) -> Value {
-    json!({
-        "id": "resp_fake",
-        "object": "response",
-        "created_at": 0,
-        "status": "completed",
-        "model": model,
-        "output": [{
-            "type": "message",
-            "id": "msg_fake",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": REPLY_TEXT, "annotations": []}]
-        }],
-        "usage": {
-            "input_tokens": INPUT_TOKENS,
-            "input_tokens_details": {"cached_tokens": 0},
-            "output_tokens": OUTPUT_TOKENS,
-            "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS
-        }
-    })
-}
-
-fn anthropic_message(model: &str) -> Value {
-    json!({
-        "id": "msg_fake",
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": [{"type": "text", "text": REPLY_TEXT}],
-        "stop_reason": "end_turn",
-        "stop_sequence": null,
-        "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": OUTPUT_TOKENS}
-    })
-}
-
-fn model_list() -> Value {
-    json!({
-        "object": "list",
-        "data": [{"id": LISTED_MODEL, "object": "model", "created": 0, "owned_by": "fake"}]
-    })
+    mock_model_server::reply(&method, &path, &body, &[LISTED_MODEL.to_owned()])
 }

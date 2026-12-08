@@ -142,6 +142,16 @@ the other items, such as token exchange and custom prices.
   failover and preserves the path and body byte for byte (tested). According to agentgateway's
   documentation, the first request to a failing server still returns its error and failover applies
   from the next request; #13 decides whether retries cover that first request, and tests it.
+- **Routes cannot choose servers by model name.** Route matches see only the path, method,
+  headers, and query parameters, and `llm.models` entries cannot carry the check before each
+  server attempt. So all chat models share one route and server group, and the companion service
+  decides per model from the model name its server check receives (see
+  [`examples/agentgateway`](../examples/agentgateway/README.md)).
+- **The identity provider must be up when agentgateway starts** (tested on 2026-12-08).
+  agentgateway fetches the `jwtAuth` key set at startup and exits if it cannot, so the gateway
+  starts after Keycloak is healthy.
+- **Dollar signs are expanded everywhere in the configuration file** (tested on 2026-12-08),
+  including in comments; a reference to an unset variable stops startup.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. This
   deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.

@@ -1,0 +1,406 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# Example agentgateway configuration for agentgateway-plus-plugins. NOT FOR PRODUCTION as it
+# stands: host names are placeholders for the services in the examples, the API key entry is a
+# placeholder, and traffic is plain HTTP. Written for the agentgateway release pinned in
+# deploy/agentgateway.image (v1.8.1); see examples/agentgateway/README.md for how it is checked.
+#
+# Placeholder host names:
+#   keycloak:8080            the identity provider (examples/keycloak)
+#   companion:9000           the companion service's authorization checks (gRPC ext_authz)
+#   companion:8080           the companion service's HTTP API (the filtered model list)
+#   mock-model-*:8000        mock OpenAI-compatible model servers (examples/mock-model-server)
+#   kserve-fraud-*:8080      KServe model servers (examples/kserve-model)
+#   otel-collector:4317      an OpenTelemetry collector that forwards cost reports
+#
+# MCP and A2A are not configured: this project only routes model traffic.
+#
+# YAML anchors (&name) and aliases (*name) repeat identical blocks, so every route gets exactly
+# the same token checks and authorization settings.
+
+config:
+  # The admin interface has no sign-in, so it listens on the container's loopback address only.
+  adminAddr: 127.0.0.1:15000
+  # Readiness (/healthz/ready) and Prometheus metrics must be reachable from outside the
+  # container, for health checks and for comparing the spend ledger with the cost metric.
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  # Sessions are used only by MCP, which is not configured. Without this setting, agentgateway
+  # warns at startup that it has no session key and tries to write one into this file.
+  session:
+    key: disabled
+  logging:
+    # One JSON object per access log line, so the fields below can be read by machines.
+    format: json
+  standardAttributes:
+    # The user recorded in access logs and their export. Since agentgateway 1.8 the default
+    # prefers the token's email, which some identity providers let users change; the issuer and
+    # subject identify a person across identity providers. Requests made with an API key have no
+    # token; the companion service identifies them from the key's metadata instead.
+    user: "jwt.iss + '#' + jwt.sub"
+  # Custom prices, in US dollars per million tokens, written as decimal text. An entry without
+  # `metadata` replaces agentgateway's built-in price for the same model name, so the cost
+  # agentgateway reports already uses our prices. Models served by a `custom` provider are looked
+  # up under the provider name `custom`. The companion service refuses models with no price.
+  # KServe inference calls carry no token counts, so the companion service prices them itself.
+  modelCatalog:
+  - inline:
+      providers:
+        custom:
+          models:
+            general-chat:
+              rates: {input: "0.15", output: "0.60"}
+            frontier-large:
+              rates: {input: "15", output: "75"}
+            general-embed:
+              endpoints: [embeddings]
+              rates: {input: "0.02"}
+
+frontendPolicies:
+  accessLog:
+    # The companion service's route check gives every request a new id in this header, replacing
+    # any value the caller sent. Copying it into every access log entry lets the companion
+    # service match each cost report to its checks and audit records.
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+    # Export the access log, with the field above and the request's cost, over OpenTelemetry.
+    # The companion service charges budgets from these reports. Without `otlp.fields`, the export
+    # carries the same fields as the log on standard output.
+    otlp:
+      host: otel-collector:4317
+      protocol: grpc
+
+gateways:
+  default:
+    port: 3000
+
+routes:
+# ---------------------------------------------------------------------------------------------
+# Callers signed in with an access token from Keycloak.
+# ---------------------------------------------------------------------------------------------
+
+# The model list, filtered by the caller's Cedar permissions, comes from the companion service.
+# Exact-path routes take priority over agentgateway's own model list. The route check below
+# hands out the request id, which the companion service uses to find the caller it checked.
+- name: model-list
+  matches:
+  - path: {exact: /v1/models}
+  - path: {exact: /models}
+  policies:
+    # Strict mode refuses a request without a valid token (401). The default, optional mode,
+    # would let requests without a token through.
+    jwtAuth: &keycloak-tokens
+      mode: strict
+      issuer: http://keycloak:8080/realms/agw-plus
+      # The gateway accepts only tokens addressed to it. Keycloak needs this audience in the
+      # caller's token for token exchange too.
+      audiences: [agw-plus-gateway]
+      # Signing keys are fetched from here and refreshed every 15 minutes by default, so a new
+      # Keycloak key is picked up without a restart.
+      jwks:
+        url: http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs
+    # The token type rule: accept only access tokens (RFC 9068 `typ` header `at+jwt` or
+    # `application/at+jwt`), not ID tokens or other JWTs from the same issuer. The `jwt` variable
+    # holds only the verified claims, so the rule decodes the header from the raw token, which
+    # jwtAuth has already verified. The rule is set per identity provider: Keycloak sets this
+    # type when the client enables it (see examples/keycloak); a provider that never sets it
+    # needs a different rule.
+    authorization: &access-tokens-only
+      rules:
+      - 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ in ["at+jwt", "application/at+jwt"]'
+    # The route check: the companion service resolves the caller, asks the Cedar policy service,
+    # writes the audit record, and hands out the request id. With no `protocol.grpc.metadata`,
+    # agentgateway sends the verified token claims under `envoy.filters.http.jwt_authn`.
+    extAuthz: &route-check
+      host: companion:9000
+      # Refuse the request when the companion service cannot answer: unreachable, failing, or
+      # slower than the timeout. This is agentgateway's default, written out because the whole
+      # design depends on it.
+      failureMode: deny
+      policies:
+        http:
+          # agentgateway's default is 2 seconds.
+          requestTimeout: 300ms
+      # No `cache`: a cached decision would skip both the decision and the audit record.
+  backends:
+  - host: companion:8080
+
+# Chat completions: one route and one server group pair for every chat model. agentgateway
+# 1.8.1 cannot choose a route by the model named in the request body (route matches see only
+# path, method, headers, and query parameters), and its `llm.models` section cannot carry the
+# check before each server attempt. So all chat models, including the expensive one, share
+# these servers, and the companion service decides per model, using the model name the server
+# check receives.
+- name: chat
+  matches:
+  - path: {exact: /v1/chat/completions}
+  policies:
+    jwtAuth: *keycloak-tokens
+    authorization: *access-tokens-only
+    extAuthz: *route-check
+    # Retry failed attempts. A retry goes to the next healthy server, so a failing primary
+    # group falls back to the next group within the same request.
+    retry: &retry-server-errors
+      attempts: 2
+      codes: [500, 502, 503, 504]
+  backends:
+  - ai:
+      # Priority groups: the first group serves while it is healthy; the second is the fallback.
+      groups:
+      - providers:
+        - name: chat-primary
+          provider:
+            custom:
+              formats: [{type: completions}]
+          hostOverride: mock-model-primary:8000
+          policies:
+            # The server check, run before every attempt on this server, including retries and
+            # fallbacks: Cedar decides for this server, and every budget that applies must have
+            # money left. Providers in one `ai` backend share a backend name, so each carries a
+            # fixed server label (sent as `context_extensions`). The requested model is sent as
+            # metadata from `llm.requestModel`.
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: &check-timeout
+                http:
+                  requestTimeout: 300ms
+              protocol:
+                grpc:
+                  context: {server: chat-primary}
+                  metadata:
+                    agw_plus: "{'model': llm.requestModel}"
+      - providers:
+        - name: chat-fallback
+          provider:
+            custom:
+              formats: [{type: completions}]
+          hostOverride: mock-model-fallback:8000
+          policies:
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: *check-timeout
+              protocol:
+                grpc:
+                  context: {server: chat-fallback}
+                  metadata:
+                    agw_plus: "{'model': llm.requestModel}"
+
+# Embeddings, served by one server.
+- name: embeddings
+  matches:
+  - path: {exact: /v1/embeddings}
+  policies:
+    jwtAuth: *keycloak-tokens
+    authorization: *access-tokens-only
+    extAuthz: *route-check
+  backends:
+  - ai:
+      name: embeddings
+      provider:
+        custom:
+          formats: [{type: embeddings}]
+      hostOverride: mock-model-embeddings:8000
+      policies:
+        extAuthz:
+          host: companion:9000
+          failureMode: deny
+          policies: *check-timeout
+          protocol:
+            grpc:
+              context: {server: embeddings}
+              metadata:
+                agw_plus: "{'model': llm.requestModel}"
+
+# KServe v2 (Open Inference Protocol) for every model on the KServe servers. A plain route does
+# not fail over between backends, so the two KServe server groups are `ai` providers that pass
+# every request through unchanged (`routes: {"*": passthrough}`), which keeps the path and body
+# byte for byte and enables failover. Each group needs the caller's identity, so the caller's
+# token is exchanged for one addressed to that group; a failed exchange refuses the request.
+# API-key callers have no token to exchange, so this route accepts only access tokens.
+- name: kserve
+  matches:
+  - path: {pathPrefix: /v2/}
+  policies:
+    jwtAuth: *keycloak-tokens
+    authorization: *access-tokens-only
+    extAuthz: *route-check
+    retry: *retry-server-errors
+  backends:
+  - ai:
+      groups:
+      - providers:
+        - name: kserve-fraud-primary
+          provider:
+            custom: {}
+          hostOverride: kserve-fraud-primary:8080
+          policies:
+            ai:
+              routes: {"*": passthrough}
+            # Token exchange (RFC 8693) at Keycloak, as the confidential client agw-plus-gateway.
+            # `jwt.rawToken` is redacted unless unwrapped with `unredacted()`. The audience must
+            # be one the gateway client's scopes make available in Keycloak; it narrows the new
+            # token to this group alone.
+            backendAuth:
+              oauthTokenExchange:
+                host: keycloak:8080
+                path: /realms/agw-plus/protocol/openid-connect/token
+                subjectToken:
+                  source: {expression: jwt.rawToken.unredacted()}
+                audiences: [kserve-fraud-primary]
+                clientAuth: &gateway-client
+                  clientId: agw-plus-gateway
+                  # Read from a file so the secret is not in this configuration. Mount it from
+                  # a secret store; examples/keycloak documents the demo value.
+                  clientSecret:
+                    file: /etc/agentgateway/secrets/keycloak-client-secret
+                  method: clientSecretBasic
+            # The server check for KServe. The companion service reads the model from the path.
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: *check-timeout
+              protocol:
+                grpc:
+                  context: {server: kserve-fraud-primary}
+      - providers:
+        - name: kserve-fraud-fallback
+          provider:
+            custom: {}
+          hostOverride: kserve-fraud-fallback:8080
+          policies:
+            ai:
+              routes: {"*": passthrough}
+            backendAuth:
+              oauthTokenExchange:
+                host: keycloak:8080
+                path: /realms/agw-plus/protocol/openid-connect/token
+                subjectToken:
+                  source: {expression: jwt.rawToken.unredacted()}
+                audiences: [kserve-fraud-fallback]
+                clientAuth: *gateway-client
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: *check-timeout
+              protocol:
+                grpc:
+                  context: {server: kserve-fraud-fallback}
+
+# ---------------------------------------------------------------------------------------------
+# Callers with an API key, for programs that cannot sign in. API keys are told apart from
+# access tokens by their prefix, `agwp_`: a request whose Authorization header starts with
+# `Bearer agwp_` matches these routes, which are more specific than the routes above because
+# they also match a header. Every other request gets the access token routes. Both kinds of
+# route refuse a request without a valid credential.
+# ---------------------------------------------------------------------------------------------
+
+- name: model-list-api-key
+  matches:
+  - path: {exact: /v1/models}
+    headers: &api-key-header
+    - name: authorization
+      value: {regex: "Bearer agwp_.*"}
+  - path: {exact: /models}
+    headers: *api-key-header
+  policies:
+    # Keys are written here, under the route-level `apiKey` policy, rather than stored in
+    # agentgateway's database: requests with a stored key get no check before each server
+    # attempt. Only each key's SHA-256 hash is written, so this file holds no usable key.
+    # Generate the entries at deployment and never commit them. A key is `agwp_` followed by 64
+    # random hexadecimal digits; its entry is `keyHash: sha256:<hex SHA-256 digest of the key>`.
+    # examples/agentgateway/README.md has the commands. (They are not written here because
+    # agentgateway replaces environment variable references, written with a dollar sign, anywhere
+    # in this file, comments included, and refuses to start if a variable is not set.)
+    # Give the key to its owner through a secret store. A key must name its team; the companion
+    # service charges the key's requests to that team and refuses a key without one.
+    apiKey: &api-keys
+      mode: strict
+      keys:
+      # PLACEHOLDER: this hash belongs to no known key. Replace it.
+      - keyHash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+        metadata:
+          name: example-batch-job
+          team: ml-platform
+    # The route check for API keys. agentgateway sends a key's metadata to the check only when
+    # asked: `{'apiKey': apiKey}` sends the metadata, with the key itself redacted.
+    extAuthz: &api-key-route-check
+      host: companion:9000
+      failureMode: deny
+      policies: *check-timeout
+      protocol:
+        grpc:
+          metadata:
+            agw_plus: "{'apiKey': apiKey}"
+  backends:
+  - host: companion:8080
+
+- name: chat-api-key
+  matches:
+  - path: {exact: /v1/chat/completions}
+    headers: *api-key-header
+  policies:
+    apiKey: *api-keys
+    extAuthz: *api-key-route-check
+    retry: *retry-server-errors
+  backends:
+  - ai:
+      groups:
+      - providers:
+        - name: chat-primary
+          provider:
+            custom:
+              formats: [{type: completions}]
+          hostOverride: mock-model-primary:8000
+          policies:
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: *check-timeout
+              protocol:
+                grpc:
+                  context: {server: chat-primary}
+                  metadata:
+                    agw_plus: "{'apiKey': apiKey, 'model': llm.requestModel}"
+      - providers:
+        - name: chat-fallback
+          provider:
+            custom:
+              formats: [{type: completions}]
+          hostOverride: mock-model-fallback:8000
+          policies:
+            extAuthz:
+              host: companion:9000
+              failureMode: deny
+              policies: *check-timeout
+              protocol:
+                grpc:
+                  context: {server: chat-fallback}
+                  metadata:
+                    agw_plus: "{'apiKey': apiKey, 'model': llm.requestModel}"
+
+- name: embeddings-api-key
+  matches:
+  - path: {exact: /v1/embeddings}
+    headers: *api-key-header
+  policies:
+    apiKey: *api-keys
+    extAuthz: *api-key-route-check
+  backends:
+  - ai:
+      name: embeddings
+      provider:
+        custom:
+          formats: [{type: embeddings}]
+      hostOverride: mock-model-embeddings:8000
+      policies:
+        extAuthz:
+          host: companion:9000
+          failureMode: deny
+          policies: *check-timeout
+          protocol:
+            grpc:
+              context: {server: embeddings}
+              metadata:
+                agw_plus: "{'apiKey': apiKey, 'model': llm.requestModel}"

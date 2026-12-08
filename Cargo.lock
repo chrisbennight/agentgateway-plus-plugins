@@ -203,6 +203,7 @@ dependencies = [
  "envoy-types",
  "getrandom",
  "jsonwebtoken",
+ "mock-model-server",
  "opentelemetry-proto",
  "reqwest",
  "rsa",
@@ -1618,6 +1619,19 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "mock-model-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
