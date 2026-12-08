@@ -29,9 +29,9 @@ struct Args {
     policies: PathBuf,
 
     /// The URL callers use to reach this service. It is the PDP identifier in the metadata
-    /// document, and the endpoint URLs are built from it.
-    #[arg(long, env = "CEDAR_PDP_URL")]
-    pdp_url: String,
+    /// document, and the endpoint URLs are built from it. Not needed with `--check`.
+    #[arg(long, env = "CEDAR_PDP_URL", required_unless_present = "check")]
+    pdp_url: Option<String>,
 
     /// Log level: error, warn, info, debug, or trace.
     #[arg(long, env = "CEDAR_PDP_LOG_LEVEL", default_value = "info")]
@@ -50,14 +50,17 @@ fn main() -> ExitCode {
         .with_ansi(std::io::stderr().is_terminal())
         .init();
 
-    let metadata = match Metadata::new(&args.pdp_url) {
-        Ok(metadata) => metadata,
-        Err(message) => {
+    let metadata = match args.pdp_url.as_deref().map(Metadata::new) {
+        Some(Ok(metadata)) => Some(metadata),
+        Some(Err(message)) => {
             tracing::error!("invalid configuration: {message}");
             return ExitCode::FAILURE;
         }
+        None => None,
     };
-    if !metadata.policy_decision_point.starts_with("https://") {
+    if let Some(metadata) = &metadata
+        && !metadata.policy_decision_point.starts_with("https://")
+    {
         tracing::warn!(
             pdp_url = %metadata.policy_decision_point,
             "the PDP URL is not https; AuthZEN expects an https identifier"
@@ -83,6 +86,11 @@ fn main() -> ExitCode {
         println!("{}", store.version());
         return ExitCode::SUCCESS;
     }
+    // The argument parser already requires the URL when serving; refuse rather than guess.
+    let Some(metadata) = metadata else {
+        tracing::error!("invalid configuration: --pdp-url is required to serve requests");
+        return ExitCode::FAILURE;
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

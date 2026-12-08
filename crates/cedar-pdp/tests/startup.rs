@@ -55,3 +55,32 @@ fn invalid_policy_stops_startup_naming_file_and_policy() {
     );
     assert!(stderr.contains("optional attribute `server`"), "{stderr}");
 }
+
+#[test]
+fn the_check_does_not_need_a_pdp_url() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cedar-pdp"))
+        .arg("--schema")
+        .arg(fixtures().join("schema.cedarschema"))
+        .arg("--policies")
+        .arg(fixtures().join("policies"))
+        .arg("--check")
+        .env_remove("CEDAR_PDP_URL")
+        .output()
+        .expect("binary runs");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn serving_without_a_pdp_url_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cedar-pdp"))
+        .arg("--schema")
+        .arg(fixtures().join("schema.cedarschema"))
+        .arg("--policies")
+        .arg(fixtures().join("policies"))
+        .env_remove("CEDAR_PDP_URL")
+        .output()
+        .expect("binary runs");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--pdp-url"), "{stderr}");
+}

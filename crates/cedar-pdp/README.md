@@ -20,7 +20,7 @@ cargo run --release -p cedar-pdp -- \
 | `--listen` | `CEDAR_PDP_LISTEN` | Address and port to listen on. Default `0.0.0.0:8180`. |
 | `--schema` | `CEDAR_PDP_SCHEMA` | Cedar schema file, in Cedar schema syntax. Required. |
 | `--policies` | `CEDAR_PDP_POLICIES` | A policy file, or a directory whose `*.cedar` files are all loaded (not subdirectories or hidden files). Required. |
-| `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Required. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
+| `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only, with no path. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
 | `--log-level` | `CEDAR_PDP_LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, or `trace`. |
 | `--check` | | Validate the schema and policies, print the policy version, and exit. Useful in CI for policy repositories. |
 

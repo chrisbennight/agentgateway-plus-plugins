@@ -201,6 +201,13 @@ impl Metadata {
         if rest.is_empty() || rest.starts_with('/') {
             return Err(format!("PDP URL {pdp_url:?} has no host"));
         }
+        // The endpoints and the metadata document are served at the root, so a path in the
+        // identifier would advertise URLs this service does not answer.
+        if rest.contains('/') {
+            return Err(format!(
+                "PDP URL {pdp_url:?} must not have a path; use the scheme, host, and port only"
+            ));
+        }
         if rest.contains(['?', '#']) {
             return Err(format!(
                 "PDP URL {pdp_url:?} must not have a query or fragment"
@@ -355,6 +362,7 @@ mod tests {
             "https://",
             "https://pdp.example.com/?x=1",
             "https://pdp.example.com/#top",
+            "https://pdp.example.com/pdp",
         ] {
             assert!(Metadata::new(bad).is_err(), "{bad} should be rejected");
         }
