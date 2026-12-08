@@ -163,9 +163,9 @@ the other items, such as token exchange and custom prices.
   in Postgres work only with the `apiKey` policy of the `llm` section, which has no backend-level
   check, and its models cannot use a backend that has one. So API keys are written in the
   configuration file under the route-level `apiKey` policy, where both checks see their metadata
-  (tested). A key can be written as `keyHash: sha256:<hex>` instead of `key`, and agentgateway
-  expands `${VAR}` references from its environment in the configuration file (both documented, not
-  yet tested).
+  (tested). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
+  agentgateway also expands `${VAR}` references from its environment in the configuration file
+  (documented, not yet tested).
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,

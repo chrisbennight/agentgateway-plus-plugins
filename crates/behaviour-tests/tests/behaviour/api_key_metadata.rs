@@ -19,6 +19,7 @@ use behaviour_tests::postgres::Postgres;
 use behaviour_tests::wait::poll_until;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::report_support::{Reply, chat, custom_ai_backend, random_hex};
 
@@ -148,6 +149,14 @@ async fn api_key_metadata_from_postgres_reaches_ext_authz() {
     let checks = check.checks();
     assert_eq!(checks.len(), 1);
     assert_check_sees_key_metadata(&checks[0], &key);
+    // agentgateway adds its own fields to the metadata of keys created through the admin API.
+    let metadata = checked_metadata(&checks[0], METADATA_NAMESPACE).expect("metadata");
+    let api_key = &metadata["apiKey"];
+    assert!(api_key["agentgateway.dev/id"].is_string(), "{metadata}");
+    assert!(
+        api_key["agentgateway.dev/createdAt"].is_number(),
+        "{metadata}"
+    );
 }
 
 /// Keys stored in Postgres belong to the `apiKey` policy of the `llm` section. With only a
@@ -239,23 +248,46 @@ async fn llm_section_models_cannot_use_a_backend_with_a_check() {
     }
 }
 
-/// Keys written in the configuration file carry metadata too, and with a route-level `apiKey`
-/// policy both the route-level check and the backend-level check before each attempt see it.
-#[tokio::test(flavor = "multi_thread")]
-async fn static_api_key_metadata_reaches_route_and_backend_checks() {
+/// How a key is written in the configuration file.
+#[derive(Clone, Copy, Debug)]
+enum KeyForm {
+    /// The key itself, under `key`.
+    Plain,
+    /// Its SHA-256 hash, under `keyHash`, so the file holds no usable key.
+    Hash,
+}
+
+/// Starts a gateway whose route accepts `key`, written in `form`, with route-level and
+/// backend-level checks that send the key's metadata when `send_metadata` is set, sends one request
+/// with the key, and returns the route-level and backend-level checks it made.
+async fn checks_for_static_key(
+    form: KeyForm,
+    send_metadata: bool,
+    key: &str,
+) -> Vec<(&'static str, envoy_types::ext_authz::v3::pb::CheckRequest)> {
     let model = ModelServer::start().await.expect("start model server");
     let route_check = ExtAuthzServer::start().await.expect("start route check");
     let backend_check = ExtAuthzServer::start().await.expect("start backend check");
-    let key = format!("agw-plus-test-{}", random_hex());
+    let policy = |server: &ExtAuthzServer| {
+        if send_metadata {
+            ext_authz_with_key_metadata(server)
+        } else {
+            json!({"host": server.address_from_gateway()})
+        }
+    };
+    let key_entry = match form {
+        KeyForm::Plain => json!({"key": key, "metadata": key_metadata()}),
+        KeyForm::Hash => json!({"keyHash": sha256_reference(key), "metadata": key_metadata()}),
+    };
     let mut backend = custom_ai_backend("self-hosted", &model);
-    backend["ai"]["policies"] = json!({"extAuthz": ext_authz_with_key_metadata(&backend_check)});
+    backend["ai"]["policies"] = json!({"extAuthz": policy(&backend_check)});
     let gateway = Gateway::start(json!({
         "gateways": {"default": {"port": LISTENER_PORT}},
         "routes": [{
             "name": "chat",
             "policies": {
-                "apiKey": {"mode": "strict", "keys": [{"key": key, "metadata": key_metadata()}]},
-                "extAuthz": ext_authz_with_key_metadata(&route_check),
+                "apiKey": {"mode": "strict", "keys": [key_entry]},
+                "extAuthz": policy(&route_check),
             },
             "backends": [backend],
         }],
@@ -263,11 +295,61 @@ async fn static_api_key_metadata_reaches_route_and_backend_checks() {
     .await
     .expect("start gateway");
 
-    let reply = chat_with_key(&gateway, &key).await;
-    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let reply = chat_with_key(&gateway, key).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{form:?}; body: {}",
+        reply.body
+    );
+    let mut checks = Vec::new();
     for (level, server) in [("route", &route_check), ("backend", &backend_check)] {
-        let checks = server.checks();
-        assert_eq!(checks.len(), 1, "{level}-level checks");
-        assert_check_sees_key_metadata(&checks[0], &key);
+        let made = server.checks();
+        assert_eq!(made.len(), 1, "{form:?}: {level}-level checks");
+        checks.push((level, made[0].clone()));
+    }
+    checks
+}
+
+/// The `sha256:<hex>` form agentgateway accepts in `keyHash`.
+fn sha256_reference(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// Keys written in the configuration file carry metadata too, and with a route-level `apiKey`
+/// policy both the route-level check and the backend-level check before each attempt see it. This
+/// holds for a key written as itself and for a key written as its SHA-256 hash, the form the
+/// deployment uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn static_api_key_metadata_reaches_route_and_backend_checks() {
+    for form in [KeyForm::Plain, KeyForm::Hash] {
+        let key = format!("agw-plus-test-{}", random_hex());
+        for (_, check) in checks_for_static_key(form, true, &key).await {
+            assert_check_sees_key_metadata(&check, &key);
+        }
+    }
+}
+
+/// Without `protocol.grpc.metadata`, the checks carry no key metadata at all: agentgateway does
+/// not send it by default.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_key_metadata_is_not_sent_without_the_metadata_setting() {
+    let key = format!("agw-plus-test-{}", random_hex());
+    for (level, check) in checks_for_static_key(KeyForm::Plain, false, &key).await {
+        assert_eq!(
+            checked_metadata(&check, METADATA_NAMESPACE),
+            None,
+            "{level}-level check"
+        );
+        let metadata = check
+            .attributes
+            .as_ref()
+            .and_then(|attributes| attributes.metadata_context.as_ref());
+        assert!(
+            metadata.is_none_or(|metadata| metadata.filter_metadata.is_empty()),
+            "{level}-level check has metadata without the setting: {metadata:?}"
+        );
     }
 }

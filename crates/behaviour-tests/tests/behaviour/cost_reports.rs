@@ -12,15 +12,14 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header};
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
-use behaviour_tests::metrics::{samples, scrape};
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS};
 use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::report_support::{
-    COST_FIELD, COST_METRIC, assert_cost, chat, custom_ai_backend, expected_cost, parse_cost,
-    price_overlay, wait_for_access_log, wait_for_otlp_records,
+    COST_FIELD, COST_METRIC, assert_cost, chat, custom_ai_backend, expected_cost, model_samples,
+    parse_cost, price_overlay, wait_for_access_log, wait_for_model_metric, wait_for_otlp_records,
 };
 
 /// The header the route-level check sets to a new id for each request.
@@ -37,6 +36,17 @@ const BUILT_IN_MODEL: &str = "gpt-4o-mini";
 
 /// A model no catalog prices.
 const UNPRICED_MODEL: &str = "agw-plus-unpriced-model";
+
+/// The `id` field agentgateway puts in a check request (`attributes.request.http.id`).
+fn check_request_id(check: &envoy_types::ext_authz::v3::pb::CheckRequest) -> String {
+    check
+        .attributes
+        .as_ref()
+        .and_then(|attributes| attributes.request.as_ref())
+        .and_then(|request| request.http.as_ref())
+        .map(|http| http.id.clone())
+        .unwrap_or_default()
+}
 
 /// The access log settings: copy the request id header into every entry. Without
 /// `otlp.fields`, the OTLP export uses the same fields.
@@ -107,6 +117,20 @@ async fn custom_price_is_the_reported_cost_with_an_id_the_checks_saw() {
         Some(id),
         "the id did not reach the model server"
     );
+    // agentgateway's own `id` field cannot match a report to its checks: the two checks of this
+    // one request carry different values.
+    let route_checks = route_check.checks();
+    assert_eq!(route_checks.len(), 1, "one route-level check");
+    let route_check_id = check_request_id(&route_checks[0]);
+    let backend_check_id = check_request_id(&backend_checks[0]);
+    assert!(
+        !route_check_id.is_empty(),
+        "the route-level check has no id"
+    );
+    assert_ne!(
+        route_check_id, backend_check_id,
+        "the route-level and backend-level checks of one request share an id"
+    );
 
     // (a) The access log.
     let entries = wait_for_access_log(&gateway, 1).await;
@@ -134,17 +158,7 @@ async fn custom_price_is_the_reported_cost_with_an_id_the_checks_saw() {
     );
 
     // (c) The cost metric.
-    let metrics = scrape(&gateway).await.expect("scrape metrics");
-    let series: Vec<_> = samples(&metrics, COST_METRIC)
-        .into_iter()
-        .filter(|sample| {
-            sample
-                .labels
-                .get("gen_ai_request_model")
-                .map(String::as_str)
-                == Some(PRICED_MODEL)
-        })
-        .collect();
+    let (_, series) = wait_for_model_metric(&gateway, COST_METRIC, PRICED_MODEL).await;
     assert_eq!(series.len(), 1, "one cost series for the model: {series:?}");
     assert_cost(series[0].value, cost, "cost metric");
 }
@@ -339,21 +353,17 @@ async fn model_without_a_price_is_reported_without_a_cost() {
         Some(i64::try_from(INPUT_TOKENS).expect("small"))
     );
 
-    let metrics = scrape(&gateway).await.expect("scrape metrics");
-    let for_model = |name: &str| {
-        samples(&metrics, name)
-            .into_iter()
-            .filter(|sample| {
-                sample
-                    .labels
-                    .get("gen_ai_request_model")
-                    .map(String::as_str)
-                    == Some(UNPRICED_MODEL)
-            })
-            .collect::<Vec<_>>()
-    };
-    assert!(for_model(COST_METRIC).is_empty(), "{metrics}");
-    let lookups = for_model("agentgateway_cost_catalog_lookups_total");
+    // The lookup is counted when the request is priced, so once it appears any cost would too.
+    let (metrics, lookups) = wait_for_model_metric(
+        &gateway,
+        "agentgateway_cost_catalog_lookups_total",
+        UNPRICED_MODEL,
+    )
+    .await;
+    assert!(
+        model_samples(&metrics, COST_METRIC, UNPRICED_MODEL).is_empty(),
+        "{metrics}"
+    );
     assert_eq!(lookups.len(), 1, "{lookups:?}");
     assert_eq!(lookups[0].labels["status"], "Missing");
 }

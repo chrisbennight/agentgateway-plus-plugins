@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use behaviour_tests::gateway::Gateway;
+use behaviour_tests::metrics::{Sample, samples, scrape};
 use behaviour_tests::model_server::ModelServer;
 use behaviour_tests::otlp::OtlpLogsReceiver;
 use behaviour_tests::wait::poll_until;
@@ -126,6 +127,36 @@ pub async fn wait_for_otlp_records(receiver: &OtlpLogsReceiver, count: usize) ->
             receiver.records()
         )
     })
+}
+
+/// The samples of metric `name` for requests that asked for `model`.
+pub fn model_samples(metrics: &str, name: &str, model: &str) -> Vec<Sample> {
+    samples(metrics, name)
+        .into_iter()
+        .filter(|sample| {
+            sample
+                .labels
+                .get("gen_ai_request_model")
+                .map(String::as_str)
+                == Some(model)
+        })
+        .collect()
+}
+
+/// Waits until the gateway's metrics have a sample of `name` for `model`, and returns the whole
+/// metrics text and those samples.
+pub async fn wait_for_model_metric(
+    gateway: &Gateway,
+    name: &str,
+    model: &str,
+) -> (String, Vec<Sample>) {
+    poll_until(REPORT_TIMEOUT, Duration::from_millis(200), || async {
+        let metrics = scrape(gateway).await.ok()?;
+        let found = model_samples(&metrics, name, model);
+        (!found.is_empty()).then_some((metrics, found))
+    })
+    .await
+    .unwrap_or_else(|| panic!("no {name} sample for {model} after {REPORT_TIMEOUT:?}"))
 }
 
 /// Parses a cost the gateway wrote as text, as it does in the access log and the OTLP export.

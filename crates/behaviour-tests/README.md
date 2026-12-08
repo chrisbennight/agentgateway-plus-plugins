@@ -60,7 +60,8 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 8 | An API key created through the admin API is stored in Postgres, and its metadata, including its team, reaches the `extAuthz` check. | `api_key_metadata::api_key_metadata_from_postgres_reaches_ext_authz` |
 | 8 | Keys can only be stored in Postgres for the `apiKey` policy of the `llm` section. | `api_key_metadata::postgres_api_keys_need_the_llm_section_api_key_policy` |
 | 8 | A model in the `llm` section cannot use a backend that carries a check, so requests with a Postgres-stored key get no backend-level check. If this test fails after an upgrade, revisit the API key decision in the design. | `api_key_metadata::llm_section_models_cannot_use_a_backend_with_a_check` |
-| 8 | Metadata of keys written in the configuration file reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
+| 8 | Metadata of keys written in the configuration file, as `key` or as `keyHash: sha256:<hex>`, reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
+| 8 | Without `protocol.grpc.metadata`, the checks carry no key metadata. | `api_key_metadata::api_key_metadata_is_not_sent_without_the_metadata_setting` |
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |
 | 13 | Changes to the configuration file take effect without a restart. | `config_reload::configuration_file_changes_apply_without_a_restart` |
@@ -116,9 +117,10 @@ stored as a row of kind `llm.apiKey` in the `agw_config_resources` table and rea
 path a moment later. The tests run the official `postgres` image, pinned by digest in
 [`src/postgres.rs`](src/postgres.rs), without publishing a port.
 
-The check request carries no key metadata by default: without `protocol.grpc.metadata`,
-`metadata_context.filter_metadata` holds only `envoy.filters.http.jwt_authn` with the token's claims
-when a token was verified. The policy adds the key's metadata with a CEL expression:
+The check request carries no key metadata by default: without `protocol.grpc.metadata`, the checks
+of an API-key request have an empty `metadata_context.filter_metadata` (tested). According to
+agentgateway's source, it holds only `envoy.filters.http.jwt_authn` with the token's claims when a
+token was verified. The policy adds the key's metadata with a CEL expression:
 
 ```yaml
 extAuthz:
@@ -130,8 +132,8 @@ extAuthz:
 ```
 
 The check then has `metadata_context.filter_metadata["agw_plus"].apiKey` with each metadata field
-of the key (`name`, `team`, `user`, and agentgateway's own `agentgateway.dev/id` and
-`agentgateway.dev/createdAt`) and `key: "<redacted>"`. The `authorization` header holding the key is
+of the key (`name`, `team`, `user`; keys created through the admin API also have agentgateway's own
+`agentgateway.dev/id` and `agentgateway.dev/createdAt`) and `key: "<redacted>"`. The `authorization` header holding the key is
 removed before the check, so the authorization service never sees the key itself.
 
 agentgateway 1.8.1 stores keys in Postgres only for the `llm` section's `apiKey` policy; with only a

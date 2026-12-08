@@ -115,6 +115,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "serde_json",
+ "sha2",
  "tokio",
  "tonic",
 ]
