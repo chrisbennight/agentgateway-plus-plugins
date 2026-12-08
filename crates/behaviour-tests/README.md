@@ -53,6 +53,8 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 |---|---|---|
 | 1 | `jwtAuth` in strict mode rejects a request without a token (401). | `token_checks::strict_jwt_auth_rejects_a_request_without_a_token` |
 | 2 | An `authorization` rule reading the token header accepts `typ` `at+jwt` and `application/at+jwt` and rejects `JWT`. | `token_checks::authorization_rule_accepts_only_access_token_types` |
+| 3 | A backend-level `extAuthz` check runs once before every server attempt: on each retry of the same server and on failover to the next priority group. Each check carries the server's fixed label, the requested model, and the request id the route check handed out. | `backend_checks::backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_label_and_model` |
+| 3 | A backend check that refuses a retry or a failover attempt stops it before it reaches the server: the caller gets the refusal and the refused server receives nothing. | `backend_checks::a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the_server` |
 | 4 | With a 300 ms timeout and the default failure mode, a slow or unreachable authorization service gets the request refused (403) at the route level. | `ext_authz_failure::route_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
 | 4 | The same at the backend level. | `ext_authz_failure::backend_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
 | 5 | A route with the exact path `/v1/models` takes priority over agentgateway's own model list. | `routing::exact_v1_models_route_takes_priority_over_the_built_in_model_list` |
@@ -64,6 +66,11 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 8 | A model in the `llm` section cannot use a backend that carries a check, so requests with a Postgres-stored key get no backend-level check. If this test fails after an upgrade, revisit the API key decision in the design. | `api_key_metadata::llm_section_models_cannot_use_a_backend_with_a_check` |
 | 8 | Metadata of keys written in the configuration file, as `key` or as `keyHash: sha256:<hex>`, reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
 | 8 | Without `protocol.grpc.metadata`, the checks carry no key metadata. | `api_key_metadata::api_key_metadata_is_not_sent_without_the_metadata_setting` |
+| 9 | `/v1/embeddings` requests reach the model server, and a priced model's cost appears in the OpenTelemetry log record and the standard output access log; an unpriced model gets no cost. | `embeddings::embedding_requests_are_routed_and_priced` |
+| 10 | KServe server groups configured as `ai` providers with `routes: {"*": "passthrough"}` fail over from a failing group (503) to a working one within the same request when the route retries, and every attempt, at the failing group and the working one, receives the path, body, `Content-Type`, and `Inference-Header-Content-Length` byte for byte, for a JSON body and a binary tensor body (each on its own gateway). | `kserve::kserve_groups_fail_over_and_pass_requests_through_unchanged` |
+| 10 | Without retries, the first request to a failing group gets that group's error, and later requests go to the next group (see below). | `kserve::without_retries_the_first_request_to_a_failing_kserve_group_gets_its_error` |
+| 10 | Each KServe group exchanges the caller's token (RFC 8693, read from `jwt.rawToken`) for one with its own audience; the caller's token never reaches a KServe server. | `kserve::kserve_groups_exchange_the_caller_token_for_their_own_audience` |
+| 10 | With the plain, redacted `jwt.rawToken` as the subject token, agentgateway refuses the request with 400 and never calls the token endpoint. | `kserve::token_exchange_from_the_redacted_raw_token_refuses_the_request` |
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |
 | 13 | Changes to the configuration file take effect without a restart. | `config_reload::configuration_file_changes_apply_without_a_restart` |
@@ -159,6 +166,35 @@ unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
 the real header as the middle part of a dummy token decodes the header. `jwtAuth` has already
 verified the token's signature by the time `authorization` runs. A token with no `typ` is refused.
 
+### Telling servers apart in the backend check
+
+agentgateway gives every provider in an `ai` backend the same backend name, so a backend-level
+check cannot tell which server is about to be tried. Each provider therefore carries its own
+`extAuthz` policy with a fixed label in `protocol.grpc.context`, which arrives as the check
+request's `context_extensions`. The requested model is sent with
+`protocol.grpc.metadata: {companion: "{'model': llm.requestModel}"}`, which arrives in
+`metadata_context.filter_metadata`.
+
+### The first request to a failing KServe group
+
+agentgateway's documentation says the first request to a failing server returns its error, and
+failover applies from the next request. On 1.8.1, with no `retry` policy on the route, that is
+what happens: on every run, the first request went only to the failing group and the caller got
+its 503. The failure marks that server unhealthy, and the next request normally goes to the next
+group; in one run of the whole suite the second request did not succeed (the cause was not
+captured), so the test allows a few more requests before failover. With a `retry` policy that
+retries 5xx answers, the first request is retried (once more on the failing group, then on the next
+group) and succeeds. KServe routes should therefore retry 5xx answers.
+
+### Token exchange from the caller's token
+
+`backendAuth.oauthTokenExchange` reads the caller's token with
+`subjectToken.source.expression: "jwt.rawToken.unredacted()"`. The plain `jwt.rawToken` is
+redacted by default; with it, agentgateway refused the request with 400 `invalid request` without
+calling the token endpoint.
+By default agentgateway caches exchanged tokens, so a server is not sent a fresh exchange for every
+request.
+
 ### Configuration reload on macOS
 
 agentgateway notices configuration changes through file-change notifications. Colima's default
@@ -177,11 +213,12 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 - `kserve::KServeServer`: a minimal KServe v2 server (health, metadata, readiness, inference)
   that records each request.
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
-  `typ`, with key rotation and retirement.
+  `typ`, with key rotation and retirement. Its token endpoint answers OAuth token exchange
+  requests (RFC 8693) with a token for the requested audience, and records each request.
 - `ext_authz::ExtAuthzServer`: an Envoy external authorization service over gRPC whose answer
   (allow, possibly adding headers or a new random id to the request, or deny with a chosen status,
-  body, and headers) and delay each test controls; it records each check request and each id it
-  handed out.
+  body, and headers) and delay each test controls, including a queue of answers for the next
+  checks; it records each check request and each id it handed out.
 - `otlp::OtlpLogsReceiver`: an OpenTelemetry log receiver over gRPC that stores log records.
 - `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
   it is ready, can rewrite its configuration, and removes the container when dropped.

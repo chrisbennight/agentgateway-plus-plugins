@@ -4,10 +4,13 @@
 //! These tests need Docker. See the crate README for how to run them.
 
 mod api_key_metadata;
+mod backend_checks;
 mod budget_refusals;
 mod config_reload;
 mod cost_reports;
+mod embeddings;
 mod ext_authz_failure;
+mod kserve;
 mod report_support;
 mod routing;
 mod support;

@@ -149,6 +149,8 @@ the other items, such as token exchange and custom prices.
   caller-sent header of that name. The backend check before each attempt sees that header, and the
   access log copies it into the field `agw_plus.request_id` with the CEL expression
   `request.headers["x-agw-plus-request-id"]`, which the OpenTelemetry export also carries.
+  Every backend check of a request carries the same id, on each retry and on failover to another
+  priority group (tested).
 - **Refusals reach the caller unchanged** (tested). A check denied with 429, a body, and a
   `retry-after` header gives the caller exactly that, from the route check and from the backend
   check, and the model server is not called.
@@ -178,7 +180,16 @@ the other items, such as token exchange and custom prices.
   server groups are configured as AI providers that pass requests through unchanged, which enables
   failover and preserves the path and body byte for byte (tested). According to agentgateway's
   documentation, the first request to a failing server still returns its error and failover applies
-  from the next request; #13 decides whether retries cover that first request, and tests it.
+  from the next request. Without a retry policy, the first request got the error, and failover
+  applied within a few requests in testing (usually the very next one, but not always). With a
+  route `retry` policy for 5xx answers, the first request fails over within the same request and
+  succeeds (tested), so KServe routes retry 5xx answers.
+- **Every provider in an `ai` backend has the same backend name**, so the backend-level check
+  cannot tell servers apart by itself. Each provider gets its own `extAuthz` policy with a fixed
+  server label in `protocol.grpc.context` (sent as `context_extensions`), and the requested model is
+  sent through `protocol.grpc.metadata` from `llm.requestModel` (tested).
+- **Token exchange reads the caller's token with `jwt.rawToken.unredacted()`.** The plain
+  `jwt.rawToken` is redacted, and with it agentgateway refuses the request with a 400 (tested).
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. This
   deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.
