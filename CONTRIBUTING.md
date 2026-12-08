@@ -1,0 +1,46 @@
+# Contributing
+
+Thank you for helping. This guide covers setting up a development environment, running the
+checks, and submitting a change.
+
+## Before you start
+
+Look for an existing issue, or open one describing the problem or the change you have in mind.
+Issues say what a change must deliver; a pull request should deliver one issue.
+
+To report a security problem, do not open an issue. Follow [SECURITY.md](SECURITY.md) instead.
+
+## Set up a development environment
+
+You need:
+
+- **Rust**, installed with [rustup](https://rustup.rs/). The repository's `rust-toolchain.toml`
+  selects the exact toolchain, and rustup installs it the first time you run `cargo`.
+- **cargo-deny**, for the dependency checks: `cargo install --locked cargo-deny`.
+
+## Run the checks
+
+These are the same checks CI runs on every pull request:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+```
+
+To fix formatting, run `cargo fmt --all`.
+
+## Submit a change
+
+1. Create a branch from `main`.
+2. Keep the change to what the issue asks for. Add or update tests for the behaviour you change,
+   and update the documentation it affects.
+3. Write commit messages that explain why the change is needed.
+4. Open a pull request that links the issue and fill in the template. Write `Part of #12`, or
+   `Closes #12` only when the pull request meets every acceptance criterion of the issue, because
+   GitHub closes the issue when a pull request with `Closes` is merged.
+5. CI must pass before a pull request is merged.
+
+By contributing, you agree that your contribution is licensed under the
+[Apache License 2.0](LICENSE).
