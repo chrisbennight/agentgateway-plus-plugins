@@ -129,7 +129,12 @@ on 2026-12-04 and 2026-12-05.
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
-  (since 1.6). OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
+  (since 1.6) when the provider is configured with `baseUrl`; with only `hostOverride`, the body is
+  converted but the caller's `/v1/messages` path is kept (tested). OpenAI-compatible servers such as
+  vLLM are configured as `custom` providers instead.
+- **The token type is not available to CEL directly.** `jwt` holds only the verified claims, so the
+  token type rule decodes the header from `jwt.rawToken` (tested; see
+  `crates/behaviour-tests/README.md`).
 - **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
   server groups are configured as AI providers that pass requests through unchanged, which enables
   failover and preserves the path and body byte for byte (tested). According to agentgateway's
