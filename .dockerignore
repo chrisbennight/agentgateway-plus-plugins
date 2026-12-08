@@ -1,0 +1,7 @@
+# Keep the image build context small and free of local state.
+.git/
+.worktrees/
+.scratch/
+target/
+.env
+.env.*

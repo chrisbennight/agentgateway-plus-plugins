@@ -1,0 +1,24 @@
+// Example schema for tests. It matches the entity model the service builds from AuthZEN requests;
+// see the crate README.
+
+entity Organization;
+entity Team in [Organization];
+
+entity User in [Team, Organization] {
+  // Absent when the identity provider does not report a team or organization.
+  team?: String,
+  organization?: String,
+  roles: Set<String>,
+};
+
+entity Model {
+  // The model group from the gateway configuration.
+  group: String,
+  // The server about to be tried. Absent on the route check, set on each server check.
+  server?: String,
+};
+
+action chat, embeddings, messages, infer, list appliesTo {
+  principal: User,
+  resource: Model,
+};
