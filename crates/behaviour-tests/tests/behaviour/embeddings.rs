@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 use crate::support::send;
 
 /// A model with a configured price.
-const PRICED_MODEL: &str = "priced-embedding-model";
+const PRICED_MODEL: &str = "embedding-model-with-price";
 
 /// A model with no price anywhere, as a control: its requests must carry no cost.
-const UNPRICED_MODEL: &str = "unpriced-embedding-model";
+const UNPRICED_MODEL: &str = "embedding-model-without-price";
 
 /// The configured price in dollars per million input tokens.
 const DOLLARS_PER_MILLION_INPUT_TOKENS: u64 = 2;
@@ -138,13 +138,28 @@ async fn embedding_requests_are_routed_and_priced() {
         "a model without a price was given a cost"
     );
 
-    // The access log on standard output carries the same cost.
-    let logged = gateway.logs();
+    // The access log on standard output carries the same cost, and none for the unpriced model.
+    // Neither model name contains the other, so each line belongs to one model.
+    let logged = gateway.logs_now().await;
     let field = format!("{COST_ATTRIBUTE}={cost_text}");
     assert!(
         logged
             .lines()
             .any(|line| line.contains(PRICED_MODEL) && line.contains(&field)),
         "the stdout access log does not show `{field}`:\n{logged}"
+    );
+    let unpriced_lines: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains(UNPRICED_MODEL))
+        .collect();
+    assert!(
+        !unpriced_lines.is_empty(),
+        "the stdout access log has no line for {UNPRICED_MODEL}:\n{logged}"
+    );
+    assert!(
+        unpriced_lines
+            .iter()
+            .all(|line| !line.contains(&format!("{COST_ATTRIBUTE}="))),
+        "the stdout access log shows a cost for {UNPRICED_MODEL}: {unpriced_lines:?}"
     );
 }

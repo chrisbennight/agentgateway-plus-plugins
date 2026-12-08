@@ -68,7 +68,7 @@ struct KeyState {
 }
 
 /// One token exchange request as the token endpoint received it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TokenExchangeRequest {
     pub grant_type: Option<String>,
     /// The token the caller presented, which the gateway asks to exchange.
@@ -78,6 +78,21 @@ pub struct TokenExchangeRequest {
     pub audiences: Vec<String>,
     /// The access token issued in reply, if the request was answered with one.
     pub issued_token: Option<String>,
+}
+
+/// Shows whether each token is present but never its value, so a failed assertion does not print
+/// tokens into test output.
+impl std::fmt::Debug for TokenExchangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hidden = |token: &Option<String>| token.as_ref().map(|_| "<hidden>");
+        f.debug_struct("TokenExchangeRequest")
+            .field("grant_type", &self.grant_type)
+            .field("subject_token", &hidden(&self.subject_token))
+            .field("subject_token_type", &self.subject_token_type)
+            .field("audiences", &self.audiences)
+            .field("issued_token", &hidden(&self.issued_token))
+            .finish()
+    }
 }
 
 /// What the token endpoint needs to answer: the signing keys, the issuer identifier to put in
@@ -253,26 +268,41 @@ async fn serve_key_set(State(endpoint): State<EndpointState>) -> Json<JwkSet> {
     })
 }
 
-/// Answers an RFC 8693 token exchange: records the request and, if it is a token exchange with
-/// exactly one audience and a subject token, replies with a new access token for that audience.
+/// Answers an RFC 8693 token exchange: records the request and, if it is a well-formed token
+/// exchange of a non-empty access token for exactly one audience, replies with a new access token
+/// for that audience. Anything else is refused with 400, so a test cannot mistake a malformed
+/// request from the gateway for a success: a grant type other than token exchange gets
+/// `unsupported_grant_type`; a repeated `grant_type`, `subject_token`, or `subject_token_type`, a
+/// missing or empty subject token, a subject token type other than access token, or other than
+/// exactly one audience gets `invalid_request`.
 ///
 /// The subject token is not verified. The tests check what the gateway sends and which token
 /// reaches each server, not the issuer's own checks.
 async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> Response {
     let mut request = TokenExchangeRequest::default();
+    let mut repeated = false;
     for (name, value) in form_urlencoded::parse(&body) {
         let value = value.into_owned();
-        match name.as_ref() {
-            "grant_type" => request.grant_type = Some(value),
-            "subject_token" => request.subject_token = Some(value),
-            "subject_token_type" => request.subject_token_type = Some(value),
-            "audience" => request.audiences.push(value),
-            _ => {}
-        }
+        let single = match name.as_ref() {
+            "grant_type" => &mut request.grant_type,
+            "subject_token" => &mut request.subject_token,
+            "subject_token_type" => &mut request.subject_token_type,
+            "audience" => {
+                request.audiences.push(value);
+                continue;
+            }
+            _ => continue,
+        };
+        repeated |= single.replace(value).is_some();
     }
-    let refusal = if request.grant_type.as_deref() != Some(TOKEN_EXCHANGE_GRANT) {
+    let refusal = if repeated {
+        Some("invalid_request")
+    } else if request.grant_type.as_deref() != Some(TOKEN_EXCHANGE_GRANT) {
         Some("unsupported_grant_type")
-    } else if request.subject_token.is_none() || request.audiences.len() != 1 {
+    } else if request.subject_token.as_deref().is_none_or(str::is_empty)
+        || request.subject_token_type.as_deref() != Some(ACCESS_TOKEN_TYPE_URN)
+        || request.audiences.len() != 1
+    {
         Some("invalid_request")
     } else {
         None
@@ -428,5 +458,95 @@ mod tests {
         assert_eq!(recorded[0].subject_token.as_deref(), Some(caller.as_str()));
         assert_eq!(recorded[0].issued_token.as_deref(), Some(issued));
         assert_eq!(recorded[1].issued_token, None);
+    }
+
+    #[tokio::test]
+    async fn token_exchange_refuses_malformed_requests() {
+        let issuer = TokenIssuer::start().await.expect("start issuer");
+        let url = format!("http://127.0.0.1:{}{TOKEN_PATH}", issuer.port());
+        let client = crate::gateway::http_client();
+        let grant = ("grant_type", TOKEN_EXCHANGE_GRANT);
+        let subject = ("subject_token", "caller-token");
+        let subject_type = ("subject_token_type", ACCESS_TOKEN_TYPE_URN);
+        let audience = ("audience", "server-a");
+        // What the case shows, the form fields sent, and the expected `error` value.
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+        let cases: [Case; 6] = [
+            (
+                "wrong grant type",
+                vec![
+                    ("grant_type", "client_credentials"),
+                    subject,
+                    subject_type,
+                    audience,
+                ],
+                "unsupported_grant_type",
+            ),
+            (
+                "missing subject token",
+                vec![grant, subject_type, audience],
+                "invalid_request",
+            ),
+            (
+                "empty subject token",
+                vec![grant, ("subject_token", ""), subject_type, audience],
+                "invalid_request",
+            ),
+            (
+                "wrong subject token type",
+                vec![
+                    grant,
+                    subject,
+                    (
+                        "subject_token_type",
+                        "urn:ietf:params:oauth:token-type:id_token",
+                    ),
+                    audience,
+                ],
+                "invalid_request",
+            ),
+            (
+                "missing subject token type",
+                vec![grant, subject, audience],
+                "invalid_request",
+            ),
+            (
+                "repeated subject token",
+                vec![
+                    grant,
+                    subject,
+                    ("subject_token", "other-token"),
+                    subject_type,
+                    audience,
+                ],
+                "invalid_request",
+            ),
+        ];
+        for (what, pairs, expected) in &cases {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.extend_pairs(pairs.iter().copied());
+            let response = client
+                .post(&url)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(form.finish())
+                .send()
+                .await
+                .expect("exchange");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+            let reply: Value = response.json().await.expect("reply is JSON");
+            assert_eq!(reply["error"], *expected, "{what}");
+        }
+        let recorded = issuer.exchanges();
+        assert_eq!(recorded.len(), cases.len());
+        assert!(
+            recorded
+                .iter()
+                .all(|exchange| exchange.issued_token.is_none())
+        );
+        let shown = format!("{:?}", recorded[0]);
+        assert!(
+            !shown.contains("caller-token"),
+            "Debug output shows a token: {shown}"
+        );
     }
 }

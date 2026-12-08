@@ -183,10 +183,10 @@ async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
 /// and failover applies from the next request. agentgateway 1.8.1 does that: the first request
 /// is sent only to the failing primary group and the caller gets its 503, on every run, so the
 /// test asserts it. The failure marks the primary unhealthy, and in 24 further runs, with 24
-/// gateways running at once, the very next request always went to the fallback group. In one run of the whole suite
-/// the second request did not succeed (the cause was not captured), so the test allows a few
-/// more requests before failover instead of asserting the very next one. With retries
-/// configured, the first request also succeeds (see
+/// gateways running at once, the very next request always went to the fallback group. In one
+/// run of the whole suite the second request did not succeed (the cause was not captured), so
+/// the test allows a few more requests before failover instead of asserting the very next one.
+/// With retries configured, the first request also succeeds (see
 /// `kserve_groups_fail_over_and_pass_requests_through_unchanged`), so the deployment configures
 /// retries on KServe routes.
 #[tokio::test(flavor = "multi_thread")]
@@ -243,6 +243,31 @@ async fn without_retries_the_first_request_to_a_failing_kserve_group_gets_its_er
     );
 }
 
+/// Reads the caller's token for token exchange. `jwt.rawToken` is redacted unless unwrapped with
+/// `unredacted()`.
+const CALLER_TOKEN_EXPRESSION: &str = "jwt.rawToken.unredacted()";
+
+/// A backend policy that exchanges the token read by `expression` at `issuer` for one with
+/// `audience`.
+fn token_exchange_policy(issuer: &TokenIssuer, expression: &str, audience: &str) -> Value {
+    json!({"backendAuth": {"oauthTokenExchange": {
+        "host": issuer.address_from_gateway(),
+        "path": TOKEN_PATH,
+        "subjectToken": {"source": {"expression": expression}},
+        "audiences": [audience],
+    }}})
+}
+
+/// A strict-mode `jwtAuth` policy that trusts `issuer`.
+fn strict_jwt_auth(issuer: &TokenIssuer) -> Value {
+    json!({
+        "mode": "strict",
+        "issuer": issuer.issuer(),
+        "audiences": [DEFAULT_AUDIENCE],
+        "jwks": {"url": issuer.jwks_url_from_gateway()},
+    })
+}
+
 /// Each KServe group exchanges the caller's access token (read from `jwt.rawToken`) for a token
 /// with that group's own audience, and the caller's token never reaches a KServe server.
 #[tokio::test(flavor = "multi_thread")]
@@ -254,23 +279,10 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
     let fallback = KServeServer::start().await.expect("start fallback server");
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
 
-    // `jwt.rawToken` is redacted unless unwrapped with `unredacted()`; with the plain variable,
-    // agentgateway refuses the request with a 400 without calling the token endpoint.
-    let token_exchange = |audience: &str| {
-        json!({"backendAuth": {"oauthTokenExchange": {
-            "host": issuer.address_from_gateway(),
-            "path": TOKEN_PATH,
-            "subjectToken": {"source": {"expression": "jwt.rawToken.unredacted()"}},
-            "audiences": [audience],
-        }}})
-    };
+    let token_exchange =
+        |audience: &str| token_exchange_policy(&issuer, CALLER_TOKEN_EXPRESSION, audience);
     let mut policies = retry_policy();
-    policies["jwtAuth"] = json!({
-        "mode": "strict",
-        "issuer": issuer.issuer(),
-        "audiences": [DEFAULT_AUDIENCE],
-        "jwks": {"url": issuer.jwks_url_from_gateway()},
-    });
+    policies["jwtAuth"] = strict_jwt_auth(&issuer);
     let gateway = Gateway::start(config_with_routes(json!([kserve_route(
         kserve_provider("primary", &primary, token_exchange(PRIMARY_AUDIENCE)),
         kserve_provider("fallback", &fallback, token_exchange(FALLBACK_AUDIENCE)),
@@ -336,4 +348,41 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
             );
         }
     }
+}
+
+/// With the plain, redacted `jwt.rawToken` as the subject token, agentgateway does not call the
+/// token endpoint and refuses the request with 400, so the configuration must use
+/// `jwt.rawToken.unredacted()`. If an upgrade changes this, the configuration can be revisited.
+#[tokio::test(flavor = "multi_thread")]
+async fn token_exchange_from_the_redacted_raw_token_refuses_the_request() {
+    let issuer = TokenIssuer::start().await.expect("start issuer");
+    let primary = KServeServer::start().await.expect("start primary server");
+    let fallback = KServeServer::start().await.expect("start fallback server");
+    let exchange = |audience: &str| token_exchange_policy(&issuer, "jwt.rawToken", audience);
+    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
+        kserve_provider("primary", &primary, exchange("kserve-primary")),
+        kserve_provider("fallback", &fallback, exchange("kserve-fallback")),
+        json!({"jwtAuth": strict_jwt_auth(&issuer)}),
+    )])))
+    .await
+    .expect("start gateway");
+
+    let caller_token = issuer.access_token("alice").expect("mint token");
+    let request = gateway
+        .client()
+        .post(gateway.url(INFER_PATH))
+        .bearer_auth(&caller_token)
+        .header("content-type", "application/json")
+        .body(JSON_BODY);
+    let (status, body) = send(request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        issuer.exchanges().is_empty(),
+        "the token endpoint was called: {:?}",
+        issuer.exchanges()
+    );
+    assert!(
+        primary.requests().is_empty() && fallback.requests().is_empty(),
+        "a refused request reached a KServe server"
+    );
 }
