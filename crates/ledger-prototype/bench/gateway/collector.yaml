@@ -1,0 +1,77 @@
+# agentgateway configuration for the ledger prototype measurements.
+# Variant: both budget checks, with cost reports sent through the OpenTelemetry Collector.
+# The listener, token check, prices, and model server are the same in every variant.
+
+config:
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  # Request logs to standard output would cost the same in every variant and only add Docker
+  # logging overhead to the measurement; warnings and errors are still printed.
+  logging:
+    level: warn
+  # The recorded user is the token's issuer and subject.
+  standardAttributes:
+    user: "jwt.iss + '#' + jwt.sub"
+  # The fake model reports 500 input and 250 output tokens; at 1 and 2 US dollars per million
+  # tokens each request costs a tenth of a cent. (agentgateway expands a dollar sign followed by a
+  # name or digit as an environment variable anywhere in this file, even in comments.)
+  modelCatalog:
+    - inline:
+        providers:
+          custom:
+            models:
+              bench-model:
+                rates:
+                  input: "1"
+                  output: "2"
+
+frontendPolicies:
+  accessLog:
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+    otlp:
+      host: collector:4317
+
+gateways:
+  default:
+    port: 3000
+routes:
+  - name: chat
+    policies:
+      jwtAuth:
+        mode: strict
+        issuer: ledger-bench
+        audiences: [ledger-bench-gateway]
+        jwks:
+          file: /keys/jwks.json
+      extAuthz:
+        host: ledger:9000
+        policies:
+          http:
+            requestTimeout: 300ms
+        protocol:
+          grpc:
+            context:
+              stage: route
+            metadata:
+              agw_plus: "{'iss': jwt.iss, 'sub': jwt.sub, 'team': jwt.team, 'org': jwt.org}"
+    backends:
+      - ai:
+          name: bench
+          provider:
+            custom:
+              formats:
+                - type: completions
+          hostOverride: model:8080
+          policies:
+            extAuthz:
+              host: ledger:9000
+              policies:
+                http:
+                  requestTimeout: 300ms
+              protocol:
+                grpc:
+                  context:
+                    stage: backend
+                  metadata:
+                    agw_plus: "{'iss': jwt.iss, 'sub': jwt.sub, 'team': jwt.team, 'org': jwt.org}"

@@ -1,0 +1,209 @@
+//! The charging path: an OpenTelemetry (OTLP) log receiver for agentgateway's access log records.
+//!
+//! Each record of a finished request carries its cost (`agw.ai.usage.cost.total`, as text) and
+//! the request id the route check handed out (`agw_plus.request_id`). The receiver charges a whole
+//! export in one transaction and answers only after it commits. If charging fails it answers
+//! `UNAVAILABLE`, so a sender with a retry queue (an OpenTelemetry Collector) sends the export
+//! again; duplicates are harmless because each request is charged once.
+//!
+//! PROTOTYPE: the parsing and the reply rule are meant to carry over; records without a cost or
+//! with an unknown request id are only counted here, where the companion service must raise an
+//! alert.
+
+use std::sync::Arc;
+
+use deadpool_postgres::Pool;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use tonic::{Request, Response, Status};
+
+use crate::money::parse_dollars;
+use crate::stats::Stats;
+use crate::store::{self, Report};
+
+/// The attribute holding a request's cost in dollars, as text.
+pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
+
+/// The attribute the access log copies the request id into.
+pub const REQUEST_ID_ATTRIBUTE: &str = "agw_plus.request_id";
+
+/// Charges slower than this are logged, to explain delays in charging.
+const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Clone)]
+pub struct Receiver {
+    pub pool: Pool,
+    pub stats: Arc<Stats>,
+}
+
+#[tonic::async_trait]
+impl LogsService for Receiver {
+    async fn export(
+        &self,
+        request: Request<ExportLogsServiceRequest>,
+    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        let records = request
+            .into_inner()
+            .resource_logs
+            .into_iter()
+            .flat_map(|resource| resource.scope_logs)
+            .flat_map(|scope| scope.log_records);
+        let parsed = parse_records(records);
+        self.stats.count_received(
+            parsed.received,
+            parsed.without_id,
+            parsed.without_cost,
+            parsed.bad_cost,
+        );
+        if parsed.reports.is_empty() {
+            return Ok(Response::new(ExportLogsServiceResponse::default()));
+        }
+        let started = std::time::Instant::now();
+        match store::charge(&self.pool, &parsed.reports).await {
+            Ok(outcome) => {
+                if started.elapsed() > SLOW_CHARGE {
+                    tracing::warn!(reports = parsed.reports.len(), took = ?started.elapsed(), "slow charge");
+                }
+                self.stats.count_charged(outcome);
+                Ok(Response::new(ExportLogsServiceResponse::default()))
+            }
+            Err(error) => {
+                self.stats.count_failed_export();
+                tracing::warn!(reports = parsed.reports.len(), %error, "could not charge; asking the sender to retry");
+                Err(Status::unavailable(
+                    "charging failed; send the export again",
+                ))
+            }
+        }
+    }
+}
+
+/// The reports of one export, and counts of the records that cannot be charged.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub reports: Vec<Report>,
+    pub received: u64,
+    /// Records without a request id, for example requests refused before the route check.
+    pub without_id: u64,
+    /// Records with a request id but no cost: a model without a price, or a request that failed
+    /// before the model answered.
+    pub without_cost: u64,
+    /// Records whose cost is not a plain non-negative decimal.
+    pub bad_cost: u64,
+}
+
+pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
+    let mut parsed = Parsed::default();
+    for record in records {
+        parsed.received += 1;
+        let Some(request_id) =
+            string_attribute(&record.attributes, REQUEST_ID_ATTRIBUTE).filter(|id| !id.is_empty())
+        else {
+            parsed.without_id += 1;
+            continue;
+        };
+        let Some(cost) = string_attribute(&record.attributes, COST_ATTRIBUTE) else {
+            parsed.without_cost += 1;
+            continue;
+        };
+        match parse_dollars(cost) {
+            Ok(cost_nanos) => parsed.reports.push(Report {
+                request_id: request_id.to_owned(),
+                cost_nanos,
+            }),
+            Err(_) => parsed.bad_cost += 1,
+        }
+    }
+    parsed
+}
+
+fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
+    let value = attributes
+        .iter()
+        .find(|attribute| attribute.key == key)?
+        .value
+        .as_ref()?
+        .value
+        .as_ref()?;
+    match value {
+        any_value::Value::StringValue(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Builds an access log record as agentgateway exports it, for tests and the measurements.
+pub fn record(request_id: Option<&str>, cost: Option<&str>) -> LogRecord {
+    let text = |key: &str, value: &str| KeyValue {
+        key: key.to_owned(),
+        value: Some(opentelemetry_proto::tonic::common::v1::AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+        ..Default::default()
+    };
+    let mut attributes = Vec::new();
+    if let Some(id) = request_id {
+        attributes.push(text(REQUEST_ID_ATTRIBUTE, id));
+    }
+    if let Some(cost) = cost {
+        attributes.push(text(COST_ATTRIBUTE, cost));
+    }
+    LogRecord {
+        attributes,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_request_id_and_cost_and_counts_what_cannot_be_charged() {
+        let parsed = parse_records([
+            record(Some("a"), Some("0.001")),
+            record(None, Some("0.001")),
+            record(Some(""), Some("0.001")),
+            record(Some("b"), None),
+            record(Some("c"), Some("-1")),
+            record(Some("a"), Some("0.001")),
+        ]);
+        assert_eq!(
+            parsed,
+            Parsed {
+                reports: vec![
+                    Report {
+                        request_id: "a".to_owned(),
+                        cost_nanos: 1_000_000
+                    },
+                    Report {
+                        request_id: "a".to_owned(),
+                        cost_nanos: 1_000_000
+                    },
+                ],
+                received: 6,
+                without_id: 2,
+                without_cost: 1,
+                bad_cost: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_cost_written_as_a_number_is_not_charged() {
+        let mut numeric = record(Some("a"), None);
+        numeric.attributes.push(KeyValue {
+            key: COST_ATTRIBUTE.to_owned(),
+            value: Some(opentelemetry_proto::tonic::common::v1::AnyValue {
+                value: Some(any_value::Value::DoubleValue(0.001)),
+            }),
+            ..Default::default()
+        });
+        let parsed = parse_records([numeric]);
+        assert!(parsed.reports.is_empty());
+        assert_eq!(parsed.without_cost, 1);
+    }
+}

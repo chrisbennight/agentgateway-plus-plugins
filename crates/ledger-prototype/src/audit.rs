@@ -1,0 +1,173 @@
+//! The audit log, written with group commit.
+//!
+//! Every decision is recorded before it is returned, so a caller is never allowed without a
+//! durable record. Writing each record in its own transaction would make the audit log limit
+//! throughput, because every commit waits for Postgres to flush its write-ahead log to disk. So
+//! records are queued, and a few writer tasks each take everything queued so far and insert it in
+//! one statement (one commit). Each check waits until the batch holding its record has committed,
+//! so every reply still waits for its own record to be durable; the batches simply share the
+//! flush. Under light load a batch holds one record and the delay is one commit; under heavy load
+//! batches grow and the number of commits per second stays roughly constant.
+//!
+//! This approach is meant to carry over to the companion service.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use deadpool_postgres::Pool;
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::Error;
+
+/// The most records written in one statement.
+const MAX_BATCH: usize = 2_000;
+
+/// How many records may wait for a writer before checks wait to queue theirs. Checks give up
+/// after their deadline anyway, so this only bounds memory.
+const QUEUE_CAPACITY: usize = 20_000;
+
+/// Batches slower than this are logged, to explain slow checks.
+const SLOW_BATCH: Duration = Duration::from_millis(100);
+
+/// Which check made a decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The check before a backend is chosen; it hands out the request id.
+    Route,
+    /// The check before each server attempt.
+    Backend,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Backend => "backend",
+        }
+    }
+}
+
+/// One decision.
+#[derive(Clone, Debug)]
+pub struct AuditRecord {
+    pub recorded_at: SystemTime,
+    pub request_id: String,
+    pub stage: Stage,
+    pub user: Option<String>,
+    pub team: Option<String>,
+    pub org: Option<String>,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+type Waiter = oneshot::Sender<Result<(), String>>;
+
+/// The queue in front of the audit log writers.
+#[derive(Clone)]
+pub struct AuditLog {
+    sender: mpsc::Sender<(AuditRecord, Waiter)>,
+}
+
+impl AuditLog {
+    /// Starts `writers` writer tasks that insert queued records through `pool`.
+    pub fn start(pool: Pool, writers: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for _ in 0..writers.max(1) {
+            tokio::spawn(write_batches(pool.clone(), receiver.clone()));
+        }
+        Self { sender }
+    }
+
+    /// Queues `record` and returns once it is durable in Postgres. An error means the record may
+    /// or may not have been written, and the decision must not be returned as an allow.
+    pub async fn record(&self, record: AuditRecord) -> Result<(), Error> {
+        let (waiter, done) = oneshot::channel();
+        self.sender
+            .send((record, waiter))
+            .await
+            .map_err(|_| "the audit log writers have stopped")?;
+        match done.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err("an audit log writer stopped before reporting the outcome".into()),
+        }
+    }
+}
+
+/// Takes everything queued (up to [`MAX_BATCH`]), writes it in one statement, and tells each
+/// waiting check the outcome. Runs until every sender is gone.
+async fn write_batches(pool: Pool, receiver: Arc<Mutex<mpsc::Receiver<(AuditRecord, Waiter)>>>) {
+    let mut batch = Vec::with_capacity(MAX_BATCH);
+    loop {
+        {
+            // Only the writer holding the lock collects a batch; the others are writing theirs,
+            // so a new batch forms while earlier ones commit.
+            let mut receiver = receiver.lock().await;
+            if receiver.recv_many(&mut batch, MAX_BATCH).await == 0 {
+                return;
+            }
+        }
+        let started = Instant::now();
+        let outcome = insert(&pool, &batch)
+            .await
+            .map_err(|error| error.to_string());
+        if started.elapsed() > SLOW_BATCH {
+            tracing::warn!(records = batch.len(), took = ?started.elapsed(), "slow audit batch");
+        }
+        if let Err(error) = &outcome {
+            tracing::warn!(records = batch.len(), %error, "could not write audit records");
+        }
+        for (_, waiter) in batch.drain(..) {
+            // A check that gave up waiting has dropped its receiver; its record's fate no longer
+            // changes its answer, which was a refusal.
+            let _ = waiter.send(outcome.clone());
+        }
+    }
+}
+
+async fn insert(pool: &Pool, batch: &[(AuditRecord, Waiter)]) -> Result<(), Error> {
+    let mut recorded_at = Vec::with_capacity(batch.len());
+    let mut request_ids = Vec::with_capacity(batch.len());
+    let mut stages = Vec::with_capacity(batch.len());
+    let mut users = Vec::with_capacity(batch.len());
+    let mut teams = Vec::with_capacity(batch.len());
+    let mut orgs = Vec::with_capacity(batch.len());
+    let mut allowed = Vec::with_capacity(batch.len());
+    let mut reasons = Vec::with_capacity(batch.len());
+    for (record, _) in batch {
+        recorded_at.push(record.recorded_at);
+        request_ids.push(record.request_id.as_str());
+        stages.push(record.stage.name());
+        users.push(record.user.as_deref());
+        teams.push(record.team.as_deref());
+        orgs.push(record.org.as_deref());
+        allowed.push(record.allowed);
+        reasons.push(record.reason.as_str());
+    }
+    let client = pool.get().await?;
+    let statement = client
+        .prepare_cached(
+            "INSERT INTO audit_log
+                 (recorded_at, request_id, stage, user_id, team_id, org_id, allowed, reason)
+             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
+                                  $5::text[], $6::text[], $7::bool[], $8::text[])",
+        )
+        .await?;
+    client
+        .execute(
+            &statement,
+            &[
+                &recorded_at,
+                &request_ids,
+                &stages,
+                &users,
+                &teams,
+                &orgs,
+                &allowed,
+                &reasons,
+            ],
+        )
+        .await?;
+    Ok(())
+}

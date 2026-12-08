@@ -1,0 +1,36 @@
+# OpenTelemetry Collector between the gateways and the ledger, as in the real deployment: it
+# accepts the gateways' access log records and keeps them in a disk-backed queue until the ledger
+# accepts them, retrying for as long as the ledger refuses or cannot be reached.
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+processors:
+  batch:
+    timeout: 200ms
+    send_batch_size: 1000
+exporters:
+  otlp_grpc:
+    endpoint: ledger:4317
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      storage: file_storage
+    retry_on_failure:
+      enabled: true
+      initial_interval: 500ms
+      max_interval: 5s
+      # Zero means keep retrying; a cost report is never dropped because the ledger was down.
+      max_elapsed_time: 0s
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc]
