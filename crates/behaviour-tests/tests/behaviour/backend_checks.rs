@@ -225,3 +225,91 @@ async fn backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_labe
     assert_ne!(ids[0], ids[1], "two requests were given the same id");
     assert_all_carry_id(&failover_checks.checks(), &ids[1], "failover");
 }
+
+/// The answer a refusing backend check gives.
+fn refusal(body: &str) -> Decision {
+    Decision::Deny {
+        status: 403,
+        body: body.to_owned(),
+    }
+}
+
+/// A backend check that refuses an attempt stops that attempt before it reaches the server, on a
+/// retry and on failover alike. This is what keeps a model the caller may not use out of reach
+/// through a fallback group: the check before the fallback attempt refuses, and the fallback
+/// server never sees the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the_server() {
+    // `/retry`: one failing server whose check allows the first attempt and refuses the retry.
+    // `/failover`: a failing primary whose check allows, and a fallback whose check refuses.
+    let lone = ModelServer::start().await.expect("start lone server");
+    let primary = ModelServer::start().await.expect("start primary server");
+    let fallback = ModelServer::start().await.expect("start fallback server");
+    lone.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    let route_checks = ExtAuthzServer::start().await.expect("start route check");
+    let lone_checks = ExtAuthzServer::start().await.expect("start lone check");
+    lone_checks.queue_decisions([Decision::Allow, refusal("retry refused")]);
+    let primary_checks = ExtAuthzServer::start().await.expect("start primary check");
+    let fallback_checks = ExtAuthzServer::start_with(refusal("fallback refused"), Duration::ZERO)
+        .await
+        .expect("start fallback check");
+    let route_authz = route_checks.address_from_gateway();
+    let gateway = Gateway::start(config_with_routes(json!([
+        retrying_route(
+            "/retry",
+            &route_authz,
+            json!([{"providers": [
+                labelled_provider("lone", &lone, &lone_checks.address_from_gateway()),
+            ]}]),
+        ),
+        retrying_route(
+            "/failover",
+            &route_authz,
+            json!([
+                {"providers": [
+                    labelled_provider("primary", &primary, &primary_checks.address_from_gateway()),
+                ]},
+                {"providers": [
+                    labelled_provider("fallback", &fallback, &fallback_checks.address_from_gateway()),
+                ]},
+            ]),
+        ),
+    ])))
+    .await
+    .expect("start gateway");
+
+    let (status, body) = send_chat(&gateway, "/retry").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "retry; body: {body}");
+    assert_eq!(body, "retry refused");
+    assert_eq!(
+        lone_checks.check_count(),
+        2,
+        "the first attempt and the retry should each be checked"
+    );
+    assert_eq!(
+        lone.request_count(),
+        1,
+        "the refused retry reached the server"
+    );
+
+    let (status, body) = send_chat(&gateway, "/failover").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "failover; body: {body}");
+    assert_eq!(body, "fallback refused");
+    assert!(primary.request_count() >= 1, "the primary was never tried");
+    assert_eq!(
+        primary_checks.check_count(),
+        primary.request_count(),
+        "each primary attempt should be checked once"
+    );
+    assert_eq!(
+        fallback_checks.check_count(),
+        1,
+        "the fallback check did not run"
+    );
+    assert_eq!(
+        fallback.request_count(),
+        0,
+        "the refused failover attempt reached the fallback server"
+    );
+}

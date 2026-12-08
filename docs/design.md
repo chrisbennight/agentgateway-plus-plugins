@@ -180,8 +180,10 @@ the other items, such as token exchange and custom prices.
   server groups are configured as AI providers that pass requests through unchanged, which enables
   failover and preserves the path and body byte for byte (tested). According to agentgateway's
   documentation, the first request to a failing server still returns its error and failover applies
-  from the next request. Without a retry policy this is what happens; with a route `retry` policy
-  for 5xx answers, the first request fails over within the same request and succeeds (tested).
+  from the next request. Without a retry policy, the first request got the error, and failover
+  applied within a few requests in testing (usually the very next one, but not always). With a
+  route `retry` policy for 5xx answers, the first request fails over within the same request and
+  succeeds (tested), so KServe routes retry 5xx answers.
 - **Every provider in an `ai` backend has the same backend name**, so the backend-level check
   cannot tell servers apart by itself. Each provider gets its own `extAuthz` policy with a fixed
   server label in `protocol.grpc.context` (sent as `context_extensions`), and the requested model is

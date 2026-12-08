@@ -5,6 +5,7 @@
 //! request, or deny with a chosen HTTP status, body, and headers) and an optional delay before
 //! answering, and can read every check request received and every id the service handed out.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -49,6 +50,8 @@ pub enum Decision {
 struct Behaviour {
     decision: Decision,
     delay: Duration,
+    /// Answers for the next checks, one each, used before `decision`.
+    upcoming: VecDeque<Decision>,
 }
 
 #[derive(Clone)]
@@ -59,13 +62,21 @@ struct Service {
 }
 
 impl Service {
-    fn behaviour(&self) -> Behaviour {
-        // Updates replace the whole value, so a panic while holding the lock cannot leave it
-        // half changed.
-        self.behaviour
+    /// Returns the answer for one check and the delay before giving it, taking the next queued
+    /// answer if there is one. Taking it under the lock gives each queued answer to exactly one
+    /// check, even when checks arrive at once.
+    fn next_answer(&self) -> (Decision, Duration) {
+        // Every update is a single assignment, push, or pop, so a panic while holding the lock
+        // cannot leave the value half changed.
+        let mut behaviour = self
+            .behaviour
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(PoisonError::into_inner);
+        let decision = behaviour
+            .upcoming
+            .pop_front()
+            .unwrap_or_else(|| behaviour.decision.clone());
+        (decision, behaviour.delay)
     }
 }
 
@@ -78,11 +89,11 @@ impl Authorization for Service {
         // Record before waiting, so a test can see the call arrived even when the gateway gives
         // up before the answer.
         self.checks.push(request.into_inner());
-        let behaviour = self.behaviour();
-        if !behaviour.delay.is_zero() {
-            tokio::time::sleep(behaviour.delay).await;
+        let (decision, delay) = self.next_answer();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
-        let response = match &behaviour.decision {
+        let response = match &decision {
             Decision::AllowWithNewId { header } => {
                 let id = new_id().map_err(|error| Status::internal(error.to_string()))?;
                 self.issued_ids.push(id.clone());
@@ -176,7 +187,11 @@ impl ExtAuthzServer {
     pub async fn start_with(decision: Decision, delay: Duration) -> Result<Self> {
         let (listener, port) = bind_any_port().await?;
         let service = Service {
-            behaviour: Arc::new(Mutex::new(Behaviour { decision, delay })),
+            behaviour: Arc::new(Mutex::new(Behaviour {
+                decision,
+                delay,
+                upcoming: VecDeque::new(),
+            })),
             checks: Recorder::default(),
             issued_ids: Recorder::default(),
         };
@@ -208,6 +223,12 @@ impl ExtAuthzServer {
     /// Changes the answer to later checks.
     pub fn set_decision(&self, decision: Decision) {
         self.update(|behaviour| behaviour.decision = decision);
+    }
+
+    /// Answers the next checks with `decisions`, one each in order, then goes back to the
+    /// decision set with [`Self::set_decision`].
+    pub fn queue_decisions(&self, decisions: impl IntoIterator<Item = Decision>) {
+        self.update(|behaviour| behaviour.upcoming.extend(decisions));
     }
 
     /// Changes how long the service waits before answering later checks.
@@ -325,5 +346,35 @@ mod tests {
             other => panic!("expected a denied response, got {other:?}"),
         }
         assert_eq!(server.check_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_decisions_answer_one_check_each_before_the_set_decision() {
+        let server = ExtAuthzServer::start().await.expect("start");
+        server.queue_decisions([
+            Decision::Allow,
+            Decision::Deny {
+                status: 403,
+                body: "denied".to_owned(),
+            },
+        ]);
+        let mut client =
+            AuthorizationClient::connect(format!("http://127.0.0.1:{}", server.port()))
+                .await
+                .expect("connect");
+        let mut codes = Vec::new();
+        for _ in 0..3 {
+            let answer = client
+                .check(CheckRequest::default())
+                .await
+                .expect("check")
+                .into_inner();
+            codes.push(answer.status.expect("status").code);
+        }
+        let ok = i32::from(tonic::Code::Ok);
+        assert_eq!(
+            codes,
+            vec![ok, i32::from(tonic::Code::PermissionDenied), ok]
+        );
     }
 }

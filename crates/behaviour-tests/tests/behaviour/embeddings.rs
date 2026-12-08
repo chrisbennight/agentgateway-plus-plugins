@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer};
-use behaviour_tests::otlp::{OtlpLogsReceiver, string_attribute};
+use behaviour_tests::otlp::{OtlpLogsReceiver, attribute, string_attribute};
 use behaviour_tests::wait::poll_until;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -132,21 +132,24 @@ async fn embedding_requests_are_routed_and_priced() {
 
     // Control: the cost comes from the configured price, not from a default.
     let unpriced = record_for(UNPRICED_MODEL);
-    assert_eq!(
-        string_attribute(unpriced, COST_ATTRIBUTE),
-        None,
-        "a model without a price was given a cost"
+    // Checked as any attribute of that name, whatever its type.
+    assert!(
+        attribute(unpriced, COST_ATTRIBUTE).is_none(),
+        "a model without a price was given a cost: {unpriced:?}"
     );
 
     // The access log on standard output carries the same cost, and none for the unpriced model.
     // Neither model name contains the other, so each line belongs to one model.
     let logged = gateway.logs_now().await;
-    let field = format!("{COST_ATTRIBUTE}={cost_text}");
-    assert!(
-        logged
-            .lines()
-            .any(|line| line.contains(PRICED_MODEL) && line.contains(&field)),
-        "the stdout access log does not show `{field}`:\n{logged}"
+    let priced_costs: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains(PRICED_MODEL))
+        .filter_map(logged_cost)
+        .collect();
+    assert_eq!(
+        priced_costs,
+        vec![cost_text],
+        "the stdout access log should show the priced request's cost once:\n{logged}"
     );
     let unpriced_lines: Vec<&str> = logged
         .lines()
@@ -159,7 +162,14 @@ async fn embedding_requests_are_routed_and_priced() {
     assert!(
         unpriced_lines
             .iter()
-            .all(|line| !line.contains(&format!("{COST_ATTRIBUTE}="))),
+            .all(|line| logged_cost(line).is_none()),
         "the stdout access log shows a cost for {UNPRICED_MODEL}: {unpriced_lines:?}"
     );
+}
+
+/// The value of the cost field in a stdout access log line, which is written as
+/// space-separated `name=value` fields.
+fn logged_cost(line: &str) -> Option<&str> {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(COST_ATTRIBUTE)?.strip_prefix('='))
 }

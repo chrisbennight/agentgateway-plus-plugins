@@ -455,9 +455,19 @@ mod tests {
         let recorded = issuer.exchanges();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].audiences, vec!["server-a".to_owned()]);
-        assert_eq!(recorded[0].subject_token.as_deref(), Some(caller.as_str()));
-        assert_eq!(recorded[0].issued_token.as_deref(), Some(issued));
-        assert_eq!(recorded[1].issued_token, None);
+        // Compared without `assert_eq!`, so a mismatch does not print tokens.
+        assert!(
+            recorded[0].subject_token.as_deref() == Some(caller.as_str()),
+            "the recorded subject token is not the caller's token"
+        );
+        assert!(
+            recorded[0].issued_token.as_deref() == Some(issued),
+            "the recorded issued token is not the one returned"
+        );
+        assert!(
+            recorded[1].issued_token.is_none(),
+            "a refused request has an issued token"
+        );
     }
 
     #[tokio::test]

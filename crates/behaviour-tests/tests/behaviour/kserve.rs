@@ -97,11 +97,20 @@ fn assert_inference_reply(status: StatusCode, body: &str, what: &str) {
     );
 }
 
-/// With retries, an inference request to a failing group is passed to the next group in the
-/// same request, and every attempt carries the caller's path and body byte for byte: a JSON body
-/// and a binary tensor body alike.
-#[tokio::test(flavor = "multi_thread")]
-async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
+/// One inference request in a given format: its body and the headers that describe it.
+struct InferenceRequest {
+    what: &'static str,
+    body: Vec<u8>,
+    headers: Vec<(&'static str, String)>,
+}
+
+/// Sends `request` through a fresh gateway whose primary group fails, and checks that it failed
+/// over within the same request and that every attempt, at the primary and at the fallback,
+/// received the path, the body, and the describing headers byte for byte. Each format gets its
+/// own gateway, so an earlier request cannot have marked the primary unhealthy and let this one
+/// skip it.
+async fn check_failover_keeps_the_request_unchanged(request: InferenceRequest) {
+    let what = request.what;
     let primary = KServeServer::start().await.expect("start primary server");
     let fallback = KServeServer::start().await.expect("start fallback server");
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
@@ -113,67 +122,65 @@ async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
     .await
     .expect("start gateway");
 
-    let request = gateway
-        .client()
-        .post(gateway.url(INFER_PATH))
-        .header("content-type", "application/json")
-        .body(JSON_BODY);
-    let (status, body) = send(request).await;
-    assert_inference_reply(status, &body, "JSON body");
-
-    let (header_length, binary) = binary_body();
-    let request = gateway
-        .client()
-        .post(gateway.url(INFER_PATH))
-        .header("content-type", "application/octet-stream")
-        .header("inference-header-content-length", header_length.to_string())
-        .body(binary.clone());
-    let (status, body) = send(request).await;
-    assert_inference_reply(status, &body, "binary body");
-
-    // The first request was tried on the primary group before failing over. Every attempt,
-    // on either group, carried the caller's request unchanged.
-    let primary_requests = primary.requests();
-    assert!(
-        !primary_requests.is_empty(),
-        "the failing primary group was never tried"
-    );
-    let fallback_requests = fallback.requests();
-    assert_eq!(
-        fallback_requests.len(),
-        2,
-        "the fallback group should answer both requests"
-    );
-    for (index, request) in primary_requests.iter().enumerate() {
-        let sent = if request.header("inference-header-content-length").is_some() {
-            binary.as_slice()
-        } else {
-            JSON_BODY
-        };
-        assert_unchanged(request, sent, &format!("primary attempt {index}"));
+    let mut call = gateway.client().post(gateway.url(INFER_PATH));
+    for (name, value) in &request.headers {
+        call = call.header(*name, value);
     }
-    assert_unchanged(
-        &fallback_requests[0],
-        JSON_BODY,
-        "JSON body at the fallback",
+    let (status, body) = send(call.body(request.body.clone())).await;
+    assert_inference_reply(status, &body, what);
+
+    let primary_attempts = primary.requests();
+    assert!(
+        !primary_attempts.is_empty(),
+        "{what}: the failing primary group was never tried"
     );
+    let fallback_attempts = fallback.requests();
     assert_eq!(
-        fallback_requests[0].header("content-type"),
-        Some("application/json")
+        fallback_attempts.len(),
+        1,
+        "{what}: the fallback group should answer once"
     );
-    assert_unchanged(
-        &fallback_requests[1],
-        &binary,
-        "binary body at the fallback",
-    );
-    assert_eq!(
-        fallback_requests[1].header("content-type"),
-        Some("application/octet-stream")
-    );
-    let expected_length = header_length.to_string();
-    assert_eq!(
-        fallback_requests[1].header("inference-header-content-length"),
-        Some(expected_length.as_str())
+    let attempts = primary_attempts
+        .iter()
+        .map(|attempt| ("primary", attempt))
+        .chain(
+            fallback_attempts
+                .iter()
+                .map(|attempt| ("fallback", attempt)),
+        );
+    for (index, (group, attempt)) in attempts.enumerate() {
+        let label = format!("{what}, attempt {index} at the {group}");
+        assert_unchanged(attempt, &request.body, &label);
+        for (name, value) in &request.headers {
+            let received: Vec<_> = attempt.headers.get_all(*name).iter().collect();
+            assert!(
+                received.len() == 1 && received[0].as_bytes() == value.as_bytes(),
+                "{label}: header {name} changed: {received:?}"
+            );
+        }
+    }
+}
+
+/// With retries, an inference request to a failing group is passed to the next group in the
+/// same request, and every attempt carries the caller's path and body byte for byte: a JSON body
+/// and a binary tensor body alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
+    let (header_length, binary) = binary_body();
+    tokio::join!(
+        check_failover_keeps_the_request_unchanged(InferenceRequest {
+            what: "JSON body",
+            body: JSON_BODY.to_vec(),
+            headers: vec![("content-type", "application/json".to_owned())],
+        }),
+        check_failover_keeps_the_request_unchanged(InferenceRequest {
+            what: "binary body",
+            body: binary,
+            headers: vec![
+                ("content-type", "application/octet-stream".to_owned()),
+                ("inference-header-content-length", header_length.to_string()),
+            ],
+        }),
     );
 }
 
@@ -305,9 +312,10 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
     let exchanges = issuer.exchanges();
     for exchange in &exchanges {
         assert_eq!(exchange.grant_type.as_deref(), Some(TOKEN_EXCHANGE_GRANT));
-        assert_eq!(
-            exchange.subject_token.as_deref(),
-            Some(caller_token.as_str())
+        // Compared without `assert_eq!`, so a mismatch does not print tokens.
+        assert!(
+            exchange.subject_token.as_deref() == Some(caller_token.as_str()),
+            "an exchange's subject token is not the caller's token"
         );
         assert_eq!(
             exchange.subject_token_type.as_deref(),
@@ -331,8 +339,15 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
                     "the caller's token reached the {name} server"
                 );
             }
-            let presented = request
-                .header("authorization")
+            let authorizations: Vec<_> = request.headers.get_all("authorization").iter().collect();
+            assert_eq!(
+                authorizations.len(),
+                1,
+                "the {name} server should receive exactly one authorization header"
+            );
+            let presented = authorizations[0]
+                .to_str()
+                .ok()
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .unwrap_or_else(|| panic!("the {name} server received no bearer token"));
             let exchange = exchanges
