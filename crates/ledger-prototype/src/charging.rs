@@ -21,6 +21,7 @@ use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use tonic::{Request, Response, Status};
 
+use crate::is_request_id;
 use crate::money::parse_dollars;
 use crate::stats::Stats;
 use crate::store::{self, Report};
@@ -57,7 +58,7 @@ impl LogsService for Receiver {
             parsed.received,
             parsed.without_id,
             parsed.without_cost,
-            parsed.bad_cost,
+            parsed.rejected,
         );
         if parsed.reports.is_empty() {
             return Ok(Response::new(ExportLogsServiceResponse::default()));
@@ -92,8 +93,10 @@ pub struct Parsed {
     /// Records with a request id but no cost: a model without a price, or a request that failed
     /// before the model answered.
     pub without_cost: u64,
-    /// Records whose cost is not a plain non-negative decimal.
-    pub bad_cost: u64,
+    /// Records refused: the request id is not one the route check could have handed out, or the
+    /// cost is not a plain non-negative decimal or is above the per-request ceiling. They are
+    /// counted for the alert; the rest of the export is still charged.
+    pub rejected: u64,
 }
 
 pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
@@ -106,6 +109,10 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.without_id += 1;
             continue;
         };
+        if !is_request_id(request_id) {
+            parsed.rejected += 1;
+            continue;
+        }
         let Some(cost) = string_attribute(&record.attributes, COST_ATTRIBUTE) else {
             parsed.without_cost += 1;
             continue;
@@ -115,7 +122,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 request_id: request_id.to_owned(),
                 cost_nanos,
             }),
-            Err(_) => parsed.bad_cost += 1,
+            Err(_) => parsed.rejected += 1,
         }
     }
     parsed
@@ -161,40 +168,62 @@ pub fn record(request_id: Option<&str>, cost: Option<&str>) -> LogRecord {
 mod tests {
     use super::*;
 
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccc";
+
     #[test]
     fn reads_the_request_id_and_cost_and_counts_what_cannot_be_charged() {
         let parsed = parse_records([
-            record(Some("a"), Some("0.001")),
+            record(Some(A), Some("0.001")),
             record(None, Some("0.001")),
             record(Some(""), Some("0.001")),
-            record(Some("b"), None),
-            record(Some("c"), Some("-1")),
-            record(Some("a"), Some("0.001")),
+            record(Some(B), None),
+            record(Some(C), Some("-1")),
+            record(Some(A), Some("0.001")),
         ]);
         assert_eq!(
             parsed,
             Parsed {
                 reports: vec![
                     Report {
-                        request_id: "a".to_owned(),
+                        request_id: A.to_owned(),
                         cost_nanos: 1_000_000
                     },
                     Report {
-                        request_id: "a".to_owned(),
+                        request_id: A.to_owned(),
                         cost_nanos: 1_000_000
                     },
                 ],
                 received: 6,
                 without_id: 2,
                 without_cost: 1,
-                bad_cost: 1,
+                rejected: 1,
             }
         );
     }
 
     #[test]
+    fn bad_records_are_refused_one_by_one_and_the_rest_are_charged() {
+        let parsed = parse_records([
+            record(Some("aaaaaaaaaaaaaaaa\0aaaaaaaaaaaaaaa"), Some("0.001")),
+            record(Some("not-an-id"), Some("0.001")),
+            record(Some(B), Some("10000.01")),
+            record(Some(A), Some("0.002")),
+        ]);
+        assert_eq!(parsed.rejected, 3);
+        assert_eq!(
+            parsed.reports,
+            vec![Report {
+                request_id: A.to_owned(),
+                cost_nanos: 2_000_000
+            }]
+        );
+    }
+
+    #[test]
     fn a_cost_written_as_a_number_is_not_charged() {
-        let mut numeric = record(Some("a"), None);
+        let mut numeric = record(Some(A), None);
         numeric.attributes.push(KeyValue {
             key: COST_ATTRIBUTE.to_owned(),
             value: Some(opentelemetry_proto::tonic::common::v1::AnyValue {

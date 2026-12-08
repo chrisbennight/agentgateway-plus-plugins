@@ -9,12 +9,18 @@
 /// Nano-dollars in one dollar.
 pub const NANOS_PER_DOLLAR: i64 = 1_000_000_000;
 
+/// The most one request may cost: $10,000. No single model call costs anywhere near this, so a
+/// larger reported cost is a fault, and it is refused rather than charged. The ceiling also keeps
+/// running totals far from the limit of a 64-bit count: it takes over 900,000 requests at the
+/// ceiling to reach it.
+pub const MAX_COST_PER_REQUEST_NANOS: i64 = 10_000 * NANOS_PER_DOLLAR;
+
 /// Why a cost could not be read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CostError {
     /// The text is not a plain non-negative decimal number such as `0.025`.
     NotADecimal,
-    /// The amount does not fit in the ledger's 64-bit count.
+    /// The amount is above [`MAX_COST_PER_REQUEST_NANOS`].
     TooLarge,
 }
 
@@ -22,7 +28,7 @@ impl std::fmt::Display for CostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotADecimal => formatter.write_str("the cost is not a non-negative decimal"),
-            Self::TooLarge => formatter.write_str("the cost is too large"),
+            Self::TooLarge => formatter.write_str("the cost is above the per-request ceiling"),
         }
     }
 }
@@ -34,7 +40,8 @@ impl std::error::Error for CostError {}
 ///
 /// Digits beyond the ninth decimal place are rounded to the nearest nano-dollar, halves up, so a
 /// cost computed in floating point such as `0.0010000000000000002` is charged as exactly $0.001.
-/// Signs, exponents, and anything else are refused rather than guessed at.
+/// Signs, exponents, and anything else are refused rather than guessed at, and so is a cost above
+/// [`MAX_COST_PER_REQUEST_NANOS`]; a refused cost is never charged in part.
 pub fn parse_dollars(text: &str) -> Result<i64, CostError> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
@@ -60,7 +67,10 @@ pub fn parse_dollars(text: &str) -> Result<i64, CostError> {
     if digits.next().is_some_and(|byte| byte >= b'5') {
         fraction_nanos += 1;
     }
-    nanos.checked_add(fraction_nanos).ok_or(CostError::TooLarge)
+    nanos
+        .checked_add(fraction_nanos)
+        .filter(|total| *total <= MAX_COST_PER_REQUEST_NANOS)
+        .ok_or(CostError::TooLarge)
 }
 
 /// Writes nano-dollars as dollars with at least two decimal places, for example `$0.05` or
@@ -108,6 +118,12 @@ mod tests {
             assert_eq!(parse_dollars(text), Err(CostError::NotADecimal), "{text:?}");
         }
         assert_eq!(parse_dollars("9223372037"), Err(CostError::TooLarge));
+        assert_eq!(parse_dollars("10000"), Ok(MAX_COST_PER_REQUEST_NANOS));
+        assert_eq!(parse_dollars("10000.000000001"), Err(CostError::TooLarge));
+        assert_eq!(
+            parse_dollars("10000.0000000004"),
+            Ok(MAX_COST_PER_REQUEST_NANOS)
+        );
         assert_eq!(
             parse_dollars("99999999999999999999999"),
             Err(CostError::TooLarge)

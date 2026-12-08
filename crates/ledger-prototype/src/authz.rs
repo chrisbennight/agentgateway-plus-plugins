@@ -11,7 +11,8 @@
 //! check also hands out the request id that links the later checks and the cost report.
 //!
 //! Every failure refuses the request: missing identity, a missing request id, a database error, or
-//! running out of time.
+//! running out of time. When a check fails after queuing an allow record, a refusal record for
+//! the same request follows it, so the audit log ends with what the caller received.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -32,7 +33,7 @@ use crate::money::format_dollars;
 use crate::period::rfc3339;
 use crate::stats::Stats;
 use crate::store::{self, BudgetState, Identity};
-use crate::{Error, REQUEST_ID_HEADER};
+use crate::{Error, REQUEST_ID_HEADER, is_request_id};
 
 /// The metadata namespace the gateway's policies put the caller's identity in.
 pub const METADATA_NAMESPACE: &str = "agw_plus";
@@ -58,53 +59,101 @@ impl Authorization for Checks {
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
         let request = request.into_inner();
-        let answer = match tokio::time::timeout(self.deadline, self.decide(&request)).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(error)) => {
+        let subject = match Subject::read(&request) {
+            Ok(subject) => subject,
+            Err(error) => {
+                // Without a valid stage or request id there is nothing an audit record could be
+                // filed under.
                 self.stats.count_check_failure();
-                tracing::warn!(%error, "check failed; refusing");
-                unavailable()
-            }
-            Err(_) => {
-                self.stats.count_check_failure();
-                tracing::warn!(deadline = ?self.deadline, "check ran out of time; refusing");
-                unavailable()
+                tracing::warn!(%error, "check refused before deciding");
+                return Ok(Response::new(unavailable()));
             }
         };
-        Ok(Response::new(answer))
+        let failure = match tokio::time::timeout(self.deadline, self.decide(&subject)).await {
+            Ok(Ok(answer)) => return Ok(Response::new(answer)),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("ran out of time after {:?}", self.deadline),
+        };
+        self.stats.count_check_failure();
+        tracing::warn!(error = %failure, "check failed; refusing");
+        self.record_refusal_after_failure(subject, failure);
+        Ok(Response::new(unavailable()))
     }
 }
 
-impl Checks {
-    async fn decide(&self, request: &CheckRequest) -> Result<CheckResponse, Error> {
-        let recorded_at = SystemTime::now();
-        let started = Instant::now();
+/// What a check is about, read from the request before anything slow happens.
+struct Subject {
+    stage: Stage,
+    request_id: String,
+    /// `None` when the check carries no usable identity; the request is then refused.
+    identity: Option<Identity>,
+}
+
+impl Subject {
+    fn read(request: &CheckRequest) -> Result<Self, Error> {
         let stage = match context_value(request, "stage") {
             Some("route") => Stage::Route,
             Some("backend") => Stage::Backend,
-            other => {
-                return Err(format!("the policy sent no known stage: {other:?}").into());
-            }
+            other => return Err(format!("the policy sent no known stage: {other:?}").into()),
         };
         let request_id = match stage {
             Stage::Route => new_request_id()?,
             Stage::Backend => header(request, REQUEST_ID_HEADER)
-                .filter(|id| !id.is_empty())
-                .ok_or("the backend check carries no request id")?
+                .filter(|id| is_request_id(id))
+                .ok_or("the backend check carries no valid request id")?
                 .to_owned(),
         };
-        let mut record = AuditRecord {
-            recorded_at,
-            request_id: request_id.clone(),
+        Ok(Self {
             stage,
-            user: None,
-            team: None,
-            org: None,
-            allowed: false,
-            reason: String::new(),
-        };
-        let Some(identity) = identity(request) else {
-            record.reason = "no identity in the check".to_owned();
+            request_id,
+            identity: identity(request),
+        })
+    }
+
+    fn record(&self, recorded_at: SystemTime, allowed: bool, reason: String) -> AuditRecord {
+        AuditRecord {
+            recorded_at,
+            request_id: self.request_id.clone(),
+            stage: self.stage,
+            user: self.identity.as_ref().map(|identity| identity.user.clone()),
+            team: self.identity.as_ref().map(|identity| identity.team.clone()),
+            org: self.identity.as_ref().map(|identity| identity.org.clone()),
+            allowed,
+            reason,
+        }
+    }
+}
+
+impl Checks {
+    /// Records that the caller was refused because the check failed or ran out of time.
+    ///
+    /// The check may already have queued an allow record, which then commits although the caller
+    /// never received the allow. The refusal record follows it for the same request id and
+    /// stage, so the latest record is always what the caller received. It is written in the
+    /// background because the caller's answer does not depend on it; if Postgres is unavailable
+    /// it cannot be written, and the failure is logged.
+    fn record_refusal_after_failure(&self, subject: Subject, failure: String) {
+        let record = subject.record(
+            SystemTime::now(),
+            false,
+            format!("refused because the check failed: {failure}"),
+        );
+        let audit = self.audit.clone();
+        tokio::spawn(async move {
+            if let Err(error) = audit.record(record).await {
+                tracing::warn!(%error, "could not record a refusal after a failed check");
+            }
+        });
+    }
+
+    async fn decide(&self, subject: &Subject) -> Result<CheckResponse, Error> {
+        let recorded_at = SystemTime::now();
+        let started = Instant::now();
+        let stage = subject.stage;
+        let request_id = &subject.request_id;
+        let Some(identity) = &subject.identity else {
+            let record =
+                subject.record(recorded_at, false, "no usable identity in the check".into());
             self.audit.record(record).await?;
             self.stats.count_refusal(stage);
             return Ok(denied(
@@ -113,12 +162,10 @@ impl Checks {
                 &[],
             ));
         };
-        record.user = Some(identity.user.clone());
-        record.team = Some(identity.team.clone());
-        record.org = Some(identity.org.clone());
+        let mut record = subject.record(recorded_at, false, String::new());
 
         let budgets =
-            store::budgets_for(&self.pool, &identity, store::epoch_seconds(recorded_at)).await?;
+            store::budgets_for(&self.pool, identity, store::epoch_seconds(recorded_at)).await?;
         let budgets_read = started.elapsed();
         // When several budgets are used up, the caller must wait for the last of them to reset.
         let blocking = budgets
@@ -130,7 +177,7 @@ impl Checks {
                 record.allowed = true;
                 record.reason = format!("{} budgets have money left", budgets.len());
                 match stage {
-                    Stage::Route => allowed(&[(REQUEST_ID_HEADER, &request_id)]),
+                    Stage::Route => allowed(&[(REQUEST_ID_HEADER, request_id)]),
                     Stage::Backend => allowed(&[]),
                 }
             }
@@ -199,7 +246,13 @@ fn error_body(kind: &str, message: &str) -> String {
     serde_json::json!({"error": {"type": kind, "message": message}}).to_string()
 }
 
-/// The caller's identity from the check's metadata, if it is complete.
+/// The longest identity value accepted, in bytes. Real issuers, subjects, and team names are far
+/// shorter; the limit keeps audit records small.
+const MAX_IDENTITY_BYTES: usize = 512;
+
+/// The caller's identity from the check's metadata, if it is complete and storable. A value that
+/// is empty, too long, or contains a NUL character (which Postgres text cannot hold) makes the
+/// identity unusable, so only this check is refused rather than the audit batch it would join.
 fn identity(request: &CheckRequest) -> Option<Identity> {
     let fields = &request
         .attributes
@@ -210,7 +263,11 @@ fn identity(request: &CheckRequest) -> Option<Identity> {
         .get(METADATA_NAMESPACE)?
         .fields;
     let text = |name: &str| match fields.get(name)?.kind.as_ref()? {
-        Kind::StringValue(value) if !value.is_empty() => Some(value.as_str()),
+        Kind::StringValue(value)
+            if !value.is_empty() && value.len() <= MAX_IDENTITY_BYTES && !value.contains('\0') =>
+        {
+            Some(value.as_str())
+        }
         _ => None,
     };
     Some(Identity {
@@ -290,4 +347,104 @@ fn header_options(headers: &[(&str, &str)]) -> Vec<HeaderValueOption> {
             option
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use envoy_types::pb::envoy::config::core::v3::Metadata;
+    use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
+    use envoy_types::pb::envoy::service::auth::v3::attribute_context::{HttpRequest, Request};
+    use envoy_types::pb::google::protobuf::{Struct, Value};
+
+    fn check(stage: &str, fields: &[(&str, &str)], headers: &[(&str, &str)]) -> CheckRequest {
+        let mut identity = Struct::default();
+        for (name, value) in fields {
+            let mut text = Value::default();
+            text.kind = Some(Kind::StringValue((*value).to_owned()));
+            identity.fields.insert((*name).to_owned(), text);
+        }
+        let mut metadata = Metadata::default();
+        metadata
+            .filter_metadata
+            .insert(METADATA_NAMESPACE.to_owned(), identity);
+        let mut http = HttpRequest::default();
+        for (name, value) in headers {
+            http.headers.insert((*name).to_owned(), (*value).to_owned());
+        }
+        let mut request = Request::default();
+        request.http = Some(http);
+        let mut attributes = AttributeContext::default();
+        attributes.metadata_context = Some(metadata);
+        attributes.request = Some(request);
+        attributes
+            .context_extensions
+            .insert("stage".to_owned(), stage.to_owned());
+        let mut check = CheckRequest::default();
+        check.attributes = Some(attributes);
+        check
+    }
+
+    const CALLER: [(&str, &str); 4] = [
+        ("iss", "https://issuer"),
+        ("sub", "alice"),
+        ("team", "blue"),
+        ("org", "acme"),
+    ];
+
+    #[test]
+    fn reads_the_identity_and_hands_out_a_request_id_on_the_route() {
+        let subject = Subject::read(&check("route", &CALLER, &[])).expect("readable");
+        assert_eq!(subject.stage, Stage::Route);
+        assert!(is_request_id(&subject.request_id));
+        assert_eq!(
+            subject.identity,
+            Some(Identity {
+                user: "https://issuer#alice".to_owned(),
+                team: "blue".to_owned(),
+                org: "acme".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_identity_postgres_cannot_store_is_unusable() {
+        let mut caller = CALLER;
+        caller[1] = ("sub", "ali\0ce");
+        let subject = Subject::read(&check("route", &caller, &[])).expect("readable");
+        assert_eq!(subject.identity, None);
+        let long = "x".repeat(MAX_IDENTITY_BYTES + 1);
+        caller[1] = ("sub", &long);
+        let subject = Subject::read(&check("route", &caller, &[])).expect("readable");
+        assert_eq!(subject.identity, None);
+    }
+
+    #[test]
+    fn the_backend_check_needs_a_request_id_the_route_check_could_have_handed_out() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let subject = Subject::read(&check("backend", &CALLER, &[(REQUEST_ID_HEADER, id)]))
+            .expect("readable");
+        assert_eq!(subject.request_id, id);
+        for bad in [
+            "",
+            "chosen-by-the-caller",
+            "0123456789abcdef0123456789abcde\0",
+        ] {
+            assert!(
+                Subject::read(&check("backend", &CALLER, &[(REQUEST_ID_HEADER, bad)])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(Subject::read(&check("elsewhere", &CALLER, &[])).is_err());
+    }
+
+    #[test]
+    fn a_refusal_after_a_failure_is_filed_under_the_same_request_and_stage() {
+        let subject = Subject::read(&check("route", &CALLER, &[])).expect("readable");
+        let record = subject.record(SystemTime::UNIX_EPOCH, false, "timed out".to_owned());
+        assert_eq!(record.request_id, subject.request_id);
+        assert_eq!(record.stage, Stage::Route);
+        assert!(!record.allowed);
+        assert_eq!(record.user.as_deref(), Some("https://issuer#alice"));
+    }
 }

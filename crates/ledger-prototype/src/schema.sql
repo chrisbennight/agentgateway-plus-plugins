@@ -9,8 +9,9 @@ CREATE TABLE IF NOT EXISTS budgets (
     owner_kind text NOT NULL CHECK (owner_kind IN ('user', 'team', 'org')),
     owner_id text NOT NULL,
     period_kind text NOT NULL CHECK (period_kind IN ('hour', 'day', 'week', 'month', 'custom')),
-    -- Only custom periods have a length and a starting point.
-    period_seconds bigint CHECK (period_seconds > 0),
+    -- Only custom periods have a length and a starting point. The length is at most 366 days,
+    -- the same limit the code applies.
+    period_seconds bigint CHECK (period_seconds BETWEEN 1 AND 31622400),
     period_anchor timestamptz,
     limit_nanos bigint NOT NULL CHECK (limit_nanos >= 0),
     CHECK ((period_kind = 'custom') = (period_seconds IS NOT NULL AND period_anchor IS NOT NULL))
@@ -38,10 +39,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     allowed boolean NOT NULL,
     reason text NOT NULL
 );
--- The route-level record of a request says who made it and when it started, which is what a
--- charge needs. There is exactly one per request id.
-CREATE UNIQUE INDEX IF NOT EXISTS audit_log_route_record ON audit_log (request_id)
-    WHERE stage = 'route';
+-- The route-level allow of a request says who made it and when it started, which is what a
+-- charge needs. There is at most one per request id. A request can also have a later route-level
+-- refusal: when an allow could not be delivered (the check ran out of time or failed after the
+-- record was queued), a refusal record follows it, and the latest record for a request id and
+-- stage is what the caller received.
+CREATE UNIQUE INDEX IF NOT EXISTS audit_log_route_allow ON audit_log (request_id)
+    WHERE stage = 'route' AND allowed;
 
 -- One row for every request charged. The primary key makes charging idempotent: a cost report
 -- delivered twice finds its row already there and charges nothing.

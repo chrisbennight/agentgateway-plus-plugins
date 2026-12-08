@@ -27,7 +27,7 @@ pub struct Stats {
     reports_unmatched: AtomicU64,
     reports_without_id: AtomicU64,
     reports_without_cost: AtomicU64,
-    reports_bad_cost: AtomicU64,
+    reports_rejected: AtomicU64,
     exports_failed: AtomicU64,
 }
 
@@ -54,13 +54,13 @@ impl Stats {
         add(&self.check_failures, 1);
     }
 
-    /// Counts the records of one export: how many arrived, and how many lacked a request id, a
-    /// cost, or had a cost that could not be read.
-    pub fn count_received(&self, received: u64, without_id: u64, without_cost: u64, bad: u64) {
+    /// Counts the records of one export: how many arrived, how many lacked a request id or a
+    /// cost, and how many were refused (see `charging::Parsed::rejected`).
+    pub fn count_received(&self, received: u64, without_id: u64, without_cost: u64, rejected: u64) {
         add(&self.reports_received, received);
         add(&self.reports_without_id, without_id);
         add(&self.reports_without_cost, without_cost);
-        add(&self.reports_bad_cost, bad);
+        add(&self.reports_rejected, rejected);
     }
 
     pub fn count_charged(&self, outcome: ChargeOutcome) {
@@ -87,7 +87,7 @@ impl Stats {
             "reports_unmatched": read(&self.reports_unmatched),
             "reports_without_id": read(&self.reports_without_id),
             "reports_without_cost": read(&self.reports_without_cost),
-            "reports_bad_cost": read(&self.reports_bad_cost),
+            "reports_rejected": read(&self.reports_rejected),
             "exports_failed": read(&self.exports_failed),
         })
     }

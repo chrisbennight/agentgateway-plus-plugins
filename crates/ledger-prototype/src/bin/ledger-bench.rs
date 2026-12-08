@@ -931,7 +931,11 @@ async fn duplicates(options: &Options) -> Result<()> {
         records.push(record(Some(&id), Some(&cost)));
         records.push(record(Some(&id), Some(&cost)));
     }
-    records.push(record(Some("never-seen-request-id"), Some("0.001")));
+    // Well formed, but never handed out.
+    records.push(record(
+        Some("ffffffffffffffffffffffffffffffff"),
+        Some("0.001"),
+    ));
     let export = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             scope_logs: vec![ScopeLogs {

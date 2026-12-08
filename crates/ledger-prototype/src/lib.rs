@@ -24,3 +24,32 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The header the route check sets to a new request id, replacing any value the caller sent.
 pub const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
+
+/// True for text that can be a request id the route check handed out: 32 lowercase hexadecimal
+/// digits. Anything else (including text Postgres cannot store, such as a NUL character) cannot
+/// belong to a request this service checked, so it is refused before it reaches the database.
+pub fn is_request_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ids_the_route_check_could_hand_out_are_request_ids() {
+        assert!(is_request_id("0123456789abcdef0123456789abcdef"));
+        for text in [
+            "",
+            "0123456789abcdef",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcde\0",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert!(!is_request_id(text), "{text:?}");
+        }
+    }
+}

@@ -17,6 +17,10 @@ const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
 /// on Monday, as ISO 8601 weeks do.
 const FIRST_MONDAY: i64 = 4 * SECONDS_PER_DAY;
 
+/// The longest custom period: 366 days. Longer periods are refused, which also keeps the
+/// arithmetic on period starts and ends far from the limits of a 64-bit count.
+pub const MAX_CUSTOM_LENGTH: i64 = 366 * SECONDS_PER_DAY;
+
 /// How a budget's spending is divided into periods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Period {
@@ -33,7 +37,7 @@ pub enum Period {
 
 impl Period {
     /// Reads a period from the names stored in the database. `length` and `anchor` are used only
-    /// for custom periods, whose length must be positive.
+    /// for custom periods, whose length must be positive and at most [`MAX_CUSTOM_LENGTH`].
     pub fn from_parts(kind: &str, length: Option<i64>, anchor: Option<i64>) -> Option<Self> {
         match kind {
             "hour" => Some(Self::Hour),
@@ -41,7 +45,9 @@ impl Period {
             "week" => Some(Self::Week),
             "month" => Some(Self::Month),
             "custom" => match (length, anchor) {
-                (Some(length), Some(anchor)) if length > 0 => Some(Self::Custom { length, anchor }),
+                (Some(length), Some(anchor)) if (1..=MAX_CUSTOM_LENGTH).contains(&length) => {
+                    Some(Self::Custom { length, anchor })
+                }
                 _ => None,
             },
             _ => None,
@@ -302,6 +308,12 @@ mod tests {
             })
         );
         assert_eq!(Period::from_parts("custom", Some(0), Some(0)), None);
+        assert!(Period::from_parts("custom", Some(MAX_CUSTOM_LENGTH), Some(0)).is_some());
+        assert_eq!(
+            Period::from_parts("custom", Some(MAX_CUSTOM_LENGTH + 1), Some(0)),
+            None
+        );
+        assert_eq!(Period::from_parts("custom", Some(i64::MAX), Some(0)), None);
         assert_eq!(Period::from_parts("custom", None, Some(0)), None);
         assert_eq!(Period::from_parts("fortnight", None, None), None);
     }

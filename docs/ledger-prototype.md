@@ -10,9 +10,11 @@ request after the response from agentgateway's cost reports.
 **The design holds. No change to the architecture is needed.** Several details must be built into
 the companion service; they are listed under [What the companion service must do](#what-the-companion-service-must-do).
 
-- **Check first, charge after:** holds. In 15 overspend runs, no request was allowed once a charge
-  had pushed the budget past its limit, and spending never went over by more than the cost of the
-  requests not yet charged at that moment, which is the bound the design states.
+- **Check first, charge after:** holds. In 15 overspend runs, no check that started more than
+  100 ms after the transaction of the charge that pushed the budget past its limit began allowed a
+  request (the measurement does not look closer than that), and spending never went over by more
+  than the cost of the requests not yet charged at that moment, which is the bound the design
+  states.
 - **How big the overspend is:** the requests not yet charged are the ones still running plus the
   ones that finished within roughly the last second, because agentgateway sends its cost reports
   in batches (about once a second, or sooner when a few hundred are waiting). With model calls that take a second,
@@ -158,7 +160,7 @@ After the run, the measurement waits until every answered request is charged. "U
 limit was reached" is the cost of every request allowed but not yet charged when the charge that
 crossed the limit was committed: the bound the design states.
 
-| Variant | Runs | Overspend (median, max) | Uncharged when the limit was reached (median, max) | Allowed after the limit was reached |
+| Variant | Runs | Overspend (median, max) | Uncharged when the limit was reached (median, max) | Allowed by checks starting over 100 ms after the crossing charge's transaction began |
 |---|---|---|---|---|
 | Instant model, reports sent directly | 5 | $1.075, $1.102 (1,075 and 1,102 requests) | $1.125, $1.152 | 0 |
 | Model takes 1 s, reports sent directly | 5 | $0.050, $0.050 (50 requests) | $0.075, $0.075 | 0 |
@@ -256,6 +258,28 @@ These follow from the results; none changes the design.
 5. Describe the expected overspend in user documentation as the cost of a caller's requests in
    flight plus about one second of their requests; add a per-user concurrency limit later only if
    that is too much.
+
+## Changes after the measurements
+
+A review after the measurements fixed these faults in the code meant to carry over. The results
+above were not measured again.
+
+- A reported cost above $10,000 for one request, or a record whose request id is not one the
+  route check could have handed out, is refused and counted; the rest of its export is still
+  charged. Running totals stop at the largest 64-bit count instead of overflowing, so no report
+  can make an export fail forever.
+- Charges are inserted in request id order, so overlapping exports cannot deadlock.
+- When a check fails or runs out of time after queuing an allow record, a refusal record for the
+  same request follows it, so the audit log ends with what the caller received.
+- Identity values that Postgres cannot store (a NUL character) or that are over 512 bytes make
+  only that check refuse; if Postgres still refuses an audit batch for its data, the batch is
+  written again record by record.
+- The check reads the latest usage row that starts no later than now, so an instance whose clock
+  runs ahead cannot hide the current period's spending. Custom periods are limited to 366 days.
+
+Two of these touch the path every check takes: the usage lookup has one more condition on the
+index it already uses, and identity values get a length and character check. Neither adds a query
+or a write, so they are not expected to change the numbers measurably.
 
 ## Limits of these measurements
 

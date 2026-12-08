@@ -7,7 +7,9 @@
 //! one statement (one commit). Each check waits until the batch holding its record has committed,
 //! so every reply still waits for its own record to be durable; the batches simply share the
 //! flush. Under light load a batch holds one record and the delay is one commit; under heavy load
-//! batches grow and the number of commits per second stays roughly constant.
+//! batches grow and the number of commits per second stays roughly constant. If Postgres refuses
+//! a batch because of one record's data, the batch is written again record by record, so one bad
+//! record refuses only its own check.
 //!
 //! This approach is meant to carry over to the companion service.
 
@@ -109,24 +111,56 @@ async fn write_batches(pool: Pool, receiver: Arc<Mutex<mpsc::Receiver<(AuditReco
             }
         }
         let started = Instant::now();
-        let outcome = insert(&pool, &batch)
-            .await
-            .map_err(|error| error.to_string());
+        let records: Vec<&AuditRecord> = batch.iter().map(|(record, _)| record).collect();
+        let outcomes = write(&pool, &records).await;
         if started.elapsed() > SLOW_BATCH {
             tracing::warn!(records = batch.len(), took = ?started.elapsed(), "slow audit batch");
         }
-        if let Err(error) = &outcome {
-            tracing::warn!(records = batch.len(), %error, "could not write audit records");
-        }
-        for (_, waiter) in batch.drain(..) {
+        for ((_, waiter), outcome) in batch.drain(..).zip(outcomes) {
             // A check that gave up waiting has dropped its receiver; its record's fate no longer
             // changes its answer, which was a refusal.
-            let _ = waiter.send(outcome.clone());
+            let _ = waiter.send(outcome);
         }
     }
 }
 
-async fn insert(pool: &Pool, batch: &[(AuditRecord, Waiter)]) -> Result<(), Error> {
+/// Writes `records` in one statement and returns each record's outcome.
+///
+/// If Postgres refuses the statement because of its data (for example a value it cannot store),
+/// the records are written again one at a time, so only the checks whose own record is refused
+/// are refused. Any other failure, such as a lost connection, refuses every check in the batch:
+/// writing records one by one would not help, and the checks are waiting.
+async fn write(pool: &Pool, records: &[&AuditRecord]) -> Vec<Result<(), String>> {
+    match insert(pool, records).await {
+        Ok(()) => vec![Ok(()); records.len()],
+        Err(error) if records.len() > 1 && refused_for_its_data(&error) => {
+            tracing::warn!(records = records.len(), %error, "audit batch refused; writing its records one by one");
+            let mut outcomes = Vec::with_capacity(records.len());
+            for record in records {
+                let outcome = insert(pool, std::slice::from_ref(record)).await;
+                if let Err(error) = &outcome {
+                    tracing::warn!(%error, request_id = %record.request_id, "could not write an audit record");
+                }
+                outcomes.push(outcome.map_err(|error| error.to_string()));
+            }
+            outcomes
+        }
+        Err(error) => {
+            tracing::warn!(records = records.len(), %error, "could not write audit records");
+            vec![Err(error.to_string()); records.len()]
+        }
+    }
+}
+
+/// True when Postgres itself answered with an error, which for this insert means the data was
+/// refused; false for connection and pool failures.
+fn refused_for_its_data(error: &Error) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .is_some_and(|error| error.as_db_error().is_some())
+}
+
+async fn insert(pool: &Pool, batch: &[&AuditRecord]) -> Result<(), Error> {
     let mut recorded_at = Vec::with_capacity(batch.len());
     let mut request_ids = Vec::with_capacity(batch.len());
     let mut stages = Vec::with_capacity(batch.len());
@@ -135,7 +169,7 @@ async fn insert(pool: &Pool, batch: &[(AuditRecord, Waiter)]) -> Result<(), Erro
     let mut orgs = Vec::with_capacity(batch.len());
     let mut allowed = Vec::with_capacity(batch.len());
     let mut reasons = Vec::with_capacity(batch.len());
-    for (record, _) in batch {
+    for record in batch {
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_str());
         stages.push(record.stage.name());
@@ -170,4 +204,15 @@ async fn insert(pool: &Pool, batch: &[(AuditRecord, Waiter)]) -> Result<(), Erro
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_reported_by_postgres_cause_a_record_by_record_retry() {
+        let lost: Error = "connection closed".into();
+        assert!(!refused_for_its_data(&lost));
+    }
 }
