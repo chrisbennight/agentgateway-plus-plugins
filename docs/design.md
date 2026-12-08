@@ -18,9 +18,10 @@ agentgateway calls the companion service using Envoy's external authorization pr
 `ext_authz`). Because that protocol is widely used and stable, the companion service can later run
 behind Envoy or another gateway that supports it.
 
-Items marked **tested** were verified on agentgateway v1.8.1
-(`ghcr.io/agentgateway/agentgateway@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695`)
-on 2026-12-04 and 2026-12-05.
+Items marked **tested** were verified on agentgateway v1.8.1, the image pinned in
+[`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04 and 2026-12-05. The
+behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) check them again
+against that image.
 
 ## Outcomes
 
@@ -64,7 +65,7 @@ on 2026-12-04 and 2026-12-05.
 
 | Need | How |
 |---|---|
-| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with `at+jwt`). The check is set per identity provider, because some providers do not set the token type. |
+| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with both values). The check is set per identity provider, because some providers do not set the token type. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
@@ -129,8 +130,8 @@ on 2026-12-04 and 2026-12-05.
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
-  (since 1.6) when the provider is configured with `baseUrl`; with only `hostOverride`, the body is
-  converted but the caller's `/v1/messages` path is kept (tested). OpenAI-compatible servers such as
+  (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
+  the body was converted but the caller's `/v1/messages` path was kept when checked by hand. OpenAI-compatible servers such as
   vLLM are configured as `custom` providers instead.
 - **The token type is not available to CEL directly.** `jwt` holds only the verified claims, so the
   token type rule decodes the header from `jwt.rawToken` (tested; see

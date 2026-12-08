@@ -3,7 +3,8 @@
 These tests check that the pinned agentgateway release still behaves the way
 [the design](../../docs/design.md) relies on. Each test starts the agentgateway image in Docker
 with its own configuration, points it at fake servers running inside the test process, and checks
-what the gateway does. Nothing reaches the internet.
+what the gateway does. Every upstream the gateway is configured to call is one of these fakes, so
+the tests need no internet access or accounts.
 
 The image is pinned by digest in [`deploy/agentgateway.image`](../../deploy/agentgateway.image),
 the only place it is written down. Change it there to test an upgrade.
@@ -37,7 +38,7 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 1 | `jwtAuth` in strict mode rejects a request without a token (401). | `token_checks::strict_jwt_auth_rejects_a_request_without_a_token` |
 | 2 | An `authorization` rule reading the token header accepts `typ` `at+jwt` and `application/at+jwt` and rejects `JWT`. | `token_checks::authorization_rule_accepts_only_access_token_types` |
 | 4 | With a 300 ms timeout and the default failure mode, a slow or unreachable authorization service gets the request refused (403) at the route level. | `ext_authz_failure::route_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
-| 4 | The same at the backend level, checked before each server attempt. | `ext_authz_failure::backend_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
+| 4 | The same at the backend level. | `ext_authz_failure::backend_level_ext_authz_refuses_when_the_service_is_slow_or_unreachable` |
 | 5 | A route with the exact path `/v1/models` takes priority over agentgateway's own model list. | `routing::exact_v1_models_route_takes_priority_over_the_built_in_model_list` |
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |

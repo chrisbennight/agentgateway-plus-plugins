@@ -33,7 +33,8 @@ cargo deny check
 To fix formatting, run `cargo fmt --all`.
 
 The behaviour tests check the agentgateway features this project relies on, using the image
-pinned in `deploy/agentgateway.image` and fake servers, with no internet access. They need Docker:
+pinned in `deploy/agentgateway.image` against fake servers, so they need no internet access or
+accounts. They need Docker:
 
 ```sh
 cargo test -p behaviour-tests --locked

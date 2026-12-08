@@ -1,8 +1,8 @@
 //! Test harness for checking how the pinned agentgateway release behaves.
 //!
 //! The tests in `tests/` start agentgateway from its release image with Docker and point it at
-//! fake servers that run inside the test process. Nothing reaches the internet: every upstream
-//! the gateway talks to is one of these fakes.
+//! fake servers that run inside the test process. Every upstream the gateway is configured to call
+//! is one of these fakes, so the tests need no internet access or accounts.
 //!
 //! - [`gateway::Gateway`] runs one agentgateway container per test and removes it afterwards.
 //! - [`model_server::ModelServer`] is an OpenAI-compatible model server that reports token usage.

@@ -44,7 +44,7 @@ pub const CONTAINER_LABEL: &str = "agentgateway-plus-plugins.behaviour-tests=tru
 /// The agentgateway image reference, pinned by digest.
 ///
 /// It is read from `deploy/agentgateway.image`, the only place the reference is written down, so
-/// the tests always run the same image the deployment uses.
+/// the tests always run the image the deployment will use.
 pub fn image() -> &'static str {
     include_str!("../../../deploy/agentgateway.image").trim()
 }
