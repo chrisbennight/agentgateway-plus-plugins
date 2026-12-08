@@ -314,7 +314,7 @@ async fn checks_for_static_key(
 }
 
 /// The `sha256:<hex>` form agentgateway accepts in `keyHash`.
-fn sha256_reference(key: &str) -> String {
+pub(crate) fn sha256_reference(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("sha256:{hex}")

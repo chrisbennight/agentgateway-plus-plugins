@@ -8,22 +8,34 @@
 //!
 //! The two are joined by a gateway-level `extAuthz` check. Gateway-level policies run before a
 //! route is chosen, and headers set by an allowing answer are visible to route matching. The check
-//! receives the requested model (computed from the body by a CEL expression), answers with a
-//! header naming the model's server group, and refuses models that belong to no group. Each group
-//! is a route matching that header, whose `ai` backend lists the group's servers with a
-//! backend-level check carrying the server's label.
+//! receives the requested model (computed from the body by a CEL expression, or read from a KServe
+//! path), answers with a header naming the model's server group, and refuses models that belong to
+//! no group. Each group is a route matching that header, whose `ai` backend lists the group's
+//! servers with a backend-level check carrying the server's label.
+//!
+//! Sign-in also happens at the gateway level, before the check, so the check sees the caller's
+//! verified identity. `jwtAuth` runs in `permissive` mode and `apiKey` in `optional` mode, both
+//! reading the `Authorization` header: a valid token is accepted by `jwtAuth` and removed, so
+//! `apiKey` sees nothing; anything else is tried as an API key, and a credential that is neither a
+//! valid token nor a known key is refused with 401 before the check. A request with no
+//! credential at all reaches the check, which refuses it with 401, as it refuses a token that is
+//! not an access token.
 
 use behaviour_tests::ext_authz::{
     Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, REPLY_TEXT};
 use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
-use reqwest::StatusCode;
+use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 
+use crate::api_key_metadata::sha256_reference;
+use crate::kserve::{INFER_PATH, JSON_BODY, assert_inference_reply, binary_body};
 use crate::report_support::{COST_FIELD, assert_cost, parse_cost, wait_for_otlp_records};
 use crate::support::send;
 
@@ -33,6 +45,29 @@ const GROUP_HEADER: &str = "x-agw-plus-model-group";
 /// The metadata entry both checks put the requested model in.
 const METADATA_ENTRY: &str = "agw-plus";
 
+/// The metadata entry the gateway check gets a verified token's claims and type in. agentgateway
+/// leaves it out when the request carries no verified token, because its expression fails.
+const TOKEN_ENTRY: &str = "agw-plus-token";
+
+/// The metadata entry the gateway check gets a verified API key's metadata in; `apiKey` is null
+/// when the request carries no verified key.
+const KEY_ENTRY: &str = "agw-plus-key";
+
+/// The token type header, read from the raw token. `jwtAuth` has already verified the signature
+/// whenever `jwt` is set.
+const TOKEN_TYPE_EXPRESSION: &str =
+    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
+
+/// The token types the gateway check accepts: access tokens (RFC 9068).
+const ACCESS_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
+
+/// An API key the gateway accepts, stored only as its hash, with the team it is charged to.
+const API_KEY: &str = "agw-plus-model-groups-test-key";
+const API_KEY_TEAM: &str = "blue";
+
+/// The body the gateway check refuses a request without a verified identity with.
+const SIGN_IN_BODY: &str = "sign in with an access token or an API key";
+
 /// The check timeout this deployment uses.
 const CHECK_TIMEOUT: &str = "300ms";
 
@@ -40,9 +75,12 @@ const MODEL_A: &str = "model-a";
 const MODEL_B: &str = "model-b";
 /// An embedding model, priced so its cost appears in the request's log record.
 const MODEL_E: &str = "model-e";
+/// A KServe model, named in the request path rather than the body.
+const MODEL_K: &str = "fraud-detector";
 const GROUP_A: &str = "group-a";
 const GROUP_B: &str = "group-b";
 const GROUP_E: &str = "group-e";
+const GROUP_K: &str = "group-k";
 
 /// The price of `MODEL_E` in dollars per million input tokens.
 const MODEL_E_DOLLARS_PER_MILLION_INPUT_TOKENS: u64 = 2;
@@ -59,6 +97,7 @@ const A_PRIMARY: &str = "a-primary";
 const A_FALLBACK: &str = "a-fallback";
 const B_ONLY: &str = "b-only";
 const E_ONLY: &str = "e-only";
+const K_ONLY: &str = "k-only";
 
 /// The body the gateway check refuses an unknown model with.
 const UNKNOWN_MODEL_BODY: &str = "no server group serves this model";
@@ -67,22 +106,44 @@ const UNKNOWN_MODEL_BODY: &str = "no server group serves this model";
 /// of `PATHS_WITHOUT_A_MODEL`.
 const NO_MODEL_BODY: &str = "this request names no model";
 
-/// The exact paths a request may use without naming a model. Each has an exact-path route to the
-/// companion service, which serves the policy-filtered model list.
-const PATHS_WITHOUT_A_MODEL: [&str; 2] = ["/v1/models", "/models"];
+/// The exact paths a request may use without naming a model: the model lists and KServe's
+/// server-level health and metadata paths. Each has an exact-path route to the companion service.
+const PATHS_WITHOUT_A_MODEL: [&str; 5] = [
+    "/v1/models",
+    "/models",
+    "/v2",
+    "/v2/health/live",
+    "/v2/health/ready",
+];
 
-/// What the gateway check does: map the requested model to its server group and name the group
-/// in a header, replacing any value the caller sent, and give the request a new id; or refuse a
-/// model that has no group.
+/// KServe paths that name a model: `/v2/models/{name}` and everything under it, such as
+/// `/v2/models/{name}/infer` and `/v2/models/{name}/versions/{version}/ready`.
+const KSERVE_MODEL_PREFIX: &str = "/v2/models/";
+
+/// What the gateway check does.
+///
+/// It first requires a verified identity: an access token or a known API key. A request without
+/// one is refused with 401, and so is a verified token that is not an access token.
+///
+/// It then maps the requested model to its server group and names the group in a header,
+/// replacing any value the caller sent, and gives the request a new id; or refuses a model that
+/// has no group. The model comes from the body, or from the path for KServe.
 ///
 /// A request that names no model is allowed only on the exact paths in `PATHS_WITHOUT_A_MODEL`,
 /// and then with the group and request id headers removed, so a group header the caller forged
 /// can never choose a group route.
-fn route_by_model(check: &CheckRequest) -> Decision {
-    let group = match checked_model(check).as_deref() {
+fn gateway_check(check: &CheckRequest) -> Decision {
+    if !has_verified_identity(check) {
+        return Decision::Deny {
+            status: 401,
+            body: SIGN_IN_BODY.to_owned(),
+        };
+    }
+    let group = match requested_model(check).as_deref() {
         Some(MODEL_A) => GROUP_A,
         Some(MODEL_B) => GROUP_B,
         Some(MODEL_E) => GROUP_E,
+        Some(MODEL_K) => GROUP_K,
         Some(_) => {
             return Decision::Deny {
                 status: 404,
@@ -108,6 +169,28 @@ fn route_by_model(check: &CheckRequest) -> Decision {
     }
 }
 
+/// True when the check carries a verified access token or a verified API key with a team.
+fn has_verified_identity(check: &CheckRequest) -> bool {
+    if let Some(token) = checked_metadata(check, TOKEN_ENTRY) {
+        // A verified token decides on its own: one that is not an access token is refused even
+        // if the request could carry something else.
+        return token["typ"]
+            .as_str()
+            .is_some_and(|typ| ACCESS_TOKEN_TYPES.contains(&typ));
+    }
+    checked_metadata(check, KEY_ENTRY).is_some_and(|key| key["apiKey"]["team"].is_string())
+}
+
+/// The model a request names: from the path for KServe, otherwise from the body.
+fn requested_model(check: &CheckRequest) -> Option<String> {
+    if let Some(rest) = checked_path(check).and_then(|path| path.strip_prefix(KSERVE_MODEL_PREFIX))
+    {
+        let name = rest.split(['/', '?']).next().unwrap_or_default();
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    checked_model(check)
+}
+
 /// The requested model a check received in its metadata, if any.
 fn checked_model(check: &CheckRequest) -> Option<String> {
     let metadata = checked_metadata(check, METADATA_ENTRY)?;
@@ -125,6 +208,20 @@ fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
         }},
         "policies": {"http": {"requestTimeout": CHECK_TIMEOUT}},
     })
+}
+
+/// The gateway-level `extAuthz` policy: it sends the model from the body and the verified
+/// identity, if any, in the check's metadata.
+fn gateway_check_policy(authz: &ExtAuthzServer) -> Value {
+    let mut policy = check_policy(
+        authz,
+        json!({"check": "gateway"}),
+        "json(request.body).model",
+    );
+    let metadata = &mut policy["protocol"]["grpc"]["metadata"];
+    metadata[TOKEN_ENTRY] = json!(format!("{{'claims': jwt, 'typ': {TOKEN_TYPE_EXPRESSION}}}"));
+    metadata[KEY_ENTRY] = json!("{'apiKey': apiKey}");
+    policy
 }
 
 /// One OpenAI-compatible server in a group that serves chat completions, with the server check
@@ -186,7 +283,40 @@ fn group_route(group: &str, priorities: Vec<Vec<Value>>) -> Value {
     })
 }
 
-/// A gateway with three server groups behind one listener, and the fakes it calls.
+/// A route for a KServe server group: it matches the group header under `/v2/` and passes
+/// requests to the group's one server unchanged, with the server check carrying its label and
+/// the model from the path.
+fn kserve_group_route(
+    group: &str,
+    label: &str,
+    server: &KServeServer,
+    checks: &ExtAuthzServer,
+) -> Value {
+    json!({
+        "name": group,
+        "matches": [{
+            "path": {"pathPrefix": "/v2/"},
+            "headers": [{"name": GROUP_HEADER, "value": {"exact": group}}],
+        }],
+        "policies": {"retry": {"attempts": 2, "codes": [500, 502, 503, 504]}},
+        "backends": [{"ai": {"groups": [{"providers": [{
+            "name": label,
+            "provider": {"custom": {}},
+            "hostOverride": server.address_from_gateway(),
+            "policies": {
+                "ai": {"routes": {"*": "passthrough"}},
+                // `/v2/models/{name}/...`: the name is the fourth part of the path.
+                "extAuthz": check_policy(
+                    checks,
+                    json!({"server": label}),
+                    "request.path.split('/')[3]",
+                ),
+            },
+        }]}]}}],
+    })
+}
+
+/// A gateway with four server groups behind one listener, and the fakes it calls.
 struct Setup {
     gateway: Gateway,
     gateway_checks: ExtAuthzServer,
@@ -196,8 +326,13 @@ struct Setup {
     a_fallback: ModelServer,
     b_only: ModelServer,
     e_only: ModelServer,
-    /// Stands in for the companion service's model list, behind exact-path routes.
+    k_only: KServeServer,
+    /// Stands in for the companion service, which serves the paths that name no model, behind
+    /// exact-path routes.
     model_list: ModelServer,
+    issuer: TokenIssuer,
+    /// A valid access token from `issuer`, sent with every request unless a test says otherwise.
+    token: String,
 }
 
 impl Setup {
@@ -207,7 +342,7 @@ impl Setup {
 
     /// Starts the gateway with `frontend_policies` added to its `frontendPolicies` section.
     async fn start_with(mut frontend_policies: Value) -> Self {
-        let gateway_checks = ExtAuthzServer::start_answering(route_by_model)
+        let gateway_checks = ExtAuthzServer::start_answering(gateway_check)
             .await
             .expect("start gateway check service");
         let server_checks = ExtAuthzServer::start()
@@ -217,7 +352,10 @@ impl Setup {
         let a_fallback = ModelServer::start().await.expect("start a-fallback");
         let b_only = ModelServer::start().await.expect("start b-only");
         let e_only = ModelServer::start().await.expect("start e-only");
+        let k_only = KServeServer::start().await.expect("start k-only");
         let model_list = ModelServer::start().await.expect("start model list server");
+        let issuer = TokenIssuer::start().await.expect("start token issuer");
+        let token = issuer.access_token("alice").expect("mint access token");
         let logs = OtlpLogsReceiver::start().await.expect("start log receiver");
         // Every request's log record carries the id the gateway check gave it.
         frontend_policies["accessLog"] = json!({
@@ -238,12 +376,23 @@ impl Setup {
             "frontendPolicies": frontend_policies,
             "gateways": {"default": {
                 "port": LISTENER_PORT,
+                // Sign-in runs before the check, which then sees the verified identity. See the
+                // module comment for why these modes.
+                "jwtAuth": {
+                    "mode": "permissive",
+                    "issuer": issuer.issuer(),
+                    "audiences": [DEFAULT_AUDIENCE],
+                    "jwks": {"url": issuer.jwks_url_from_gateway()},
+                },
+                "apiKey": {
+                    "mode": "optional",
+                    "keys": [{
+                        "keyHash": sha256_reference(API_KEY),
+                        "metadata": {"team": API_KEY_TEAM},
+                    }],
+                },
                 // Runs before a route is chosen, so the header it sets can choose the route.
-                "extAuthz": check_policy(
-                    &gateway_checks,
-                    json!({"check": "gateway"}),
-                    "json(request.body).model",
-                ),
+                "extAuthz": gateway_check_policy(&gateway_checks),
             }},
             "routes": [
                 {
@@ -267,6 +416,7 @@ impl Setup {
                         &["completions", "embeddings"],
                     )],
                 ]),
+                kserve_group_route(GROUP_K, K_ONLY, &k_only, &server_checks),
             ],
         }))
         .await
@@ -280,14 +430,44 @@ impl Setup {
             a_fallback,
             b_only,
             e_only,
+            k_only,
             model_list,
+            issuer,
+            token,
         }
+    }
+
+    /// A `method` request to `path` on the gateway, signed in with the default access token.
+    fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.anonymous(method, path).bearer_auth(&self.token)
+    }
+
+    /// A `method` request to `path` on the gateway without credentials.
+    fn anonymous(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.gateway
+            .client()
+            .request(method, self.gateway.url(path))
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.request(reqwest::Method::GET, path)
+    }
+
+    fn post(&self, path: &str) -> RequestBuilder {
+        self.request(reqwest::Method::POST, path)
     }
 
     /// Sends a chat completion request for `model`, optionally with a group header of the
     /// caller's own.
     async fn chat(&self, model: &str, group_header: Option<&str>) -> (StatusCode, String) {
         self.chat_with_message(model, "Hello", group_header).await
+    }
+
+    /// Sends a chat completion request for `model` built on `request`, which carries the
+    /// credentials and headers under test.
+    async fn chat_as(&self, request: RequestBuilder, model: &str) -> (StatusCode, String) {
+        let body = json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]});
+        send(request.json(&body)).await
     }
 
     /// Sends a chat completion request for `model` with `message` as the user's message.
@@ -297,14 +477,10 @@ impl Setup {
         message: &str,
         group_header: Option<&str>,
     ) -> (StatusCode, String) {
-        let mut request = self
-            .gateway
-            .client()
-            .post(self.gateway.url("/v1/chat/completions"))
-            .json(&json!({
-                "model": model,
-                "messages": [{"role": "user", "content": message}],
-            }));
+        let mut request = self.post("/v1/chat/completions").json(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": message}],
+        }));
         if let Some(group) = group_header {
             request = request.header(GROUP_HEADER, group);
         }
@@ -389,8 +565,12 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
         "{MODEL_B} went elsewhere"
     );
 
-    // The caller names group A, but the gateway check replaces the header with model B's group.
-    let (status, body) = setup.chat(MODEL_B, Some(GROUP_A)).await;
+    // The caller names group A and sends its own request id, but the gateway check replaces both.
+    let forged = setup
+        .post("/v1/chat/completions")
+        .header(GROUP_HEADER, GROUP_A)
+        .header(REQUEST_ID_HEADER, "chosen-by-the-caller");
+    let (status, body) = setup.chat_as(forged, MODEL_B).await;
     assert_reply(status, &body, "model B with a forged group header");
     assert_eq!(
         setup.server_requests(),
@@ -403,6 +583,27 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
         forwarded_groups,
         vec![GROUP_B],
         "the caller's group header was kept alongside the check's"
+    );
+    let issued_id = setup.gateway_checks.issued_ids()[2].clone();
+    let forwarded_ids: Vec<_> = forwarded[1]
+        .headers
+        .get_all(REQUEST_ID_HEADER)
+        .iter()
+        .collect();
+    assert_eq!(
+        forwarded_ids,
+        vec![issued_id.as_str()],
+        "the server should receive only the id the gateway check issued"
+    );
+    let records = wait_for_otlp_records(&setup.logs, 3).await;
+    let ids_in_records: Vec<_> = records
+        .iter()
+        .filter_map(|record| string_attribute(record, REQUEST_ID_FIELD))
+        .collect();
+    assert!(
+        ids_in_records.contains(&issued_id.as_str())
+            && !ids_in_records.contains(&"chosen-by-the-caller"),
+        "the log records should carry the issued id, not the caller's: {ids_in_records:?}"
     );
 
     let (status, body) = setup.chat("model-without-a-group", Some(GROUP_A)).await;
@@ -451,23 +652,27 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
 
 /// A request that names no model cannot reach a server group, even with a valid group header
 /// forged by the caller: the gateway check refuses it unless its exact path is one of the model
-/// list paths, and for those it removes the caller's group header, so only the exact-path model
-/// list route matches.
+/// list or KServe server paths, and for those it removes the caller's group and request id
+/// headers, so only the exact-path routes to the companion service match.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_without_a_model_cannot_reach_a_server_group() {
     let setup = Setup::start().await;
 
-    // Paths under the group routes' prefix, with no body and with a body that names no model.
+    // Paths under the group routes' prefixes, with no body and with a body that names no model.
     let forged = [
-        setup.gateway.client().get(setup.gateway.url("/v1/foo")),
+        setup.get("/v1/foo").header(GROUP_HEADER, GROUP_A),
         setup
-            .gateway
-            .client()
-            .post(setup.gateway.url("/v1/chat/completions"))
-            .json(&json!({"messages": [{"role": "user", "content": "Hello"}]})),
+            .get("/v2/repository/index")
+            .header(GROUP_HEADER, GROUP_K),
+        setup.get("/v2/models/").header(GROUP_HEADER, GROUP_K),
+        setup
+            .post("/v1/chat/completions")
+            .json(&json!({"messages": [{"role": "user", "content": "Hello"}]}))
+            .header(GROUP_HEADER, GROUP_A),
     ];
+    let forged_count = forged.len();
     for request in forged {
-        let (status, body) = send(request.header(GROUP_HEADER, GROUP_A)).await;
+        let (status, body) = send(request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(body, NO_MODEL_BODY);
     }
@@ -477,12 +682,22 @@ async fn requests_without_a_model_cannot_reach_a_server_group() {
         "a request without a model reached a server group"
     );
     assert_eq!(setup.server_checks.check_count(), 0);
+    assert_eq!(setup.k_only.requests().len(), 0);
     assert_eq!(setup.model_list.request_count(), 0);
 
-    // The model list is allowed without a model, and the forged header is removed on the way.
+    // The model lists and the KServe server paths are allowed without a model, and the forged
+    // group and request id headers are removed on the way.
     for path in PATHS_WITHOUT_A_MODEL {
-        let request = setup.gateway.client().get(setup.gateway.url(path));
-        let (status, body) = send(request.header(GROUP_HEADER, GROUP_A)).await;
+        let group = if path.starts_with("/v2") {
+            GROUP_K
+        } else {
+            GROUP_A
+        };
+        let request = setup
+            .get(path)
+            .header(GROUP_HEADER, group)
+            .header(REQUEST_ID_HEADER, "chosen-by-the-caller");
+        let (status, body) = send(request).await;
         assert_eq!(status, StatusCode::OK, "{path}; body: {body}");
     }
     let listed = setup.model_list.requests();
@@ -492,11 +707,21 @@ async fn requests_without_a_model_cannot_reach_a_server_group() {
         listed
             .iter()
             .all(|request| request.header(GROUP_HEADER).is_none()),
-        "the caller's group header reached the model list"
+        "the caller's group header reached the companion service"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|request| request.header(REQUEST_ID_HEADER).is_none()),
+        "the caller's request id reached the companion service"
     );
     assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
+    assert_eq!(setup.k_only.requests().len(), 0);
     assert_eq!(setup.server_checks.check_count(), 0);
-    assert_eq!(setup.gateway_checks.check_count(), 4);
+    assert_eq!(
+        setup.gateway_checks.check_count(),
+        forged_count + PATHS_WITHOUT_A_MODEL.len()
+    );
 }
 
 /// The server check runs before every attempt, not once per request: a retry to the same server
@@ -598,9 +823,7 @@ async fn embedding_requests_reach_their_group_with_a_server_check_and_a_cost() {
     let setup = Setup::start().await;
 
     let request = setup
-        .gateway
-        .client()
-        .post(setup.gateway.url("/v1/embeddings"))
+        .post("/v1/embeddings")
         .json(&json!({"model": MODEL_E, "input": "Hello"}));
     let (status, body) = send(request).await;
     assert_eq!(status, StatusCode::OK, "embedding request; body: {body}");
@@ -668,4 +891,169 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
         "the check should see the model only in the body within the limit"
     );
     assert_eq!(setup.server_requests(), [1, 0, 0, 0]);
+}
+
+/// Sign-in happens before the gateway check, which sees the verified identity and refuses a
+/// request without one. A credential that is neither a valid token nor a known API key is
+/// refused by agentgateway before the check; a request with no credential, or with a verified
+/// token that is not an access token, is refused by the check. Nothing refused reaches a server
+/// check or a server.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_check_requires_a_verified_token_or_api_key() {
+    let setup = Setup::start().await;
+    let mut expired = setup.issuer.standard_claims("alice");
+    expired["exp"] = json!(1_000_000);
+    let expired = setup
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &expired)
+        .expect("mint expired token");
+    let id_token = setup
+        .issuer
+        .mint(Some("JWT"), &setup.issuer.standard_claims("alice"))
+        .expect("mint token of another type");
+    let untyped = setup
+        .issuer
+        .mint(None, &setup.issuer.standard_claims("alice"))
+        .expect("mint token without a type");
+    let post = |credential: Option<&str>| {
+        let request = setup.anonymous(reqwest::Method::POST, "/v1/chat/completions");
+        match credential {
+            Some(credential) => request.bearer_auth(credential),
+            None => request,
+        }
+    };
+
+    // (what, credential, refused before the check by agentgateway)
+    let refused = [
+        ("no credential", None, false),
+        ("an expired token", Some(expired.as_str()), true),
+        ("a malformed token", Some("aaa.bbb.ccc"), true),
+        ("an unknown API key", Some("not-a-known-key"), true),
+        ("a token of type JWT", Some(id_token.as_str()), false),
+        ("a token without a type", Some(untyped.as_str()), false),
+    ];
+    for (what, credential, before_the_check) in refused {
+        let checks_before = setup.gateway_checks.check_count();
+        let (status, body) = setup.chat_as(post(credential), MODEL_B).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}; body: {body}");
+        let checked = setup.gateway_checks.check_count() - checks_before;
+        if before_the_check {
+            assert_eq!(checked, 0, "{what} reached the gateway check");
+        } else {
+            assert_eq!(checked, 1, "{what} was not checked");
+            assert_eq!(body, SIGN_IN_BODY, "{what}");
+        }
+    }
+    assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
+    assert_eq!(setup.server_checks.check_count(), 0);
+
+    // A valid access token: the check sees its claims, and the token does not go upstream.
+    let (status, body) = setup.chat_as(post(Some(&setup.token)), MODEL_B).await;
+    assert_reply(status, &body, "a valid access token");
+    let checks = setup.gateway_checks.checks();
+    let token = checked_metadata(checks.last().expect("checked"), TOKEN_ENTRY)
+        .expect("the check sees the verified token");
+    assert_eq!(token["claims"]["sub"], "alice", "{token}");
+    assert_eq!(token["typ"], ACCESS_TOKEN_TYPE, "{token}");
+
+    // A known API key: the check sees its team, and the key does not go upstream.
+    let (status, body) = setup.chat_as(post(Some(API_KEY)), MODEL_B).await;
+    assert_reply(status, &body, "a known API key");
+    let checks = setup.gateway_checks.checks();
+    let check = checks.last().expect("checked");
+    let key = checked_metadata(check, KEY_ENTRY).expect("the check sees the API key");
+    assert_eq!(key["apiKey"]["team"], API_KEY_TEAM, "{key}");
+    assert_eq!(key["apiKey"]["key"], "<redacted>", "{key}");
+    assert_eq!(checked_metadata(check, TOKEN_ENTRY), None);
+
+    assert_eq!(setup.server_requests(), [0, 0, 2, 0]);
+    assert!(
+        setup
+            .b_only
+            .requests()
+            .iter()
+            .all(|request| request.header("authorization").is_none()),
+        "a caller's credential reached the model server"
+    );
+}
+
+/// KServe requests name their model in the path, not the body, and a binary tensor body has no
+/// model field at all. The gateway check reads the model from `/v2/models/{name}/...`, so JSON and
+/// binary inference requests reach the model's group, with the server check carrying the server's
+/// label and the model; a KServe model in no group is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
+    let setup = Setup::start().await;
+    let (header_length, binary) = binary_body();
+
+    let json_request = setup
+        .post(INFER_PATH)
+        .header("content-type", "application/json")
+        .body(JSON_BODY.to_vec());
+    let binary_request = setup
+        .post(INFER_PATH)
+        .header("content-type", "application/octet-stream")
+        .header("inference-header-content-length", header_length.to_string())
+        .body(binary.clone());
+    for (what, request) in [("JSON body", json_request), ("binary body", binary_request)] {
+        let (status, body) = send(request).await;
+        assert_inference_reply(status, &body, what);
+    }
+    let received = setup.k_only.requests();
+    assert_eq!(received.len(), 2);
+    assert!(
+        received[0].body.as_ref() == JSON_BODY && received[1].body == binary,
+        "the bodies did not reach the server unchanged"
+    );
+    assert_eq!(
+        setup.server_checks(),
+        vec![pair(K_ONLY, MODEL_K), pair(K_ONLY, MODEL_K)]
+    );
+
+    let (status, body) = send(
+        setup
+            .post("/v2/models/model-in-no-group/infer")
+            .header("content-type", "application/json")
+            .body(JSON_BODY.to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(body, UNKNOWN_MODEL_BODY);
+    assert_eq!(setup.k_only.requests().len(), 2);
+    assert_eq!(setup.server_checks.check_count(), 2);
+    assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
+}
+
+/// The server check decides before the server is called: when it refuses an attempt, that server
+/// receives nothing and the caller gets the check's answer. Here the fallback's check refuses the
+/// failover attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_server_check_keeps_the_request_from_that_server() {
+    let setup = Setup::start().await;
+    setup.a_primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    setup.server_checks.queue_decisions([
+        Decision::Allow,
+        Decision::Allow,
+        Decision::Deny {
+            status: 429,
+            body: "budget used up".to_owned(),
+        },
+    ]);
+
+    let (status, body) = setup.chat(MODEL_A, None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_eq!(body, "budget used up");
+    assert_eq!(
+        setup.server_checks(),
+        vec![
+            pair(A_PRIMARY, MODEL_A),
+            pair(A_PRIMARY, MODEL_A),
+            pair(A_FALLBACK, MODEL_A),
+        ]
+    );
+    assert_eq!(
+        setup.server_requests(),
+        [2, 0, 0, 0],
+        "the fallback server was called although its check refused the attempt"
+    );
 }

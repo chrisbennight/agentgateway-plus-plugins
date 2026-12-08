@@ -77,9 +77,12 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | A 429 denial with a body and a `retry-after` header reaches the caller unchanged from the route-level and the backend-level check, and the model server is not called. | `budget_refusals::route_level_budget_refusal_reaches_the_caller_unchanged`, `budget_refusals::backend_level_budget_refusal_reaches_the_caller_unchanged` |
 | | The request id handed out by the route-level check cannot be chosen by the caller; the trace id can. | `cost_reports::caller_cannot_choose_the_request_id_but_chooses_the_trace_id` |
 | | An explicit `config.standardAttributes.user` is the user (`agentgateway.user`) in the access log and its OTLP export; without it, the token's email is used. | `cost_reports::explicit_standard_user_attribute_is_the_recorded_user` |
-| | A listener-level `extAuthz` runs before a route is chosen and a header set by its allowing answer chooses the route, so two models sent to one address reach two server groups; a group header sent by the caller is replaced; a model without a group is refused before any server is called, even with a forged valid group header. | `model_groups::each_model_reaches_its_own_server_group_through_one_entry_point` |
+| | A listener-level `extAuthz` runs before a route is chosen and a header set by its allowing answer chooses the route, so two models sent to one address reach two server groups; a group header sent by the caller is replaced; a model without a group is refused before any server is called, even with a forged valid group header; a caller's request id is replaced, so the server and the OTLP record see only the issued one. | `model_groups::each_model_reaches_its_own_server_group_through_one_entry_point` |
 | | The backend-level `extAuthz` on each server of an `ai` backend runs before every attempt, including a retry and a failover to the next priority group within the same request (with `attempts: 2`), with the server's label and the model; the listener-level check runs once per request, and the request id it hands out reaches every attempt's check and the request's one OTLP record. | `model_groups::server_check_runs_before_every_attempt_including_retries_and_failover` |
-| | A request that names no model cannot reach a server group, even with a forged group header: `GET /v1/foo` and a chat request without a model are refused, and `/v1/models` and `/models` reach only the exact-path model list route, with the caller's group header removed. | `model_groups::requests_without_a_model_cannot_reach_a_server_group` |
+| | A request that names no model cannot reach a server group, even with forged group and request id headers: `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request without a model are refused, and `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` reach only their exact-path routes, with the caller's headers removed. | `model_groups::requests_without_a_model_cannot_reach_a_server_group` |
+| | Sign-in at the listener, before the check: `jwtAuth` (`permissive`) then `apiKey` (`optional`) on the same `Authorization` header. An expired or malformed token or an unknown key is refused with 401 before the check; a request with no credential, or with a verified token whose type is not an access token, reaches the check, which refuses it with 401; a valid token or known key is routed, the check sees the token's claims and type or the key's team, and the credential does not go upstream. With `jwtAuth` in `optional` mode every API key was refused as an invalid token (checked by hand). | `model_groups::gateway_check_requires_a_verified_token_or_api_key` |
+| | KServe requests, with JSON and binary bodies, reach their group by the model in the path (`/v2/models/{name}/...`), unchanged, with the server check carrying the label and the model; a KServe model in no group is refused. | `model_groups::kserve_requests_reach_their_group_by_the_model_in_the_path` |
+| | When a server check refuses an attempt (here the failover attempt), that server receives nothing and the caller gets the check's answer. | `model_groups::a_refused_server_check_keeps_the_request_from_that_server` |
 | | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
 | | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
 
@@ -209,13 +212,25 @@ match on the model in the body. The tests in `model_groups` join the two with a 
 gateways:
   default:
     port: 3000
-    # Runs before a route is chosen. The companion service maps the model to its server group
-    # and answers with `x-agw-plus-model-group` and a new `x-agw-plus-request-id`, replacing any
-    # value the caller sent. It refuses a model in no group, and a request without a model
-    # unless its exact path is /v1/models or /models; for those it removes both headers.
+    # Sign-in before the check; tokens and keys share the Authorization header.
+    jwtAuth: {mode: permissive, issuer: ..., audiences: [...], jwks: {url: ...}}
+    apiKey: {mode: optional, keys: [{keyHash: "sha256:<hex>", metadata: {team: blue}}]}
+    # Runs before a route is chosen. The companion service refuses a request without a verified
+    # access token or API key (401), maps the model (from the body, or the path for KServe) to
+    # its server group, and answers with `x-agw-plus-model-group` and a new
+    # `x-agw-plus-request-id`, replacing any value the caller sent. It refuses a model in no
+    # group, and a request without a model unless its exact path is a model list or KServe
+    # server path; for those it removes both headers.
     extAuthz:
       host: companion:9000
-      protocol: {grpc: {metadata: {agw-plus: "{'model': json(request.body).model}"}}}
+      protocol:
+        grpc:
+          metadata:
+            agw-plus: "{'model': json(request.body).model}"
+            agw-plus-token: >-
+              {'claims': jwt, 'typ': unvalidatedJwtPayload("x." +
+              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
+            agw-plus-key: "{'apiKey': apiKey}"
 routes:
 - name: group-a
   matches:
