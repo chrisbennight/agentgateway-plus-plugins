@@ -263,8 +263,9 @@ impl Gateway {
         }
     }
 
-    /// Like [`Gateway::logs`], but without blocking the async runtime.
-    async fn logs_now(&self) -> String {
+    /// Like [`Gateway::logs`], but without blocking the async runtime, and giving up (with a note
+    /// in place of the logs) if `docker logs` does not finish in time.
+    pub async fn logs_now(&self) -> String {
         let args = ["logs", "--timestamps", &self.name].map(str::to_owned);
         match docker_output(&args).await {
             Ok(output) => format!(

@@ -89,9 +89,10 @@ pub fn assert_cost(actual: f64, expected: f64, what: &str) {
 ///
 /// The gateway must use `config.logging.format: json`. Each output line is a timestamp added by
 /// Docker followed by one JSON object; request entries have `"scope": "request"`.
-pub fn access_log(gateway: &Gateway) -> Vec<Value> {
+pub async fn access_log(gateway: &Gateway) -> Vec<Value> {
     gateway
-        .logs()
+        .logs_now()
+        .await
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, entry)| entry))
         .filter_map(|entry| serde_json::from_str::<Value>(entry).ok())
@@ -101,17 +102,18 @@ pub fn access_log(gateway: &Gateway) -> Vec<Value> {
 
 /// Waits until the access log has at least `count` request entries and returns them.
 pub async fn wait_for_access_log(gateway: &Gateway, count: usize) -> Vec<Value> {
-    poll_until(REPORT_TIMEOUT, Duration::from_millis(200), || async {
-        let entries = access_log(gateway);
+    let found = poll_until(REPORT_TIMEOUT, Duration::from_millis(200), || async {
+        let entries = access_log(gateway).await;
         (entries.len() >= count).then_some(entries)
     })
-    .await
-    .unwrap_or_else(|| {
-        panic!(
+    .await;
+    match found {
+        Some(entries) => entries,
+        None => panic!(
             "fewer than {count} access log entries after {REPORT_TIMEOUT:?}: {:?}",
-            access_log(gateway)
-        )
-    })
+            access_log(gateway).await
+        ),
+    }
 }
 
 /// Waits until the receiver has at least `count` log records and returns them.

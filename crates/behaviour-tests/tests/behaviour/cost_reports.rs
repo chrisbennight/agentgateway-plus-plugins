@@ -13,7 +13,7 @@ use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header};
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS};
-use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
+use behaviour_tests::otlp::{OtlpLogsReceiver, attribute, int_attribute, string_attribute};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -209,8 +209,11 @@ async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
         (REQUEST_ID_HEADER, "chosen-by-the-caller"),
         ("traceparent", CALLER_TRACEPARENT),
     ];
-    for _ in 0..2 {
-        let reply = chat(&gateway, "any-model", &caller_headers).await;
+    // The requests ask for different models, so each report can be told apart. They are sent one
+    // after the other, so the n-th id handed out belongs to the n-th request.
+    let models = ["first-model", "second-model"];
+    for model_name in models {
+        let reply = chat(&gateway, model_name, &caller_headers).await;
         assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
     }
 
@@ -239,15 +242,33 @@ async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
         );
     }
 
+    let upstream = model.requests();
+    for (index, model_name) in models.iter().enumerate() {
+        let request = &upstream[index];
+        assert_eq!(
+            request.json().map(|body| body["model"].clone()),
+            Some(json!(model_name)),
+            "upstream requests arrived out of order"
+        );
+        assert_eq!(
+            request.header(REQUEST_ID_HEADER),
+            Some(issued[index].as_str())
+        );
+    }
+
     let records = wait_for_otlp_records(&otlp, 2).await;
-    let mut exported_ids: Vec<_> = records
-        .iter()
-        .map(|record| string_attribute(record, REQUEST_ID_FIELD).map(str::to_owned))
-        .collect();
-    exported_ids.sort();
-    let mut expected_ids: Vec<_> = issued.iter().cloned().map(Some).collect();
-    expected_ids.sort();
-    assert_eq!(exported_ids, expected_ids);
+    assert_eq!(records.len(), 2, "{records:?}");
+    for (index, model_name) in models.iter().enumerate() {
+        let record = records
+            .iter()
+            .find(|record| string_attribute(record, "gen_ai.request.model") == Some(model_name))
+            .unwrap_or_else(|| panic!("no OTLP record for {model_name}: {records:?}"));
+        assert_eq!(
+            string_attribute(record, REQUEST_ID_FIELD),
+            Some(issued[index].as_str()),
+            "the report for {model_name} carries another request's id"
+        );
+    }
     for record in &records {
         let trace_id: String = record
             .trace_id
@@ -267,9 +288,16 @@ async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_price_replaces_the_built_in_price() {
     let model = ModelServer::start().await.expect("start model server");
-    let config = |catalog: Value| {
+    let built_in_otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let overridden_otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let config = |catalog: Value, otlp: &OtlpLogsReceiver| {
         json!({
             "config": {"logging": {"format": "json"}, "modelCatalog": catalog},
+            "frontendPolicies": {"accessLog": {"otlp": {"host": address_from_gateway(otlp.port())}}},
             "gateways": {"default": {"port": LISTENER_PORT}},
             "routes": [{
                 "name": "chat",
@@ -283,13 +311,11 @@ async fn custom_price_replaces_the_built_in_price() {
         })
     };
     let (built_in, overridden) = tokio::join!(
-        Gateway::start(config(json!([]))),
-        Gateway::start(config(json!([price_overlay(
-            "openai",
-            BUILT_IN_MODEL,
-            "1000",
-            "2000"
-        )]))),
+        Gateway::start(config(json!([]), &built_in_otlp)),
+        Gateway::start(config(
+            json!([price_overlay("openai", BUILT_IN_MODEL, "1000", "2000")]),
+            &overridden_otlp
+        )),
     );
     let built_in = built_in.expect("start gateway with built-in prices");
     let overridden = overridden.expect("start gateway with the overlay");
@@ -310,11 +336,26 @@ async fn custom_price_replaces_the_built_in_price() {
             .as_str()
             .unwrap_or_else(|| panic!("no cost with the overlay: {overridden_entry}")),
     );
-    assert_cost(overridden_cost, expected_cost(1000.0, 2000.0), "overlay");
+    let overlay_cost = expected_cost(1000.0, 2000.0);
+    assert_cost(overridden_cost, overlay_cost, "access log with the overlay");
     assert!(
         (built_in_cost - overridden_cost).abs() > 1e-9,
         "the built-in cost {built_in_cost} equals the overlay's, so the test proves nothing"
     );
+
+    // The OTLP export and the cost counter the ledger is reconciled against agree.
+    for (gateway, otlp, cost, what) in [
+        (&built_in, &built_in_otlp, built_in_cost, "built-in"),
+        (&overridden, &overridden_otlp, overlay_cost, "overlay"),
+    ] {
+        let record = &wait_for_otlp_records(otlp, 1).await[0];
+        let exported = string_attribute(record, COST_FIELD)
+            .unwrap_or_else(|| panic!("{what}: no {COST_FIELD} text attribute: {record:?}"));
+        assert_cost(parse_cost(exported), cost, &format!("{what} OTLP export"));
+        let (_, series) = wait_for_model_metric(gateway, COST_METRIC, BUILT_IN_MODEL).await;
+        assert_eq!(series.len(), 1, "{what}: {series:?}");
+        assert_cost(series[0].value, cost, &format!("{what} cost metric"));
+    }
 }
 
 /// A model with no price at all is reported with its token counts but without a cost, in the
@@ -344,13 +385,18 @@ async fn model_without_a_price_is_reported_without_a_cost() {
     assert_eq!(entry["gen_ai.usage.output_tokens"], OUTPUT_TOKENS);
 
     let record = &wait_for_otlp_records(&otlp, 1).await[0];
+    // Absent with any value type, not only as text.
     assert!(
-        string_attribute(record, COST_FIELD).is_none(),
+        attribute(record, COST_FIELD).is_none(),
         "OTLP record: {record:?}"
     );
     assert_eq!(
         int_attribute(record, "gen_ai.usage.input_tokens"),
         Some(i64::try_from(INPUT_TOKENS).expect("small"))
+    );
+    assert_eq!(
+        int_attribute(record, "gen_ai.usage.output_tokens"),
+        Some(i64::try_from(OUTPUT_TOKENS).expect("small"))
     );
 
     // The lookup is counted when the request is priced, so once it appears any cost would too.

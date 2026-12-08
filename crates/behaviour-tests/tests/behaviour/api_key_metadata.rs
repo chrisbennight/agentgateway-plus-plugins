@@ -1,9 +1,11 @@
 //! How an API key's metadata, including its team, reaches the authorization service.
 //!
 //! The companion service charges an API key's requests to the team named in the key's metadata
-//! and refuses a key without a team, so the check must see that metadata. The deployment keeps
-//! API keys in agentgateway's Postgres store (standalone mode, `hybrid` storage), where keys are
-//! created through the admin API.
+//! and refuses a key without a team, so the check must see that metadata. The deployment writes
+//! API keys in agentgateway's configuration file under the route-level `apiKey` policy, as
+//! `keyHash` entries with `team` metadata, because only those keys get both the route-level and
+//! the backend-level check. The tests of keys in agentgateway's Postgres store (standalone mode,
+//! `hybrid` storage, created through the admin API) only record why that store is not used.
 //!
 //! agentgateway does not send API key metadata to the authorization service by default: the
 //! policy must put it in the check's metadata with a CEL expression (`protocol.grpc.metadata`).
