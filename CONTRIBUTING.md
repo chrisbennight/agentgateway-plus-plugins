@@ -17,7 +17,6 @@ You need:
 - **Rust**, installed with [rustup](https://rustup.rs/). The repository's `rust-toolchain.toml`
   selects the exact toolchain, and rustup installs it the first time you run `cargo`.
 - **cargo-deny**, for the dependency checks: `cargo install --locked cargo-deny`.
-- **Docker**, for the tests that run agentgateway and the full stack.
 
 ## Run the checks
 
