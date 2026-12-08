@@ -1,9 +1,9 @@
 //! How agentgateway routes requests: exact-path routes, plain routes with several backends, and
 //! the upstream paths chosen for LLM providers.
 
+use behaviour_tests::UNREACHABLE_FROM_GATEWAY;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::model_server::{LISTED_MODEL, ModelServer, REPLY_TEXT};
-use behaviour_tests::unreachable_address;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -83,19 +83,63 @@ async fn exact_v1_models_route_takes_priority_over_the_built_in_model_list() {
     );
 }
 
-/// Sends `count` requests to `path` and returns how many succeeded and the statuses of the rest.
-async fn spread_requests(gateway: &Gateway, path: &str, count: usize) -> (usize, Vec<StatusCode>) {
-    let mut successes = 0;
-    let mut failures = Vec::new();
+/// The statuses the caller received, in the order the requests were sent.
+struct Outcomes(Vec<StatusCode>);
+
+impl Outcomes {
+    fn successes(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count()
+    }
+
+    fn failures(&self) -> Vec<StatusCode> {
+        self.0
+            .iter()
+            .copied()
+            .filter(|status| *status != StatusCode::OK)
+            .collect()
+    }
+
+    /// True when some request failed after an earlier request had succeeded.
+    fn fails_after_a_success(&self) -> bool {
+        self.0
+            .iter()
+            .skip_while(|status| **status != StatusCode::OK)
+            .any(|status| *status != StatusCode::OK)
+    }
+
+    /// Checks the pattern that shows there is no failover: some requests succeed, some fail, and
+    /// failures keep happening after successes have started.
+    fn assert_no_failover(&self, route: &str) {
+        assert!(
+            self.successes() > 0,
+            "{route}: no request succeeded, so the healthy backend was never used: {:?}",
+            self.0
+        );
+        assert!(
+            !self.failures().is_empty(),
+            "{route}: every request succeeded, so requests to the broken backend were passed on: {:?}",
+            self.0
+        );
+        assert!(
+            self.fails_after_a_success(),
+            "{route}: failures stopped once requests began to succeed, which looks like failover \
+             or the broken backend being taken out of rotation: {:?}",
+            self.0
+        );
+    }
+}
+
+/// Sends `count` requests to `path`, one after another, and returns the statuses received.
+async fn send_in_sequence(gateway: &Gateway, path: &str, count: usize) -> Outcomes {
+    let mut statuses = Vec::with_capacity(count);
     for _ in 0..count {
         let (status, _) = get(gateway, path, None).await;
-        if status == StatusCode::OK {
-            successes += 1;
-        } else {
-            failures.push(status);
-        }
+        statuses.push(status);
     }
-    (successes, failures)
+    Outcomes(statuses)
 }
 
 /// A plain route with several backends spreads requests across them by weight, and a request
@@ -103,17 +147,22 @@ async fn spread_requests(gateway: &Gateway, path: &str, count: usize) -> (usize,
 /// a healthy backend is listed. This is why KServe server groups are configured as AI providers,
 /// which do support failover, instead of as plain routes.
 ///
-/// Each route lists a broken backend and a healthy one with equal weight, and receives
-/// `REQUESTS` requests. About half go to the broken backend; the chance that none do is 2^-20.
-/// With failover, every request would succeed. Without it, some fail, and the healthy backend
-/// receives exactly the requests that succeeded, so no failed request was passed on to it.
+/// Each route lists a broken backend and a healthy one with equal weight. With failover, every
+/// request would succeed. Without it, the test expects successes, failures, and a failure after a
+/// success (failures keep happening, rather than stopping because the gateway began to avoid the
+/// broken backend). The healthy backend must receive exactly the requests that succeeded, so no
+/// failed request was passed on to it.
+///
+/// If each request picks a backend at random with even odds, the only sequences that miss that
+/// pattern are all the failures followed by all the successes: `REQUESTS + 1` sequences out of
+/// `2^REQUESTS`. With 40 requests that is 41 in 2^40, about 4 in 100 billion, so the test does not
+/// fail by chance. A gateway that alternates between backends always shows the pattern.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_route_with_several_backends_does_not_fail_over() {
-    const REQUESTS: usize = 20;
+    const REQUESTS: usize = 40;
     let healthy = ModelServer::start().await.expect("start healthy server");
     let failing = ModelServer::start().await.expect("start failing server");
     failing.fail_with(StatusCode::SERVICE_UNAVAILABLE);
-    let unreachable = unreachable_address().await.expect("pick an unused port");
     let gateway = Gateway::start(config_with_routes(json!([
         {
             "name": "failing-and-healthy",
@@ -127,7 +176,7 @@ async fn plain_route_with_several_backends_does_not_fail_over() {
             "name": "unreachable-and-healthy",
             "matches": [{"path": {"exact": "/unreachable"}}],
             "backends": [
-                {"host": unreachable, "weight": 1},
+                {"host": UNREACHABLE_FROM_GATEWAY, "weight": 1},
                 {"host": healthy.address_from_gateway(), "weight": 1},
             ],
         },
@@ -136,11 +185,9 @@ async fn plain_route_with_several_backends_does_not_fail_over() {
     .expect("start gateway");
 
     // A backend that answers with an error: the caller gets that error.
-    let (successes, failures) = spread_requests(&gateway, "/failing", REQUESTS).await;
-    assert!(
-        !failures.is_empty(),
-        "all {REQUESTS} requests succeeded, so failed requests were passed to the healthy backend"
-    );
+    let outcomes = send_in_sequence(&gateway, "/failing", REQUESTS).await;
+    outcomes.assert_no_failover("/failing");
+    let failures = outcomes.failures();
     assert!(
         failures
             .iter()
@@ -148,20 +195,21 @@ async fn plain_route_with_several_backends_does_not_fail_over() {
         "the failing backend's own status should reach the caller: {failures:?}"
     );
     assert_eq!(failing.request_count(), failures.len());
-    assert_eq!(healthy.request_count(), successes);
+    assert_eq!(healthy.request_count(), outcomes.successes());
 
     // A backend that cannot be reached: the caller gets a server error.
     let healthy_before = healthy.request_count();
-    let (successes, failures) = spread_requests(&gateway, "/unreachable", REQUESTS).await;
-    assert!(
-        !failures.is_empty(),
-        "all {REQUESTS} requests succeeded, so requests were passed on from the unreachable backend"
-    );
+    let outcomes = send_in_sequence(&gateway, "/unreachable", REQUESTS).await;
+    outcomes.assert_no_failover("/unreachable");
+    let failures = outcomes.failures();
     assert!(
         failures.iter().all(StatusCode::is_server_error),
         "an unreachable backend should give the caller a server error: {failures:?}"
     );
-    assert_eq!(healthy.request_count() - healthy_before, successes);
+    assert_eq!(
+        healthy.request_count() - healthy_before,
+        outcomes.successes()
+    );
 }
 
 /// An Anthropic-format request for `model`, sent to the gateway's `/v1/messages` endpoint.

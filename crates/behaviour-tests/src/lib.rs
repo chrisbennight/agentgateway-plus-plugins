@@ -39,17 +39,15 @@ pub fn address_from_gateway(port: u16) -> String {
     format!("{HOST_FROM_GATEWAY}:{port}")
 }
 
-/// Returns an address on which nothing listens, for testing how the gateway handles a server it
-/// cannot reach.
+/// An address the gateway cannot reach, for testing how it handles a server that is down.
 ///
-/// The port is taken from the operating system and released at once, so it is unlikely to be
-/// reused during a test.
-pub async fn unreachable_address() -> Result<String> {
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(address_from_gateway(port))
-}
+/// It is port 1 on the loopback interface of the gateway's own container. Each container has its
+/// own network namespace in which only agentgateway listens, on the ports this harness configures,
+/// so connections there are refused at once, and no other process on the machine can start
+/// listening there during a test. A port on the test machine would not do: a released port can be
+/// taken by another process, and macOS silently drops connections to a port that is bound but not
+/// listening instead of refusing them.
+pub const UNREACHABLE_FROM_GATEWAY: &str = "127.0.0.1:1";
 
 /// Binds a listener on all interfaces on a port chosen by the operating system.
 ///

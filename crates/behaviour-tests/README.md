@@ -6,8 +6,21 @@ with its own configuration, points it at fake servers running inside the test pr
 what the gateway does. Every upstream the gateway is configured to call is one of these fakes, so
 the tests need no internet access or accounts.
 
-The image is pinned by digest in [`deploy/agentgateway.image`](../../deploy/agentgateway.image),
-the only place it is written down. Change it there to test an upgrade.
+The image is pinned in [`deploy/agentgateway.image`](../../deploy/agentgateway.image), the only
+place it is written down, as `repository:version@digest`. Docker uses the digest; the version tag
+records which release it is. Change it there to test an upgrade.
+
+Before running the tests, CI checks the image's signature with
+[cosign](https://github.com/sigstore/cosign): it must be signed by agentgateway's release workflow
+for the tag named in the file. To run the same check locally:
+
+```sh
+image="$(cat deploy/agentgateway.image)"
+version="${image%@*}"; version="${version##*:}"
+cosign verify "$image" \
+  --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
 
 ## Running them
 

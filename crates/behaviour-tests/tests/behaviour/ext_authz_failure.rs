@@ -6,10 +6,10 @@
 
 use std::time::{Duration, Instant};
 
+use behaviour_tests::UNREACHABLE_FROM_GATEWAY;
 use behaviour_tests::ext_authz::{Decision, ExtAuthzServer};
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::model_server::ModelServer;
-use behaviour_tests::unreachable_address;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -69,7 +69,6 @@ async fn check_failures_are_refused(level: Level) {
     let slow = ExtAuthzServer::start_with(Decision::Allow, SLOW_ANSWER)
         .await
         .expect("start slow service");
-    let unreachable = unreachable_address().await.expect("pick an unused port");
     let gateway = Gateway::start(config_with_routes(json!([
         route(
             "allowed",
@@ -79,7 +78,13 @@ async fn check_failures_are_refused(level: Level) {
             &model
         ),
         route("slow", "/slow", level, &slow.address_from_gateway(), &model),
-        route("unreachable", "/unreachable", level, &unreachable, &model),
+        route(
+            "unreachable",
+            "/unreachable",
+            level,
+            UNREACHABLE_FROM_GATEWAY,
+            &model,
+        ),
     ])))
     .await
     .expect("start gateway");

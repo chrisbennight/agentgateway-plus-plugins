@@ -20,8 +20,9 @@ behind Envoy or another gateway that supports it.
 
 Items marked **tested** were verified on agentgateway v1.8.1, the image pinned in
 [`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04 and 2026-12-05. The
-behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) check them again
-against that image.
+behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) recheck the items
+listed in that README against the pinned image; the remaining behaviour-test issues add tests for
+the other items, such as token exchange and custom prices.
 
 ## Outcomes
 

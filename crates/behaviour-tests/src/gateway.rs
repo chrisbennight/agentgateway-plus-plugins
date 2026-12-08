@@ -34,6 +34,10 @@ const CONFIG_FILE_NAME: &str = "config.yaml";
 /// rest is headroom for slow CI machines.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The longest any single `docker` command may run. `docker run` may have to pull the image first,
+/// so this is generous; it only stops a hung command from stalling a test forever.
+const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// How long a single request from the test to the gateway may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,7 +45,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// found with `docker ps --filter label=...`.
 pub const CONTAINER_LABEL: &str = "agentgateway-plus-plugins.behaviour-tests=true";
 
-/// The agentgateway image reference, pinned by digest.
+/// The agentgateway image reference: the release tag, which records the version, and the digest,
+/// which Docker uses.
 ///
 /// It is read from `deploy/agentgateway.image`, the only place the reference is written down, so
 /// the tests always run the image the deployment will use.
@@ -149,7 +154,7 @@ impl Gateway {
         if let Err(error) = gateway.wait_until_ready(readiness_port).await {
             return Err(format!(
                 "agentgateway did not become ready: {error}\n--- agentgateway logs ---\n{}",
-                gateway.logs()
+                gateway.logs_now().await
             )
             .into());
         }
@@ -195,11 +200,27 @@ impl Gateway {
     }
 
     /// The container's output so far (standard output and standard error).
+    ///
+    /// This waits for `docker logs` on the calling thread, so it suits synchronous code such as
+    /// a destructor; async code in the harness reads logs without blocking.
     pub fn logs(&self) -> String {
         let output = Command::new("docker")
             .args(["logs", "--timestamps", &self.name])
             .output();
         match output {
+            Ok(output) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => format!("(could not read the container logs: {error})"),
+        }
+    }
+
+    /// Like [`Gateway::logs`], but without blocking the async runtime.
+    async fn logs_now(&self) -> String {
+        let args = ["logs", "--timestamps", &self.name].map(str::to_owned);
+        match docker_output(&args).await {
             Ok(output) => format!(
                 "{}{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -332,25 +353,39 @@ fn path_text(path: &Path) -> Result<&str> {
 
 /// Runs `docker` with `args` without blocking the async runtime, and returns its standard output.
 async fn run_docker(args: Vec<String>) -> Result<String> {
-    tokio::task::spawn_blocking(move || {
-        let output = Command::new("docker")
-            .args(&args)
-            .output()
-            .map_err(|error| {
-                format!("could not run docker (is it installed and on PATH?): {error}")
-            })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(format!(
-                "`docker {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )
-            .into())
+    let output = docker_output(&args).await?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "`docker {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into())
+    }
+}
+
+/// Runs `docker` with `args` and returns its output, whatever its exit status.
+///
+/// The command runs as an async child process that is killed if the caller stops waiting (for
+/// example when a bounded wait times out), and it is given at most `DOCKER_COMMAND_TIMEOUT`.
+async fn docker_output(args: &[String]) -> Result<std::process::Output> {
+    let child = tokio::process::Command::new("docker")
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(DOCKER_COMMAND_TIMEOUT, child).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => {
+            Err(format!("could not run docker (is it installed and on PATH?): {error}").into())
         }
-    })
-    .await?
+        Err(_) => Err(format!(
+            "`docker {}` did not finish within {DOCKER_COMMAND_TIMEOUT:?}",
+            args.join(" ")
+        )
+        .into()),
+    }
 }
 
 /// Returns the host port Docker published for `container_port`.
