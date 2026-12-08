@@ -59,7 +59,7 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | 7 | A model with no price is reported with token counts but no cost field and no cost metric; its price lookup counts as `Missing`. | `cost_reports::model_without_a_price_is_reported_without_a_cost` |
 | 8 | An API key created through the admin API is stored in Postgres, and its metadata, including its team, reaches the `extAuthz` check. | `api_key_metadata::api_key_metadata_from_postgres_reaches_ext_authz` |
 | 8 | Keys can only be stored in Postgres for the `apiKey` policy of the `llm` section. | `api_key_metadata::postgres_api_keys_need_the_llm_section_api_key_policy` |
-| 8 | **Differs from the design** (ignored test): requests with a Postgres-stored key cannot also get a backend-level check. | `api_key_metadata::postgres_api_key_requests_get_a_backend_level_check` |
+| 8 | A model in the `llm` section cannot use a backend that carries a check, so requests with a Postgres-stored key get no backend-level check. If this test fails after an upgrade, revisit the API key decision in the design. | `api_key_metadata::llm_section_models_cannot_use_a_backend_with_a_check` |
 | 8 | Metadata of keys written in the configuration file reaches both the route-level and the backend-level check. | `api_key_metadata::static_api_key_metadata_reaches_route_and_backend_checks` |
 | 11 | A plain route with several backends does not fail over from a failing backend to a healthy one. | `routing::plain_route_with_several_backends_does_not_fail_over` |
 | 12 | `/v1/messages` requests go upstream as `/v1/chat/completions` to a `custom` provider with `formats: [completions, embeddings]`, and as `/v1/responses` to the `openAI` provider. | `routing::messages_requests_go_upstream_as_chat_completions_or_responses_by_provider` |
@@ -67,9 +67,6 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | | A 429 denial with a body and a `retry-after` header reaches the caller unchanged from the route-level and the backend-level check, and the model server is not called. | `budget_refusals::route_level_budget_refusal_reaches_the_caller_unchanged`, `budget_refusals::backend_level_budget_refusal_reaches_the_caller_unchanged` |
 | | The request id handed out by the route-level check cannot be chosen by the caller; the trace id can. | `cost_reports::caller_cannot_choose_the_request_id_but_chooses_the_trace_id` |
 | | An explicit `config.standardAttributes.user` is the user (`agentgateway.user`) in the access log and its OTLP export; without it, the token's email is used. | `cost_reports::explicit_standard_user_attribute_is_the_recorded_user` |
-
-Run the ignored test with `cargo test -p behaviour-tests --locked -- --ignored`. It asserts what the
-design expects and fails on the pinned release for the reason given in its `ignore` attribute.
 
 ### Matching a cost report to its checks
 
@@ -141,7 +138,8 @@ agentgateway 1.8.1 stores keys in Postgres only for the `llm` section's `apiKey`
 route-level `apiKey` policy the admin API answers `409 DB-backed API keys require
 llm.policies.apiKey`. The `llm` section has a request-level `extAuthz` policy but no backend-level
 one, so requests with a Postgres-stored key get the request-level check but no check before each
-server attempt. Keys written in the configuration file under a route's `apiKey` policy do get both.
+server attempt. Keys written in the configuration file under a route's `apiKey` policy do get both,
+so the deployment uses those (see the design).
 
 ### Reading the token type from CEL
 

@@ -191,14 +191,16 @@ async fn postgres_api_keys_need_the_llm_section_api_key_policy() {
     );
 }
 
-/// The design checks every server attempt, including those of API-key callers. With keys in
-/// Postgres, the `apiKey` policy must be in the `llm` section, but `llm.models` entries accept no
-/// backend policies, and a model can only refer to an `llm.providers` entry, not to a backend that
-/// carries an `extAuthz` policy. This test expresses the design's need with the closest
-/// configuration: a model served by a named backend with a backend-level check.
+/// Requests with a key stored in Postgres cannot get a check before each server attempt. Stored
+/// keys need the `apiKey` policy of the `llm` section, `llm.models` entries accept no backend
+/// policies, and a model can only refer to an `llm.providers` entry, not to a backend that carries
+/// an `extAuthz` policy. This is why the deployment writes API keys in the configuration file
+/// under the route-level `apiKey` policy instead (see `docs/design.md`).
+///
+/// If this test starts failing after an upgrade, agentgateway may now support backend-level checks
+/// for keys in its database, and the decision in `docs/design.md` should be revisited.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "agentgateway 1.8.1 rejects the configuration: `model any-model references unknown provider self-hosted`; the llm section has no backend-level extAuthz"]
-async fn postgres_api_key_requests_get_a_backend_level_check() {
+async fn llm_section_models_cannot_use_a_backend_with_a_check() {
     let model = ModelServer::start().await.expect("start model server");
     let route_check = ExtAuthzServer::start().await.expect("start route check");
     let backend_check = ExtAuthzServer::start().await.expect("start backend check");
@@ -206,7 +208,7 @@ async fn postgres_api_key_requests_get_a_backend_level_check() {
     let mut backend = custom_ai_backend("self-hosted", &model);
     backend["name"] = json!("self-hosted");
     backend["ai"]["policies"] = json!({"extAuthz": ext_authz_with_key_metadata(&backend_check)});
-    let gateway = Gateway::start(json!({
+    let started = Gateway::start(json!({
         "config": {
             "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
             "database": {"url": postgres.url_from_gateway()},
@@ -222,32 +224,18 @@ async fn postgres_api_key_requests_get_a_backend_level_check() {
             "models": [{"name": "any-model", "provider": {"reference": "self-hosted"}}],
         },
     }))
-    .await
-    .expect("start gateway");
-    let key = format!("agw-plus-test-{}", random_hex());
-    let created = gateway
-        .client()
-        .put(gateway.admin_url("/api/config/resources/llm.apiKey"))
-        .json(&json!({"resources": [{"value": {"key": key, "metadata": key_metadata()}}]}))
-        .send()
-        .await
-        .expect("admin API reachable");
-    assert_eq!(created.status(), StatusCode::OK);
-    let reply = poll_until(
-        Duration::from_secs(15),
-        Duration::from_millis(250),
-        || async {
-            let reply = chat_with_key(&gateway, &key).await;
-            (reply.status != StatusCode::UNAUTHORIZED).then_some(reply)
-        },
-    )
-    .await
-    .expect("the new key was not accepted within 15 seconds");
-    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
-    for (level, server) in [("route", &route_check), ("backend", &backend_check)] {
-        let checks = server.checks();
-        assert_eq!(checks.len(), 1, "{level}-level checks");
-        assert_check_sees_key_metadata(&checks[0], &key);
+    .await;
+    match started {
+        Ok(_) => panic!(
+            "agentgateway accepted an llm model served by a backend with a check; \
+             revisit the API key decision in docs/design.md"
+        ),
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("model any-model references unknown provider self-hosted"),
+            "the gateway failed to start for another reason: {error}"
+        ),
     }
 }
 
