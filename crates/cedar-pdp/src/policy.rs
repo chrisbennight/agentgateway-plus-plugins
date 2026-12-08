@@ -21,6 +21,14 @@ use crate::mapping::{self, ACTIONS};
 /// The file extension of policy files read from a policy directory.
 pub const POLICY_EXTENSION: &str = "cedar";
 
+/// Whether a directory entry is a policy file: its name ends in `.cedar`. A file named exactly
+/// `.cedar` counts too, so no policy file in the directory can be skipped by its name.
+fn is_policy_file_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(&format!(".{POLICY_EXTENSION}")))
+}
+
 /// The contents of one input file.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
@@ -86,7 +94,7 @@ pub fn read_sources(
                     ))
                 })?
                 .path();
-            if path.extension().is_some_and(|ext| ext == POLICY_EXTENSION) {
+            if is_policy_file_name(&path) {
                 paths.push(path);
             }
         }
@@ -824,6 +832,16 @@ mod tests {
             missing.0.contains("nope.cedarschema: cannot read"),
             "{missing}"
         );
+    }
+
+    #[test]
+    fn every_name_ending_in_cedar_is_a_policy_file() {
+        for name in ["a.cedar", ".cedar", ".hidden.cedar"] {
+            assert!(is_policy_file_name(Path::new(name)), "{name}");
+        }
+        for name in ["a.cedarschema", "cedar", "a.cedar.bak", "README.md"] {
+            assert!(!is_policy_file_name(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

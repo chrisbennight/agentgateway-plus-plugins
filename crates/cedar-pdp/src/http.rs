@@ -179,23 +179,30 @@ fn log_decision(allowed: bool, context: &serde_json::Map<String, serde_json::Val
 }
 
 /// Copies `X-Request-ID` from the request to the response, as the specification requires, and
-/// logs one line per request.
+/// logs one line per request. The log names only this service's own routes and never the request
+/// ID or any other text the caller chose.
 async fn request_id_and_log(request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let route = known_route(request.uri().path());
     let request_id: Option<HeaderValue> = request.headers().get(&REQUEST_ID).cloned();
     let mut response = next.run(request).await;
     let status = response.status().as_u16();
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let id_for_log = request_id
-        .as_ref()
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
     if let Some(value) = request_id {
         response.headers_mut().insert(REQUEST_ID.clone(), value);
     }
-    tracing::debug!(%method, path, status, elapsed_us, request_id = id_for_log, "request");
+    tracing::debug!(%method, route, status, elapsed_us, "request");
     response
+}
+
+/// The route name to log for a request path: one of this service's routes, or `other`.
+fn known_route(path: &str) -> &'static str {
+    match path {
+        "/access/v1/evaluation" => "/access/v1/evaluation",
+        "/access/v1/evaluations" => "/access/v1/evaluations",
+        "/.well-known/authzen-configuration" => "/.well-known/authzen-configuration",
+        "/healthz" => "/healthz",
+        _ => "other",
+    }
 }
