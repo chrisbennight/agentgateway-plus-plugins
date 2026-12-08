@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::authzen::{
-    Evaluation, EvaluationRequest, EvaluationsRequest, EvaluationsResponse, EvaluationsSemantic,
+    EvaluationRequest, EvaluationsRequest, EvaluationsResponse, EvaluationsSemantic,
     ExpandedRequest, Metadata, check_batch_shape, check_single_shape,
 };
 use crate::policy::PolicyStore;
@@ -69,7 +69,7 @@ async fn evaluation(
         Err(response) => return response,
     };
     let decision = state.store.decide(request.view());
-    log_decision(request.view(), decision.decision, &decision.context);
+    log_decision(decision.decision, &decision.context);
     Json(decision).into_response()
 }
 
@@ -86,7 +86,7 @@ async fn evaluations(
         Err(message) => bad_request(message),
         Ok(ExpandedRequest::Single(request)) => {
             let decision = state.store.decide(request);
-            log_decision(request, decision.decision, &decision.context);
+            log_decision(decision.decision, &decision.context);
             Json(decision).into_response()
         }
         Ok(ExpandedRequest::Batch { entries, semantic }) => {
@@ -94,7 +94,7 @@ async fn evaluations(
             let mut evaluations = Vec::with_capacity(entries.len());
             for request in entries {
                 let decision = state.store.decide(request);
-                log_decision(request, decision.decision, &decision.context);
+                log_decision(decision.decision, &decision.context);
                 let allowed = decision.decision;
                 evaluations.push(decision);
                 let stop = match semantic {
@@ -168,23 +168,14 @@ fn plain_text(status: StatusCode, message: String) -> Response {
         .into_response()
 }
 
-/// Records one decision without the subject's identity or any properties.
-fn log_decision(
-    request: Evaluation<'_>,
-    allowed: bool,
-    context: &serde_json::Map<String, serde_json::Value>,
-) {
+/// Records one decision. Only the outcome and its fixed reason are logged, never values from the
+/// request, because any request field can carry text the caller chose.
+fn log_decision(allowed: bool, context: &serde_json::Map<String, serde_json::Value>) {
     let reason = context
         .get("reason")
         .and_then(|reason| reason.as_str())
         .unwrap_or_default();
-    tracing::debug!(
-        action = %request.action.name,
-        resource = %request.resource.id,
-        decision = allowed,
-        reason,
-        "decision"
-    );
+    tracing::debug!(decision = allowed, reason, "decision");
 }
 
 /// Copies `X-Request-ID` from the request to the response, as the specification requires, and
