@@ -1,9 +1,10 @@
 //! A fake Envoy external authorization (ext_authz) service, spoken over gRPC.
 //!
-//! agentgateway calls it before a request (route-level policy) or before each server attempt
-//! (backend-level policy). Each test chooses the answer (allow, possibly adding headers to the
-//! request, or deny with a chosen HTTP status, body, and headers) and an optional delay before
-//! answering, and can read every check request received and every id the service handed out.
+//! agentgateway calls it before a request (gateway- or route-level policy) or before each server
+//! attempt (backend-level policy). Each test chooses the answer (allow, possibly adding headers to
+//! the request, or deny with a chosen HTTP status, body, and headers), either fixed or computed
+//! from each check request, and an optional delay before answering, and can read every check
+//! request received and every id the service handed out.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,13 +45,24 @@ pub enum Decision {
     /// Allow the request and set the header named here to a new random id for each check,
     /// replacing any value the caller sent. [`ExtAuthzServer::issued_ids`] lists the ids.
     AllowWithNewId { header: String },
+    /// Like [`Decision::AllowWithNewId`], and also set these headers, replacing any the caller
+    /// sent.
+    AllowWithHeadersAndNewId {
+        headers: Vec<(String, String)>,
+        id_header: String,
+    },
 }
 
-#[derive(Clone, Debug)]
+/// Computes the answer to one check from its request.
+type Answer = Arc<dyn Fn(&CheckRequest) -> Decision + Send + Sync>;
+
+#[derive(Clone)]
 struct Behaviour {
     decision: Decision,
+    /// Computes the answer from each check request instead of `decision`, when set.
+    computed: Option<Answer>,
     delay: Duration,
-    /// Answers for the next checks, one each, used before `decision`.
+    /// Answers for the next checks, one each, used before `decision` or `computed`.
     upcoming: VecDeque<Decision>,
 }
 
@@ -65,18 +77,28 @@ impl Service {
     /// Returns the answer for one check and the delay before giving it, taking the next queued
     /// answer if there is one. Taking it under the lock gives each queued answer to exactly one
     /// check, even when checks arrive at once.
-    fn next_answer(&self) -> (Decision, Duration) {
+    fn next_answer(&self, check: &CheckRequest) -> (Decision, Duration) {
         // Every update is a single assignment, push, or pop, so a panic while holding the lock
         // cannot leave the value half changed.
         let mut behaviour = self
             .behaviour
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let decision = behaviour
-            .upcoming
-            .pop_front()
-            .unwrap_or_else(|| behaviour.decision.clone());
+        let decision = match (behaviour.upcoming.pop_front(), &behaviour.computed) {
+            (Some(queued), _) => queued,
+            (None, Some(computed)) => computed(check),
+            (None, None) => behaviour.decision.clone(),
+        };
         (decision, behaviour.delay)
+    }
+}
+
+impl Service {
+    /// Generates a new id, records it, and returns it as a value for `header`.
+    fn issue_id(&self, header: &str) -> std::result::Result<(String, String), Status> {
+        let id = new_id().map_err(|error| Status::internal(error.to_string()))?;
+        self.issued_ids.push(id.clone());
+        Ok((header.to_owned(), id))
     }
 }
 
@@ -88,16 +110,18 @@ impl Authorization for Service {
     ) -> std::result::Result<Response<CheckResponse>, Status> {
         // Record before waiting, so a test can see the call arrived even when the gateway gives
         // up before the answer.
-        self.checks.push(request.into_inner());
-        let (decision, delay) = self.next_answer();
+        let check = request.into_inner();
+        let (decision, delay) = self.next_answer(&check);
+        self.checks.push(check);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let response = match &decision {
-            Decision::AllowWithNewId { header } => {
-                let id = new_id().map_err(|error| Status::internal(error.to_string()))?;
-                self.issued_ids.push(id.clone());
-                allowed(&[(header.clone(), id)])
+            Decision::AllowWithNewId { header } => allowed(&[self.issue_id(header)?]),
+            Decision::AllowWithHeadersAndNewId { headers, id_header } => {
+                let mut headers = headers.clone();
+                headers.push(self.issue_id(id_header)?);
+                allowed(&headers)
             }
             decision => check_response(decision),
         };
@@ -111,6 +135,11 @@ fn check_response(decision: &Decision) -> CheckResponse {
         Decision::AllowWithHeaders(headers) => allowed(headers),
         // Answered in `check`, which generates the id; an empty value never matches one.
         Decision::AllowWithNewId { header } => allowed(&[(header.clone(), String::new())]),
+        Decision::AllowWithHeadersAndNewId { headers, id_header } => {
+            let mut headers = headers.clone();
+            headers.push((id_header.clone(), String::new()));
+            allowed(&headers)
+        }
         Decision::Deny { status, body } => denied(*status, body, &[]),
         Decision::DenyWithHeaders {
             status,
@@ -183,12 +212,23 @@ impl ExtAuthzServer {
         Self::start_with(Decision::Allow, Duration::ZERO).await
     }
 
+    /// Starts a service that answers each check, without delay, with what `answer` returns for
+    /// that check request.
+    pub async fn start_answering(
+        answer: impl Fn(&CheckRequest) -> Decision + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let server = Self::start().await?;
+        server.update(|behaviour| behaviour.computed = Some(Arc::new(answer)));
+        Ok(server)
+    }
+
     /// Starts a service that gives `decision` after waiting `delay`.
     pub async fn start_with(decision: Decision, delay: Duration) -> Result<Self> {
         let (listener, port) = bind_any_port().await?;
         let service = Service {
             behaviour: Arc::new(Mutex::new(Behaviour {
                 decision,
+                computed: None,
                 delay,
                 upcoming: VecDeque::new(),
             })),
@@ -220,9 +260,12 @@ impl ExtAuthzServer {
         address_from_gateway(self.port)
     }
 
-    /// Changes the answer to later checks.
+    /// Changes the answer to later checks, replacing an answer computed per check.
     pub fn set_decision(&self, decision: Decision) {
-        self.update(|behaviour| behaviour.decision = decision);
+        self.update(|behaviour| {
+            behaviour.decision = decision;
+            behaviour.computed = None;
+        });
     }
 
     /// Answers the next checks with `decisions`, one each in order, then goes back to the
@@ -297,6 +340,13 @@ fn value_to_json(value: &ProtoValue) -> serde_json::Value {
         // assertion rather than silently null.
         Some(other) => serde_json::Value::String(format!("unsupported protobuf value: {other:?}")),
     }
+}
+
+/// Returns a static context value the gateway configuration attached to the check
+/// (`protocol.grpc.context`), if present.
+pub fn context_value<'a>(check: &'a CheckRequest, key: &str) -> Option<&'a str> {
+    let attributes = check.attributes.as_ref()?;
+    attributes.context_extensions.get(key).map(String::as_str)
 }
 
 /// Returns the path of the request a check was made for, if present.

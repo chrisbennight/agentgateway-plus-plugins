@@ -46,8 +46,8 @@ into its virtual machine, and the project checkout is normally one of them.
 
 ## What is tested
 
-Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are in
-[`tests/behaviour/`](tests/behaviour/).
+Item numbers refer to the list of agentgateway behaviours in issue #2; rows without a number were
+added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 
 | Item | Behaviour | Test |
 |---|---|---|
@@ -77,6 +77,10 @@ Item numbers refer to the list of agentgateway behaviours in issue #2. Tests are
 | | A 429 denial with a body and a `retry-after` header reaches the caller unchanged from the route-level and the backend-level check, and the model server is not called. | `budget_refusals::route_level_budget_refusal_reaches_the_caller_unchanged`, `budget_refusals::backend_level_budget_refusal_reaches_the_caller_unchanged` |
 | | The request id handed out by the route-level check cannot be chosen by the caller; the trace id can. | `cost_reports::caller_cannot_choose_the_request_id_but_chooses_the_trace_id` |
 | | An explicit `config.standardAttributes.user` is the user (`agentgateway.user`) in the access log and its OTLP export; without it, the token's email is used. | `cost_reports::explicit_standard_user_attribute_is_the_recorded_user` |
+| | A listener-level `extAuthz` runs before a route is chosen and a header set by its allowing answer chooses the route, so two models sent to one address reach two server groups; a group header sent by the caller is replaced; a model without a group is refused before any server is called. | `model_groups::each_model_reaches_its_own_server_group_through_one_entry_point` |
+| | The backend-level `extAuthz` on each server of an `ai` backend runs before every attempt, including a retry and a failover to the next priority group within the same request (with `attempts: 2`), with the server's label and the model; the listener-level check runs once per request, and the request id it hands out reaches every attempt's check and the request's one OTLP record. | `model_groups::server_check_runs_before_every_attempt_including_retries_and_failover` |
+| | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
+| | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
 
 ### Matching a cost report to its checks
 
@@ -195,6 +199,52 @@ calling the token endpoint.
 By default agentgateway caches exchanged tokens, so a server is not sent a fresh exchange for every
 request.
 
+### Sending each model to its own server group
+
+The `llm` section chooses servers by model but cannot check each server attempt, and routes cannot
+match on the model in the body. The tests in `model_groups` join the two with a header:
+
+```yaml
+gateways:
+  default:
+    port: 3000
+    # Runs before a route is chosen. The companion service maps the model to its server group
+    # and answers with `x-agw-plus-model-group` and a new `x-agw-plus-request-id`, replacing any
+    # value the caller sent.
+    extAuthz:
+      host: companion:9000
+      protocol: {grpc: {metadata: {agw-plus: "{'model': json(request.body).model}"}}}
+routes:
+- name: group-a
+  matches:
+  - path: {pathPrefix: /v1/}
+    headers: [{name: x-agw-plus-model-group, value: {exact: group-a}}]
+  policies:
+    retry: {attempts: 2, codes: [503]}
+    # Without these, an `ai` backend on a route parses every request as a chat completion.
+    ai: {routes: {/v1/chat/completions: completions, /v1/embeddings: embeddings}}
+  backends:
+  - ai:
+      groups:   # in priority order
+      - providers:
+        - name: a-primary
+          provider: {custom: {formats: [{type: completions}]}}
+          hostOverride: a-primary:8000
+          policies:
+            extAuthz:
+              host: companion:9000
+              protocol: {grpc: {context: {server: a-primary}, metadata: {agw-plus: "{'model': llm.requestModel}"}}}
+      - providers:
+        - name: a-fallback   # same shape, with its own label
+```
+
+Each `extAuthz` also sets the deployment's 300 ms timeout (`policies: {http: {requestTimeout: 300ms}}`).
+A failing server is still chosen for the first retry and is taken out of rotation after its
+second failed attempt in a row, so with `attempts: 2` the request fails over within itself: two
+tries on the failing server, then the next priority group. With `attempts: 1` the caller gets the
+error and the next request goes to the next group (8 of 8 runs by hand, with or without a retry
+backoff). Other mechanisms checked by hand are described in [the design](../../docs/design.md#sending-each-model-to-its-own-server-group).
+
 ### Configuration reload on macOS
 
 agentgateway notices configuration changes through file-change notifications. Colima's default
@@ -209,7 +259,7 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 
 - `model_server::ModelServer`: an OpenAI-compatible model server (chat completions, embeddings,
   Responses API, Anthropic messages, model list) that reports token usage, records each request,
-  and can be told to fail with a chosen status.
+  and can be told to fail every request, or the next few, with a chosen status.
 - `kserve::KServeServer`: a minimal KServe v2 server (health, metadata, readiness, inference)
   that records each request.
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
@@ -217,8 +267,9 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
   requests (RFC 8693) with a token for the requested audience, and records each request.
 - `ext_authz::ExtAuthzServer`: an Envoy external authorization service over gRPC whose answer
   (allow, possibly adding headers or a new random id to the request, or deny with a chosen status,
-  body, and headers) and delay each test controls, including a queue of answers for the next
-  checks; it records each check request and each id it handed out.
+  body, and headers), fixed or computed from each check request, and delay each test controls,
+  including a queue of answers for the next checks; it records each check request and each id it
+  handed out.
 - `otlp::OtlpLogsReceiver`: an OpenTelemetry log receiver over gRPC that stores log records.
 - `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
   it is ready, can rewrite its configuration, and removes the container when dropped.

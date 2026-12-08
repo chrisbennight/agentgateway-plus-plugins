@@ -82,11 +82,18 @@ the other items, such as token exchange and custom prices.
 
 1. agentgateway validates the access token or API key.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
-   write the audit record. It allows the request with a new request id in the header
-   `x-agw-plus-request-id`, replacing any value the caller sent.
-3. agentgateway selects a model server. Before each attempt, including retries and fallbacks, the
-   server check calls the companion service again to get the Cedar decision for that server,
-   check that every budget that applies has money left, and write the audit record.
+   write the audit record. It is attached to the gateway's listener, so it runs before a route is
+   chosen, and agentgateway sends it the requested model, read from the request body. The
+   companion service allows the request with two headers, replacing any value the caller sent: a
+   new request id in `x-agw-plus-request-id`, and `x-agw-plus-model-group` naming the model's
+   server group. It refuses a model that belongs to no group (tested).
+3. The route matching that header sends the request to its server group: an `ai` backend that
+   lists the group's servers in priority order. agentgateway selects a server. Before each
+   attempt, including retries and fallbacks, the server check calls the companion service again
+   with the server's label, the model, and the request id to get the Cedar decision for that
+   server, check that every budget that applies has money left, and write the audit record
+   (tested). See
+   [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server. A failed exchange refuses the request. API-key callers have no token to exchange, so
    their requests to such servers are refused.
@@ -183,19 +190,79 @@ the other items, such as token exchange and custom prices.
   from the next request. Without a retry policy, the first request got the error, and failover
   applied within a few requests in testing (usually the very next one, but not always). With a
   route `retry` policy for 5xx answers, the first request fails over within the same request and
-  succeeds (tested), so KServe routes retry 5xx answers.
+  succeeds (tested), so KServe routes retry 5xx answers. The rule, for an `ai` backend with
+  several priority groups: a failing server is still chosen for the first retry, and is taken out
+  of rotation after its second failed attempt in a row. So `attempts: 2` fails over within the
+  request (two tries on the failing server, then the next group; tested for KServe and chat),
+  while with `attempts: 1` the caller gets the error and the next request goes to the next group
+  (8 of 8 runs by hand; a retry backoff made no difference).
 - **Every provider in an `ai` backend has the same backend name**, so the backend-level check
   cannot tell servers apart by itself. Each provider gets its own `extAuthz` policy with a fixed
   server label in `protocol.grpc.context` (sent as `context_extensions`), and the requested model is
   sent through `protocol.grpc.metadata` from `llm.requestModel` (tested).
 - **Token exchange reads the caller's token with `jwt.rawToken.unredacted()`.** The plain
   `jwt.rawToken` is redacted, and with it agentgateway refuses the request with a 400 (tested).
+- **The `llm` section cannot check each server attempt.** It chooses servers by the model in the
+  request body, but its models accept no backend-level `extAuthz`. The general `routes` form
+  accepts `extAuthz` on each server of an `ai` backend, but routes match only on the path,
+  headers, query, and method. The design joins the two with a header set by the route check
+  (see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. This
   deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first.
+
+## Sending each model to its own server group
+
+All model requests use one address. agentgateway runs listener-level (gateway-phase) policies,
+including `jwtAuth` and then `extAuthz`, before it chooses a route, and route matching sees the
+headers an allowing `extAuthz` answer sets. The configuration uses that:
+
+- The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
+  `protocol.grpc.metadata` set to `{'model': json(request.body).model}`, so the companion service
+  receives the requested model without receiving the body.
+- Each server group is a route matching `x-agw-plus-model-group` with that group's name. Its
+  backend is an `ai` backend whose `groups` list the servers in priority order. Each server has a
+  backend-level `extAuthz` with `protocol.grpc.context: {server: <label>}` and
+  `protocol.grpc.metadata` set to `{'model': llm.requestModel}`.
+- The route carries the retry policy, with `attempts: 2` for 5xx answers, so a failing server
+  is tried twice and the request then fails over to the next priority group (tested; see the
+  rule under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
+- The route sets `policies.ai.routes` for each API path it serves, for example
+  `/v1/embeddings: embeddings`; without it, an `ai` backend on a route parses every request as a
+  chat completion (tested for embeddings).
+- The request id from the route check reaches every attempt's server check and the request's
+  log record, so the cost charged after a failover links to the audit records of all attempts
+  (tested).
+
+The companion service owns the mapping from model to server group. Requests that carry no model,
+such as `GET /v1/models`, must still be allowed by the route check without the header so that
+their exact-path routes match.
+
+**Cost.** The route check was already planned, so the design adds no call. Measured on a laptop
+VM over 2,000 sequential requests against instant fakes, with the server check in every case:
+the median request took 1.3 to 1.7 ms with no route check, 1.7 to 2.5 ms with a route-level
+check, and 1.8 to 2.1 ms with the listener-level check; the slowest 1% took 1.9 to 5.3 ms, 2.7 to
+10 ms, and 3.2 to 5.6 ms. Another benchmark was running on the same machine, so the slowest 1% is
+noisy. Moving the check to the listener costs nothing measurable.
+
+**Limits.**
+
+- The gateway holds the body before choosing a route only up to
+  `frontendPolicies.http.maxBufferSize`, 2 MiB by default. A larger body leaves the model unknown
+  to the route check, which refuses it (tested). Set the limit to the largest request body the
+  deployment accepts, for example one with images.
+- Routes are chosen per request by header, so the model list served by the `llm` section is not
+  available; the companion service serves `/v1/models` already.
+
+**Other mechanisms checked.** Sending each request through the gateway twice, or giving each
+server group its own path, was not needed. A top-level `policies` entry targeting the backend
+agentgateway generates for an `llm` model (`llm:model:<id>`) does run an `extAuthz` check before
+that model's server is called, but it depends on an internal name, and the check is silently
+skipped when the model is reached through `llm.virtualModels`, which is how the `llm` section
+fails over (both checked by hand). Route matches accept no CEL expression.
 
 ## Open-source and paid features
 
@@ -222,7 +289,9 @@ Both services will be written in Rust.
 Measured on a laptop VM against an instant fake model server: agentgateway adds about 0.06 ms per
 request and handled about 59,000 requests per second on 2 CPUs. Each authorization call to the
 companion service added about 1.1 ms; the route and server checks together, including all companion
-work, added about 2.5 ms. The slowest 1% of requests has not been measured yet. Under load, the
+work, added about 2.5 ms. Running the route check before route selection, to choose each model's
+server group, costs nothing measurable over a route-level check (see
+[Sending each model to its own server group](#sending-each-model-to-its-own-server-group)). The slowest 1% of requests has not been measured yet. Under load, the
 companion service rather than the gateway limits throughput, so it will be written in Rust and
 batch its database writes.
 
