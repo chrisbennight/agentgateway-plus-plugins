@@ -4,23 +4,39 @@
 //! tokens with whatever claims and token type (`typ` header) a test asks for. Keys can be rotated
 //! and retired so tests can check how the gateway follows key rotation.
 //!
+//! It also answers OAuth token exchange requests (RFC 8693) at [`TOKEN_PATH`]: each request is
+//! recorded, and the reply is a new access token whose audience is the one requested.
+//!
 //! The signing keys are generated fresh in memory for each issuer and never written anywhere.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use serde_json::{Value, json};
 
+use crate::recording::Recorder;
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 
 /// The path at which the issuer publishes its key set.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
+
+/// The path of the token endpoint, which answers token exchange requests.
+pub const TOKEN_PATH: &str = "/token";
+
+/// The `grant_type` value of an RFC 8693 token exchange request.
+pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+
+/// The token type URN for access tokens in token exchange requests and replies (RFC 8693).
+pub const ACCESS_TOKEN_TYPE_URN: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 /// The audience the harness puts in tokens by default.
 pub const DEFAULT_AUDIENCE: &str = "agentgateway-behaviour-tests";
@@ -51,25 +67,55 @@ struct KeyState {
     generated: u32,
 }
 
+/// One token exchange request as the token endpoint received it.
+#[derive(Clone, Debug, Default)]
+pub struct TokenExchangeRequest {
+    pub grant_type: Option<String>,
+    /// The token the caller presented, which the gateway asks to exchange.
+    pub subject_token: Option<String>,
+    pub subject_token_type: Option<String>,
+    /// Every `audience` parameter, in the order sent.
+    pub audiences: Vec<String>,
+    /// The access token issued in reply, if the request was answered with one.
+    pub issued_token: Option<String>,
+}
+
+/// What the token endpoint needs to answer: the signing keys, the issuer identifier to put in
+/// issued tokens, and the list of requests received.
+#[derive(Clone)]
+struct EndpointState {
+    keys: Arc<Mutex<KeyState>>,
+    issuer: String,
+    exchanges: Recorder<TokenExchangeRequest>,
+}
+
 /// A running fake token issuer. It stops when dropped.
 pub struct TokenIssuer {
     port: u16,
     keys: Arc<Mutex<KeyState>>,
+    exchanges: Recorder<TokenExchangeRequest>,
     _task: AbortOnDrop,
 }
 
 impl TokenIssuer {
-    /// Generates a first signing key and starts serving the key set.
+    /// Generates a first signing key and starts serving the key set and the token endpoint.
     pub async fn start() -> Result<Self> {
         let keys = Arc::new(Mutex::new(KeyState::default()));
         let (listener, port) = bind_any_port().await?;
+        let state = EndpointState {
+            keys: keys.clone(),
+            issuer: issuer_for_port(port),
+            exchanges: Recorder::default(),
+        };
         let issuer = Self {
             port,
             keys: keys.clone(),
+            exchanges: state.exchanges.clone(),
             _task: AbortOnDrop(tokio::spawn(async move {
                 let app = Router::new()
                     .route(JWKS_PATH, get(serve_key_set))
-                    .with_state(keys);
+                    .route(TOKEN_PATH, post(exchange_token))
+                    .with_state(state);
                 // The server only stops when the test drops it, so a serve error means the
                 // gateway cannot fetch keys and the test reports that.
                 let _ = axum::serve(listener, app).await;
@@ -81,7 +127,17 @@ impl TokenIssuer {
 
     /// The issuer identifier (`iss` claim) as the gateway sees it.
     pub fn issuer(&self) -> String {
-        format!("http://{}", address_from_gateway(self.port))
+        issuer_for_port(self.port)
+    }
+
+    /// The `host:port` address at which the gateway container reaches the issuer.
+    pub fn address_from_gateway(&self) -> String {
+        address_from_gateway(self.port)
+    }
+
+    /// Every token exchange request received so far, oldest first.
+    pub fn exchanges(&self) -> Vec<TokenExchangeRequest> {
+        self.exchanges.all()
     }
 
     /// The URL from which the gateway container fetches the key set.
@@ -129,33 +185,13 @@ impl TokenIssuer {
     /// Returns standard claims for an access token from this issuer: `iss`, `aud`
     /// ([`DEFAULT_AUDIENCE`]), `sub`, `iat`, `nbf`, and `exp`.
     pub fn standard_claims(&self, subject: &str) -> Value {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or_default();
-        json!({
-            "iss": self.issuer(),
-            "aud": DEFAULT_AUDIENCE,
-            "sub": subject,
-            "iat": now,
-            "nbf": now,
-            "exp": now + TOKEN_LIFETIME_SECONDS,
-        })
+        standard_claims(&self.issuer(), DEFAULT_AUDIENCE, subject)
     }
 
     /// Signs `claims` with the current key. `typ` sets the token type header; `None` leaves it
     /// out.
     pub fn mint(&self, typ: Option<&str>, claims: &Value) -> Result<String> {
-        let state = self.lock();
-        let key = state
-            .published
-            .iter()
-            .find(|key| key.kid == state.current)
-            .ok_or("the current signing key has been retired; rotate to a new key first")?;
-        let mut header = Header::new(Algorithm::RS256);
-        header.typ = typ.map(str::to_owned);
-        header.kid = Some(key.kid.clone());
-        Ok(jsonwebtoken::encode(&header, claims, &key.encoding)?)
+        mint_with(&self.keys, typ, claims)
     }
 
     /// Mints an access token (`typ` [`ACCESS_TOKEN_TYPE`]) with the standard claims.
@@ -168,14 +204,46 @@ impl TokenIssuer {
     }
 }
 
+fn issuer_for_port(port: u16) -> String {
+    format!("http://{}", address_from_gateway(port))
+}
+
+fn standard_claims(issuer: &str, audience: &str, subject: &str) -> Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    json!({
+        "iss": issuer,
+        "aud": audience,
+        "sub": subject,
+        "iat": now,
+        "nbf": now,
+        "exp": now + TOKEN_LIFETIME_SECONDS,
+    })
+}
+
+fn mint_with(keys: &Mutex<KeyState>, typ: Option<&str>, claims: &Value) -> Result<String> {
+    let state = lock_keys(keys);
+    let key = state
+        .published
+        .iter()
+        .find(|key| key.kid == state.current)
+        .ok_or("the current signing key has been retired; rotate to a new key first")?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.typ = typ.map(str::to_owned);
+    header.kid = Some(key.kid.clone());
+    Ok(jsonwebtoken::encode(&header, claims, &key.encoding)?)
+}
+
 fn lock_keys(keys: &Mutex<KeyState>) -> std::sync::MutexGuard<'_, KeyState> {
     // Every update to the key state is a single push, retain, or assignment, so a panic while
     // holding the lock cannot leave it half changed.
     keys.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn serve_key_set(State(keys): State<Arc<Mutex<KeyState>>>) -> Json<JwkSet> {
-    let state = lock_keys(&keys);
+async fn serve_key_set(State(endpoint): State<EndpointState>) -> Json<JwkSet> {
+    let state = lock_keys(&endpoint.keys);
     Json(JwkSet {
         keys: state
             .published
@@ -185,12 +253,74 @@ async fn serve_key_set(State(keys): State<Arc<Mutex<KeyState>>>) -> Json<JwkSet>
     })
 }
 
+/// Answers an RFC 8693 token exchange: records the request and, if it is a token exchange with
+/// exactly one audience and a subject token, replies with a new access token for that audience.
+///
+/// The subject token is not verified. The tests check what the gateway sends and which token
+/// reaches each server, not the issuer's own checks.
+async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> Response {
+    let mut request = TokenExchangeRequest::default();
+    for (name, value) in form_urlencoded::parse(&body) {
+        let value = value.into_owned();
+        match name.as_ref() {
+            "grant_type" => request.grant_type = Some(value),
+            "subject_token" => request.subject_token = Some(value),
+            "subject_token_type" => request.subject_token_type = Some(value),
+            "audience" => request.audiences.push(value),
+            _ => {}
+        }
+    }
+    let refusal = if request.grant_type.as_deref() != Some(TOKEN_EXCHANGE_GRANT) {
+        Some("unsupported_grant_type")
+    } else if request.subject_token.is_none() || request.audiences.len() != 1 {
+        Some("invalid_request")
+    } else {
+        None
+    };
+    if let Some(error) = refusal {
+        endpoint.exchanges.push(request);
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+    }
+    let audience = request.audiences[0].clone();
+    let claims = standard_claims(&endpoint.issuer, &audience, "exchanged-subject");
+    let minted = mint_with(&endpoint.keys, Some(ACCESS_TOKEN_TYPE), &claims);
+    match minted {
+        Ok(token) => {
+            request.issued_token = Some(token.clone());
+            endpoint.exchanges.push(request);
+            Json(json!({
+                "access_token": token,
+                "issued_token_type": ACCESS_TOKEN_TYPE_URN,
+                "token_type": "Bearer",
+                "expires_in": TOKEN_LIFETIME_SECONDS,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            endpoint.exchanges.push(request);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "server_error", "error_description": error.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use jsonwebtoken::{DecodingKey, Validation};
 
     fn verify(issuer: &TokenIssuer, token: &str) -> jsonwebtoken::errors::Result<Value> {
+        verify_for(issuer, token, DEFAULT_AUDIENCE)
+    }
+
+    fn verify_for(
+        issuer: &TokenIssuer,
+        token: &str,
+        audience: &str,
+    ) -> jsonwebtoken::errors::Result<Value> {
         let header = jsonwebtoken::decode_header(token)?;
         let state = issuer.lock();
         let key = state
@@ -200,7 +330,7 @@ mod tests {
             .ok_or(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)?;
         let decoding = DecodingKey::from_jwk(&key.public)?;
         let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_audience(&[DEFAULT_AUDIENCE]);
+        validation.set_audience(&[audience]);
         validation.set_issuer(&[issuer.issuer()]);
         Ok(jsonwebtoken::decode::<Value>(token, &decoding, &validation)?.claims)
     }
@@ -248,5 +378,55 @@ mod tests {
             .filter_map(|key| key.common.key_id.clone())
             .collect();
         assert_eq!(kids, vec!["key-2".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn token_exchange_issues_a_token_for_the_requested_audience_and_records_the_request() {
+        let issuer = TokenIssuer::start().await.expect("start issuer");
+        let caller = issuer.access_token("alice").expect("mint caller token");
+        let url = format!("http://127.0.0.1:{}{TOKEN_PATH}", issuer.port());
+        let form = |audiences: &[&str]| {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", TOKEN_EXCHANGE_GRANT)
+                .append_pair("subject_token", &caller)
+                .append_pair("subject_token_type", ACCESS_TOKEN_TYPE_URN);
+            for audience in audiences {
+                form.append_pair("audience", audience);
+            }
+            form.finish()
+        };
+        let client = crate::gateway::http_client();
+        let post = |body: String| {
+            client
+                .post(&url)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(body)
+                .send()
+        };
+
+        let reply: Value = post(form(&["server-a"]))
+            .await
+            .expect("exchange")
+            .json()
+            .await
+            .expect("reply is JSON");
+        let issued = reply["access_token"].as_str().expect("an access token");
+        assert_eq!(reply["issued_token_type"], ACCESS_TOKEN_TYPE_URN);
+        assert!(verify_for(&issuer, issued, "server-a").is_ok());
+        assert!(
+            verify(&issuer, issued).is_err(),
+            "issued for the wrong audience"
+        );
+
+        // A request naming no audience is refused, so a test cannot mistake it for a success.
+        let refused = post(form(&[])).await.expect("exchange");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        let recorded = issuer.exchanges();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].audiences, vec!["server-a".to_owned()]);
+        assert_eq!(recorded[0].subject_token.as_deref(), Some(caller.as_str()));
+        assert_eq!(recorded[0].issued_token.as_deref(), Some(issued));
+        assert_eq!(recorded[1].issued_token, None);
     }
 }

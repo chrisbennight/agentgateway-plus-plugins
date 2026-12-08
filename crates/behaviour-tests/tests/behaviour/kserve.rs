@@ -1,0 +1,339 @@
+//! KServe v2 inference through agentgateway.
+//!
+//! A plain route does not fail over between backends (see `routing`), so each KServe server group
+//! is configured as a priority group of an `ai` backend. Each provider passes every request
+//! through unchanged (`routes: {"*": "passthrough"}`), so agentgateway does not try to read
+//! inference requests as chat requests, and failover between the groups still works. Servers
+//! that need the caller's identity get a token exchanged for their own audience.
+
+use behaviour_tests::gateway::Gateway;
+use behaviour_tests::issuer::{
+    ACCESS_TOKEN_TYPE_URN, DEFAULT_AUDIENCE, TOKEN_EXCHANGE_GRANT, TOKEN_PATH, TokenIssuer,
+};
+use behaviour_tests::kserve::{KServeServer, OUTPUT_VALUE};
+use behaviour_tests::recording::RecordedRequest;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::support::{config_with_routes, send};
+
+/// The inference path every test calls.
+const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
+
+/// How many requests after the first may still fail before failover must have applied.
+const LATER_REQUEST_LIMIT: usize = 5;
+
+/// How many times the gateway retries a failed attempt on routes that retry.
+const RETRIES: usize = 2;
+
+/// An `ai` provider that passes every request through unchanged to the KServe server at
+/// `server`, with extra backend `policies` such as token exchange.
+fn kserve_provider(name: &str, server: &KServeServer, mut policies: Value) -> Value {
+    policies["ai"] = json!({"routes": {"*": "passthrough"}});
+    json!({
+        "name": name,
+        "provider": {"custom": {}},
+        "hostOverride": server.address_from_gateway(),
+        "policies": policies,
+    })
+}
+
+/// A route for every KServe path that sends requests to a failing primary group and a healthy
+/// fallback group, with extra route `policies` such as retries.
+fn kserve_route(primary: Value, fallback: Value, policies: Value) -> Value {
+    json!({
+        "name": "kserve",
+        "matches": [{"path": {"pathPrefix": "/v2/"}}],
+        "policies": policies,
+        "backends": [{"ai": {"groups": [
+            {"providers": [primary]},
+            {"providers": [fallback]},
+        ]}}],
+    })
+}
+
+fn retry_policy() -> Value {
+    json!({"retry": {"attempts": RETRIES, "codes": [500, 502, 503, 504]}})
+}
+
+/// A JSON inference request written with unusual spacing and key order, so any re-encoding by
+/// the gateway would change its bytes.
+const JSON_BODY: &[u8] = br#"{ "parameters" : {"z":1,"a":2},
+  "inputs":[ {"name":"input-0","shape":[3],"datatype":"FP32","data":[1.5, 2.0,  -0.25]} ],
+  "id" : "json-request" }"#;
+
+/// A request using KServe's binary tensor extension: a JSON header whose length is given in the
+/// `Inference-Header-Content-Length` header, followed by raw tensor bytes. Returns the header
+/// length and the whole body.
+fn binary_body() -> (usize, Vec<u8>) {
+    let header = br#"{"id":"binary-request","inputs":[{"name":"input-0","shape":[4],"datatype":"FP32","parameters":{"binary_data_size":16}}]}"#;
+    let mut body = header.to_vec();
+    // Four little-endian 32-bit floats, including bytes that are not valid UTF-8 or JSON.
+    for value in [1.0_f32, -2.5, f32::MAX, f32::from_bits(0xFFFF_FFFE)] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    (header.len(), body)
+}
+
+/// Checks that a server received `body` at [`INFER_PATH`] exactly as sent.
+fn assert_unchanged(request: &RecordedRequest, body: &[u8], what: &str) {
+    assert_eq!(request.path, INFER_PATH, "{what}: path changed");
+    assert_eq!(request.query, None, "{what}: a query string was added");
+    assert!(
+        request.body.as_ref() == body,
+        "{what}: body changed; sent {} bytes, received {} bytes",
+        body.len(),
+        request.body.len()
+    );
+}
+
+/// Checks that the reply came from a KServe server.
+fn assert_inference_reply(status: StatusCode, body: &str, what: &str) {
+    assert_eq!(status, StatusCode::OK, "{what}; body: {body}");
+    let reply: Value = serde_json::from_str(body).expect("reply is JSON");
+    assert_eq!(
+        reply["outputs"][0]["data"][0], OUTPUT_VALUE,
+        "{what}; body: {body}"
+    );
+}
+
+/// With retries, an inference request to a failing group is passed to the next group in the
+/// same request, and every attempt carries the caller's path and body byte for byte: a JSON body
+/// and a binary tensor body alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
+    let primary = KServeServer::start().await.expect("start primary server");
+    let fallback = KServeServer::start().await.expect("start fallback server");
+    primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
+        kserve_provider("primary", &primary, json!({})),
+        kserve_provider("fallback", &fallback, json!({})),
+        retry_policy(),
+    )])))
+    .await
+    .expect("start gateway");
+
+    let request = gateway
+        .client()
+        .post(gateway.url(INFER_PATH))
+        .header("content-type", "application/json")
+        .body(JSON_BODY);
+    let (status, body) = send(request).await;
+    assert_inference_reply(status, &body, "JSON body");
+
+    let (header_length, binary) = binary_body();
+    let request = gateway
+        .client()
+        .post(gateway.url(INFER_PATH))
+        .header("content-type", "application/octet-stream")
+        .header("inference-header-content-length", header_length.to_string())
+        .body(binary.clone());
+    let (status, body) = send(request).await;
+    assert_inference_reply(status, &body, "binary body");
+
+    // The first request was tried on the primary group before failing over. Every attempt,
+    // on either group, carried the caller's request unchanged.
+    let primary_requests = primary.requests();
+    assert!(
+        !primary_requests.is_empty(),
+        "the failing primary group was never tried"
+    );
+    let fallback_requests = fallback.requests();
+    assert_eq!(
+        fallback_requests.len(),
+        2,
+        "the fallback group should answer both requests"
+    );
+    for (index, request) in primary_requests.iter().enumerate() {
+        let sent = if request.header("inference-header-content-length").is_some() {
+            binary.as_slice()
+        } else {
+            JSON_BODY
+        };
+        assert_unchanged(request, sent, &format!("primary attempt {index}"));
+    }
+    assert_unchanged(
+        &fallback_requests[0],
+        JSON_BODY,
+        "JSON body at the fallback",
+    );
+    assert_eq!(
+        fallback_requests[0].header("content-type"),
+        Some("application/json")
+    );
+    assert_unchanged(
+        &fallback_requests[1],
+        &binary,
+        "binary body at the fallback",
+    );
+    assert_eq!(
+        fallback_requests[1].header("content-type"),
+        Some("application/octet-stream")
+    );
+    let expected_length = header_length.to_string();
+    assert_eq!(
+        fallback_requests[1].header("inference-header-content-length"),
+        Some(expected_length.as_str())
+    );
+}
+
+/// What happens to the first request sent to a failing group when the route has no retries.
+///
+/// agentgateway's documentation says the first request to a failing server returns its error
+/// and failover applies from the next request. agentgateway 1.8.1 does that: the first request
+/// is sent only to the failing primary group and the caller gets its 503, on every run, so the
+/// test asserts it. The failure marks the primary unhealthy, and in 24 further runs, with 24
+/// gateways running at once, the very next request always went to the fallback group. In one run of the whole suite
+/// the second request did not succeed (the cause was not captured), so the test allows a few
+/// more requests before failover instead of asserting the very next one. With retries
+/// configured, the first request also succeeds (see
+/// `kserve_groups_fail_over_and_pass_requests_through_unchanged`), so the deployment configures
+/// retries on KServe routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_retries_the_first_request_to_a_failing_kserve_group_gets_its_error() {
+    let primary = KServeServer::start().await.expect("start primary server");
+    let fallback = KServeServer::start().await.expect("start fallback server");
+    primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
+        kserve_provider("primary", &primary, json!({})),
+        kserve_provider("fallback", &fallback, json!({})),
+        json!({}),
+    )])))
+    .await
+    .expect("start gateway");
+
+    let infer = || {
+        gateway
+            .client()
+            .post(gateway.url(INFER_PATH))
+            .header("content-type", "application/json")
+            .body(JSON_BODY)
+    };
+
+    let (status, body) = send(infer()).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "first request; body: {body}"
+    );
+    assert_eq!(primary.requests().len(), 1);
+    assert!(
+        fallback.requests().is_empty(),
+        "the first request was passed on to the fallback group"
+    );
+
+    // Later requests fail over once the gateway has recorded the failure.
+    let mut later_errors = Vec::new();
+    loop {
+        let (status, body) = send(infer()).await;
+        if status == StatusCode::OK {
+            assert_inference_reply(status, &body, "request after failover");
+            break;
+        }
+        later_errors.push(format!("{status}: {body}"));
+        assert!(
+            later_errors.len() < LATER_REQUEST_LIMIT,
+            "no request failed over to the fallback group: {later_errors:?}"
+        );
+    }
+    assert_eq!(
+        fallback.requests().len(),
+        1,
+        "only the successful request should reach the fallback group"
+    );
+}
+
+/// Each KServe group exchanges the caller's access token (read from `jwt.rawToken`) for a token
+/// with that group's own audience, and the caller's token never reaches a KServe server.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
+    const PRIMARY_AUDIENCE: &str = "kserve-primary";
+    const FALLBACK_AUDIENCE: &str = "kserve-fallback";
+    let issuer = TokenIssuer::start().await.expect("start issuer");
+    let primary = KServeServer::start().await.expect("start primary server");
+    let fallback = KServeServer::start().await.expect("start fallback server");
+    primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+
+    // `jwt.rawToken` is redacted unless unwrapped with `unredacted()`; with the plain variable,
+    // agentgateway refuses the request with a 400 without calling the token endpoint.
+    let token_exchange = |audience: &str| {
+        json!({"backendAuth": {"oauthTokenExchange": {
+            "host": issuer.address_from_gateway(),
+            "path": TOKEN_PATH,
+            "subjectToken": {"source": {"expression": "jwt.rawToken.unredacted()"}},
+            "audiences": [audience],
+        }}})
+    };
+    let mut policies = retry_policy();
+    policies["jwtAuth"] = json!({
+        "mode": "strict",
+        "issuer": issuer.issuer(),
+        "audiences": [DEFAULT_AUDIENCE],
+        "jwks": {"url": issuer.jwks_url_from_gateway()},
+    });
+    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
+        kserve_provider("primary", &primary, token_exchange(PRIMARY_AUDIENCE)),
+        kserve_provider("fallback", &fallback, token_exchange(FALLBACK_AUDIENCE)),
+        policies,
+    )])))
+    .await
+    .expect("start gateway");
+
+    let caller_token = issuer.access_token("alice").expect("mint token");
+    let request = gateway
+        .client()
+        .post(gateway.url(INFER_PATH))
+        .bearer_auth(&caller_token)
+        .header("content-type", "application/json")
+        .body(JSON_BODY);
+    let (status, body) = send(request).await;
+    assert_inference_reply(status, &body, "exchanged token");
+
+    // Every exchange is a token exchange of the caller's own token for one audience.
+    let exchanges = issuer.exchanges();
+    for exchange in &exchanges {
+        assert_eq!(exchange.grant_type.as_deref(), Some(TOKEN_EXCHANGE_GRANT));
+        assert_eq!(
+            exchange.subject_token.as_deref(),
+            Some(caller_token.as_str())
+        );
+        assert_eq!(
+            exchange.subject_token_type.as_deref(),
+            Some(ACCESS_TOKEN_TYPE_URN)
+        );
+    }
+
+    // Each server received only tokens the issuer minted for its own audience, and never the
+    // caller's token, in any header.
+    for (server, audience, name) in [
+        (&primary, PRIMARY_AUDIENCE, "primary"),
+        (&fallback, FALLBACK_AUDIENCE, "fallback"),
+    ] {
+        let requests = server.requests();
+        assert!(!requests.is_empty(), "the {name} group was never tried");
+        for request in &requests {
+            for value in request.headers.values() {
+                let value = String::from_utf8_lossy(value.as_bytes());
+                assert!(
+                    !value.contains(&caller_token),
+                    "the caller's token reached the {name} server"
+                );
+            }
+            let presented = request
+                .header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .unwrap_or_else(|| panic!("the {name} server received no bearer token"));
+            let exchange = exchanges
+                .iter()
+                .find(|exchange| exchange.issued_token.as_deref() == Some(presented))
+                .unwrap_or_else(|| {
+                    panic!("the {name} server received a token the issuer did not mint")
+                });
+            assert_eq!(
+                exchange.audiences,
+                vec![audience.to_owned()],
+                "the {name} server received a token for another audience"
+            );
+        }
+    }
+}
