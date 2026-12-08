@@ -34,8 +34,11 @@ async fn configuration_file_changes_apply_without_a_restart() {
         .replace_config(answering("after"))
         .await
         .expect("rewrite configuration");
+    // A request can fail while the listener is being replaced; that only means "not yet".
     let reloaded = poll_until(RELOAD_TIMEOUT, Duration::from_millis(200), || async {
-        let (status, body) = get(&gateway, "/", None).await;
+        let response = gateway.client().get(gateway.url("/")).send().await.ok()?;
+        let status = response.status();
+        let body = response.text().await.ok()?;
         (status == StatusCode::OK && body == "after").then_some(())
     })
     .await;

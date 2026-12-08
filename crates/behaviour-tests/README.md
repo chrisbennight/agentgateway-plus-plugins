@@ -12,7 +12,8 @@ records which release it is. Change it there to test an upgrade.
 
 Before running the tests, CI checks the image's signature with
 [cosign](https://github.com/sigstore/cosign): it must be signed by agentgateway's release workflow
-for the tag named in the file. To run the same check locally:
+for the tag named in the file. Run the same check locally before running the tests whenever the
+pin changes:
 
 ```sh
 image="$(cat deploy/agentgateway.image)"
