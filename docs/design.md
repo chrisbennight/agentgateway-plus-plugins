@@ -19,7 +19,7 @@ agentgateway calls the companion service using Envoy's external authorization pr
 behind Envoy or another gateway that supports it.
 
 Items marked **tested** were verified on agentgateway v1.8.1, the image pinned in
-[`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04 and 2026-12-05. The
+[`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04, 2026-12-05, and 2026-12-07. The
 behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) recheck the items
 listed in that README against the pinned image; the remaining behaviour-test issues add tests for
 the other items, such as token exchange and custom prices.
@@ -129,11 +129,47 @@ the other items, such as token exchange and custom prices.
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. The companion service writes the audit log itself; the
   ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
+- **Cost reports carry our prices** (tested). A price in our list, applied as a
+  `config.modelCatalog` entry without `metadata`, replaces agentgateway's built-in price for that
+  model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
+  OpenTelemetry export (written as text, such as `"0.025"`) and in the
+  `agentgateway_gen_ai_client_cost_usd_total` metric, which the ledger is compared with. A model
+  with no price is reported with its token counts and no cost field, adds nothing to the cost
+  metric, and counts as `Missing` in `agentgateway_cost_catalog_lookups_total`, so the companion
+  service can recognise it.
+- **Cost reports are matched to checks by an id the route check hands out** (tested). agentgateway
+  has no request id that both the checks and the report carry and a caller cannot influence: the
+  check's `id` field is new for every check, and the trace id is shared only with tracing on and is
+  chosen by any caller that sends a `traceparent` header. So the companion service's route check
+  allows the request with a header `x-agw-plus-request-id: <new random id>` that replaces any
+  caller-sent header of that name. The backend check before each attempt sees that header, and the
+  access log copies it into the field `agw_plus.request_id` with the CEL expression
+  `request.headers["x-agw-plus-request-id"]`, which the OpenTelemetry export also carries.
+- **Refusals reach the caller unchanged** (tested). A check denied with 429, a body, and a
+  `retry-after` header gives the caller exactly that, from the route check and from the backend
+  check, and the model server is not called.
+- **The recorded user is set explicitly** (tested). Since 1.8 agentgateway records the token's email
+  as the user by default; `config.standardAttributes.user` (for example
+  `jwt.iss + '#' + jwt.sub`) makes the access log and its export record the chosen value instead.
+- **API key metadata reaches the check only when the policy sends it** (tested). With the
+  `extAuthz` policy setting `protocol.grpc.metadata` to `{'apiKey': apiKey}`, the check carries the
+  key's metadata, including its team, with the key itself redacted; the key's header is removed
+  before the check. Keys stored in Postgres need `config.storage.mode: hybrid` and are created
+  through the admin API.
+- **Keys stored in Postgres get no check before each server attempt.** This differs from
+  [Budgets](#budgets) and from step 3 of the request flow. agentgateway 1.8.1 stores keys in
+  Postgres only for the `apiKey` policy of its `llm` section, and that section has no backend-level
+  authorization check: a route-level `apiKey` policy cannot use stored keys, and a model in the
+  `llm` section cannot point at a backend that carries a check (an ignored test records this).
+  Keys written in the configuration file under a route's `apiKey` policy do get both checks
+  (tested). Until this is resolved, API-key callers must either use keys from the configuration
+  file, or have every budget and model check made in the request check only, which cannot see
+  retries and fallbacks.
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
-  the body was converted but the caller's `/v1/messages` path was kept when checked by hand. OpenAI-compatible servers such as
-  vLLM are configured as `custom` providers instead.
+  the body was converted but the caller's `/v1/messages` path was kept when checked by hand.
+  OpenAI-compatible servers such as vLLM are configured as `custom` providers instead.
 - **The token type is not available to CEL directly.** `jwt` holds only the verified claims, so the
   token type rule decodes the header from `jwt.rawToken` (tested; see
   `crates/behaviour-tests/README.md`).

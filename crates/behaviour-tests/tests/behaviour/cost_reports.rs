@@ -1,0 +1,432 @@
+//! What agentgateway reports about the cost of each request, and how a cost report is matched to
+//! the authorization checks made for the same request.
+//!
+//! The companion service charges budgets from these reports, so the cost must be the one our price
+//! list sets, it must appear in every report the deployment reads (the access log, its OpenTelemetry
+//! export, and the cost metric), and each report must carry an id the authorization checks also
+//! saw. A model with no price must be recognisable, because the companion service refuses it.
+
+use std::time::Duration;
+
+use behaviour_tests::address_from_gateway;
+use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header};
+use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
+use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::metrics::{samples, scrape};
+use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS};
+use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::report_support::{
+    COST_FIELD, COST_METRIC, assert_cost, chat, custom_ai_backend, expected_cost, parse_cost,
+    price_overlay, wait_for_access_log, wait_for_otlp_records,
+};
+
+/// The header the route-level check sets to a new id for each request.
+const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
+
+/// The access log field (and OTLP attribute) the id is copied into.
+const REQUEST_ID_FIELD: &str = "agw_plus.request_id";
+
+/// A self-hosted model served through a `custom` provider, priced only by our price list.
+const PRICED_MODEL: &str = "agw-plus-priced-model";
+
+/// A model with a built-in price in agentgateway 1.8.1, served through the `openAI` provider.
+const BUILT_IN_MODEL: &str = "gpt-4o-mini";
+
+/// A model no catalog prices.
+const UNPRICED_MODEL: &str = "agw-plus-unpriced-model";
+
+/// The access log settings: copy the request id header into every entry. Without
+/// `otlp.fields`, the OTLP export uses the same fields.
+fn access_log_with_request_id(otlp: &OtlpLogsReceiver) -> Value {
+    json!({
+        "add": {REQUEST_ID_FIELD: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
+        "otlp": {"host": address_from_gateway(otlp.port())},
+    })
+}
+
+/// An `extAuthz` policy calling `server` over gRPC.
+fn ext_authz(server: &ExtAuthzServer) -> Value {
+    json!({"host": server.address_from_gateway()})
+}
+
+/// The deployment's arrangement: a route-level check that hands out a request id, a backend-level
+/// check before each attempt, and a priced custom model. The id appears in every report of the
+/// request, and the backend-level check sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_price_is_the_reported_cost_with_an_id_the_checks_saw() {
+    let model = ModelServer::start().await.expect("start model server");
+    let route_check = ExtAuthzServer::start_with(
+        Decision::AllowWithNewId {
+            header: REQUEST_ID_HEADER.to_owned(),
+        },
+        Duration::ZERO,
+    )
+    .await
+    .expect("start route-level check");
+    let backend_check = ExtAuthzServer::start().await.expect("start backend check");
+    let otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let mut backend = custom_ai_backend("self-hosted", &model);
+    backend["ai"]["policies"] = json!({"extAuthz": ext_authz(&backend_check)});
+    let gateway = Gateway::start(json!({
+        "config": {
+            "logging": {"format": "json"},
+            "modelCatalog": [price_overlay("custom", PRICED_MODEL, "3", "5")],
+        },
+        "frontendPolicies": {"accessLog": access_log_with_request_id(&otlp)},
+        "gateways": {"default": {"port": LISTENER_PORT}},
+        "routes": [{
+            "name": "chat",
+            "policies": {"extAuthz": ext_authz(&route_check)},
+            "backends": [backend],
+        }],
+    }))
+    .await
+    .expect("start gateway");
+
+    let reply = chat(&gateway, PRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let cost = expected_cost(3.0, 5.0);
+
+    let issued = route_check.issued_ids();
+    assert_eq!(issued.len(), 1, "one route-level check, one id");
+    let id = issued[0].as_str();
+    let backend_checks = backend_check.checks();
+    assert_eq!(backend_checks.len(), 1, "one backend-level check");
+    assert_eq!(
+        checked_header(&backend_checks[0], REQUEST_ID_HEADER),
+        Some(id),
+        "the backend-level check does not see the id the route-level check handed out"
+    );
+    assert_eq!(
+        model.requests()[0].header(REQUEST_ID_HEADER),
+        Some(id),
+        "the id did not reach the model server"
+    );
+
+    // (a) The access log.
+    let entries = wait_for_access_log(&gateway, 1).await;
+    let entry = &entries[0];
+    let logged_cost = entry[COST_FIELD]
+        .as_str()
+        .unwrap_or_else(|| panic!("no {COST_FIELD} text in the access log entry: {entry}"));
+    assert_cost(parse_cost(logged_cost), cost, "access log");
+    assert_eq!(entry[REQUEST_ID_FIELD], id, "access log entry: {entry}");
+
+    // (b) The OTLP export of the access log.
+    let records = wait_for_otlp_records(&otlp, 1).await;
+    let record = &records[0];
+    let exported_cost = string_attribute(record, COST_FIELD)
+        .unwrap_or_else(|| panic!("no {COST_FIELD} text attribute in the OTLP record: {record:?}"));
+    assert_cost(parse_cost(exported_cost), cost, "OTLP export");
+    assert_eq!(string_attribute(record, REQUEST_ID_FIELD), Some(id));
+    assert_eq!(
+        int_attribute(record, "gen_ai.usage.input_tokens"),
+        Some(i64::try_from(INPUT_TOKENS).expect("small"))
+    );
+    assert_eq!(
+        int_attribute(record, "gen_ai.usage.output_tokens"),
+        Some(i64::try_from(OUTPUT_TOKENS).expect("small"))
+    );
+
+    // (c) The cost metric.
+    let metrics = scrape(&gateway).await.expect("scrape metrics");
+    let series: Vec<_> = samples(&metrics, COST_METRIC)
+        .into_iter()
+        .filter(|sample| {
+            sample
+                .labels
+                .get("gen_ai_request_model")
+                .map(String::as_str)
+                == Some(PRICED_MODEL)
+        })
+        .collect();
+    assert_eq!(series.len(), 1, "one cost series for the model: {series:?}");
+    assert_cost(series[0].value, cost, "cost metric");
+}
+
+/// The id comes from the route-level check, so a caller cannot choose it: a header the caller
+/// sends with the same name is replaced. agentgateway's own trace id would also be visible to the
+/// checks (in the `traceparent` header) and in the OTLP record, but only when tracing is on, and a
+/// caller that sends a `traceparent` header chooses it, so two requests can share one trace id.
+/// That is why the cost report is matched with the id the check hands out.
+#[tokio::test(flavor = "multi_thread")]
+async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
+    const CALLER_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    const CALLER_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+    let model = ModelServer::start().await.expect("start model server");
+    let route_check = ExtAuthzServer::start_with(
+        Decision::AllowWithNewId {
+            header: REQUEST_ID_HEADER.to_owned(),
+        },
+        Duration::ZERO,
+    )
+    .await
+    .expect("start route-level check");
+    let backend_check = ExtAuthzServer::start().await.expect("start backend check");
+    let otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let mut backend = custom_ai_backend("self-hosted", &model);
+    backend["ai"]["policies"] = json!({"extAuthz": ext_authz(&backend_check)});
+    let gateway = Gateway::start(json!({
+        "config": {
+            "logging": {"format": "json"},
+            // Traces go to the log receiver, which does not accept them; only the trace ids in
+            // the log records matter here.
+            "tracing": {"otlpEndpoint": otlp.url_from_gateway(), "randomSampling": "true"},
+        },
+        "frontendPolicies": {"accessLog": access_log_with_request_id(&otlp)},
+        "gateways": {"default": {"port": LISTENER_PORT}},
+        "routes": [{
+            "name": "chat",
+            "policies": {"extAuthz": ext_authz(&route_check)},
+            "backends": [backend],
+        }],
+    }))
+    .await
+    .expect("start gateway");
+
+    let caller_headers = [
+        (REQUEST_ID_HEADER, "chosen-by-the-caller"),
+        ("traceparent", CALLER_TRACEPARENT),
+    ];
+    for _ in 0..2 {
+        let reply = chat(&gateway, "any-model", &caller_headers).await;
+        assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    }
+
+    let issued = route_check.issued_ids();
+    assert_eq!(issued.len(), 2);
+    assert_ne!(issued[0], issued[1], "each request gets its own id");
+    let backend_ids: Vec<_> = backend_check
+        .checks()
+        .iter()
+        .map(|check| checked_header(check, REQUEST_ID_HEADER).map(str::to_owned))
+        .collect();
+    assert_eq!(
+        backend_ids,
+        vec![Some(issued[0].clone()), Some(issued[1].clone())],
+        "the backend-level checks should see the handed-out ids, not the caller's"
+    );
+    for check in route_check
+        .checks()
+        .iter()
+        .chain(backend_check.checks().iter())
+    {
+        let traceparent = checked_header(check, "traceparent").unwrap_or_default();
+        assert!(
+            traceparent.contains(CALLER_TRACE_ID),
+            "the checks should see the caller's trace id in `traceparent`: {traceparent:?}"
+        );
+    }
+
+    let records = wait_for_otlp_records(&otlp, 2).await;
+    let mut exported_ids: Vec<_> = records
+        .iter()
+        .map(|record| string_attribute(record, REQUEST_ID_FIELD).map(str::to_owned))
+        .collect();
+    exported_ids.sort();
+    let mut expected_ids: Vec<_> = issued.iter().cloned().map(Some).collect();
+    expected_ids.sort();
+    assert_eq!(exported_ids, expected_ids);
+    for record in &records {
+        let trace_id: String = record
+            .trace_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            trace_id, CALLER_TRACE_ID,
+            "both records carry the trace id the caller chose"
+        );
+    }
+}
+
+/// Our price list is applied as a catalog overlay. A price it sets for a model name replaces
+/// agentgateway's built-in price for that model. The control gateway, without the overlay, shows
+/// the built-in price is really there.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_price_replaces_the_built_in_price() {
+    let model = ModelServer::start().await.expect("start model server");
+    let config = |catalog: Value| {
+        json!({
+            "config": {"logging": {"format": "json"}, "modelCatalog": catalog},
+            "gateways": {"default": {"port": LISTENER_PORT}},
+            "routes": [{
+                "name": "chat",
+                "backends": [{"ai": {
+                    "name": "openai",
+                    "provider": {"openAI": {}},
+                    // Plain HTTP to the fake instead of TLS to OpenAI.
+                    "hostOverride": model.address_from_gateway(),
+                }}],
+            }],
+        })
+    };
+    let (built_in, overridden) = tokio::join!(
+        Gateway::start(config(json!([]))),
+        Gateway::start(config(json!([price_overlay(
+            "openai",
+            BUILT_IN_MODEL,
+            "1000",
+            "2000"
+        )]))),
+    );
+    let built_in = built_in.expect("start gateway with built-in prices");
+    let overridden = overridden.expect("start gateway with the overlay");
+
+    for gateway in [&built_in, &overridden] {
+        let reply = chat(gateway, BUILT_IN_MODEL, &[]).await;
+        assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    }
+    let built_in_entry = &wait_for_access_log(&built_in, 1).await[0];
+    let built_in_cost = parse_cost(
+        built_in_entry[COST_FIELD]
+            .as_str()
+            .unwrap_or_else(|| panic!("{BUILT_IN_MODEL} has no built-in price: {built_in_entry}")),
+    );
+    let overridden_entry = &wait_for_access_log(&overridden, 1).await[0];
+    let overridden_cost = parse_cost(
+        overridden_entry[COST_FIELD]
+            .as_str()
+            .unwrap_or_else(|| panic!("no cost with the overlay: {overridden_entry}")),
+    );
+    assert_cost(overridden_cost, expected_cost(1000.0, 2000.0), "overlay");
+    assert!(
+        (built_in_cost - overridden_cost).abs() > 1e-9,
+        "the built-in cost {built_in_cost} equals the overlay's, so the test proves nothing"
+    );
+}
+
+/// A model with no price at all is reported with its token counts but without a cost, in the
+/// access log, in the OTLP export, and in the cost metric. agentgateway counts the failed price
+/// lookup as `Missing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_without_a_price_is_reported_without_a_cost() {
+    let model = ModelServer::start().await.expect("start model server");
+    let otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let gateway = Gateway::start(json!({
+        "config": {"logging": {"format": "json"}},
+        "frontendPolicies": {"accessLog": {"otlp": {"host": address_from_gateway(otlp.port())}}},
+        "gateways": {"default": {"port": LISTENER_PORT}},
+        "routes": [{"name": "chat", "backends": [custom_ai_backend("self-hosted", &model)]}],
+    }))
+    .await
+    .expect("start gateway");
+
+    let reply = chat(&gateway, UNPRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+
+    let entry = &wait_for_access_log(&gateway, 1).await[0];
+    assert!(entry.get(COST_FIELD).is_none(), "access log entry: {entry}");
+    assert_eq!(entry["gen_ai.usage.input_tokens"], INPUT_TOKENS);
+    assert_eq!(entry["gen_ai.usage.output_tokens"], OUTPUT_TOKENS);
+
+    let record = &wait_for_otlp_records(&otlp, 1).await[0];
+    assert!(
+        string_attribute(record, COST_FIELD).is_none(),
+        "OTLP record: {record:?}"
+    );
+    assert_eq!(
+        int_attribute(record, "gen_ai.usage.input_tokens"),
+        Some(i64::try_from(INPUT_TOKENS).expect("small"))
+    );
+
+    let metrics = scrape(&gateway).await.expect("scrape metrics");
+    let for_model = |name: &str| {
+        samples(&metrics, name)
+            .into_iter()
+            .filter(|sample| {
+                sample
+                    .labels
+                    .get("gen_ai_request_model")
+                    .map(String::as_str)
+                    == Some(UNPRICED_MODEL)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(for_model(COST_METRIC).is_empty(), "{metrics}");
+    let lookups = for_model("agentgateway_cost_catalog_lookups_total");
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert_eq!(lookups[0].labels["status"], "Missing");
+}
+
+/// Since 1.8 the recorded user prefers the token's email. Setting `standardAttributes.user`
+/// explicitly makes it the user in the access log and its OTLP export; here the issuer and
+/// subject, which identify a person across identity providers. The control gateway, without the
+/// setting, records the email.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_standard_user_attribute_is_the_recorded_user() {
+    let model = ModelServer::start().await.expect("start model server");
+    let issuer = TokenIssuer::start().await.expect("start issuer");
+    let otlp = OtlpLogsReceiver::start()
+        .await
+        .expect("start OTLP receiver");
+    let config = |standard_attributes: Value| {
+        json!({
+            "config": {"logging": {"format": "json"}, "standardAttributes": standard_attributes},
+            "frontendPolicies": {"accessLog": {"otlp": {"host": address_from_gateway(otlp.port())}}},
+            "gateways": {"default": {"port": LISTENER_PORT}},
+            "routes": [{
+                "name": "chat",
+                "policies": {"jwtAuth": {
+                    "mode": "strict",
+                    "issuer": issuer.issuer(),
+                    "audiences": [DEFAULT_AUDIENCE],
+                    "jwks": {"url": issuer.jwks_url_from_gateway()},
+                }},
+                "backends": [custom_ai_backend("self-hosted", &model)],
+            }],
+        })
+    };
+    let (default_user, explicit_user) = tokio::join!(
+        Gateway::start(config(json!({}))),
+        Gateway::start(config(json!({"user": "jwt.iss + '#' + jwt.sub"}))),
+    );
+    let default_user = default_user.expect("start gateway with the default user");
+    let explicit_user = explicit_user.expect("start gateway with the explicit user");
+
+    let mut claims = issuer.standard_claims("alice-subject");
+    claims["email"] = json!("alice@example.com");
+    let token = issuer.mint(Some("at+jwt"), &claims).expect("mint token");
+    let authorization = format!("Bearer {token}");
+    let expected_user = format!("{}#alice-subject", issuer.issuer());
+
+    let reply = chat(
+        &default_user,
+        "any-model",
+        &[("authorization", &authorization)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let entry = &wait_for_access_log(&default_user, 1).await[0];
+    assert_eq!(entry["agentgateway.user"], "alice@example.com", "{entry}");
+    // Wait for the control's record so the next one can be told apart.
+    wait_for_otlp_records(&otlp, 1).await;
+
+    let reply = chat(
+        &explicit_user,
+        "any-model",
+        &[("authorization", &authorization)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let entry = &wait_for_access_log(&explicit_user, 1).await[0];
+    assert_eq!(
+        entry["agentgateway.user"],
+        expected_user.as_str(),
+        "{entry}"
+    );
+    let records = wait_for_otlp_records(&otlp, 2).await;
+    assert_eq!(
+        string_attribute(&records[1], "agentgateway.user"),
+        Some(expected_user.as_str())
+    );
+}

@@ -10,6 +10,8 @@
 //! - [`issuer::TokenIssuer`] publishes signing keys and mints signed access tokens.
 //! - [`ext_authz::ExtAuthzServer`] answers Envoy external authorization checks over gRPC.
 //! - [`otlp::OtlpLogsReceiver`] stores OpenTelemetry log records sent to it.
+//! - [`postgres::Postgres`] runs the official Postgres image for tests that need a database.
+//! - [`metrics`] reads the gateway's Prometheus metrics.
 //!
 //! Each fake listens on all interfaces on a port chosen by the operating system, records every
 //! request it receives, and stops when it is dropped.
@@ -18,8 +20,10 @@ pub mod ext_authz;
 pub mod gateway;
 pub mod issuer;
 pub mod kserve;
+pub mod metrics;
 pub mod model_server;
 pub mod otlp;
+pub mod postgres;
 pub mod recording;
 pub mod wait;
 

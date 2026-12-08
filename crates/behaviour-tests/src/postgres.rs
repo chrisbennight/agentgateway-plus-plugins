@@ -1,0 +1,156 @@
+//! Runs the official Postgres image in Docker for a test that needs agentgateway's database.
+//!
+//! The container is not published on any host port: the gateway container reaches it at its
+//! address on Docker's default bridge network. Because nothing outside Docker can connect to it
+//! and it holds only test data, it accepts connections without a password, which keeps any
+//! credential out of the configuration and the Docker command line.
+
+use std::process::Command;
+use std::time::Duration;
+
+use crate::Result;
+use crate::gateway::{CONTAINER_LABEL, run_docker, unique_name};
+use crate::wait::poll_until;
+
+/// The official Postgres image, pinned by digest so every run uses the same database server.
+pub const IMAGE: &str =
+    "postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f";
+
+/// The database and user agentgateway connects as.
+const DATABASE: &str = "agentgateway";
+
+/// How long to wait for Postgres to accept connections. It usually takes a few seconds; the rest
+/// is headroom for slow machines and the first image pull.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A running Postgres container. It is removed when dropped.
+pub struct Postgres {
+    name: String,
+    address: String,
+}
+
+impl Postgres {
+    /// Starts a Postgres container and waits until it accepts connections over TCP.
+    pub async fn start() -> Result<Self> {
+        let mut postgres = Self {
+            name: format!("{}-postgres", unique_name()),
+            address: String::new(),
+        };
+        run_docker(
+            [
+                "run",
+                "--detach",
+                "--name",
+                &postgres.name,
+                "--label",
+                CONTAINER_LABEL,
+                "--env",
+                "POSTGRES_HOST_AUTH_METHOD=trust",
+                "--env",
+                &format!("POSTGRES_USER={DATABASE}"),
+                "--env",
+                &format!("POSTGRES_DB={DATABASE}"),
+                IMAGE,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .await?;
+        postgres.address = run_docker(vec![
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{with index .NetworkSettings.Networks \"bridge\"}}{{.IPAddress}}{{end}}".to_owned(),
+            postgres.name.clone(),
+        ])
+        .await?
+        .trim()
+        .to_owned();
+        if postgres.address.is_empty() {
+            return Err(
+                "the Postgres container has no address on the default bridge network".into(),
+            );
+        }
+        // While the image initialises the database it listens only on a local socket, so a
+        // successful check over TCP means the final server is up.
+        let name = postgres.name.clone();
+        let ready = poll_until(STARTUP_TIMEOUT, Duration::from_millis(250), || {
+            let name = name.clone();
+            async move {
+                run_docker(
+                    [
+                        "exec",
+                        &name,
+                        "pg_isready",
+                        "--host",
+                        "127.0.0.1",
+                        "--username",
+                        DATABASE,
+                        "--dbname",
+                        DATABASE,
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                )
+                .await
+                .ok()
+            }
+        })
+        .await;
+        if ready.is_none() {
+            return Err(format!(
+                "Postgres did not accept connections within {STARTUP_TIMEOUT:?}\n{}",
+                postgres.logs()
+            )
+            .into());
+        }
+        Ok(postgres)
+    }
+
+    /// The connection URL agentgateway uses to reach this database from its container.
+    pub fn url_from_gateway(&self) -> String {
+        format!("postgres://{DATABASE}@{}:5432/{DATABASE}", self.address)
+    }
+
+    /// Runs an SQL query with `psql` inside the container and returns its unaligned output.
+    pub async fn query(&self, sql: &str) -> Result<String> {
+        run_docker(
+            [
+                "exec",
+                &self.name,
+                "psql",
+                "--username",
+                DATABASE,
+                "--dbname",
+                DATABASE,
+                "--no-align",
+                "--tuples-only",
+                "--command",
+                sql,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .await
+    }
+
+    fn logs(&self) -> String {
+        match Command::new("docker").args(["logs", &self.name]).output() {
+            Ok(output) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => format!("(could not read the Postgres logs: {error})"),
+        }
+    }
+}
+
+impl Drop for Postgres {
+    fn drop(&mut self) {
+        // Removal failures cannot be reported from a destructor; a leftover container carries
+        // CONTAINER_LABEL so it can be found and removed by hand.
+        let _ = Command::new("docker")
+            .args(["rm", "--force", "--volumes", &self.name])
+            .output();
+    }
+}
