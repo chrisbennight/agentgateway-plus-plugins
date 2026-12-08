@@ -1,0 +1,12 @@
+[package]
+name = "companion"
+description = "The service agentgateway calls before each request and server attempt: identity, budgets, audit log, and pricing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
