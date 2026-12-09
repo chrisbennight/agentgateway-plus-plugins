@@ -334,7 +334,7 @@ impl Config {
             // (`issuer#subject`) from ever taking the form reserved for API-key teams.
             if !crate::check::identity::is_http_url(&issuer.issuer) {
                 return Err(format!(
-                    "sign_in.issuers[{index}]: the issuer must be an http or https URL with a host"
+                    "sign_in.issuers[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
                 )
                 .into());
             }
@@ -708,6 +708,8 @@ mod tests {
             "http:///path",
             "https://:8080",
             "https://user@/x",
+            "https://issuer#part",
+            "https://issuer/?tenant=a",
         ] {
             let text = format!("{MINIMAL}\n[[sign_in.issuers]]\nissuer = \"{issuer}\"\n");
             let error = Config::parse(&text).expect_err(issuer).to_string();

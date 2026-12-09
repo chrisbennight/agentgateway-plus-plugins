@@ -132,7 +132,9 @@ impl SignInRule {
             // keeps a token user's policy subject (`issuer#subject`) from ever taking the form
             // reserved for API-key teams (`apikey:<team>`).
             if !is_http_url(issuer) {
-                return refused("the token's issuer is not an http or https URL");
+                return refused(
+                    "the token's issuer is not an http or https URL with a host and no query or fragment",
+                );
             }
             let user = format!("{issuer}#{subject}");
             return match (
@@ -231,13 +233,18 @@ fn storable(value: Option<&str>) -> Result<Option<String>, ()> {
 }
 
 /// Whether `text` is an http or https URL with a host: the scheme, then a non-empty host (after
-/// any user information and before any port, path, query, or fragment).
+/// any user information and before any port or path), and no query or fragment. OpenID issuers
+/// never have a query or fragment, and refusing `#` keeps a policy subject (`issuer#subject`)
+/// readable one way only: everything before its first `#` is the issuer.
 pub fn is_http_url(text: &str) -> bool {
     let rest = text
         .strip_prefix("https://")
         .or_else(|| text.strip_prefix("http://"));
     rest.is_some_and(|rest| {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if rest.contains(['?', '#']) {
+            return false;
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
         let host = authority.rsplit('@').next().unwrap_or_default();
         let host = match host.strip_prefix('[') {
             // An IPv6 address in brackets, such as `[::1]:8080`.
