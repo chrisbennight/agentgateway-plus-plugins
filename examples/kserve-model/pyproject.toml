@@ -1,0 +1,17 @@
+[project]
+name = "agw-plus-kserve-model"
+version = "0.1.0"
+description = "A tiny KServe v2 model for the agentgateway-plus-plugins examples. Not for production."
+requires-python = "==3.13.*"
+# Exact versions only; uv.lock pins every transitive dependency with its hashes.
+dependencies = ["kserve==0.21.0"]
+
+[tool.uv]
+# This folder is an application, not a library to publish.
+package = false
+
+# Resolve from the public Python Package Index, so the lockfile names it and anyone can build.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true

@@ -1,0 +1,325 @@
+//! A mock OpenAI-compatible model server.
+//!
+//! Every reply is fixed and reports the same token usage ([`INPUT_TOKENS`] and
+//! [`OUTPUT_TOKENS`]), so tests of cost reports and budgets get the same numbers on every run. It
+//! answers chat completions (including streaming), embeddings, the Responses API, Anthropic
+//! messages, and the model list. Any other path gets a plain success, so the server can also stand
+//! in for an ordinary HTTP backend.
+//!
+//! The behaviour tests use [`reply`] inside their own recording fake; the `mock-model-server`
+//! binary serves [`router`] for the examples.
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderValue, Method, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde_json::{Value, json};
+
+/// Input tokens reported in every reply.
+pub const INPUT_TOKENS: u64 = 11;
+/// Output tokens reported in every reply.
+pub const OUTPUT_TOKENS: u64 = 7;
+/// The text of every generated reply.
+pub const REPLY_TEXT: &str = "Reply from the fake model server.";
+/// The model name used when a request names none.
+const DEFAULT_MODEL: &str = "fake-model";
+
+/// Builds the reply to one request.
+///
+/// `listed_models` is what the model list (`GET .../models`) returns. A chat completion request
+/// with `"stream": true` gets a server-sent event stream that ends with a usage chunk.
+pub fn reply(method: &Method, path: &str, body: &[u8], listed_models: &[String]) -> Response {
+    let request: Option<Value> = serde_json::from_slice(body).ok();
+    let model = request
+        .as_ref()
+        .and_then(|body| body.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_MODEL);
+    let streaming = request
+        .as_ref()
+        .and_then(|body| body.get("stream"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if path.ends_with("/chat/completions") {
+        if streaming {
+            return chat_completion_stream(model);
+        }
+        Json(chat_completion(model)).into_response()
+    } else if path.ends_with("/embeddings") {
+        Json(embeddings(model)).into_response()
+    } else if path.ends_with("/responses") {
+        Json(responses(model)).into_response()
+    } else if path.ends_with("/messages") {
+        Json(anthropic_message(model)).into_response()
+    } else if path.ends_with("/models") && method == Method::GET {
+        Json(model_list(listed_models)).into_response()
+    } else {
+        Json(json!({"server": "fake model server", "path": path})).into_response()
+    }
+}
+
+/// A router that serves [`reply`] on every path, listing `listed_models`, plus `GET /healthz`.
+pub fn router(listed_models: Vec<String>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
+        .fallback(serve)
+        // Accept bodies as large as the example gateway buffers (16 MiB), so a request the
+        // gateway lets through is never refused here for its size.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(std::sync::Arc::new(listed_models))
+}
+
+/// The largest request body the mock server accepts, matching the example gateway's buffer.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+async fn serve(
+    State(listed_models): State<std::sync::Arc<Vec<String>>>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    reply(&method, uri.path(), &body, &listed_models)
+}
+
+fn usage() -> Value {
+    json!({
+        "prompt_tokens": INPUT_TOKENS,
+        "completion_tokens": OUTPUT_TOKENS,
+        "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS
+    })
+}
+
+fn chat_completion(model: &str) -> Value {
+    json!({
+        "id": "chatcmpl-fake",
+        "object": "chat.completion",
+        "created": 0,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": REPLY_TEXT},
+            "finish_reason": "stop"
+        }],
+        "usage": usage()
+    })
+}
+
+/// A complete chat completion stream, sent as one body: a chunk with the text, a chunk with the
+/// finish reason, a chunk with the usage, and the `[DONE]` marker. The usage chunk is always sent,
+/// whether or not the request asked for it with `stream_options.include_usage`, so the gateway
+/// always has token counts to report.
+fn chat_completion_stream(model: &str) -> Response {
+    let chunk = |choices: Value, usage: Value| {
+        json!({
+            "id": "chatcmpl-fake",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": choices,
+            "usage": usage
+        })
+    };
+    let events = [
+        chunk(
+            json!([{"index": 0, "delta": {"role": "assistant", "content": REPLY_TEXT}, "finish_reason": null}]),
+            Value::Null,
+        ),
+        chunk(
+            json!([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            Value::Null,
+        ),
+        chunk(json!([]), usage()),
+    ];
+    let mut text = String::new();
+    for event in events {
+        text.push_str("data: ");
+        text.push_str(&event.to_string());
+        text.push_str("\n\n");
+    }
+    text.push_str("data: [DONE]\n\n");
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        )],
+        text,
+    )
+        .into_response()
+}
+
+fn embeddings(model: &str) -> Value {
+    json!({
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75]}],
+        "model": model,
+        "usage": {"prompt_tokens": INPUT_TOKENS, "total_tokens": INPUT_TOKENS}
+    })
+}
+
+fn responses(model: &str) -> Value {
+    json!({
+        "id": "resp_fake",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "type": "message",
+            "id": "msg_fake",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": REPLY_TEXT, "annotations": []}]
+        }],
+        "usage": {
+            "input_tokens": INPUT_TOKENS,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": OUTPUT_TOKENS,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS
+        }
+    })
+}
+
+fn anthropic_message(model: &str) -> Value {
+    json!({
+        "id": "msg_fake",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": REPLY_TEXT}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": OUTPUT_TOKENS}
+    })
+}
+
+fn model_list(models: &[String]) -> Value {
+    let data: Vec<Value> = models
+        .iter()
+        .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "mock"}))
+        .collect();
+    json!({"object": "list", "data": data})
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn call(method: Method, path: &str, body: Value) -> (StatusCode, String, String) {
+        let app = router(vec!["listed-a".to_owned(), "listed-b".to_owned()]);
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request builds");
+        let response = app.oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body reads");
+        (
+            status,
+            content_type,
+            String::from_utf8(bytes.to_vec()).expect("UTF-8"),
+        )
+    }
+
+    #[tokio::test]
+    async fn chat_reports_fixed_usage_for_the_requested_model() {
+        let (status, _, body) = call(
+            Method::POST,
+            "/v1/chat/completions",
+            json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(reply["model"], "general-chat");
+        assert_eq!(reply["usage"]["prompt_tokens"], INPUT_TOKENS);
+        assert_eq!(reply["usage"]["completion_tokens"], OUTPUT_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn bodies_larger_than_axum_default_limit_are_accepted() {
+        // 3 MiB of content: above axum's 2 MiB default, below the example gateway's buffer.
+        let content = "x".repeat(3 * 1024 * 1024);
+        let (status, _, _) = call(
+            Method::POST,
+            "/v1/chat/completions",
+            json!({"model": "general-chat", "messages": [{"role": "user", "content": content}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn streamed_chat_ends_with_usage_and_done() {
+        let (status, content_type, body) = call(
+            Method::POST,
+            "/v1/chat/completions",
+            json!({"model": "general-chat", "stream": true, "messages": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "text/event-stream");
+        let events: Vec<&str> = body
+            .split("\n\n")
+            .filter_map(|event| event.strip_prefix("data: "))
+            .collect();
+        assert_eq!(events.last(), Some(&"[DONE]"));
+        let usage: Value = serde_json::from_str(events[events.len() - 2]).expect("JSON");
+        assert_eq!(usage["usage"]["total_tokens"], INPUT_TOKENS + OUTPUT_TOKENS);
+        let text: String = events[..events.len() - 1]
+            .iter()
+            .map(|event| serde_json::from_str::<Value>(event).expect("JSON"))
+            .filter_map(|chunk| {
+                chunk["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(text, REPLY_TEXT);
+    }
+
+    #[tokio::test]
+    async fn embeddings_report_input_tokens() {
+        let (status, _, body) = call(
+            Method::POST,
+            "/v1/embeddings",
+            json!({"model": "general-embed", "input": "Hi"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(reply["usage"]["prompt_tokens"], INPUT_TOKENS);
+        assert!(reply["data"][0]["embedding"].is_array());
+    }
+
+    #[tokio::test]
+    async fn model_list_and_health() {
+        let (status, _, body) = call(Method::GET, "/v1/models", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(reply["data"][0]["id"], "listed-a");
+        assert_eq!(reply["data"][1]["id"], "listed-b");
+
+        let (status, _, body) = call(Method::GET, "/healthz", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"status":"ok"}"#);
+    }
+}

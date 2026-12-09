@@ -1,0 +1,16 @@
+# Examples
+
+**Not for production.** These are the pieces the first working slice needs, each runnable on its
+own with no external account. Running them together is a separate step.
+
+| Folder | What it is | Health check |
+|---|---|---|
+| [`keycloak`](keycloak/README.md) | Keycloak realm with demo users, teams, organizations, roles, and token exchange | `/health/ready` on port 9000 |
+| [`mock-model-server`](mock-model-server/README.md) | Mock OpenAI-compatible chat and embeddings server with fixed token usage | `/healthz` |
+| [`kserve-model`](kserve-model/README.md) | Tiny KServe v2 model that reports which token it received | `/v2/health/ready` |
+| [`cedar`](cedar/README.md) | Cedar schema and example policies | `cedar-pdp --check` |
+| [`agentgateway`](agentgateway/README.md) | agentgateway configuration with every setting the project relies on | `/healthz/ready` on port 15021 |
+
+Build the images from the repository root, for example
+`docker build -f examples/keycloak/Dockerfile -t agw-plus-keycloak .`. CI builds each image and
+waits for its health check to pass.

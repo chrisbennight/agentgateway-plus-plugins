@@ -65,6 +65,48 @@ jobs:
       - run: docker pull "$(cat deploy/postgres-test.image)"
       - run: cargo test -p behaviour-tests --locked
 
+  examples:
+    name: Example policies and images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The Cedar policy service's own startup check, on the example schema and policies.
+      # (The example agentgateway configuration is loaded by the behaviour tests, in the job above.)
+      - name: Check the example Cedar policies
+        run: |
+          cargo run --locked -p cedar-pdp -- \
+            --schema examples/cedar/schema.cedarschema \
+            --policies examples/cedar/policies \
+            --check
+      # Build each example image, start it, and wait until its own health check passes.
+      - name: Build and health-check the example images
+        run: |
+          set -eu
+          for example in keycloak mock-model-server kserve-model; do
+            image="agw-plus-example-${example}:ci"
+            docker build --file "examples/${example}/Dockerfile" --tag "$image" .
+            container="$(docker run --detach "$image")"
+            status=starting
+            for _ in $(seq 1 90); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
+              if [ "$status" != starting ]; then break; fi
+              sleep 2
+            done
+            if [ "$status" != healthy ]; then
+              echo "${example} did not become healthy (status: ${status})" >&2
+              docker logs "$container" >&2
+              docker rm --force "$container" > /dev/null
+              exit 1
+            fi
+            echo "${example} is healthy"
+            docker rm --force "$container" > /dev/null
+          done
+
   dependencies:
     name: Licences, advisories, and sources
     runs-on: ubuntu-24.04

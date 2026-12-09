@@ -160,6 +160,7 @@ llm.policies.apiKey`. The `llm` section has a request-level `extAuthz` policy bu
 one, so requests with a Postgres-stored key get the request-level check but no check before each
 server attempt. Keys written in the configuration file under a route's `apiKey` policy do get both,
 so the deployment uses those (see the design).
+| | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
 
 ### Reading the token type from CEL
 
@@ -290,6 +291,8 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 - `model_server::ModelServer`: an OpenAI-compatible model server (chat completions, embeddings,
   Responses API, Anthropic messages, model list) that reports token usage, records each request,
   and can be told to fail every request, or the next few, with a chosen status.
+  and can be told to fail with a chosen status. Its replies come from the
+  [`mock-model-server`](../mock-model-server) crate, which the examples also run.
 - `kserve::KServeServer`: a minimal KServe v2 server (health, metadata, readiness, inference)
   that records each request.
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
@@ -308,3 +311,6 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 - `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
   agentgateway's database, and removes it when dropped.
 - `metrics`: fetches the gateway's Prometheus metrics and picks out samples.
+- `gateway::Gateway`: starts the pinned agentgateway image with a given configuration (as JSON,
+  or as a file's text with extra files such as secrets), waits until it is ready, can rewrite its
+  configuration, and removes the container when dropped.

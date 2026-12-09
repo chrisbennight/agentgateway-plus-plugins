@@ -210,6 +210,7 @@ dependencies = [
  "form_urlencoded",
  "getrandom",
  "jsonwebtoken",
+ "mock-model-server",
  "opentelemetry-proto",
  "reqwest",
  "rsa",
@@ -1754,6 +1755,19 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys",
+]
+
+[[package]]
+name = "mock-model-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

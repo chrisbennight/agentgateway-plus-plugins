@@ -8,7 +8,7 @@
 //! Docker is driven through the `docker` command with argument lists, never through a shell.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,6 +74,14 @@ pub fn http_client() -> reqwest::Client {
         .expect("an HTTP client with no TLS and no proxy always builds")
 }
 
+/// A configuration to start a gateway with.
+enum Configuration {
+    /// JSON to which the harness adds `config.readinessAddr`.
+    Json(Value),
+    /// A configuration file written out exactly as given.
+    Text(String),
+}
+
 /// A running agentgateway container. It is removed when dropped.
 pub struct Gateway {
     name: String,
@@ -95,6 +103,21 @@ impl Gateway {
     /// `config.readinessAddr` so it can tell when the gateway is ready, and `config.statsAddr`
     /// (unless set) so tests can read metrics; HTTP listeners should use [`LISTENER_PORT`].
     pub async fn start(config: Value) -> Result<Self> {
+        Self::launch(Configuration::Json(config), &[]).await
+    }
+
+    /// Starts a container that reads `config`, an agentgateway configuration file written out
+    /// exactly as given, and waits until the gateway reports ready.
+    ///
+    /// Unlike [`Gateway::start`], nothing is added, so the configuration must itself set
+    /// `config.readinessAddr` to `0.0.0.0:15021`. Each of `files` is written into the
+    /// configuration directory, at a path relative to `/etc/agentgateway` inside the container,
+    /// for settings that read files, such as secrets.
+    pub async fn start_with_text(config: &str, files: &[(&str, &[u8])]) -> Result<Self> {
+        Self::launch(Configuration::Text(config.to_owned()), files).await
+    }
+
+    async fn launch(config: Configuration, files: &[(&str, &[u8])]) -> Result<Self> {
         let name = unique_name();
         let root = work_root()?;
         let config_dir = root.join(&name);
@@ -111,7 +134,24 @@ impl Gateway {
             admin_port: 0,
             client: http_client(),
         };
-        write_config(&gateway.config_dir, config)?;
+        match config {
+            Configuration::Json(config) => write_config(&gateway.config_dir, config)?,
+            Configuration::Text(text) => write_file(&gateway.config_dir, CONFIG_FILE_NAME, &text)?,
+        };
+        for (relative, contents) in files {
+            // Only plain names, so a path cannot leave the directory with `..` or a root.
+            let inside = Path::new(relative)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)));
+            if !inside {
+                return Err(format!("{relative} is not inside the configuration directory").into());
+            }
+            let path = gateway.config_dir.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, contents)?;
+        }
 
         let volume = format!(
             "{}:{CONFIG_DIR_IN_CONTAINER}:ro",
@@ -347,8 +387,6 @@ impl Drop for Gateway {
 
 /// Writes `config` as `config.yaml` in `dir`, adding the settings the harness relies on, and
 /// returns the file's path.
-///
-/// The file is written under another name and then renamed, so a reader never sees half of it.
 fn write_config(dir: &Path, mut config: Value) -> Result<PathBuf> {
     let settings = config
         .as_object_mut()
@@ -365,8 +403,15 @@ fn write_config(dir: &Path, mut config: Value) -> Result<PathBuf> {
         .entry("statsAddr")
         .or_insert_with(|| Value::String(format!("0.0.0.0:{STATS_PORT}")));
     let text = serde_json::to_string_pretty(&config)?;
-    let staging = dir.join(format!("{CONFIG_FILE_NAME}.new"));
-    let path = dir.join(CONFIG_FILE_NAME);
+    write_file(dir, CONFIG_FILE_NAME, &text)
+}
+
+/// Writes `text` as `file_name` in `dir` and returns the file's path.
+///
+/// The file is written under another name and then renamed, so a reader never sees half of it.
+fn write_file(dir: &Path, file_name: &str, text: &str) -> Result<PathBuf> {
+    let staging = dir.join(format!("{file_name}.new"));
+    let path = dir.join(file_name);
     fs::write(&staging, text)?;
     fs::rename(&staging, &path)?;
     Ok(path)

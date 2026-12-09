@@ -1,0 +1,33 @@
+# Example Cedar schema and policies
+
+**Not for production.** These are examples to copy from; write the policies for your own models,
+teams, and roles.
+
+They are for the Cedar policy service ([`crates/cedar-pdp`](../../crates/cedar-pdp/README.md)),
+which loads [`schema.cedarschema`](schema.cedarschema) and every `*.cedar` file in
+[`policies/`](policies) and refuses to start if any policy fails validation against the schema.
+
+| File | Policy id | Rule |
+|---|---|---|
+| [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with, embed with, and list the models in the `general` group. |
+| [`policies/expensive.cedar`](policies/expensive.cedar) | `expensive-model-ml-platform` | Only the `ml-platform` team may use `frontier-large`. |
+| [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
+
+Anything no policy permits is denied.
+
+The model group is not in the token or the request: the companion service looks it up by model
+name, and uses the same group to choose the server group in the example agentgateway
+configuration. These examples assume `general-chat` and `general-embed` are in `general`,
+`frontier-large` in `premium`, and `fraud-detector` in `kserve-fraud`. Team, organization, and roles come from the
+token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)).
+
+## Checking them
+
+```sh
+cargo run -p cedar-pdp -- --schema examples/cedar/schema.cedarschema \
+  --policies examples/cedar/policies --check
+```
+
+This validates the schema and policies exactly as the service does at startup, prints the policy
+version, and exits 0. CI runs it, and the test `crates/cedar-pdp/tests/examples.rs` also checks
+that the rules decide as the table says for the demo users.
