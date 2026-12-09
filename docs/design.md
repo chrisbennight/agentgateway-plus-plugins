@@ -43,8 +43,11 @@ the other items, such as token exchange and custom prices.
   provider. (Tested: chat, streaming, embeddings, `/v1/messages`.)
 - **Retries and fallback** across priority groups of model servers. (Tested.)
 - **Token checks.** Fetches signing keys from the identity provider and refreshes them every 15
-  minutes by default, checks issuer and audience, and rejects requests without a token in strict
-  mode. The default mode is optional, which allows requests without a token. (Tested: strict mode.)
+  minutes by default (sooner if the key set's `Cache-Control: max-age` says so, but at most once a
+  minute), checks the signature, issuer, audience, expiry, and start of validity, and rejects
+  requests without a token in strict mode. The default mode is optional, which allows requests
+  without a token. (Tested: strict mode; in permissive mode, each kind of invalid token, and a
+  signing key rotation picked up without a restart.)
 - **API keys** with metadata, written in the configuration file or (standalone mode only) stored in
   Postgres, with per-key dollar or token budgets. (Tested.)
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
@@ -85,9 +88,10 @@ the other items, such as token exchange and custom prices.
    `jwtAuth` runs in `permissive` mode: a valid token is accepted and removed from the request,
    and anything else is left for `apiKey`, which runs in `optional` mode: a known key is accepted
    and removed, and a credential that is neither a valid token nor a known key is refused with
-   401 before any check (tested with expired and malformed tokens, tokens signed by an untrusted
-   key, from another issuer, or for another audience, and an unknown key), so unverified claims
-   never reach the check. A request with no credential passes both, so step 2 must refuse
+   401 before any check (tested with expired, not yet valid, and malformed tokens, tokens signed
+   by an untrusted key or with HS256 using the issuer's public key as the shared secret, from
+   another issuer, or for another audience, and an unknown key), so unverified claims never
+   reach the check. A request with no credential passes both, so step 2 must refuse
    it. Neither can refuse a missing credential itself: with `jwtAuth` in `optional` mode every API
    key was refused as an invalid token, because both read the same header (checked by hand), and
    `strict` additionally refuses requests without a token, so API keys could not be used at all.

@@ -21,14 +21,19 @@
 //! credential at all reaches the check, which refuses it with 401, as it refuses a token that is
 //! not an access token.
 
+use std::time::Duration;
+
 use behaviour_tests::ext_authz::{
     Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::issuer::{
+    ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret,
+};
 use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, REPLY_TEXT};
 use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
+use behaviour_tests::wait::poll_until;
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use reqwest::{RequestBuilder, StatusCode};
@@ -1008,6 +1013,22 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         .issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &expired)
         .expect("mint expired token");
+    // Valid from five minutes from now, beyond the minute of clock difference agentgateway
+    // allows; it expires later still.
+    let mut not_yet_valid = setup.issuer.standard_claims("alice");
+    not_yet_valid["nbf"] = json!(not_yet_valid["iat"].as_u64().expect("iat") + 300);
+    let not_yet_valid = setup
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &not_yet_valid)
+        .expect("mint token that is not yet valid");
+    // The algorithm-confusion attack: HS256 with the issuer's published public key as the shared
+    // secret, naming that key (see `mint_with_public_key_as_secret`).
+    let public_key_as_secret = mint_with_public_key_as_secret(
+        &setup.issuer.current_public_key(),
+        ACCESS_TOKEN_TYPE,
+        &setup.issuer.standard_claims("alice"),
+    )
+    .expect("mint token signed with the public key as a shared secret");
     let id_token = setup
         .issuer
         .mint(Some("JWT"), &setup.issuer.standard_claims("alice"))
@@ -1057,7 +1078,17 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
     let refused = [
         ("no credential", None, false),
         ("an expired token", Some(expired.as_str()), true),
+        (
+            "a token that is not yet valid",
+            Some(not_yet_valid.as_str()),
+            true,
+        ),
         ("a malformed token", Some("aaa.bbb.ccc"), true),
+        (
+            "a token signed with the public key as a shared secret",
+            Some(public_key_as_secret.as_str()),
+            true,
+        ),
         // Permissive `jwtAuth` does not verify these, so `apiKey` tries them as keys and refuses
         // them; their claims never reach the check.
         (
@@ -1158,6 +1189,59 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
             .iter()
             .all(|request| request.header("authorization").is_none()),
         "a caller's credential reached the model server"
+    );
+}
+
+/// How long the rotation test waits for the gateway to refresh the issuer's key set. The fake
+/// issuer asks for a refresh after one second, and agentgateway refreshes at most once a minute.
+const KEY_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The identity provider rotates its signing key: it publishes a new key, signs new tokens with
+/// it, and stops publishing the old one. agentgateway fetches the key set again while it runs, so
+/// without a restart a token signed with the new key comes to be accepted and one signed with the
+/// old key comes to be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_key_rotation_is_picked_up_without_a_restart() {
+    let setup = Setup::start().await;
+    let (status, body) = setup.chat(MODEL_B, None).await;
+    assert_reply(status, &body, "a token signed with the first key");
+
+    let old_key = setup.issuer.current_kid();
+    let new_key = setup.issuer.rotate().expect("rotate the signing key");
+    setup.issuer.retire(&old_key);
+    let new_token = setup
+        .issuer
+        .access_token("alice")
+        .expect("mint token with the new key");
+    let header = jsonwebtoken::decode_header(&new_token).expect("token header");
+    assert_eq!(header.kid.as_deref(), Some(new_key.as_str()));
+    let post = |token: &str| {
+        setup
+            .anonymous(reqwest::Method::POST, "/v1/chat/completions")
+            .bearer_auth(token)
+    };
+    // Tokens with the new key are refused until the gateway fetches the key set again, which
+    // may already have happened.
+    let accepted = poll_until(KEY_REFRESH_TIMEOUT, Duration::from_secs(1), || async {
+        let (status, body) = setup.chat_as(post(&new_token), MODEL_B).await;
+        (status != StatusCode::UNAUTHORIZED).then_some((status, body))
+    })
+    .await;
+    let (status, body) = accepted
+        .unwrap_or_else(|| panic!("the new key was not picked up within {KEY_REFRESH_TIMEOUT:?}"));
+    assert_reply(status, &body, "a token signed with the new key");
+
+    // A refresh after the old key was retired drops it. Publishing the new key and retiring the
+    // old one are two steps, so a refresh between them can accept the new key while still holding
+    // the old one; the next refresh drops it.
+    let refused = poll_until(KEY_REFRESH_TIMEOUT, Duration::from_secs(1), || async {
+        let (status, _) = setup.chat_as(post(&setup.token), MODEL_B).await;
+        (status == StatusCode::UNAUTHORIZED).then_some(())
+    })
+    .await;
+    assert!(
+        refused.is_some(),
+        "a token signed with the retired key was still accepted after {KEY_REFRESH_TIMEOUT:?}"
     );
 }
 
