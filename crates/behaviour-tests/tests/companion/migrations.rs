@@ -287,7 +287,8 @@ async fn a_stop_during_startup_ends_it_promptly() {
 }
 
 /// The service's connections commit durably even when the role's default says otherwise: a
-/// role set to `synchronous_commit = off` still gets `on` in every session the service opens.
+/// role set to `synchronous_commit = off` still gets `on` in every session the service opens,
+/// and other options the database URL sets are kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_services_connections_always_commit_durably() {
     let database = Database::empty().await;
@@ -313,6 +314,27 @@ async fn the_services_connections_always_commit_durably() {
     let _ = connection.await;
 
     let pool = database.pool_as("hasty");
+    // Other options in the URL are kept.
+    let with_options = companion::db::pool(
+        format!("{url}?options=-c%20search_path%3Dcustom")
+            .parse()
+            .expect("url"),
+        1,
+    )
+    .expect("pool");
+    let client = with_options.get().await.expect("connection");
+    let path: String = client
+        .query_one("SHOW search_path", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(path, "custom");
+    let setting: String = client
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(setting, "on");
     for _ in 0..3 {
         let client = pool.get().await.expect("connection");
         let setting: String = client

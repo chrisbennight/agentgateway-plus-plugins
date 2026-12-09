@@ -112,8 +112,10 @@ insert it in one statement and one commit, and tell each waiting check once its 
 durable. When Postgres refuses a batch:
 
 - a failure of the whole batch (SQLSTATE classes other than 22 and 23: a lost connection,
-  missing permission, a full disk, a server shutting down, or no free connection) refuses every
-  check in the batch at once, with one statement;
+  missing permission, a full disk, a server shutting down, no free connection, or a statement
+  that ran past its time limit) refuses every check in the batch at once, with one statement,
+  and `/readyz` reports not ready until a write (or a rolled-back trial insert that readiness
+  makes) succeeds;
 - a record's data (classes 22 and 23: a value Postgres cannot store, or a broken constraint)
   splits the batch in halves, written at the same time, and splits further only the halves that
   are refused. Each half's checks are told as soon as their half is written. One bad record in a
@@ -122,9 +124,12 @@ durable. When Postgres refuses a batch:
   the median and 45 ms at the longest
   (`audit::one_bad_record_in_a_large_batch_is_found_by_splitting`).
 
-Every connection the service opens sets `synchronous_commit = on` when it connects, which
-overrides the database's and the role's defaults, so an answered check's audit record and an
-acknowledged export's charge are on disk.
+Every connection the service opens sets `synchronous_commit = on` when it connects, after any
+options the database URL sets, which overrides the database's and the role's defaults, so an
+answered check's audit record and an acknowledged export's charge are on disk. The audit
+writers use their own connections (two per writer, in addition to `pool_size`), on which every
+statement has a 3-second time limit (`statement_timeout`): far beyond a normal batch, and short
+enough that a lock held on the audit log refuses checks rather than letting them pile up.
 
 ### Configuring agentgateway
 
@@ -207,7 +212,7 @@ dependency beyond the database client the service already uses.
 | Path | Answer |
 |---|---|
 | `GET /healthz` | 200 while the process runs. |
-| `GET /readyz` | 200 once migrations are applied and Postgres answers within a second; 503 with the reason otherwise. |
+| `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
 | `/v1/models`, `/models`, `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until the model list, budget reading, and admin interface are built. |
 

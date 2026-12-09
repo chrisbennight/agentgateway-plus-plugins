@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use companion::audit::{MAX_BATCH, Waiter, write_batch};
+use companion::audit::{AuditHealth, MAX_BATCH, Waiter, write_batch};
 use companion::check::pipeline::AuditRecord;
 use companion::metrics::Metrics;
 
@@ -66,7 +66,14 @@ async fn write_timed(
             })
         })
         .collect();
-    write_batch(&database.pool, records, &mut waiters, metrics).await;
+    write_batch(
+        &database.pool,
+        records,
+        &mut waiters,
+        metrics,
+        &AuditHealth::new(database.pool.clone()),
+    )
+    .await;
     let mut results = Vec::with_capacity(heard.len());
     for task in heard {
         results.push(task.await.expect("task"));
@@ -84,7 +91,14 @@ async fn one_bad_record_in_a_large_batch_is_found_by_splitting() {
     let metrics = Metrics::default();
     let clean: Vec<AuditRecord> = (0..MAX_BATCH).map(record).collect();
     // Warm up the connections and the prepared statement, then time clean batches.
-    write_batch(&database.pool, &clean, &mut [], &metrics).await;
+    write_batch(
+        &database.pool,
+        &clean,
+        &mut [],
+        &metrics,
+        &AuditHealth::new(database.pool.clone()),
+    )
+    .await;
     let mut clean_times = Vec::new();
     for _ in 0..5 {
         let outcomes = write_timed(&database, &clean, &metrics).await;
@@ -174,7 +188,8 @@ async fn a_failure_of_the_whole_batch_refuses_every_record_without_splitting() {
     let reader = database.pool_as("reader");
     let metrics = Metrics::default();
     let batch: Vec<AuditRecord> = (0..500).map(record).collect();
-    let outcomes = write_batch(&reader, &batch, &mut [], &metrics).await;
+    let health = AuditHealth::new(reader.clone());
+    let outcomes = write_batch(&reader, &batch, &mut [], &metrics, &health).await;
     assert!(
         outcomes
             .iter()
@@ -182,6 +197,10 @@ async fn a_failure_of_the_whole_batch_refuses_every_record_without_splitting() {
     );
     assert_eq!(metrics.audit_statements.get(), 1, "no splitting");
     assert_eq!(audit_rows(&database).await, 0);
+    assert!(
+        health.check().await.is_err(),
+        "a failing writer is reported"
+    );
 
     // Postgres down: the pool cannot connect at all.
     let unreachable = companion::db::pool(
@@ -190,7 +209,126 @@ async fn a_failure_of_the_whole_batch_refuses_every_record_without_splitting() {
     )
     .expect("pool");
     let metrics = Metrics::default();
-    let outcomes = write_batch(&unreachable, &batch, &mut [], &metrics).await;
+    let outcomes = write_batch(
+        &unreachable,
+        &batch,
+        &mut [],
+        &metrics,
+        &AuditHealth::new(unreachable.clone()),
+    )
+    .await;
     assert!(outcomes.iter().all(Result::is_err));
     assert_eq!(metrics.audit_statements.get(), 1, "no splitting");
+}
+
+/// A stuck lock on the audit log: the service's writes give up within their time limit, so
+/// checks are refused instead of piling up, readiness reports not ready, and both recover once
+/// the lock is released.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_audit_log_refuses_checks_within_the_deadline_and_reports_not_ready() {
+    use behaviour_tests::gateway::http_client;
+    use behaviour_tests::wait::poll_until;
+    use companion::check::input::build::check_request;
+    use companion::check::input::{
+        CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
+    };
+    use envoy_types::ext_authz::v3::pb::HttpResponse;
+    use envoy_types::pb::envoy::service::auth::v3::authorization_client::AuthorizationClient;
+    use serde_json::json;
+
+    let database = Database::migrated().await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(crate::support::config(&database.url), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    let base = format!("http://127.0.0.1:{}", started.http.port());
+    let client = http_client();
+    let readiness = |expect_ready: bool| {
+        let client = client.clone();
+        let base = base.clone();
+        poll_until(
+            Duration::from_secs(15),
+            Duration::from_millis(200),
+            move || {
+                let request = client.get(format!("{base}/readyz"));
+                async move {
+                    let ready = request.send().await.ok()?.status().is_success();
+                    (ready == expect_ready).then_some(())
+                }
+            },
+        )
+    };
+    assert!(readiness(true).await.is_some(), "never ready");
+
+    let mut checks =
+        AuthorizationClient::connect(format!("http://127.0.0.1:{}", started.checks.port()))
+            .await
+            .expect("connect");
+    let request = check_request(
+        &[(CHECK_CONTEXT, GATEWAY_CHECK)],
+        "/v1/chat/completions",
+        &[],
+        &[
+            (MODEL_ENTRY, json!({"model": "model-a"})),
+            (
+                TOKEN_ENTRY,
+                json!({"claims": {"iss": "https://issuer", "sub": "alice"}}),
+            ),
+            (TOKEN_TYPE_ENTRY, json!({"typ": "at+jwt"})),
+        ],
+    );
+    let status = |response: envoy_types::ext_authz::v3::pb::CheckResponse| match response
+        .http_response
+    {
+        Some(HttpResponse::OkResponse(_)) => 200,
+        Some(HttpResponse::DeniedResponse(denied)) => denied.status.map_or(0, |status| status.code),
+        _ => 0,
+    };
+    let answer = checks
+        .check(request.clone())
+        .await
+        .expect("check")
+        .into_inner();
+    assert_eq!(status(answer), 200, "allowed before the lock");
+
+    let mut holder = database.pool.get().await.expect("connection");
+    let lock = holder.transaction().await.expect("transaction");
+    lock.batch_execute("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let started_check = Instant::now();
+    let answer = checks
+        .check(request.clone())
+        .await
+        .expect("check")
+        .into_inner();
+    let waited = started_check.elapsed();
+    assert_eq!(status(answer), 503, "refused while the audit log is stuck");
+    assert!(
+        waited
+            < Duration::from_millis(
+                u64::from(companion::audit::STATEMENT_TIMEOUT_MILLISECONDS) + 2_000
+            ),
+        "the refusal took {waited:?}"
+    );
+    assert!(
+        readiness(false).await.is_some(),
+        "still ready with a stuck audit log"
+    );
+
+    lock.rollback().await.expect("release the lock");
+    assert!(
+        readiness(true).await.is_some(),
+        "not ready again after the lock was released"
+    );
+    let answer = checks.check(request).await.expect("check").into_inner();
+    assert_eq!(status(answer), 200, "allowed after the lock");
+    stop.send(()).expect("running");
+    started
+        .finished
+        .await
+        .expect("task")
+        .expect("stopped cleanly");
 }

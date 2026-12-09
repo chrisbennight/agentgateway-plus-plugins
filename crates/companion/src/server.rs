@@ -60,7 +60,14 @@ pub fn pipeline(
         routing: ModelRouting::new(config.model_routes()?),
         policy,
         budget: LedgerBudgets { pool: pool.clone() },
-        audit: AuditLog::start(pool.clone(), config.database.audit_writers, metrics.clone()),
+        audit: AuditLog::start(
+            crate::audit::writer_pool(
+                config.database_connection()?,
+                config.database.audit_writers,
+            )?,
+            config.database.audit_writers,
+            metrics.clone(),
+        ),
     })
 }
 
@@ -154,6 +161,7 @@ pub async fn start(
         );
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
+        readiness.watch_audit(pipeline.audit.health());
         let checks_task = tokio::spawn(
             Server::builder()
                 .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
