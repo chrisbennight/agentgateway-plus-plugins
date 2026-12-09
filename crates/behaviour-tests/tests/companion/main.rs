@@ -1,0 +1,6 @@
+//! Tests of the companion service against a real Postgres, and against the pinned agentgateway
+//! image. They run the companion service inside the test process and need Docker, like the
+//! behaviour tests. See the crate README for how to run them.
+
+mod migrations;
+mod support;

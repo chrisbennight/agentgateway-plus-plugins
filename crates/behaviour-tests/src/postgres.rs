@@ -1,9 +1,12 @@
-//! Runs the official Postgres image in Docker for a test that needs agentgateway's database.
+//! Runs the official Postgres image in Docker for a test that needs a database: agentgateway's,
+//! or the companion service's.
 //!
-//! The container is not published on any host port: the gateway container reaches it at its
-//! address on Docker's default bridge network. Because nothing outside Docker can connect to it
-//! and it holds only test data, it accepts connections without a password, which keeps any
-//! credential out of the configuration and the Docker command line.
+//! By default the container is not published on any host port: the gateway container reaches it
+//! at its address on Docker's default bridge network. [`Postgres::start_for_host`] also publishes
+//! it on a port of the test machine's loopback interface, for code running in the test process.
+//! Because only the test machine can connect to it and it holds only test data, it accepts
+//! connections without a password, which keeps any credential out of the configuration and the
+//! Docker command line.
 
 use std::process::Command;
 use std::time::Duration;
@@ -31,35 +34,51 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Postgres {
     name: String,
     address: String,
+    /// The `host:port` the test process reaches the database at, when published.
+    host_address: Option<String>,
 }
 
 impl Postgres {
     /// Starts a Postgres container and waits until it accepts connections over TCP.
     pub async fn start() -> Result<Self> {
+        Self::start_with(false).await
+    }
+
+    /// Like [`Postgres::start`], and also publishes the database on a free port of the test
+    /// machine's loopback interface, so code in the test process can connect to
+    /// [`Postgres::url_from_host`].
+    pub async fn start_for_host() -> Result<Self> {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(publish: bool) -> Result<Self> {
         let mut postgres = Self {
             name: format!("{}-postgres", unique_name()),
             address: String::new(),
+            host_address: None,
         };
-        run_docker(
-            [
-                "run",
-                "--detach",
-                "--name",
-                &postgres.name,
-                "--label",
-                CONTAINER_LABEL,
-                "--env",
-                "POSTGRES_HOST_AUTH_METHOD=trust",
-                "--env",
-                &format!("POSTGRES_USER={DATABASE}"),
-                "--env",
-                &format!("POSTGRES_DB={DATABASE}"),
-                image(),
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        )
-        .await?;
+        let mut arguments = [
+            "run",
+            "--detach",
+            "--name",
+            &postgres.name,
+            "--label",
+            CONTAINER_LABEL,
+            "--env",
+            "POSTGRES_HOST_AUTH_METHOD=trust",
+            "--env",
+            &format!("POSTGRES_USER={DATABASE}"),
+            "--env",
+            &format!("POSTGRES_DB={DATABASE}"),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if publish {
+            // A port chosen by Docker, on the loopback interface only.
+            arguments.extend(["--publish".to_owned(), "127.0.0.1::5432".to_owned()]);
+        }
+        arguments.push(image().to_owned());
+        run_docker(arguments).await?;
         postgres.address = run_docker(vec![
             "inspect".to_owned(),
             "--format".to_owned(),
@@ -107,7 +126,32 @@ impl Postgres {
             )
             .into());
         }
+        if publish {
+            let published = run_docker(vec![
+                "port".to_owned(),
+                postgres.name.clone(),
+                "5432/tcp".to_owned(),
+            ])
+            .await?;
+            let address = published
+                .lines()
+                .find(|line| line.starts_with("127.0.0.1:"))
+                .ok_or_else(|| {
+                    format!("Postgres was not published on the loopback interface: {published}")
+                })?;
+            postgres.host_address = Some(address.trim().to_owned());
+        }
         Ok(postgres)
+    }
+
+    /// The connection URL the test process uses, for a container started with
+    /// [`Postgres::start_for_host`].
+    pub fn url_from_host(&self) -> Result<String> {
+        let address = self
+            .host_address
+            .as_deref()
+            .ok_or("this Postgres container was not published to the test machine")?;
+        Ok(format!("postgres://{DATABASE}@{address}/{DATABASE}"))
     }
 
     /// The connection URL agentgateway uses to reach this database from its container.

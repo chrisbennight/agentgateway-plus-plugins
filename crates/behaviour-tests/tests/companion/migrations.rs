@@ -1,0 +1,179 @@
+//! Migrations run at startup, are safe to run more than once, and refuse a database they do not
+//! match.
+
+use std::time::Duration;
+
+use behaviour_tests::gateway::http_client;
+use behaviour_tests::wait::poll_until;
+use companion::migrations::{self, MIGRATIONS, Migration};
+
+use crate::support::{Database, config};
+
+/// The tables the first migration creates.
+const TABLES: [&str; 4] = ["budgets", "budget_usage", "audit_log", "charges"];
+
+async fn table_count(database: &Database) -> i64 {
+    let client = database.pool.get().await.expect("connection");
+    client
+        .query_one(
+            "SELECT count(*) FROM information_schema.tables
+             WHERE table_schema = 'public' AND table_name = ANY($1)",
+            &[&TABLES.to_vec()],
+        )
+        .await
+        .expect("count tables")
+        .get(0)
+}
+
+/// Applying the migrations twice applies them once; four instances starting together on a fresh
+/// database also apply them exactly once between them, without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migrations::apply(&mut client, MIGRATIONS)
+        .await
+        .expect("first run");
+    assert_eq!(first.applied, vec![1]);
+    let second = migrations::apply(&mut client, MIGRATIONS)
+        .await
+        .expect("second run");
+    assert!(second.applied.is_empty());
+    assert_eq!(second.already_applied, vec![1]);
+    drop(client);
+    assert_eq!(table_count(&database).await, TABLES.len() as i64);
+
+    let fresh = database.new_database("concurrent").await;
+    let runs = (0..4).map(|_| {
+        let pool = fresh.clone();
+        tokio::spawn(async move {
+            let mut client = pool.get().await.expect("connection");
+            migrations::apply(&mut client, MIGRATIONS)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    });
+    let mut applied = 0;
+    for run in runs.collect::<Vec<_>>() {
+        let outcome = run.await.expect("task").expect("migrations apply");
+        applied += outcome.applied.len();
+    }
+    assert_eq!(applied, MIGRATIONS.len(), "applied by exactly one instance");
+    let client = fresh.get().await.expect("connection");
+    let recorded: i64 = client
+        .query_one("SELECT count(*) FROM schema_migrations", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(recorded, MIGRATIONS.len() as i64);
+}
+
+/// A migration changed after it was applied, or a database migrated by a newer version, stops
+/// startup; a failing migration leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_migration_a_newer_database_or_a_failing_migration_is_refused() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let original = [Migration {
+        version: 1,
+        name: "first",
+        sql: "CREATE TABLE first_table (id integer)",
+    }];
+    migrations::apply(&mut client, &original)
+        .await
+        .expect("applies");
+
+    let edited = [Migration {
+        sql: "CREATE TABLE first_table (id bigint)",
+        ..original[0]
+    }];
+    let error = migrations::apply(&mut client, &edited)
+        .await
+        .expect_err("an edited migration is refused")
+        .to_string();
+    assert!(error.contains("differs"), "{error}");
+
+    let error = migrations::apply(&mut client, &[])
+        .await
+        .expect_err("an older binary is refused")
+        .to_string();
+    assert!(error.contains("newer version"), "{error}");
+
+    let failing = [
+        original[0],
+        Migration {
+            version: 2,
+            name: "second",
+            sql: "CREATE TABLE second_table (id integer); SELECT * FROM no_such_table",
+        },
+    ];
+    let error = migrations::apply(&mut client, &failing)
+        .await
+        .expect_err("a failing migration is reported")
+        .to_string();
+    assert!(error.contains("migration 2 (second) failed"), "{error}");
+    let leftover: i64 = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'second_table'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(leftover, 0, "a failed migration must leave nothing behind");
+}
+
+/// The service applies its migrations at startup and then reports ready; starting it again on
+/// the same database applies nothing and is ready again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_migrates_at_startup_and_reports_ready_each_time() {
+    let database = Database::empty().await;
+    for run in 0..2 {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let started = companion::server::start(config(&database.url), async {
+            let _ = stopped.await;
+        })
+        .await
+        .expect("starts");
+        let base = format!("http://127.0.0.1:{}", started.http.port());
+        let client = http_client();
+        let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+            let request = client.get(format!("{base}/readyz"));
+            async move {
+                let response = request.send().await.ok()?;
+                response.status().is_success().then_some(())
+            }
+        })
+        .await;
+        assert!(ready.is_some(), "run {run}: the service never became ready");
+        let health = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .expect("health");
+        assert!(health.status().is_success());
+        let metrics = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .expect("metrics")
+            .text()
+            .await
+            .expect("metrics text");
+        assert!(metrics.contains("companion_ready 1"), "{metrics}");
+        stop.send(()).expect("still running");
+        started
+            .finished
+            .await
+            .expect("task")
+            .expect("stopped cleanly");
+    }
+    assert_eq!(table_count(&database).await, TABLES.len() as i64);
+    let client = database.pool.get().await.expect("connection");
+    let recorded: i64 = client
+        .query_one("SELECT count(*) FROM schema_migrations", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(recorded, MIGRATIONS.len() as i64);
+}

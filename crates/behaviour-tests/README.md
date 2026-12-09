@@ -283,6 +283,19 @@ machine, so the harness writes the new file through Docker (`docker cp` into a h
 that mounts the same directory). The file in the mounted directory changes exactly as it would if
 edited on the host.
 
+## Companion service tests
+
+[`tests/companion/`](tests/companion/) tests the companion service (`crates/companion`) against a
+real Postgres, started from the same pinned image, and runs the service inside the test process.
+They live here because they need Docker. Run them alone with
+`cargo test -p behaviour-tests --locked --test companion`.
+
+| Behaviour | Test |
+|---|---|
+| Migrations apply once, even when repeated or run by four instances at the same time. | `migrations::migrations_apply_once_even_when_repeated_or_run_at_the_same_time` |
+| A migration changed after it was applied, a database migrated by a newer version, or a failing migration stops startup, and a failed migration leaves nothing behind. | `migrations::a_changed_migration_a_newer_database_or_a_failing_migration_is_refused` |
+| The service migrates at startup and reports ready, twice on the same database. | `migrations::the_service_migrates_at_startup_and_reports_ready_each_time` |
+
 ## The fakes
 
 The library in [`src/`](src/) holds fakes that later tests can reuse:
@@ -306,5 +319,6 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
   It also publishes the metrics port and the admin port (the admin API is reachable only when the
   configuration sets `config.adminAddr: 0.0.0.0:15000`).
 - `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
-  agentgateway's database, and removes it when dropped.
+  agentgateway's or the companion service's database, and removes it when dropped. It can also
+  publish the database on a loopback port of the test machine.
 - `metrics`: fetches the gateway's Prometheus metrics and picks out samples.
