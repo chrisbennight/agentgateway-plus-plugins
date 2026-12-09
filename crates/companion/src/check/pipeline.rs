@@ -1,0 +1,702 @@
+//! The request pipeline both checks run, and the interfaces of its stages.
+//!
+//! Every check goes through the same steps, in this order:
+//!
+//! 1. **Request id.** The gateway check hands out a new random id; the server check requires the
+//!    id the gateway check handed out.
+//! 2. **Identity** ([`IdentityStage`]): who is calling. A request without a verified access token
+//!    or API key is refused with 401.
+//! 3. **Model routing**: the gateway check maps the requested model to its server group, or
+//!    allows a request without a model only on the paths that serve model lists and KServe's
+//!    server-level answers. The server check requires a model that belongs to a group.
+//! 4. **Policy** ([`PolicyStage`]): may this caller use this model (on this server)?
+//! 5. **Budget** ([`BudgetStage`]): has every budget that applies money left?
+//! 6. **Audit** ([`AuditStage`]): the decision is written durably before it is returned.
+//!
+//! The first stage that refuses decides; later stages do not run, except the audit record, which
+//! is written for every decision. If any stage fails (returns an error) the request is refused
+//! with 503, and if the audit record cannot be written the request is refused with 503 even when
+//! the decision was to allow: the service never allows a request without a durable record.
+
+use std::future::Future;
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+
+use crate::check::identity::Caller;
+use crate::check::input::{CheckInput, Point};
+use crate::check::routing::{ModelRouting, Route};
+use crate::metrics::{CheckOutcome, Stage};
+use crate::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER, is_request_id};
+
+/// A refusal: the HTTP status, body, and headers the caller receives, and the reason recorded in
+/// the audit log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub status: u16,
+    pub body: Value,
+    pub headers: Vec<(String, String)>,
+    /// Why, in a few words, for the audit log. Never contains a request value.
+    pub reason: String,
+}
+
+impl Refusal {
+    /// A refusal whose body is `{"error": {"type": kind, "message": message}}`.
+    pub fn new(status: u16, kind: &str, message: &str, reason: &str) -> Self {
+        Self {
+            status,
+            body: json!({"error": {"type": kind, "message": message}}),
+            headers: Vec::new(),
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// No verified access token or API key, or one that cannot be used.
+    pub fn sign_in(reason: &str) -> Self {
+        let mut refusal = Self::new(
+            401,
+            "unauthenticated",
+            "Sign in with an access token or an API key.",
+            reason,
+        );
+        refusal
+            .headers
+            .push(("www-authenticate".to_owned(), "Bearer".to_owned()));
+        refusal
+    }
+
+    /// Something failed, so nothing could be decided.
+    pub fn failed(reason: &str) -> Self {
+        let mut refusal = Self::new(
+            503,
+            "check_unavailable",
+            "The request cannot be checked right now, so it is refused. Try again shortly.",
+            reason,
+        );
+        refusal
+            .headers
+            .push(("retry-after".to_owned(), "1".to_owned()));
+        refusal
+    }
+}
+
+/// What a stage that may refuse decided.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Allow,
+    Refuse(Refusal),
+}
+
+/// What the identity stage found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Identified {
+    Caller(Caller),
+    Refused(Refusal),
+}
+
+/// What a request is for: which check, the model, and its server group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target<'a> {
+    pub point: &'a Point,
+    pub path: &'a str,
+    /// The requested model; `None` only on the gateway check of a path that needs no model.
+    pub model: Option<&'a str>,
+    pub group: Option<&'a str>,
+}
+
+/// Decides who is calling.
+pub trait IdentityStage: Send + Sync + 'static {
+    fn identify(
+        &self,
+        check: &CheckInput,
+    ) -> impl Future<Output = Result<Identified, Error>> + Send;
+}
+
+/// Decides whether the caller may use the target.
+pub trait PolicyStage: Send + Sync + 'static {
+    fn authorize(
+        &self,
+        caller: &Caller,
+        target: &Target<'_>,
+    ) -> impl Future<Output = Result<Verdict, Error>> + Send;
+}
+
+/// Decides whether every budget that applies to the caller has money left at `now`.
+pub trait BudgetStage: Send + Sync + 'static {
+    fn check(
+        &self,
+        caller: &Caller,
+        target: &Target<'_>,
+        now: SystemTime,
+    ) -> impl Future<Output = Result<Verdict, Error>> + Send;
+}
+
+/// Writes a decision durably. Must return only once the record is durable; an error means the
+/// record may not have been written, and the decision is not returned.
+pub trait AuditStage: Send + Sync + 'static {
+    fn record(&self, record: AuditRecord) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// One decision, as written to the audit log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub recorded_at: SystemTime,
+    pub request_id: Option<String>,
+    /// `gateway` or `server`.
+    pub point: &'static str,
+    pub server_label: Option<String>,
+    /// `token` or `api_key`.
+    pub caller_kind: Option<&'static str>,
+    pub user: Option<String>,
+    pub team: Option<String>,
+    pub org: Option<String>,
+    pub model: Option<String>,
+    pub model_group: Option<String>,
+    pub allowed: bool,
+    /// The HTTP status answered: 200 for an allow.
+    pub status: i16,
+    pub reason: String,
+}
+
+/// The answer to a check.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// Allow, setting these headers (replacing any value the caller sent) and removing those.
+    Allow {
+        set: Vec<(String, String)>,
+        remove: Vec<String>,
+    },
+    Refuse(Refusal),
+}
+
+/// A finished check: the answer, and how to count it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    pub answer: Answer,
+    pub outcome: CheckOutcome,
+    /// The stage that failed, if one did.
+    pub failed_stage: Option<Stage>,
+}
+
+/// The pipeline, with one implementation of each stage.
+pub struct Pipeline<I, P, B, A> {
+    pub identity: I,
+    pub routing: ModelRouting,
+    pub policy: P,
+    pub budget: B,
+    pub audit: A,
+}
+
+/// A failure in one stage.
+struct StageFailure {
+    stage: Stage,
+    error: Error,
+}
+
+fn failure(stage: Stage) -> impl FnOnce(Error) -> StageFailure {
+    move |error| StageFailure { stage, error }
+}
+
+impl<I, P, B, A> Pipeline<I, P, B, A>
+where
+    I: IdentityStage,
+    P: PolicyStage,
+    B: BudgetStage,
+    A: AuditStage,
+{
+    /// Runs one check made at `now`.
+    pub async fn check(&self, input: &CheckInput, now: SystemTime) -> Outcome {
+        let mut record = AuditRecord {
+            recorded_at: now,
+            request_id: None,
+            point: match input.point {
+                Point::Gateway => "gateway",
+                Point::Server { .. } => "server",
+            },
+            server_label: match &input.point {
+                Point::Gateway => None,
+                Point::Server { label } => Some(label.clone()),
+            },
+            caller_kind: None,
+            user: None,
+            team: None,
+            org: None,
+            model: None,
+            model_group: None,
+            allowed: false,
+            status: 0,
+            reason: String::new(),
+        };
+        let (answer, failed_stage) = match self.decide(input, now, &mut record).await {
+            Ok(answer) => (answer, None),
+            Err(StageFailure { stage, error }) => {
+                tracing::warn!(
+                    stage = stage.name(),
+                    error = %crate::db::describe_any(&error),
+                    request_id = record.request_id.as_deref().unwrap_or("none"),
+                    "a check stage failed; refusing"
+                );
+                let reason = format!("the {} stage failed", stage.name());
+                (Answer::Refuse(Refusal::failed(&reason)), Some(stage))
+            }
+        };
+        match &answer {
+            Answer::Allow { .. } => {
+                record.allowed = true;
+                record.status = 200;
+                record.reason = "allowed".to_owned();
+            }
+            Answer::Refuse(refusal) => {
+                record.allowed = false;
+                record.status = i16::try_from(refusal.status).unwrap_or(i16::MAX);
+                record.reason.clone_from(&refusal.reason);
+            }
+        }
+        let request_id = record.request_id.clone();
+        match self.audit.record(record).await {
+            Ok(()) => Outcome {
+                outcome: match (&answer, failed_stage) {
+                    (_, Some(_)) => CheckOutcome::Failed,
+                    (Answer::Allow { .. }, None) => CheckOutcome::Allowed,
+                    (Answer::Refuse(_), None) => CheckOutcome::Refused,
+                },
+                answer,
+                failed_stage,
+            },
+            Err(error) => {
+                tracing::warn!(
+                    error = %crate::db::describe_any(&error),
+                    request_id = request_id.as_deref().unwrap_or("none"),
+                    "could not write the audit record; refusing"
+                );
+                Outcome {
+                    answer: Answer::Refuse(Refusal::failed("the audit record was not written")),
+                    outcome: CheckOutcome::Failed,
+                    // The first failure is the one counted.
+                    failed_stage: failed_stage.or(Some(Stage::Audit)),
+                }
+            }
+        }
+    }
+
+    /// Every stage but the audit record. Fills in `record` as it learns more.
+    async fn decide(
+        &self,
+        input: &CheckInput,
+        now: SystemTime,
+        record: &mut AuditRecord,
+    ) -> Result<Answer, StageFailure> {
+        match &input.point {
+            Point::Gateway => {
+                record.request_id = Some(new_request_id().map_err(failure(Stage::Request))?);
+            }
+            Point::Server { .. } => match input.request_id.as_deref() {
+                Some(id) if is_request_id(id) => record.request_id = Some(id.to_owned()),
+                // Only the gateway check sets this header, so without it the request did not
+                // pass the gateway check this service gave.
+                _ => {
+                    return Ok(Answer::Refuse(Refusal::new(
+                        403,
+                        "forbidden",
+                        "The request was not checked at the gateway.",
+                        "the server check carries no request id the gateway check handed out",
+                    )));
+                }
+            },
+        }
+
+        let caller = match self
+            .identity
+            .identify(input)
+            .await
+            .map_err(failure(Stage::Identity))?
+        {
+            Identified::Caller(caller) => caller,
+            Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
+        };
+        record.caller_kind = Some(caller.kind.name());
+        record.user.clone_from(&caller.user);
+        record.team.clone_from(&caller.team);
+        record.org.clone_from(&caller.org);
+
+        let route = match &input.point {
+            Point::Gateway => self.routing.route_gateway_check(input),
+            Point::Server { .. } => self.routing.route_server_check(input),
+        };
+        let (model, group) = match route {
+            Route::Group { model, group } => (Some(model), Some(group)),
+            Route::WithoutModel => (None, None),
+            Route::Refuse(refusal) => return Ok(Answer::Refuse(refusal)),
+        };
+        record.model.clone_from(&model);
+        record.model_group.clone_from(&group);
+        let target = Target {
+            point: &input.point,
+            path: &input.path,
+            model: model.as_deref(),
+            group: group.as_deref(),
+        };
+
+        if let Verdict::Refuse(refusal) = self
+            .policy
+            .authorize(&caller, &target)
+            .await
+            .map_err(failure(Stage::Policy))?
+        {
+            return Ok(Answer::Refuse(refusal));
+        }
+        if let Verdict::Refuse(refusal) = self
+            .budget
+            .check(&caller, &target, now)
+            .await
+            .map_err(failure(Stage::Budget))?
+        {
+            return Ok(Answer::Refuse(refusal));
+        }
+
+        Ok(match (&input.point, group) {
+            (Point::Gateway, Some(group)) => Answer::Allow {
+                set: vec![
+                    (MODEL_GROUP_HEADER.to_owned(), group),
+                    (
+                        REQUEST_ID_HEADER.to_owned(),
+                        record.request_id.clone().unwrap_or_default(),
+                    ),
+                ],
+                remove: Vec::new(),
+            },
+            // A path that needs no model: no group header may reach route matching, whatever
+            // the caller sent, so only the exact-path routes can match.
+            (Point::Gateway, None) => Answer::Allow {
+                set: Vec::new(),
+                remove: vec![MODEL_GROUP_HEADER.to_owned(), REQUEST_ID_HEADER.to_owned()],
+            },
+            (Point::Server { .. }, _) => Answer::Allow {
+                set: Vec::new(),
+                remove: Vec::new(),
+            },
+        })
+    }
+}
+
+/// A random 128-bit id written as 32 lowercase hexadecimal digits, from the operating system's
+/// secure random number generator, so callers cannot guess or choose ids.
+pub fn new_request_id() -> Result<String, Error> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::check::identity::CallerKind;
+
+    /// Which stages ran, in order, and the audit records written.
+    #[derive(Clone, Default)]
+    struct Log {
+        stages: Arc<Mutex<Vec<&'static str>>>,
+        records: Arc<Mutex<Vec<AuditRecord>>>,
+    }
+
+    impl Log {
+        fn ran(&self, stage: &'static str) {
+            self.stages.lock().unwrap().push(stage);
+        }
+        fn stages(&self) -> Vec<&'static str> {
+            self.stages.lock().unwrap().clone()
+        }
+        fn records(&self) -> Vec<AuditRecord> {
+            self.records.lock().unwrap().clone()
+        }
+    }
+
+    /// How a fake stage behaves.
+    #[derive(Clone, Default)]
+    enum Behaviour {
+        #[default]
+        Allow,
+        Refuse,
+        Fail,
+    }
+
+    #[derive(Clone)]
+    struct Fake {
+        name: &'static str,
+        behaviour: Behaviour,
+        log: Log,
+    }
+
+    impl Fake {
+        fn verdict(&self) -> Result<Verdict, Error> {
+            self.log.ran(self.name);
+            match self.behaviour {
+                Behaviour::Allow => Ok(Verdict::Allow),
+                Behaviour::Refuse => Ok(Verdict::Refuse(Refusal::new(
+                    403,
+                    "forbidden",
+                    "No.",
+                    self.name,
+                ))),
+                Behaviour::Fail => Err(format!("{} broke", self.name).into()),
+            }
+        }
+    }
+
+    impl IdentityStage for Fake {
+        async fn identify(&self, _check: &CheckInput) -> Result<Identified, Error> {
+            Ok(match self.verdict()? {
+                Verdict::Allow => Identified::Caller(Caller {
+                    kind: CallerKind::Token,
+                    user: Some("https://issuer#alice".to_owned()),
+                    team: Some("blue".to_owned()),
+                    org: None,
+                }),
+                Verdict::Refuse(refusal) => Identified::Refused(refusal),
+            })
+        }
+    }
+
+    impl PolicyStage for Fake {
+        async fn authorize(
+            &self,
+            _caller: &Caller,
+            _target: &Target<'_>,
+        ) -> Result<Verdict, Error> {
+            self.verdict()
+        }
+    }
+
+    impl BudgetStage for Fake {
+        async fn check(
+            &self,
+            _caller: &Caller,
+            _target: &Target<'_>,
+            _now: SystemTime,
+        ) -> Result<Verdict, Error> {
+            self.verdict()
+        }
+    }
+
+    impl AuditStage for Fake {
+        async fn record(&self, record: AuditRecord) -> Result<(), Error> {
+            self.log.records.lock().unwrap().push(record);
+            self.verdict().map(|_| ())
+        }
+    }
+
+    /// A pipeline of fakes; `behaviours` overrides the named stages.
+    fn pipeline(log: &Log, behaviours: &[(&str, Behaviour)]) -> Pipeline<Fake, Fake, Fake, Fake> {
+        let fake = |name: &'static str| Fake {
+            name,
+            behaviour: behaviours
+                .iter()
+                .find(|(stage, _)| *stage == name)
+                .map(|(_, behaviour)| behaviour.clone())
+                .unwrap_or_default(),
+            log: log.clone(),
+        };
+        Pipeline {
+            identity: fake("identity"),
+            routing: ModelRouting::new(HashMap::from([(
+                "model-a".to_owned(),
+                "group-a".to_owned(),
+            )])),
+            policy: fake("policy"),
+            budget: fake("budget"),
+            audit: fake("audit"),
+        }
+    }
+
+    fn gateway_check(path: &str, model: Option<&str>) -> CheckInput {
+        CheckInput {
+            point: Point::Gateway,
+            path: path.to_owned(),
+            request_id: Some("chosen-by-the-caller".to_owned()),
+            model: model.map(str::to_owned),
+            token: None,
+            api_key: None,
+        }
+    }
+
+    fn server_check(request_id: Option<&str>) -> CheckInput {
+        CheckInput {
+            point: Point::Server {
+                label: "a-primary".to_owned(),
+            },
+            request_id: request_id.map(str::to_owned),
+            ..gateway_check("/v1/chat/completions", Some("model-a"))
+        }
+    }
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_765_000_000)
+    }
+
+    fn refusal(outcome: &Outcome) -> &Refusal {
+        match &outcome.answer {
+            Answer::Refuse(refusal) => refusal,
+            Answer::Allow { .. } => panic!("allowed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_gateway_check_names_the_group_and_hands_out_a_new_id() {
+        let log = Log::default();
+        let outcome = pipeline(&log, &[])
+            .check(
+                &gateway_check("/v1/chat/completions", Some("model-a")),
+                now(),
+            )
+            .await;
+        assert_eq!(outcome.outcome, CheckOutcome::Allowed);
+        let Answer::Allow { set, remove } = &outcome.answer else {
+            panic!("refused");
+        };
+        assert!(remove.is_empty());
+        assert_eq!(
+            set[0],
+            (MODEL_GROUP_HEADER.to_owned(), "group-a".to_owned())
+        );
+        assert_eq!(set[1].0, REQUEST_ID_HEADER);
+        assert!(is_request_id(&set[1].1), "{set:?}");
+        assert_eq!(log.stages(), ["identity", "policy", "budget", "audit"]);
+        let record = &log.records()[0];
+        assert_eq!(record.request_id.as_deref(), Some(set[1].1.as_str()));
+        assert_eq!(record.point, "gateway");
+        assert_eq!(record.caller_kind, Some("token"));
+        assert_eq!(record.user.as_deref(), Some("https://issuer#alice"));
+        assert_eq!(record.model.as_deref(), Some("model-a"));
+        assert_eq!(record.model_group.as_deref(), Some("group-a"));
+        assert!(record.allowed);
+        assert_eq!(record.status, 200);
+        assert_eq!(record.recorded_at, now());
+    }
+
+    #[tokio::test]
+    async fn a_path_without_a_model_is_allowed_with_the_routing_headers_removed() {
+        let log = Log::default();
+        let outcome = pipeline(&log, &[])
+            .check(&gateway_check("/v1/models", None), now())
+            .await;
+        assert_eq!(
+            outcome.answer,
+            Answer::Allow {
+                set: Vec::new(),
+                remove: vec![MODEL_GROUP_HEADER.to_owned(), REQUEST_ID_HEADER.to_owned()],
+            }
+        );
+        let outcome = pipeline(&log, &[])
+            .check(&gateway_check("/v1/foo", None), now())
+            .await;
+        assert_eq!(refusal(&outcome).status, 400);
+        assert_eq!(outcome.outcome, CheckOutcome::Refused);
+    }
+
+    #[tokio::test]
+    async fn a_server_check_uses_the_gateway_checks_id_and_sets_no_header() {
+        let log = Log::default();
+        let outcome = pipeline(&log, &[])
+            .check(&server_check(Some(ID)), now())
+            .await;
+        assert_eq!(
+            outcome.answer,
+            Answer::Allow {
+                set: Vec::new(),
+                remove: Vec::new()
+            }
+        );
+        let record = &log.records()[0];
+        assert_eq!(record.request_id.as_deref(), Some(ID));
+        assert_eq!(record.point, "server");
+        assert_eq!(record.server_label.as_deref(), Some("a-primary"));
+    }
+
+    #[tokio::test]
+    async fn a_server_check_without_the_gateway_checks_id_is_refused_and_recorded() {
+        for id in [None, Some("chosen-by-the-caller")] {
+            let log = Log::default();
+            let outcome = pipeline(&log, &[]).check(&server_check(id), now()).await;
+            assert_eq!(refusal(&outcome).status, 403);
+            assert_eq!(log.stages(), ["audit"], "no stage runs without the id");
+            let record = &log.records()[0];
+            assert_eq!(record.request_id, None);
+            assert!(!record.allowed);
+            assert_eq!(record.status, 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_stage_refuses_with_503_and_stops_the_later_stages() {
+        for (stage, ran, metric) in [
+            ("identity", vec!["identity", "audit"], Stage::Identity),
+            ("policy", vec!["identity", "policy", "audit"], Stage::Policy),
+            (
+                "budget",
+                vec!["identity", "policy", "budget", "audit"],
+                Stage::Budget,
+            ),
+        ] {
+            for check in [
+                gateway_check("/v1/chat/completions", Some("model-a")),
+                server_check(Some(ID)),
+            ] {
+                let log = Log::default();
+                let outcome = pipeline(&log, &[(stage, Behaviour::Fail)])
+                    .check(&check, now())
+                    .await;
+                assert_eq!(refusal(&outcome).status, 503, "{stage}");
+                assert_eq!(outcome.outcome, CheckOutcome::Failed, "{stage}");
+                assert_eq!(outcome.failed_stage, Some(metric), "{stage}");
+                assert_eq!(log.stages(), ran, "{stage}");
+                let record = &log.records()[0];
+                assert!(!record.allowed, "{stage}");
+                assert_eq!(record.status, 503, "{stage}");
+                assert!(record.reason.contains(stage), "{stage}: {}", record.reason);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allow_whose_audit_record_fails_is_refused() {
+        for check in [
+            gateway_check("/v1/chat/completions", Some("model-a")),
+            server_check(Some(ID)),
+        ] {
+            let log = Log::default();
+            let outcome = pipeline(&log, &[("audit", Behaviour::Fail)])
+                .check(&check, now())
+                .await;
+            assert_eq!(refusal(&outcome).status, 503);
+            assert_eq!(outcome.outcome, CheckOutcome::Failed);
+            assert_eq!(outcome.failed_stage, Some(Stage::Audit));
+            assert!(
+                log.records()[0].allowed,
+                "the record that failed was an allow"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_refusing_stage_decides() {
+        for (stage, ran) in [
+            ("identity", vec!["identity", "audit"]),
+            ("policy", vec!["identity", "policy", "audit"]),
+            ("budget", vec!["identity", "policy", "budget", "audit"]),
+        ] {
+            let log = Log::default();
+            let outcome = pipeline(&log, &[(stage, Behaviour::Refuse)])
+                .check(&server_check(Some(ID)), now())
+                .await;
+            assert_eq!(refusal(&outcome).reason, stage);
+            assert_eq!(outcome.outcome, CheckOutcome::Refused);
+            assert_eq!(log.stages(), ran);
+            assert_eq!(log.records()[0].reason, stage);
+        }
+    }
+}

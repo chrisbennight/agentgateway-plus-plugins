@@ -1,0 +1,352 @@
+//! What a check request says, read from agentgateway's `ext_authz` call.
+//!
+//! The gateway's policies send:
+//!
+//! - which check this is, in `protocol.grpc.context` (the check request's `context_extensions`):
+//!   `check: gateway` for the gateway-level check, and `server: <label>` for the check before
+//!   each attempt at that server;
+//! - the requested model, in the metadata entry [`MODEL_ENTRY`] as `{'model': ...}`;
+//! - the verified identity, in three metadata entries: [`TOKEN_ENTRY`] (`{'claims': jwt}`, null
+//!   without a verified token), [`TOKEN_TYPE_ENTRY`] (`{'typ': ...}`, left out when the token has
+//!   no type), and [`KEY_ENTRY`] (`{'apiKey': apiKey}`, null without a verified API key);
+//! - the request's path and headers, which every check request carries.
+
+use envoy_types::ext_authz::v3::pb::CheckRequest;
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
+use serde_json::{Map, Value};
+
+use crate::REQUEST_ID_HEADER;
+
+/// The metadata entry carrying the requested model.
+pub const MODEL_ENTRY: &str = "agw-plus";
+/// The metadata entry carrying a verified token's claims.
+pub const TOKEN_ENTRY: &str = "agw-plus-token";
+/// The metadata entry carrying a verified token's type header.
+pub const TOKEN_TYPE_ENTRY: &str = "agw-plus-token-type";
+/// The metadata entry carrying a verified API key's metadata.
+pub const KEY_ENTRY: &str = "agw-plus-key";
+
+/// The context key and value that mark the gateway-level check.
+pub const CHECK_CONTEXT: &str = "check";
+pub const GATEWAY_CHECK: &str = "gateway";
+/// The context key carrying the server's label in a server check.
+pub const SERVER_CONTEXT: &str = "server";
+
+/// The longest server label accepted, in bytes.
+const MAX_LABEL_BYTES: usize = 256;
+
+/// Which check is being made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// The gateway-level check, before a route is chosen.
+    Gateway,
+    /// The check before an attempt at the server with this label.
+    Server { label: String },
+}
+
+impl Point {
+    pub fn metric(&self) -> crate::metrics::Point {
+        match self {
+            Self::Gateway => crate::metrics::Point::Gateway,
+            Self::Server { .. } => crate::metrics::Point::Server,
+        }
+    }
+}
+
+/// A verified access token, as agentgateway passed it on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Token {
+    pub claims: Map<String, Value>,
+    /// The token's `typ` header; `None` when the token has none.
+    pub token_type: Option<String>,
+}
+
+/// What one check request says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckInput {
+    pub point: Point,
+    /// The request's path, without its query.
+    pub path: String,
+    /// The request id header as the gateway passed it on, if any. Only the server check trusts
+    /// it, because only the gateway check can have set it.
+    pub request_id: Option<String>,
+    /// The model the policy's expression computed, when it is text.
+    pub model: Option<String>,
+    pub token: Option<Token>,
+    /// A verified API key's metadata.
+    pub api_key: Option<Map<String, Value>>,
+}
+
+/// Why a check request could not be read. This is a fault in the gateway's configuration, not
+/// in the caller's request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputError {
+    /// The policy sent neither `check: gateway` nor `server: <label>`.
+    UnknownPoint,
+    /// The server label is empty, too long, or contains a NUL character.
+    BadServerLabel,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnknownPoint => {
+                "the check's policy sent neither `check: gateway` nor `server: <label>` in its context"
+            }
+            Self::BadServerLabel => "the server label is empty, too long, or not storable text",
+        })
+    }
+}
+
+impl std::error::Error for InputError {}
+
+impl CheckInput {
+    pub fn read(request: &CheckRequest) -> Result<Self, InputError> {
+        let attributes = request.attributes.as_ref();
+        let context = |key: &str| {
+            attributes
+                .and_then(|attributes| attributes.context_extensions.get(key))
+                .map(String::as_str)
+        };
+        let point = match (context(SERVER_CONTEXT), context(CHECK_CONTEXT)) {
+            (Some(label), _) => {
+                if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.contains('\0') {
+                    return Err(InputError::BadServerLabel);
+                }
+                Point::Server {
+                    label: label.to_owned(),
+                }
+            }
+            (None, Some(GATEWAY_CHECK)) => Point::Gateway,
+            _ => return Err(InputError::UnknownPoint),
+        };
+        let http = attributes
+            .and_then(|attributes| attributes.request.as_ref())
+            .and_then(|request| request.http.as_ref());
+        let path = http.map(|http| http.path.as_str()).unwrap_or_default();
+        let path = path
+            .split_once('?')
+            .map_or(path, |(path, _)| path)
+            .to_owned();
+        let request_id = http
+            .and_then(|http| http.headers.get(REQUEST_ID_HEADER))
+            .cloned();
+        let metadata = |entry: &str| {
+            attributes
+                .and_then(|attributes| attributes.metadata_context.as_ref())
+                .and_then(|metadata| metadata.filter_metadata.get(entry))
+        };
+        let field =
+            |entry: &str, name: &str| metadata(entry).and_then(|entry| entry.fields.get(name));
+        let model = match field(MODEL_ENTRY, "model").and_then(|value| value.kind.as_ref()) {
+            Some(Kind::StringValue(model)) => Some(model.clone()),
+            _ => None,
+        };
+        let token = match field(TOKEN_ENTRY, "claims").and_then(|value| value.kind.as_ref()) {
+            Some(Kind::StructValue(claims)) => Some(Token {
+                claims: struct_to_json(claims),
+                token_type: match field(TOKEN_TYPE_ENTRY, "typ")
+                    .and_then(|value| value.kind.as_ref())
+                {
+                    Some(Kind::StringValue(typ)) => Some(typ.clone()),
+                    _ => None,
+                },
+            }),
+            _ => None,
+        };
+        let api_key = match field(KEY_ENTRY, "apiKey").and_then(|value| value.kind.as_ref()) {
+            Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
+            _ => None,
+        };
+        Ok(Self {
+            point,
+            path,
+            request_id,
+            model,
+            token,
+            api_key,
+        })
+    }
+}
+
+fn struct_to_json(fields: &Struct) -> Map<String, Value> {
+    fields
+        .fields
+        .iter()
+        .map(|(key, value)| (key.clone(), value_to_json(value)))
+        .collect()
+}
+
+fn value_to_json(value: &ProtoValue) -> Value {
+    match &value.kind {
+        None | Some(Kind::NullValue(_)) => Value::Null,
+        Some(Kind::NumberValue(number)) => serde_json::Number::from_f64(*number)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Some(Kind::StringValue(text)) => Value::String(text.clone()),
+        Some(Kind::BoolValue(flag)) => Value::Bool(*flag),
+        Some(Kind::StructValue(fields)) => Value::Object(struct_to_json(fields)),
+        Some(Kind::ListValue(list)) => list.values.iter().map(value_to_json).collect(),
+        // The protobuf type may gain kinds later; such a value counts as absent.
+        Some(_) => Value::Null,
+    }
+}
+
+/// Builders for check requests shaped like agentgateway's, for tests here and elsewhere.
+pub mod build {
+    use envoy_types::ext_authz::v3::pb::CheckRequest;
+    use envoy_types::pb::envoy::config::core::v3::Metadata;
+    use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
+    use envoy_types::pb::envoy::service::auth::v3::attribute_context::{HttpRequest, Request};
+    use envoy_types::pb::google::protobuf::value::Kind;
+    use envoy_types::pb::google::protobuf::{ListValue, Struct, Value as ProtoValue};
+    use serde_json::Value;
+
+    /// A check request with this context, path, headers, and metadata entries (each a JSON
+    /// object).
+    pub fn check_request(
+        context: &[(&str, &str)],
+        path: &str,
+        headers: &[(&str, &str)],
+        metadata: &[(&str, Value)],
+    ) -> CheckRequest {
+        let mut http = HttpRequest::default();
+        http.path = path.to_owned();
+        for (name, value) in headers {
+            http.headers.insert((*name).to_owned(), (*value).to_owned());
+        }
+        let mut request = Request::default();
+        request.http = Some(http);
+        let mut filter_metadata = Metadata::default();
+        for (entry, value) in metadata {
+            if let Kind::StructValue(fields) =
+                json_to_value(value).kind.unwrap_or(Kind::NullValue(0))
+            {
+                filter_metadata
+                    .filter_metadata
+                    .insert((*entry).to_owned(), fields);
+            }
+        }
+        let mut attributes = AttributeContext::default();
+        attributes.request = Some(request);
+        attributes.metadata_context = Some(filter_metadata);
+        for (key, value) in context {
+            attributes
+                .context_extensions
+                .insert((*key).to_owned(), (*value).to_owned());
+        }
+        let mut check = CheckRequest::default();
+        check.attributes = Some(attributes);
+        check
+    }
+
+    fn json_to_value(value: &Value) -> ProtoValue {
+        let kind = match value {
+            Value::Null => Kind::NullValue(0),
+            Value::Bool(flag) => Kind::BoolValue(*flag),
+            Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
+            Value::String(text) => Kind::StringValue(text.clone()),
+            Value::Array(items) => {
+                let mut list = ListValue::default();
+                list.values = items.iter().map(json_to_value).collect();
+                Kind::ListValue(list)
+            }
+            Value::Object(fields) => {
+                let mut object = Struct::default();
+                for (key, value) in fields {
+                    object.fields.insert(key.clone(), json_to_value(value));
+                }
+                Kind::StructValue(object)
+            }
+        };
+        let mut proto = ProtoValue::default();
+        proto.kind = Some(kind);
+        proto
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build::check_request;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_a_gateway_check_with_a_token() {
+        let request = check_request(
+            &[(CHECK_CONTEXT, GATEWAY_CHECK)],
+            "/v1/chat/completions?stream=true",
+            &[(REQUEST_ID_HEADER, "chosen-by-the-caller")],
+            &[
+                (MODEL_ENTRY, json!({"model": "model-a"})),
+                (
+                    TOKEN_ENTRY,
+                    json!({"claims": {"iss": "https://issuer", "sub": "alice"}}),
+                ),
+                (TOKEN_TYPE_ENTRY, json!({"typ": "at+jwt"})),
+                (KEY_ENTRY, json!({"apiKey": null})),
+            ],
+        );
+        let input = CheckInput::read(&request).expect("readable");
+        assert_eq!(input.point, Point::Gateway);
+        assert_eq!(input.path, "/v1/chat/completions");
+        assert_eq!(input.request_id.as_deref(), Some("chosen-by-the-caller"));
+        assert_eq!(input.model.as_deref(), Some("model-a"));
+        let token = input.token.expect("token");
+        assert_eq!(token.claims["sub"], "alice");
+        assert_eq!(token.token_type.as_deref(), Some("at+jwt"));
+        assert_eq!(input.api_key, None);
+    }
+
+    #[test]
+    fn reads_a_server_check_with_an_api_key_and_no_token() {
+        let request = check_request(
+            &[(SERVER_CONTEXT, "a-primary")],
+            "/v1/chat/completions",
+            &[],
+            &[
+                (MODEL_ENTRY, json!({"model": "model-a"})),
+                (TOKEN_ENTRY, json!({"claims": null})),
+                (
+                    KEY_ENTRY,
+                    json!({"apiKey": {"team": "blue", "key": "<redacted>"}}),
+                ),
+            ],
+        );
+        let input = CheckInput::read(&request).expect("readable");
+        assert_eq!(
+            input.point,
+            Point::Server {
+                label: "a-primary".to_owned()
+            }
+        );
+        assert_eq!(input.token, None);
+        assert_eq!(input.api_key.expect("key")["team"], "blue");
+    }
+
+    #[test]
+    fn a_check_without_a_known_point_or_with_a_bad_label_cannot_be_read() {
+        let unknown = check_request(&[(CHECK_CONTEXT, "route")], "/", &[], &[]);
+        assert_eq!(CheckInput::read(&unknown), Err(InputError::UnknownPoint));
+        assert_eq!(
+            CheckInput::read(&CheckRequest::default()),
+            Err(InputError::UnknownPoint)
+        );
+        for label in ["", "a\0b"] {
+            let bad = check_request(&[(SERVER_CONTEXT, label)], "/", &[], &[]);
+            assert_eq!(CheckInput::read(&bad), Err(InputError::BadServerLabel));
+        }
+    }
+
+    #[test]
+    fn a_model_that_is_not_text_counts_as_no_model() {
+        let request = check_request(
+            &[(CHECK_CONTEXT, GATEWAY_CHECK)],
+            "/v1/chat/completions",
+            &[],
+            &[(MODEL_ENTRY, json!({"model": 42}))],
+        );
+        assert_eq!(CheckInput::read(&request).expect("readable").model, None);
+    }
+}

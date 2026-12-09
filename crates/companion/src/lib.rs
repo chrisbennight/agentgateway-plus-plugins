@@ -2,6 +2,9 @@
 //!
 //! See `README.md` in this crate and `docs/design.md` in the repository.
 //!
+//! - [`check`]: the checks agentgateway calls, and the pipeline they run.
+//! - [`audit`]: the audit log, written with group commit.
+//! - [`ledger`]: budgets in Postgres.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
 //! - [`http`]: health, readiness, metrics, and the routes later work fills in.
@@ -9,9 +12,12 @@
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
 //! - [`server`]: starts everything.
 
+pub mod audit;
+pub mod check;
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod ledger;
 pub mod metrics;
 pub mod migrations;
 pub mod money;
@@ -21,3 +27,43 @@ pub mod server;
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is
 /// enough.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The header the gateway check sets to a new request id, replacing any value the caller sent. It
+/// links the server checks of every attempt and the request's cost report to the gateway check.
+pub const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
+
+/// The header the gateway check sets to the requested model's server group, replacing any value
+/// the caller sent. Each group's route matches it.
+pub const MODEL_GROUP_HEADER: &str = "x-agw-plus-model-group";
+
+/// True for text that can be a request id the gateway check handed out: 32 lowercase hexadecimal
+/// digits. Anything else (including text Postgres cannot store, such as a NUL character) cannot
+/// belong to a request this service checked.
+pub fn is_request_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ids_the_gateway_check_could_hand_out_are_request_ids() {
+        assert!(is_request_id("0123456789abcdef0123456789abcdef"));
+        assert!(is_request_id(
+            &check::pipeline::new_request_id().expect("id")
+        ));
+        for text in [
+            "",
+            "0123456789abcdef",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcde\0",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert!(!is_request_id(text), "{text:?}");
+        }
+    }
+}

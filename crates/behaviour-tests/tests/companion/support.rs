@@ -27,6 +27,30 @@ impl Database {
         }
     }
 
+    /// Starts a fresh Postgres with the companion service's migrations applied.
+    pub async fn migrated() -> Self {
+        let database = Self::empty().await;
+        let mut client = database.pool.get().await.expect("connection");
+        companion::migrations::apply(&mut client, companion::migrations::MIGRATIONS)
+            .await
+            .expect("migrations apply");
+        drop(client);
+        database
+    }
+
+    /// Runs SQL statements, failing the test if any fails.
+    pub async fn execute(&self, sql: &str) {
+        let client = self.pool.get().await.expect("connection");
+        client.batch_execute(sql).await.expect("statements run");
+    }
+
+    /// A pool connected to the same database as `user`, who must exist and may log in.
+    pub fn pool_as(&self, user: &str) -> Pool {
+        let (_, rest) = self.url.split_once('@').expect("url has a user");
+        companion::db::pool(format!("postgres://{user}@{rest}").parse().expect("url"), 4)
+            .expect("pool")
+    }
+
     /// A pool connected to another, new database in the same server.
     pub async fn new_database(&self, name: &str) -> Pool {
         let client = self.pool.get().await.expect("connection");

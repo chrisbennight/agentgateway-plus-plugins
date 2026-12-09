@@ -1,9 +1,13 @@
 # companion: the companion service
 
 The service agentgateway calls before each request and before each server attempt (see
-[the design](../../docs/design.md)). This first part provides the service's foundation: its
-settings, its Postgres schema and migrations, health and readiness, Prometheus metrics, and a
-container image.
+[the design](../../docs/design.md)). It provides:
+
+- a gRPC `ext_authz` service for the gateway check and the server check, running one request
+  pipeline that the outcomes plug into (see [The check pipeline](#the-check-pipeline));
+- its Postgres schema and migrations, applied at startup;
+- health, readiness, and Prometheus metrics over HTTP, and the HTTP routes later work fills in;
+- a container image.
 
 ## Running
 
@@ -49,6 +53,78 @@ level = "info"                # optional: error, warn, info, debug, or trace
 
 Unknown settings are refused, so a misspelt setting cannot silently fall back to a default.
 
+## The check pipeline
+
+agentgateway calls the same service at two points, told apart by the policy's
+`protocol.grpc.context`: `check: gateway` for the listener-level check before a route is chosen,
+and `server: <label>` for the check before each attempt at that server. Both run the same steps,
+in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
+
+| Step | Interface | What runs now | Completed by |
+|---|---|---|---|
+| Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept, or a verified API key with a team; otherwise 401. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
+| Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404; a request naming no model is allowed only on `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready`, with both headers removed, and gets 400 elsewhere. The server check requires a model in a group. | |
+| Policy | `PolicyStage` | `AllowSignedIn`, chosen explicitly in the settings. | the Cedar policy check |
+| Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
+| Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned. | the audit log and its reconciliation |
+
+The first step that refuses decides, and later steps do not run; the decision is always
+recorded. If any step fails (returns an error), the request is refused with 503 and a
+`retry-after: 1` header; if the audit record cannot be written, even an allow is refused with
+503, so nothing is allowed without a durable record. Each stage is a trait with one method, so
+later work replaces one implementation without touching the others; the tests wrap the
+service's own stages to break each one.
+
+### The audit writer
+
+Checks queue their records; writer tasks each take everything queued (up to 2,000 records) and
+insert it in one statement and one commit, and tell each waiting check once its record is
+durable. When Postgres refuses a batch:
+
+- a failure of the whole batch (SQLSTATE classes other than 22 and 23: a lost connection,
+  missing permission, a full disk, a server shutting down, or no free connection) refuses every
+  check in the batch at once, with one statement;
+- a record's data (classes 22 and 23: a value Postgres cannot store, or a broken constraint)
+  splits the batch in halves, written at the same time, and splits further only the halves that
+  are refused. Each half's checks are told as soon as their half is written. One bad record in a
+  batch of 2,000 costs at most 23 statements and refuses only its own check; measured against a
+  local Postgres, a clean batch took 18 ms and, with one bad record, good records waited 39 ms at
+  the median and 45 ms at the longest
+  (`audit::one_bad_record_in_a_large_batch_is_found_by_splitting`).
+
+### Configuring agentgateway
+
+Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
+and keeps agentgateway's default failure mode, which refuses the request when the service is slow
+or unreachable. The gateway check, at the listener:
+
+```yaml
+gateways:
+  default:
+    jwtAuth: {mode: permissive, ...}   # sign-in runs before the check
+    apiKey: {mode: optional, ...}
+    extAuthz:
+      host: companion:9000
+      policies: {http: {requestTimeout: 300ms}}
+      protocol:
+        grpc:
+          context: {check: gateway}
+          metadata:
+            agw-plus: "{'model': json(request.body).model}"
+            agw-plus-token: "{'claims': jwt}"
+            agw-plus-token-type: >-
+              {'typ': unvalidatedJwtPayload("x." +
+              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
+            agw-plus-key: "{'apiKey': apiKey}"
+```
+
+Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
+`agw-plus: "{'model': llm.requestModel}"` (for KServe groups,
+`"{'model': request.path.split('/')[3]}"`). The tested configuration is in
+[`crates/behaviour-tests/tests/companion/gateway.rs`](../behaviour-tests/tests/companion/gateway.rs)
+and, with every group and path rule, in the behaviour tests' `model_groups`.
+
 ## Database migrations
 
 Migrations are numbered SQL files in [`src/migrations/`](src/migrations/), built into the
@@ -82,6 +158,12 @@ The image is distroless and runs as an unprivileged user. Mount the settings fil
 `/etc/companion/companion.toml` (or set `COMPANION_CONFIG`), with the listen addresses set to
 `0.0.0.0` so the service is reachable from outside the container, and keep the container on a
 private network: the service has no authentication of its own on these ports.
+
+## Logs
+
+Logs go to standard error. They carry the request id the service handed out, the check point,
+the failing stage, and SQLSTATE codes with Postgres's message, but never a token, a claim, an API
+key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
 
 ## Tests
 

@@ -1,0 +1,109 @@
+//! The budget read against Postgres.
+
+use companion::ledger::{Owners, budgets_for};
+use companion::period::Period;
+
+use crate::support::Database;
+
+/// The top of an hour, in seconds since the epoch: 2026-12-07T22:00:00Z.
+const HOUR: i64 = 1_796_680_800;
+
+fn alice() -> Owners {
+    Owners {
+        user: Some("https://issuer#alice".to_owned()),
+        team: Some("blue".to_owned()),
+        org: None,
+    }
+}
+
+/// The read returns every budget of the user and team (and none of other owners with the same
+/// name), with spending only from the current period's row: an earlier period's row counts as
+/// nothing spent, and a row for a later period, written by an instance whose clock runs ahead,
+/// does not hide the current period's spending.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead() {
+    let database = Database::migrated().await;
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos) VALUES
+                 ('user', 'https://issuer#alice', 'hour', 100),
+                 ('team', 'blue', 'day', 1000),
+                 ('team', 'https://issuer#alice', 'hour', 5),
+                 ('user', 'blue', 'hour', 5),
+                 ('org', 'acme', 'hour', 5);
+             INSERT INTO budgets (owner_kind, owner_id, period_kind, period_seconds, period_anchor,
+                                  limit_nanos)
+                 VALUES ('user', 'https://issuer#alice', 'custom', 5400, to_timestamp(0), 7);
+             INSERT INTO budget_usage (budget_id, period_start, spent_nanos) VALUES
+                 (1, to_timestamp({current}), 60),
+                 (1, to_timestamp({next}), 999),
+                 (2, to_timestamp({yesterday}), 900);",
+            current = HOUR,
+            next = HOUR + 3_600,
+            yesterday = Period::Day.start(HOUR) - 86_400,
+        ))
+        .await;
+    let mut budgets = budgets_for(&database.pool, &alice(), HOUR + 10)
+        .await
+        .expect("read");
+    budgets.sort_by_key(|budget| budget.id);
+    let summary: Vec<_> = budgets
+        .iter()
+        .map(|budget| {
+            (
+                budget.id,
+                budget.period,
+                budget.spent_nanos,
+                budget.used_up(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (1, Period::Hour, 60, false),
+            (2, Period::Day, 0, false),
+            (
+                6,
+                Period::Custom {
+                    length: 5_400,
+                    anchor: 0
+                },
+                0,
+                false
+            ),
+        ]
+    );
+    assert_eq!(budgets[0].period_start, HOUR);
+
+    // In the next hour the row the fast clock wrote counts.
+    let next = budgets_for(&database.pool, &alice(), HOUR + 3_600)
+        .await
+        .expect("read");
+    assert_eq!(
+        next.iter()
+            .find(|budget| budget.id == 1)
+            .expect("budget 1")
+            .spent_nanos,
+        999
+    );
+    assert!(
+        next.iter()
+            .find(|budget| budget.id == 1)
+            .expect("budget 1")
+            .used_up()
+    );
+
+    // An API key caller has a team but no user.
+    let team_only = Owners {
+        user: None,
+        ..alice()
+    };
+    let budgets = budgets_for(&database.pool, &team_only, HOUR)
+        .await
+        .expect("read");
+    assert_eq!(
+        budgets.iter().map(|budget| budget.id).collect::<Vec<_>>(),
+        vec![2]
+    );
+}
