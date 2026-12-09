@@ -257,15 +257,23 @@ fn lock_keys(keys: &Mutex<KeyState>) -> std::sync::MutexGuard<'_, KeyState> {
     keys.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn serve_key_set(State(endpoint): State<EndpointState>) -> Json<JwkSet> {
+/// Serves the published keys. The `Cache-Control` header asks clients to fetch the key set again
+/// after one second. agentgateway refreshes a key set when that time runs out, but never more
+/// often than once a minute (and every 15 minutes when the header is missing), so a gateway using
+/// this issuer sees a rotation within about a minute.
+async fn serve_key_set(State(endpoint): State<EndpointState>) -> impl IntoResponse {
     let state = lock_keys(&endpoint.keys);
-    Json(JwkSet {
+    let keys = JwkSet {
         keys: state
             .published
             .iter()
             .map(|key| key.public.clone())
             .collect(),
-    })
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "max-age=1")],
+        Json(keys),
+    )
 }
 
 /// Answers an RFC 8693 token exchange: records the request and, if it is a well-formed token

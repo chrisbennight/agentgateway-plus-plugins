@@ -59,9 +59,12 @@ alice and bob (team ml-platform) may use the expensive model, and only alice and
 
 Tokens are signed JWTs with the header `typ: at+jwt` (RFC 9068). Keycloak sets this type when a
 client enables the setting "Use "at+jwt" as access token header type" (client attribute
-`access.token.header.type.rfc9068`); both clients below enable it. agentgateway's token type rule
-depends on that header, so it is configured per identity provider: a provider that never sets the
-type needs a different rule.
+`access.token.header.type.rfc9068`); both clients below enable it. The companion service accepts
+only access tokens, recognized by that header: by default the types `at+jwt` and
+`application/at+jwt`, and a token of any other type (Keycloak's default is `JWT`) is refused with
+401. The accepted types are set per identity provider (`sign_in.issuers` in the companion
+service's settings), so a provider that never sets the type can be configured to accept tokens
+without one.
 
 Claims, from the client scope `agw-plus-identity`: `iss`, `sub`, `aud`, `azp`, `exp`, `iat`,
 `preferred_username`, `team`, `organization`, and `roles` (a list, left out when the user has no
