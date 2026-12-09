@@ -1,9 +1,36 @@
-//! Bounded waiting.
+//! Bounded waiting, and a gate that holds a fake server's answers until the test opens it.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout as within};
+
+/// A gate that a fake server's answers can wait at until the test opens it. Clones share one
+/// gate, and once open it stays open.
+#[derive(Clone, Debug)]
+pub struct Gate(Arc<watch::Sender<bool>>);
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(false)))
+    }
+}
+
+impl Gate {
+    /// Opens the gate, releasing everything waiting at it now or later.
+    pub fn open(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Waits until the gate is open.
+    pub async fn passed(&self) {
+        // Waiting fails only when the sender is dropped, and `self` holds it, so the result
+        // carries nothing to handle.
+        let _ = self.0.subscribe().wait_for(|open| *open).await;
+    }
+}
 
 /// Calls `check` every `interval` until it returns `Some`, and returns that value.
 ///
@@ -66,6 +93,28 @@ mod tests {
             "waited {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn a_gate_holds_until_opened_and_then_stays_open() {
+        let gate = Gate::default();
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.passed().await }
+        });
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the gate let a waiter through before it was opened"
+        );
+        gate.open();
+        within(SHORT, waiting)
+            .await
+            .expect("opening the gate releases a waiter")
+            .expect("the waiter does not panic");
+        within(SHORT, gate.passed())
+            .await
+            .expect("an open gate lets a later waiter straight through");
     }
 
     #[tokio::test]

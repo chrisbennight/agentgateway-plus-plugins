@@ -20,12 +20,15 @@ use std::time::Duration;
 use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header};
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::model_server::ModelServer;
+use behaviour_tests::wait::Gate;
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use envoy_types::pb::google::protobuf::value::Kind;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::support::{config_with_routes, send};
+use crate::support::{
+    config_with_routes_and_admin, open_once_out_of_rotation, send, with_long_eviction,
+};
 
 /// The `context_extensions` key that carries the server label.
 const SERVER_LABEL_KEY: &str = "server";
@@ -153,6 +156,10 @@ async fn backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_labe
     let fallback = ModelServer::start().await.expect("start fallback server");
     lone.fail_with(StatusCode::SERVICE_UNAVAILABLE);
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    // So the failover request reaches the fallback however loaded the machine is; see
+    // `open_once_out_of_rotation`.
+    let out_of_rotation = Gate::default();
+    primary.hold_after_first(out_of_rotation.clone());
     let route_checks = ExtAuthzServer::start_with(
         Decision::AllowWithNewId {
             header: REQUEST_ID_HEADER.to_owned(),
@@ -166,7 +173,7 @@ async fn backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_labe
     let failover_checks = ExtAuthzServer::start().await.expect("start check service");
     let retry_authz = retry_checks.address_from_gateway();
     let failover_authz = failover_checks.address_from_gateway();
-    let gateway = Gateway::start(config_with_routes(json!([
+    let gateway = Gateway::start(config_with_routes_and_admin(json!([
         retrying_route(
             "/retry",
             &route_authz,
@@ -176,7 +183,11 @@ async fn backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_labe
             "/failover",
             &route_authz,
             json!([
-                {"providers": [labelled_provider("primary", &primary, &failover_authz)]},
+                {"providers": [with_long_eviction(labelled_provider(
+                    "primary",
+                    &primary,
+                    &failover_authz,
+                ))]},
                 {"providers": [labelled_provider("fallback", &fallback, &failover_authz)]},
             ]),
         ),
@@ -204,7 +215,10 @@ async fn backend_ext_authz_runs_on_every_retry_and_failover_with_the_server_labe
     // Failover: the failing primary is tried (and possibly retried), then the fallback group
     // answers. Every attempt is checked just before it is made, so the checks name the primary
     // once per attempt on it and then the fallback once.
-    let (status, body) = send_chat(&gateway, "/failover").await;
+    let ((status, body), ()) = tokio::join!(
+        send_chat(&gateway, "/failover"),
+        open_once_out_of_rotation(&gateway, "primary", &out_of_rotation),
+    );
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let primary_attempts = primary.request_count();
     assert!(primary_attempts >= 1, "the primary group was never tried");
@@ -247,6 +261,10 @@ async fn a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the
     let fallback = ModelServer::start().await.expect("start fallback server");
     lone.fail_with(StatusCode::SERVICE_UNAVAILABLE);
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    // So the failover request reaches the fallback's check however loaded the machine is; see
+    // `open_once_out_of_rotation`.
+    let out_of_rotation = Gate::default();
+    primary.hold_after_first(out_of_rotation.clone());
     let route_checks = ExtAuthzServer::start().await.expect("start route check");
     let lone_checks = ExtAuthzServer::start().await.expect("start lone check");
     lone_checks.queue_decisions([Decision::Allow, refusal("retry refused")]);
@@ -255,7 +273,7 @@ async fn a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the
         .await
         .expect("start fallback check");
     let route_authz = route_checks.address_from_gateway();
-    let gateway = Gateway::start(config_with_routes(json!([
+    let gateway = Gateway::start(config_with_routes_and_admin(json!([
         retrying_route(
             "/retry",
             &route_authz,
@@ -268,7 +286,11 @@ async fn a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the
             &route_authz,
             json!([
                 {"providers": [
-                    labelled_provider("primary", &primary, &primary_checks.address_from_gateway()),
+                    with_long_eviction(labelled_provider(
+                        "primary",
+                        &primary,
+                        &primary_checks.address_from_gateway(),
+                    )),
                 ]},
                 {"providers": [
                     labelled_provider("fallback", &fallback, &fallback_checks.address_from_gateway()),
@@ -293,7 +315,10 @@ async fn a_refused_backend_check_stops_a_retry_or_failover_before_it_reaches_the
         "the refused retry reached the server"
     );
 
-    let (status, body) = send_chat(&gateway, "/failover").await;
+    let ((status, body), ()) = tokio::join!(
+        send_chat(&gateway, "/failover"),
+        open_once_out_of_rotation(&gateway, "primary", &out_of_rotation),
+    );
     assert_eq!(status, StatusCode::FORBIDDEN, "failover; body: {body}");
     assert_eq!(body, "fallback refused");
     assert!(primary.request_count() >= 1, "the primary was never tried");

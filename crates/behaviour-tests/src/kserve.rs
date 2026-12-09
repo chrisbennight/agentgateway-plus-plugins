@@ -3,8 +3,8 @@
 //! It answers health, model metadata, model readiness, and inference requests, and records every
 //! request so tests can check that the gateway passed the path and body through unchanged.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::Router;
@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::recording::{RecordedRequest, Recorder};
+use crate::wait::Gate;
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 
 /// The value in every inference reply's only output.
@@ -25,6 +26,8 @@ struct ServerState {
     recorder: Recorder<RecordedRequest>,
     /// The HTTP status to fail every request with, or 0 to answer normally.
     failure_status: Arc<AtomicU16>,
+    /// When set, every request after the first waits at this gate before it is answered.
+    hold: Arc<Mutex<Option<Gate>>>,
 }
 
 /// A running fake KServe server. It stops when dropped.
@@ -41,6 +44,7 @@ impl KServeServer {
         let state = ServerState {
             recorder: Recorder::default(),
             failure_status: Arc::new(AtomicU16::new(0)),
+            hold: Arc::default(),
         };
         let app = Router::new().fallback(handle).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -81,6 +85,16 @@ impl KServeServer {
     pub fn recover(&self) {
         self.state.failure_status.store(0, Ordering::SeqCst);
     }
+
+    /// Makes every request after the first wait until `gate` opens before it is answered. Each
+    /// request is still recorded as soon as it arrives.
+    pub fn hold_after_first(&self, gate: Gate) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
 }
 
 async fn handle(
@@ -101,7 +115,17 @@ async fn handle(
         .split('/')
         .map(str::to_owned)
         .collect();
-    state.recorder.push(request);
+    let earlier_requests = state.recorder.push_counting(request);
+    let hold = state
+        .hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(gate) = hold
+        && earlier_requests > 0
+    {
+        gate.passed().await;
+    }
 
     let failure = state.failure_status.load(Ordering::SeqCst);
     if failure != 0 {

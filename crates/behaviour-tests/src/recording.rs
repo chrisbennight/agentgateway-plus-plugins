@@ -57,6 +57,14 @@ impl<T: Clone> Recorder<T> {
         self.lock().push(entry);
     }
 
+    /// Records `entry` and returns how many entries came before it, in one step, so concurrent
+    /// callers never both see the same count.
+    pub(crate) fn push_counting(&self, entry: T) -> usize {
+        let mut entries = self.lock();
+        entries.push(entry);
+        entries.len() - 1
+    }
+
     /// Returns a copy of every entry recorded so far, oldest first.
     pub fn all(&self) -> Vec<T> {
         self.lock().clone()
