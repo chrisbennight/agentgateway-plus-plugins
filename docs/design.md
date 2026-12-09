@@ -134,8 +134,9 @@ the other items, such as token exchange and custom prices.
   their team and organization. Each budget resets on its own schedule. A charge counts in the
   period in which the request started, even if the response arrives after that period ends.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
-  used up. Nothing is reserved in advance, so requests need no output limit and the request body is
-  not read. Budgets are therefore approximate: a caller can go over by the cost of their requests
+  used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
+  does not depend on the request's content (the gateway check reads only the model name, to choose
+  a server group). Budgets are therefore approximate: a caller can go over by the cost of their requests
   not yet charged when the budget ran out, meaning requests still running or finished requests
   whose cost report is still in the collector's queue. A lost report is found when the ledger is
   compared with agentgateway's cost metric, which raises an alert. Tests measure and report this
@@ -277,8 +278,9 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   `/v1/embeddings: embeddings`; without it, an `ai` backend on a route parses every request as a
   chat completion (tested for embeddings).
 - The request id from the route check reaches every attempt's server check and the request's
-  log record, so the cost charged after a failover links to the audit records of all attempts
-  (tested).
+  log record after a failover (tested), so the record that carries the request's cost can be
+  linked to the audit records of all its attempts. The cost field itself was tested on a
+  single-attempt request; #11 tests charging after a failover end to end.
 
 The companion service owns the mapping from model to server group. The group header must only
 ever come from the route check, because the group routes match any path under `/v1/` or `/v2/`:
