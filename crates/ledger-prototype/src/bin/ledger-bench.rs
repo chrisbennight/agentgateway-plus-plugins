@@ -1139,19 +1139,31 @@ async fn verify(options: &Options) -> Result<()> {
         }
         None => (0, 0),
     };
-    let ok_after_restart = match (options.0.get("load"), options.0.get("restarted-at")) {
-        (Some(load), Some(restarted_at)) => {
+    let restart = match (
+        options.0.get("load"),
+        options.0.get("restart-requested-at"),
+        options.0.get("restarted-at"),
+    ) {
+        (Some(load), Some(requested_at), Some(restarted_at)) => {
             if !options.0.contains_key("before") {
-                return Err("--restarted-at needs --before, to reconcile the measured run".into());
+                return Err(
+                    "a restart verdict needs --before, to reconcile the measured run".into(),
+                );
             }
             let load: Value = serde_json::from_slice(&std::fs::read(load)?)?;
-            Some(successes_after(&load, restarted_at.parse()?)?)
+            Some(restart_traffic(
+                &load,
+                requested_at.parse()?,
+                restarted_at.parse()?,
+            )?)
         }
-        (None, None) => None,
-        _ => return Err("--load and --restarted-at go together".into()),
+        (None, None, None) => None,
+        _ => {
+            return Err("--load, --restart-requested-at, and --restarted-at go together".into());
+        }
     };
     let check = RestartCheck {
-        ok_after_restart,
+        restart,
         reports: Reports::parse(&options.text("reports", "via-collector"))?,
         answered_without_request_id: answered_without_request_id as u64,
         without_route_record: without_route_record as u64,
@@ -1175,7 +1187,11 @@ async fn verify(options: &Options) -> Result<()> {
         "gateway_cost_metric_total": format_dollars(metric_total_nanos),
         "measured_run_ledger_total": format_dollars(ledger_total - ledger_before),
         "measured_run_cost_metric_total": format_dollars(metric_total_nanos - metric_before),
-        "successes_after_restart": ok_after_restart,
+        "restart_traffic": restart.map(|traffic| json!({
+            "successes_before_restart": traffic.ok_before,
+            "refusals_during_restart": traffic.refusals_during,
+            "successes_after_restart": traffic.ok_after,
+        })),
         "ledger_stats": stats,
         "reports": options.text("reports", "via-collector"),
         "failures": failures,
@@ -1211,8 +1227,8 @@ impl Reports {
 
 /// The verdict of a verification after a run.
 struct RestartCheck {
-    /// Successful requests in the measured run after the restart, when a restart was made.
-    ok_after_restart: Option<u64>,
+    /// The measured run's traffic around the restart, when a restart was made.
+    restart: Option<RestartTraffic>,
     reports: Reports,
     answered_without_request_id: u64,
     without_route_record: u64,
@@ -1231,8 +1247,18 @@ impl RestartCheck {
     /// Why the run fails; empty if it passes.
     fn failures(&self) -> Vec<String> {
         let mut failures = Vec::new();
-        if self.ok_after_restart == Some(0) {
-            failures.push("no request succeeded after the restart".to_owned());
+        if let Some(traffic) = self.restart {
+            // The run must actually have overlapped the outage: traffic succeeding before it,
+            // refused during it, and succeeding again after it.
+            if traffic.ok_before == 0 {
+                failures.push("no request succeeded before the restart".to_owned());
+            }
+            if traffic.refusals_during == 0 {
+                failures.push("no request was refused during the restart".to_owned());
+            }
+            if traffic.ok_after == 0 {
+                failures.push("no request succeeded after the restart".to_owned());
+            }
         }
         for (count, what) in [
             (
@@ -1276,9 +1302,22 @@ impl RestartCheck {
     }
 }
 
-/// Successful answers in a load result that finished in a time bucket starting at least a whole
-/// second after `restarted_at` (seconds since the epoch, rounded down).
-fn successes_after(load: &Value, restarted_at: i64) -> Result<u64> {
+/// A measured run's traffic around a Postgres restart, from its load result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestartTraffic {
+    /// Successful answers in time buckets that ended before the restart was requested.
+    ok_before: u64,
+    /// Refusals (503 from the service, 403 from the gateway's timeout) in time buckets between
+    /// the restart request and a second after the restart command returned.
+    refusals_during: u64,
+    /// Successful answers in time buckets starting a whole second or more after the restart
+    /// command returned.
+    ok_after: u64,
+}
+
+/// Counts a load result's answers around a restart requested during second `requested_at` and
+/// finished during second `restarted_at` (seconds since the epoch, rounded down).
+fn restart_traffic(load: &Value, requested_at: i64, restarted_at: i64) -> Result<RestartTraffic> {
     let started = load["started_at_unix_ms"]
         .as_i64()
         .ok_or("the load result has no start time")?;
@@ -1288,13 +1327,27 @@ fn successes_after(load: &Value, restarted_at: i64) -> Result<u64> {
     let timeline = load["timeline"]
         .as_array()
         .ok_or("the load result has no timeline")?;
-    let after = (restarted_at + 1) * 1_000;
-    Ok(timeline
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| started + *index as i64 * bucket >= after)
-        .map(|(_, counts)| counts["200"].as_u64().unwrap_or(0))
-        .sum())
+    let requested = requested_at * 1_000;
+    let recovered = (restarted_at + 1) * 1_000;
+    let mut traffic = RestartTraffic {
+        ok_before: 0,
+        refusals_during: 0,
+        ok_after: 0,
+    };
+    for (index, counts) in timeline.iter().enumerate() {
+        let start = started + index as i64 * bucket;
+        let count = |status: &str| counts[status].as_u64().unwrap_or(0);
+        if start + bucket <= requested {
+            traffic.ok_before += count("200");
+        }
+        if start + bucket > requested && start < recovered {
+            traffic.refusals_during += count("503") + count("403");
+        }
+        if start >= recovered {
+            traffic.ok_after += count("200");
+        }
+    }
+    Ok(traffic)
 }
 
 /// Waits until no new charges arrive for five seconds, then records the ledger total and
@@ -1642,7 +1695,11 @@ mod tests {
 
     fn clean(reports: Reports) -> RestartCheck {
         RestartCheck {
-            ok_after_restart: Some(100),
+            restart: Some(RestartTraffic {
+                ok_before: 100,
+                refusals_during: 10,
+                ok_after: 100,
+            }),
             reports,
             answered_without_request_id: 0,
             without_route_record: 0,
@@ -1685,26 +1742,51 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_without_a_success_afterwards_fails() {
+    fn a_restart_the_traffic_did_not_overlap_fails() {
+        for change in [
+            |traffic: &mut RestartTraffic| traffic.ok_before = 0,
+            |traffic: &mut RestartTraffic| traffic.refusals_during = 0,
+            |traffic: &mut RestartTraffic| traffic.ok_after = 0,
+        ] {
+            let mut check = clean(Reports::ViaCollector);
+            if let Some(traffic) = check.restart.as_mut() {
+                change(traffic);
+            }
+            assert_eq!(check.failures().len(), 1);
+        }
         let mut check = clean(Reports::ViaCollector);
-        check.ok_after_restart = Some(0);
-        assert_eq!(check.failures().len(), 1);
-        check.ok_after_restart = None;
+        check.restart = None;
         assert!(check.failures().is_empty(), "no restart was made");
     }
 
     #[test]
-    fn only_successes_a_second_after_the_restart_count() {
+    fn traffic_is_counted_before_during_and_after_the_restart() {
         let load = json!({
             "started_at_unix_ms": 1_000_000,
             "timeline_bucket_ms": 500,
-            "timeline": [{"200": 5}, {"503": 3}, {"503": 2}, {"200": 7}, {"200": 1, "503": 1}],
+            "timeline": [
+                {"200": 5}, {"200": 4, "503": 1}, {"503": 2, "403": 1}, {"200": 7}, {"200": 1},
+            ],
         });
-        // Restarted during second 1,000; buckets starting at 1,001,000 ms or later count.
-        assert_eq!(successes_after(&load, 1_000).expect("valid"), 8);
-        assert_eq!(successes_after(&load, 999).expect("valid"), 13);
-        assert_eq!(successes_after(&load, 1_001).expect("valid"), 1);
-        assert_eq!(successes_after(&load, 1_002).expect("valid"), 0);
+        // Requested during second 1,000 (from 1,000,000 ms); finished during second 1,000, so
+        // recovery counts from 1,001,000 ms.
+        assert_eq!(
+            restart_traffic(&load, 1_000, 1_000).expect("valid"),
+            RestartTraffic {
+                ok_before: 0,
+                refusals_during: 1,
+                ok_after: 8,
+            }
+        );
+        // Requested during second 1,001; finished during second 1,001.
+        assert_eq!(
+            restart_traffic(&load, 1_001, 1_001).expect("valid"),
+            RestartTraffic {
+                ok_before: 9,
+                refusals_during: 3,
+                ok_after: 1,
+            }
+        );
     }
 
     #[test]

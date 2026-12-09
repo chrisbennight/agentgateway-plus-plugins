@@ -176,6 +176,8 @@ restart() {
       --bucket-ms 250 --ids-out "/results/$label-ids.txt" &
     local load_pid=$!
     sleep 10
+    local requested_at
+    requested_at="$(date +%s)"
     echo "restarting Postgres at $(date -u +%H:%M:%S)" | tee "$results/$label.restart.txt"
     compose restart postgres
     local restarted_at
@@ -188,10 +190,11 @@ restart() {
     # comparing the ledger with agentgateway's cost counter finds exactly the gap.
     local reports=via-collector
     if [ "$mode" = direct ]; then reports=direct; fi
-    # The verdict also needs successful requests after the restart.
+    # The verdict also needs the run to have overlapped the outage: successes before the restart,
+    # refusals during it, and successes after it.
     bench verify --label "$label-verify" --ids "/results/$label-ids.txt" --reports "$reports" \
       --before "/results/$label-before.json" --load "/results/$label.json" \
-      --restarted-at "$restarted_at"
+      --restart-requested-at "$requested_at" --restarted-at "$restarted_at"
   done
   compose down --volumes --remove-orphans
 }

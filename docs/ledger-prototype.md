@@ -211,6 +211,13 @@ After the run, the measurement waits until every answered request is charged.
   including a reviewer's example: $0.049 committed, one $0.001 charge crossing a $0.05 limit, and
   two later allows that saw it. A failed run makes `ledger-bench overspend` exit with an error,
   which stops `run.sh`.
+- **What is real evidence here.** Once every charge has a backend allow that did not see the
+  crossing charge and the running total equals the charges, overspend at most the bound follows
+  by arithmetic: the bound is the total minus the charges before the crossing, overspend is the
+  total minus the limit, and the charges before the crossing are below the limit. So the dollar
+  comparison is only a consistency check. The substantive evidence is the exact visibility test
+  (no backend allow saw the crossing charge) together with the running totals matching the
+  charges. The overspend figures below are still the measured size of the overshoot.
 - The batch rows and snapshots are recorded only when the prototype runs with
   `MEASURE_OVERSPEND=true`, which `run.sh` sets for these runs alone.
 
@@ -250,19 +257,20 @@ After the run, the measurement waits until every answered request is charged.
 
 ### Postgres restart under load
 
-16 workers for 40 seconds; after 10 seconds `docker compose restart postgres` (a fast shutdown
-and restart). Afterwards the measurement waits until no new charges arrive for 15 seconds, then
-gives its verdict and exits with an error if it fails: some requests must succeed in the
-measured run after the restart (at least a whole second after `docker compose restart`
-returned), every answered request must have a request id and both audit records, and every
-running total must equal its charges. Reconciliation covers only the measured run: the ledger
-total and agentgateway's cost counter are recorded once the warm-up's charges have settled, just
-before the run, and subtracted. Through the
+16 workers for 40 seconds; after 10 seconds `docker compose restart postgres` (a fast shutdown and
+restart). Afterwards the measurement waits until no new charges arrive for 15 seconds, then gives
+its verdict and exits with an error if it fails: the measured run must have overlapped the outage,
+with successful requests in the time before the restart was requested, at least one refusal (503
+from the prototype or 403 from the gateway's timeout) between the request and a second after
+`docker compose restart` returned, and successful requests after that; every answered request must
+have a request id and both audit records, and every running total must equal its charges.
+Reconciliation covers only the measured run: the ledger total and agentgateway's cost counter are
+recorded once the warm-up's charges have settled, just before the run, and subtracted. Through the
 collector no answered request may be uncharged. With reports sent directly, lost reports are
 expected (agentgateway does not resend a failed export), so the verdict requires instead that
 agentgateway's cost counter exceed the ledger by exactly the cost of the uncharged requests:
-reconciliation must find exactly the gap. These runs used the final version of the prototype
-(no deadline of its own) and of the collector configuration (no `batch` processor).
+reconciliation must find exactly the gap. These runs used the final version of the prototype (no
+deadline of its own) and of the collector configuration (no `batch` processor).
 
 | | Reports sent directly | Reports through the collector |
 |---|---|---|
@@ -345,12 +353,13 @@ These follow from the results; none changes the design.
    flight plus about one second of their requests; add a per-user concurrency limit later only if
    that is too much.
 
-Two known gaps in the carry-over code are left for later issues. Charging adds to the budgets that
-exist when the report arrives, not the ones that applied when the request was checked; #11
-decides which is right. A failed audit batch is retried one record at a time, serially, which is
-slow for a large batch; and the audit writer treats every error Postgres reports for a batch as
-a problem with the batch's data, so it retries record by record even when the cause is, for
-example, a full disk. #20 revisits both.
+Known gaps in the carry-over code are left for later issues. Charging adds to the budgets that
+exist when the report arrives, not the ones that applied when the request was checked; #11 decides
+which is right. Charging also accepts a request whose route check allowed it even if no backend
+check ever did; #11 decides whether a charge needs a backend allow. A failed audit batch is retried
+one record at a time, serially, which is slow for a large batch; and the audit writer treats every
+error Postgres reports for a batch as a problem with the batch's data, so it retries record by
+record even when the cause is, for example, a full disk. #20 revisits both.
 
 ## Changes after the measurements
 
@@ -401,9 +410,12 @@ Other changes:
 - The restart verification exits with an error on any answered request without a request id or
   an audit record, or on running totals that differ from their charges. Through the collector
   any uncharged answered request fails it; with reports sent directly, lost reports are allowed
-  only if the cost counter exceeds the ledger by exactly their cost. It also requires successful
-  requests after the restart and reconciles only the measured run, not the warm-up. The restart
-  runs were measured again with this verdict.
+  only if the cost counter exceeds the ledger by exactly their cost. It also requires that the
+  measured run overlapped the outage (successes before the restart, at least one refusal during
+  it, successes after it) and reconciles only the measured run, not the warm-up. The restart runs
+  were measured again with the reconciliation and recovery checks; the overlap check was added
+  afterwards and, applied to the saved results of all three pairs of restart runs, passes every
+  one (at least 29,015 successes before, 1,338 refusals during, and 104,931 successes after).
 - An overspend run also fails if the user's running total differs from the sum of their charge
   rows. The overspend runs above were not measured again for this: in every one of them the
   running total equalled the charged amount (one $0.001 charge per answered request).
