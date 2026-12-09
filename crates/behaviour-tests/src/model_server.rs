@@ -162,8 +162,7 @@ async fn handle(
 ) -> Response {
     let request = RecordedRequest::new(method.clone(), &uri, headers, body.clone());
     let path = request.path.clone();
-    let earlier_requests = state.recorder.len();
-    state.recorder.push(request);
+    let earlier_requests = state.recorder.push_counting(request);
     let hold = state
         .hold
         .lock()

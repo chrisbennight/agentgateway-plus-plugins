@@ -239,8 +239,9 @@ the other items, such as token exchange and custom prices.
   - With `attempts: 2`, the failing server is usually tried twice and the second retry goes to the
     next group, so the request succeeds (tested for KServe and chat, with the failing server's
     second answer held until it is out of rotation). If the gateway is so loaded that all three
-    attempts are chosen before the server is out of rotation, the caller gets the server's error
-    and the next request fails over.
+    attempts are chosen before the server is out of rotation, the caller gets the server's error;
+    a later request fails over once the server is out of rotation (one sent straight away can
+    still reach it).
 
   KServe routes and model group routes therefore retry 5xx answers (500, 502, 503, 504) with
   `attempts: 2`.

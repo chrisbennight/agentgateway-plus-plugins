@@ -115,8 +115,7 @@ async fn handle(
         .split('/')
         .map(str::to_owned)
         .collect();
-    let earlier_requests = state.recorder.len();
-    state.recorder.push(request);
+    let earlier_requests = state.recorder.push_counting(request);
     let hold = state
         .hold
         .lock()

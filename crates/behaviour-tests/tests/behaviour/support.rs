@@ -38,8 +38,9 @@ pub fn with_long_eviction(mut provider: Value) -> Value {
     provider
 }
 
-/// Opens `gate` once the gateway has taken the `ai` provider `provider` out of rotation, or after
-/// [`OUT_OF_ROTATION_TIMEOUT`] if it never does, so the test's assertions report what happened.
+/// Opens `gate` once the gateway has taken the `ai` provider `provider` out of rotation. Fails the
+/// test if that is not seen within [`OUT_OF_ROTATION_TIMEOUT`], opening the gate first so the
+/// request in progress can finish.
 ///
 /// A failed attempt does not take its server out of rotation at once: agentgateway records the
 /// failure and moves the server out of rotation in background tasks. A retry chosen before those
@@ -50,19 +51,21 @@ pub fn with_long_eviction(mut provider: Value) -> Value {
 /// once the server is out of rotation. The provider must be configured
 /// [`with_long_eviction`].
 pub async fn open_once_out_of_rotation(gateway: &Gateway, provider: &str, gate: &Gate) {
-    poll_until(
+    let seen = poll_until(
         OUT_OF_ROTATION_TIMEOUT,
         Duration::from_millis(10),
         || async {
-            // A failed read counts as "not yet": on a loaded machine one can fail now and then,
-            // and if every read fails the gate opens at the timeout and the test's assertions
-            // report the outcome.
+            // A failed read counts as "not yet": on a loaded machine one can fail now and then.
             let out = gateway.provider_out_of_rotation(provider).await;
             matches!(out, Ok(true)).then_some(())
         },
     )
     .await;
     gate.open();
+    assert!(
+        seen.is_some(),
+        "the gateway did not report {provider} out of rotation within {OUT_OF_ROTATION_TIMEOUT:?}"
+    );
 }
 
 /// Sends a request and returns its status and body, failing the test if it cannot be sent.
