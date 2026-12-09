@@ -770,8 +770,9 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     // Callers are recorded when first seen, and a blocked caller is refused on the next request:
     // dave chatted earlier, so he has a user record; once it is blocked, his next chat is refused
-    // with 403, and once unblocked he is allowed again. The statements name no value from outside: dave is the one token user whose KServe request
-    // the policy refused; the test checks that is him by the subject of his token.
+    // with 403, and once unblocked he is allowed again. The statements name no value from
+    // outside: dave is the one token user whose KServe request the policy refused, and the test
+    // checks that is him by the subject of his token.
     let dave_user = format!("http://keycloak:8080/realms/agw-plus#{}", subject(&dave));
     let dave_record = "SELECT user_id FROM audit_log WHERE point = 'gateway' AND status = 403 \
                        AND model = 'fraud-detector' AND user_id LIKE 'http%'";
