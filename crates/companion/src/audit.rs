@@ -17,7 +17,8 @@
 //! When Postgres refuses a batch, what happens depends on why (see [`crate::db::is_data_error`]):
 //!
 //! - **A failure of the whole batch** (a lost connection, missing permission, a full disk, a
-//!   server shutting down): every check in the batch is refused at once. Writing the records
+//!   server shutting down, or a statement that ran past its time limit): every check in the
+//!   batch is refused at once, and readiness reports not ready until a write succeeds. Writing the records
 //!   again one way or another would not help, and the checks are waiting.
 //! - **A record's data** (a value Postgres cannot store or that breaks a constraint): the batch is
 //!   split in two and each half written again, at the same time, splitting further only the
@@ -27,6 +28,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::Pool;
@@ -55,25 +57,100 @@ type Outcomes = Vec<Result<(), String>>;
 /// A boxed future, so the splitting can call itself.
 type Splitting<'a> = Pin<Box<dyn Future<Output = Outcomes> + Send + 'a>>;
 
+/// The longest one audit statement may run, set as `statement_timeout` on the writers'
+/// connections: far beyond a normal batch (milliseconds), and short enough that a stuck lock
+/// refuses the waiting checks rather than letting them pile up past the gateway's timeout.
+pub const STATEMENT_TIMEOUT_MILLISECONDS: u32 = 3_000;
+
+/// Opens the pool the audit writers use: `writers` writers, each of which may run two statements
+/// at once while it splits a batch, with [`STATEMENT_TIMEOUT_MILLISECONDS`] on every statement.
+pub fn writer_pool(config: tokio_postgres::Config, writers: usize) -> Result<Pool, Error> {
+    crate::db::pool_with_settings(
+        config,
+        writers.max(1) * 2,
+        &[&format!(
+            "statement_timeout={STATEMENT_TIMEOUT_MILLISECONDS}"
+        )],
+    )
+}
+
+/// Whether the audit writers can write: they fail while a whole batch fails (for example because
+/// a statement ran into its time limit behind a lock), and recover once a write succeeds.
+pub struct AuditHealth {
+    pool: Pool,
+    failing: AtomicBool,
+}
+
+impl AuditHealth {
+    pub fn new(pool: Pool) -> Self {
+        Self {
+            pool,
+            failing: AtomicBool::new(false),
+        }
+    }
+
+    fn record(&self, written: bool) {
+        self.failing.store(!written, Ordering::SeqCst);
+    }
+
+    /// `Ok` unless the last write failed as a whole. Then a trial insert, rolled back and given
+    /// half a second, decides: without it, a service no longer sent checks (because it reports
+    /// not ready) would never find out that writing works again.
+    pub async fn check(&self) -> Result<(), &'static str> {
+        if !self.failing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let trial = async {
+            let mut client = self.pool.get().await?;
+            let transaction = client.transaction().await?;
+            transaction
+                .batch_execute(
+                    "SET LOCAL statement_timeout = 500;
+                     INSERT INTO audit_log (recorded_at, point, allowed, status, reason)
+                     VALUES (now(), 'gateway', false, 0, 'readiness trial, rolled back')",
+                )
+                .await?;
+            transaction.rollback().await?;
+            Ok::<(), Error>(())
+        };
+        match trial.await {
+            Ok(()) => {
+                self.record(true);
+                Ok(())
+            }
+            Err(_) => Err("audit records cannot be written"),
+        }
+    }
+}
+
 /// The queue in front of the audit log writers.
 #[derive(Clone)]
 pub struct AuditLog {
     sender: mpsc::Sender<(AuditRecord, Waiter)>,
+    health: Arc<AuditHealth>,
 }
 
 impl AuditLog {
-    /// Starts `writers` writer tasks that insert queued records through `pool`.
+    /// Starts `writers` writer tasks that insert queued records through `pool`, which should come
+    /// from [`writer_pool`].
     pub fn start(pool: Pool, writers: usize, metrics: Arc<Metrics>) -> Self {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let receiver = Arc::new(Mutex::new(receiver));
+        let health = Arc::new(AuditHealth::new(pool.clone()));
         for _ in 0..writers.max(1) {
             tokio::spawn(write_batches(
                 pool.clone(),
                 receiver.clone(),
                 metrics.clone(),
+                health.clone(),
             ));
         }
-        Self { sender }
+        Self { sender, health }
+    }
+
+    /// Whether the writers can write, for readiness.
+    pub fn health(&self) -> Arc<AuditHealth> {
+        self.health.clone()
     }
 }
 
@@ -99,6 +176,7 @@ async fn write_batches(
     pool: Pool,
     receiver: Arc<Mutex<mpsc::Receiver<(AuditRecord, Waiter)>>>,
     metrics: Arc<Metrics>,
+    health: Arc<AuditHealth>,
 ) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     loop {
@@ -115,7 +193,7 @@ async fn write_batches(
             .drain(..)
             .map(|(record, waiter)| (record, Some(waiter)))
             .unzip();
-        write_batch(&pool, &records, &mut waiters, &metrics).await;
+        write_batch(&pool, &records, &mut waiters, &metrics, &health).await;
         let elapsed = started.elapsed();
         metrics.audit_batch_seconds.observe(elapsed.as_secs_f64());
         if elapsed > SLOW_BATCH {
@@ -135,9 +213,10 @@ pub async fn write_batch(
     records: &[AuditRecord],
     waiters: &mut [Option<Waiter>],
     metrics: &Metrics,
+    health: &AuditHealth,
 ) -> Outcomes {
     debug_assert!(waiters.is_empty() || waiters.len() == records.len());
-    let outcomes = write_splitting(pool, records, waiters, metrics).await;
+    let outcomes = write_splitting(pool, records, waiters, metrics, health).await;
     let failed = outcomes.iter().filter(|outcome| outcome.is_err()).count() as u64;
     metrics.count_audit(AuditOutcome::Written, records.len() as u64 - failed);
     metrics.count_audit(AuditOutcome::Failed, failed);
@@ -160,11 +239,13 @@ fn write_splitting<'a>(
     records: &'a [AuditRecord],
     waiters: &'a mut [Option<Waiter>],
     metrics: &'a Metrics,
+    health: &'a AuditHealth,
 ) -> Splitting<'a> {
     Box::pin(async move {
         metrics.audit_statements.inc();
         match insert(pool, records).await {
             Ok(()) => {
+                health.record(true);
                 let outcomes = vec![Ok(()); records.len()];
                 notify(waiters, &outcomes);
                 outcomes
@@ -178,8 +259,8 @@ fn write_splitting<'a>(
                     waiters.split_at_mut(middle)
                 };
                 let (mut left, right) = tokio::join!(
-                    write_splitting(pool, left, left_waiters, metrics),
-                    write_splitting(pool, right, right_waiters, metrics)
+                    write_splitting(pool, left, left_waiters, metrics, health),
+                    write_splitting(pool, right, right_waiters, metrics, health)
                 );
                 left.extend(right);
                 left
@@ -193,6 +274,7 @@ fn write_splitting<'a>(
                         "Postgres refused an audit record's data"
                     );
                 } else {
+                    health.record(false);
                     tracing::warn!(
                         records = records.len(),
                         error = %description,

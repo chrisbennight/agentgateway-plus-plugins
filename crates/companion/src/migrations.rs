@@ -7,8 +7,9 @@
 //!
 //! The rules:
 //!
-//! - Several instances may start at once. The transaction first takes a Postgres advisory lock,
-//!   so one instance migrates and the others then find the work done.
+//! - Several instances may start at once. The transaction runs at read committed, whatever the
+//!   database's default, and first takes a Postgres advisory lock, so one instance migrates and
+//!   the others, once they hold the lock, see its work and find nothing left to do.
 //! - A migration already applied must not change: if its checksum differs from the recorded one,
 //!   startup stops instead of running against a schema the code does not expect.
 //! - A database that has migrations this binary does not know (written by a newer version) also
@@ -50,7 +51,7 @@ pub const MIGRATIONS: &[Migration] = &[
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.
-const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
+pub const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
 
 /// What [`apply`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,6 +70,13 @@ pub async fn apply(
 ) -> Result<Applied, Error> {
     check_order(migrations)?;
     let transaction = client.transaction().await?;
+    // Read committed, whatever the database's default: each statement then sees what other
+    // instances committed before it began, so after waiting for the lock this instance sees
+    // the migrations the lock's previous holder recorded. (At repeatable read the snapshot
+    // would be taken by the lock statement itself, before the wait.)
+    transaction
+        .batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await?;
     transaction
         .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
         .await?;

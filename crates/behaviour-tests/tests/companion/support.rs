@@ -51,13 +51,17 @@ impl Database {
             .expect("pool")
     }
 
-    /// A pool connected to another, new database in the same server.
-    pub async fn new_database(&self, name: &str) -> Pool {
+    /// A pool connected to another, new database in the same server, after running `setup`
+    /// (for example `ALTER DATABASE` statements) on it.
+    pub async fn new_database_with(&self, name: &str, setup: &str) -> Pool {
         let client = self.pool.get().await.expect("connection");
         client
             .simple_query(&format!("CREATE DATABASE {name}"))
             .await
             .expect("create database");
+        if !setup.is_empty() {
+            client.batch_execute(setup).await.expect("set up database");
+        }
         let url = self
             .url
             .rsplit_once('/')

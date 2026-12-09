@@ -47,6 +47,8 @@ services:
 
   companion:
     image: companion:bench
+    # Longer than the service's 20-second wait for calls in progress when it is stopped.
+    stop_grace_period: 25s
     build:
       context: ../../..
       dockerfile: crates/companion/Dockerfile

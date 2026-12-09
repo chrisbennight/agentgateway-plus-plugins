@@ -58,7 +58,14 @@ pub fn pipeline(
         routing: ModelRouting::new(config.model_routes()?),
         policy,
         budget: LedgerBudgets { pool: pool.clone() },
-        audit: AuditLog::start(pool.clone(), config.database.audit_writers, metrics.clone()),
+        audit: AuditLog::start(
+            crate::audit::writer_pool(
+                config.database_connection()?,
+                config.database.audit_writers,
+            )?,
+            config.database.audit_writers,
+            metrics.clone(),
+        ),
     })
 }
 
@@ -103,14 +110,47 @@ pub async fn start(
     );
 
     let finished = tokio::spawn(async move {
-        crate::db::wait_until_reachable(
-            &pool,
-            Duration::from_secs(config.database.startup_wait_seconds),
+        // Startup can wait a long time, for Postgres or for another instance's migration, so a
+        // stop requested meanwhile ends it at once.
+        let reachable = until_stopped(
+            &stop,
+            crate::db::wait_until_reachable(
+                &pool,
+                Duration::from_secs(config.database.startup_wait_seconds),
+            ),
         )
-        .await?;
+        .await;
+        match reachable {
+            None => {
+                stopped_during_startup(&pool, "waiting for Postgres");
+                return Ok(());
+            }
+            Some(result) => result?,
+        }
         let applied = {
             let mut client = pool.get().await?;
-            crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS).await?
+            let cancel = client.cancel_token();
+            match until_stopped(
+                &stop,
+                crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => {
+                    // The migration may be waiting for another instance's lock inside Postgres;
+                    // cancel it there, so its transaction ends and holds nothing.
+                    if let Err(error) = cancel.cancel_query(tokio_postgres::NoTls).await {
+                        tracing::warn!(
+                            error = %crate::db::describe(&error),
+                            "could not cancel the migration in progress"
+                        );
+                    }
+                    drop(client);
+                    stopped_during_startup(&pool, "applying migrations");
+                    return Ok(());
+                }
+            }
         };
         tracing::info!(
             applied = ?applied.applied,
@@ -119,6 +159,7 @@ pub async fn start(
         );
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
+        readiness.watch_audit(pipeline.audit.health());
         let checks_task = tokio::spawn(
             Server::builder()
                 .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
@@ -208,6 +249,25 @@ fn ended_early(server: &str, result: Result<(), Error>) -> Error {
         Ok(()) => format!("the {server} server stopped unexpectedly").into(),
         Err(error) => format!("the {server} server failed: {error}").into(),
     }
+}
+
+/// Runs `work` until it finishes, or until a stop is requested, whichever comes first; `None`
+/// means the stop came first and `work` was abandoned.
+async fn until_stopped<T>(
+    stop: &tokio::sync::watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stopped(stop.clone()) => None,
+        result = work => Some(result),
+    }
+}
+
+/// Logs a stop that came during startup and closes the database connections.
+fn stopped_during_startup(pool: &Pool, step: &str) {
+    pool.close();
+    tracing::info!(step, "stopped during startup, before taking any checks");
 }
 
 /// Resolves once a stop has been requested.

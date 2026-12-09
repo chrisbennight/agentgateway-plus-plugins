@@ -6,7 +6,8 @@
 //! - **A verified token.** It counts only if its type is one its issuer is configured to accept
 //!   (by default `at+jwt` and `application/at+jwt`, access tokens per RFC 9068), and it must name
 //!   its issuer and user. The caller is the user `issuer#<user claim>`, with the team,
-//!   organization, and roles from their claims when present. The claim names are settings
+//!   organization, and roles from their claims when present. A team or organization claim that
+//!   holds several values counts as its first. The claim names are settings
 //!   (`sign_in.claims`); by default `sub`, `team`, `organization`, and `roles`.
 //! - **A verified API key.** It counts only if its metadata names a non-empty team (under the
 //!   team claim's name), because every charge needs a team; its organization and roles are read
@@ -130,8 +131,8 @@ impl SignInRule {
             let user = format!("{issuer}#{subject}");
             return match (
                 storable(Some(&user)),
-                storable(text(&token.claims, &claims.team)),
-                storable(text(&token.claims, &claims.organization)),
+                storable(first_text(&token.claims, &claims.team)),
+                storable(first_text(&token.claims, &claims.organization)),
                 roles(&token.claims, &claims.roles),
             ) {
                 (Ok(user), Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
@@ -146,12 +147,12 @@ impl SignInRule {
         }
         if let Some(key) = &check.api_key {
             let claims = &self.claims;
-            let Some(team) = text(key, &claims.team) else {
+            let Some(team) = first_text(key, &claims.team) else {
                 return refused("the API key names no team");
             };
             return match (
                 storable(Some(team)),
-                storable(text(key, &claims.organization)),
+                storable(first_text(key, &claims.organization)),
                 roles(key, &claims.roles),
             ) {
                 (Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
@@ -184,6 +185,16 @@ fn text<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
+}
+
+/// A team or organization claim: its text, or, when it holds several values, the first of
+/// them. An empty value, an empty list, or a first entry that is not text counts as none.
+fn first_text<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    let value = match object.get(name)? {
+        Value::Array(items) => items.first()?,
+        value => value,
+    };
+    value.as_str().filter(|value| !value.is_empty())
 }
 
 /// The text entries of the list `name` of `object` (anything else in it is ignored), if each can
@@ -337,7 +348,7 @@ mod tests {
         // A team claim that is not text is left out rather than refused.
         let found = caller(rule().identify_now(&input(
             Some((
-                json!({"iss": "https://issuer", "sub": "alice", "team": ["a"]}),
+                json!({"iss": "https://issuer", "sub": "alice", "team": 7}),
                 Some("at+jwt"),
             )),
             None,
@@ -393,6 +404,40 @@ mod tests {
         assert_refused(rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)));
         let claims = json!({"iss": "https://issuer", "sub": "alice", "roles": ["a\u{0}b"]});
         assert_refused(rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)));
+    }
+
+    #[test]
+    fn a_team_or_organization_with_several_values_counts_as_its_first() {
+        let team_of = |team: Value| {
+            let claims = json!({"iss": "https://issuer", "sub": "alice", "team": team.clone(),
+                                "organization": team});
+            let found = caller(rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)));
+            assert_eq!(found.team, found.org);
+            found.team
+        };
+        assert_eq!(
+            team_of(json!("ml-platform")).as_deref(),
+            Some("ml-platform")
+        );
+        assert_eq!(
+            team_of(json!(["ml-platform", "other"])).as_deref(),
+            Some("ml-platform")
+        );
+        for none in [
+            json!([]),
+            json!([7, "late"]),
+            json!([""]),
+            json!(7),
+            json!({"a": "b"}),
+            json!(true),
+            json!(null),
+        ] {
+            assert_eq!(team_of(none.clone()), None, "{none}");
+        }
+        // The same rule for an API key's metadata.
+        let key = caller(rule().identify_now(&input(None, Some(json!({"team": ["blue", "red"]})))));
+        assert_eq!(key.team.as_deref(), Some("blue"));
+        assert_refused(rule().identify_now(&input(None, Some(json!({"team": []})))));
     }
 
     #[test]

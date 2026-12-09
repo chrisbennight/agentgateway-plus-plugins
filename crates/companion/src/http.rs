@@ -3,7 +3,7 @@
 //! | Path | Answer |
 //! |---|---|
 //! | `GET /healthz` | 200 while the process runs (liveness). |
-//! | `GET /readyz` | 200 once migrations are applied and Postgres answers; 503 otherwise. |
+//! | `GET /readyz` | 200 once migrations are applied, Postgres answers, and audit records can be written; 503 otherwise. |
 //! | `GET /metrics` | Prometheus metrics. |
 //! | `/v1/models`, `/models` | The policy-filtered model list. Not built yet: 501. |
 //! | `/v2`, `/v2/health/live`, `/v2/health/ready` | KServe's server-level paths. Not built yet: 501. |
@@ -14,6 +14,7 @@
 //! visibly instead of getting an empty answer.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use deadpool_postgres::Pool;
 
+use crate::audit::AuditHealth;
 use crate::metrics::Metrics;
 
 /// How long the readiness probe waits for Postgres.
@@ -40,6 +42,7 @@ pub struct HttpState {
 pub struct Readiness {
     migrated: AtomicBool,
     pool: Pool,
+    audit: OnceLock<Arc<AuditHealth>>,
 }
 
 impl Readiness {
@@ -47,7 +50,13 @@ impl Readiness {
         Self {
             migrated: AtomicBool::new(false),
             pool,
+            audit: OnceLock::new(),
         }
+    }
+
+    /// Makes readiness also require that audit records can be written.
+    pub fn watch_audit(&self, health: Arc<AuditHealth>) {
+        let _ = self.audit.set(health);
     }
 
     /// Called once every migration is applied.
@@ -55,8 +64,8 @@ impl Readiness {
         self.migrated.store(true, Ordering::SeqCst);
     }
 
-    /// `Ok` when migrations are applied and Postgres answers a query within a second; otherwise
-    /// why not.
+    /// `Ok` when migrations are applied, Postgres answers a query within a second, and audit
+    /// records can be written; otherwise why not.
     pub async fn check(&self) -> Result<(), &'static str> {
         if !self.migrated.load(Ordering::SeqCst) {
             return Err("migrations are not applied yet");
@@ -66,8 +75,12 @@ impl Readiness {
             client.simple_query("SELECT 1").await.ok()
         };
         match tokio::time::timeout(READINESS_TIMEOUT, probe).await {
-            Ok(Some(_)) => Ok(()),
-            _ => Err("Postgres does not answer"),
+            Ok(Some(_)) => {}
+            _ => return Err("Postgres does not answer"),
+        }
+        match self.audit.get() {
+            Some(audit) => audit.check().await,
+            None => Ok(()),
         }
     }
 }

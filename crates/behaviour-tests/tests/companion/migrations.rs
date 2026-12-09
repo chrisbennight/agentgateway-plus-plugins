@@ -26,7 +26,8 @@ async fn table_count(database: &Database) -> i64 {
 }
 
 /// Applying the migrations twice applies them once; four instances starting together on a fresh
-/// database also apply them exactly once between them, without an error.
+/// database also apply them exactly once between them, without an error, even when the
+/// database's default isolation level is repeatable read.
 #[tokio::test(flavor = "multi_thread")]
 async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     let database = Database::empty().await;
@@ -43,7 +44,23 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     drop(client);
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
 
-    let fresh = database.new_database("concurrent").await;
+    // Every session of this database defaults to repeatable read; the migration must still see
+    // what the instance that held the lock before it committed.
+    let fresh = database
+        .new_database_with(
+            "concurrent",
+            "ALTER DATABASE concurrent SET default_transaction_isolation = 'repeatable read'",
+        )
+        .await;
+    let isolation: String = fresh
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SHOW default_transaction_isolation", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(isolation, "repeatable read");
     let runs = (0..4).map(|_| {
         let pool = fresh.clone();
         tokio::spawn(async move {
@@ -176,4 +193,155 @@ async fn the_service_migrates_at_startup_and_reports_ready_each_time() {
         .expect("count")
         .get(0);
     assert_eq!(recorded, MIGRATIONS.len() as i64);
+}
+
+/// A stop requested while startup is still waiting ends it at once, whether it is waiting for
+/// Postgres to accept connections or for another instance's migration lock; a migration waiting
+/// for the lock is cancelled inside Postgres and leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_startup_ends_it_promptly() {
+    // Postgres never answers: nothing listens on this port.
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(config("postgres://nobody@127.0.0.1:1/none"), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.send(()).expect("running");
+    tokio::time::timeout(Duration::from_secs(3), started.finished)
+        .await
+        .expect("stops within 3 seconds while waiting for Postgres")
+        .expect("task")
+        .expect("a requested stop is not an error");
+
+    // Another instance holds the migration lock.
+    let database = Database::empty().await;
+    let holder = database.pool.get().await.expect("connection");
+    holder
+        .execute(
+            "SELECT pg_advisory_lock($1)",
+            &[&companion::migrations::MIGRATION_LOCK],
+        )
+        .await
+        .expect("lock");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(config(&database.url), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    let waiting_migrations = || {
+        let pool = database.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = 'agentgateway-plus-companion'
+                       AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                    &[],
+                )
+                .await
+                .ok()?;
+            Some(row.get::<_, i64>(0))
+        }
+    };
+    let waiting = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let check = waiting_migrations();
+        async move { check.await.filter(|count| *count > 0) }
+    })
+    .await;
+    assert!(waiting.is_some(), "the migration never waited for the lock");
+    stop.send(()).expect("running");
+    tokio::time::timeout(Duration::from_secs(3), started.finished)
+        .await
+        .expect("stops within 3 seconds while waiting for the migration lock")
+        .expect("task")
+        .expect("a requested stop is not an error");
+    let cancelled = poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
+        let check = waiting_migrations();
+        async move { check.await.filter(|count| *count == 0) }
+    })
+    .await;
+    assert!(
+        cancelled.is_some(),
+        "the migration still waits inside Postgres"
+    );
+    holder
+        .execute(
+            "SELECT pg_advisory_unlock($1)",
+            &[&companion::migrations::MIGRATION_LOCK],
+        )
+        .await
+        .expect("unlock");
+    let tables: i64 = holder
+        .query_one(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(tables, 0, "a cancelled migration leaves nothing behind");
+}
+
+/// The service's connections commit durably even when the role's default says otherwise: a
+/// role set to `synchronous_commit = off` still gets `on` in every session the service opens,
+/// and other options the database URL sets are kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_services_connections_always_commit_durably() {
+    let database = Database::empty().await;
+    database
+        .execute("CREATE ROLE hasty LOGIN; ALTER ROLE hasty SET synchronous_commit = off;")
+        .await;
+    // Without the service's setting, the role's default applies.
+    let url = database
+        .url
+        .replacen("postgres://agentgateway@", "postgres://hasty@", 1);
+    let (plain, connection) =
+        deadpool_postgres::tokio_postgres::connect(&url, deadpool_postgres::tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+    let connection = tokio::spawn(connection);
+    let default: String = plain
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(default, "off");
+    drop(plain);
+    let _ = connection.await;
+
+    let pool = database.pool_as("hasty");
+    // Other options in the URL are kept.
+    let with_options = companion::db::pool(
+        format!("{url}?options=-c%20search_path%3Dcustom")
+            .parse()
+            .expect("url"),
+        1,
+    )
+    .expect("pool");
+    let client = with_options.get().await.expect("connection");
+    let path: String = client
+        .query_one("SHOW search_path", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(path, "custom");
+    let setting: String = client
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(setting, "on");
+    for _ in 0..3 {
+        let client = pool.get().await.expect("connection");
+        let setting: String = client
+            .query_one("SHOW synchronous_commit", &[])
+            .await
+            .expect("show")
+            .get(0);
+        assert_eq!(setting, "on");
+    }
 }

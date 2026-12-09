@@ -55,7 +55,7 @@ timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 300 ms
 
 [sign_in.claims]              # optional; the defaults match examples/keycloak
 user = "sub"                  # the caller is issuer#<this claim>
-team = "team"                 # also read from an API key's metadata
+team = "team"                 # also read from an API key's metadata; of several values, the first
 organization = "organization" # also read from an API key's metadata
 roles = "roles"               # a list; also read from an API key's metadata
 
@@ -68,14 +68,23 @@ accept_untyped = false
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
 
-Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. Errors name the file, the line and column or the setting,
-and the rule broken, but never repeat the file's text or a configured value.
+Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An error names the file, the line and column, and one of
+these categories: invalid syntax, wrong type, unknown
+setting, missing setting, or invalid value (or, for the checks the service adds, the rule
+broken). It never repeats the file's text, the parser's message, or a configured value.
 
 ## Stopping
 
 On SIGTERM or Ctrl-C the service stops accepting connections on all three ports, lets the calls
 in progress finish (checks waiting for their audit record, cost report exports waiting for their
-charge), and then exits. If they have not finished within 20 seconds it exits with an error.
+charge), and then exits. If they have not finished within 20 seconds it exits with an error. A
+deployment must give the container more than 20 seconds between the stop signal and killing it
+(Docker's default is 10 seconds; set `stop_grace_period: 25s` in Compose, as
+[`bench/compose.yaml`](bench/compose.yaml) does, or a longer termination grace period
+elsewhere). A
+stop that comes while startup is still waiting, for Postgres or for another instance's
+migration, ends it at once: a migration waiting for the lock is cancelled inside Postgres, and
+the service exits without taking any checks.
 
 ## The check pipeline
 
@@ -127,8 +136,10 @@ insert it in one statement and one commit, and tell each waiting check once its 
 durable. When Postgres refuses a batch:
 
 - a failure of the whole batch (SQLSTATE classes other than 22 and 23: a lost connection,
-  missing permission, a full disk, a server shutting down, or no free connection) refuses every
-  check in the batch at once, with one statement;
+  missing permission, a full disk, a server shutting down, no free connection, or a statement
+  that ran past its time limit) refuses every check in the batch at once, with one statement,
+  and `/readyz` reports not ready until a write (or a rolled-back trial insert that readiness
+  makes) succeeds;
 - a record's data (classes 22 and 23: a value Postgres cannot store, or a broken constraint)
   splits the batch in halves, written at the same time, and splits further only the halves that
   are refused. Each half's checks are told as soon as their half is written. One bad record in a
@@ -136,6 +147,13 @@ durable. When Postgres refuses a batch:
   local Postgres, a clean batch took 18 ms and, with one bad record, good records waited 39 ms at
   the median and 45 ms at the longest
   (`audit::one_bad_record_in_a_large_batch_is_found_by_splitting`).
+
+Every connection the service opens sets `synchronous_commit = on` when it connects, after any
+options the database URL sets, which overrides the database's and the role's defaults, so an
+answered check's audit record and an acknowledged export's charge are on disk. The audit
+writers use their own connections (two per writer, in addition to `pool_size`), on which every
+statement has a 3-second time limit (`statement_timeout`): far beyond a normal batch, and short
+enough that a lock held on the audit log refuses checks rather than letting them pile up.
 
 ### Configuring agentgateway
 
@@ -205,7 +223,8 @@ Migrations are numbered SQL files in [`src/migrations/`](src/migrations/), built
 binary. At startup the service applies, in one transaction, every migration the database has not
 seen yet, and records each in `schema_migrations` with a SHA-256 checksum of its text. Running
 again applies nothing. A Postgres advisory lock makes instances that start at the same time take
-turns. Startup stops if an applied migration's text has changed, or if the database has a
+turns; the transaction runs at read committed whatever the database's default, so an instance
+that waited sees what the one before it recorded. Startup stops if an applied migration's text has changed, or if the database has a
 migration this version does not know (it was migrated by a newer version).
 
 Plain SQL files are used rather than a migration library because the service needs only a
@@ -217,7 +236,7 @@ dependency beyond the database client the service already uses.
 | Path | Answer |
 |---|---|
 | `GET /healthz` | 200 while the process runs. |
-| `GET /readyz` | 200 once migrations are applied and Postgres answers within a second; 503 with the reason otherwise. |
+| `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
 | `/v1/models`, `/models`, `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until the model list, budget reading, and admin interface are built. |
 
@@ -255,7 +274,8 @@ private network: the service has no authentication of its own on these ports.
 ## Logs
 
 Logs go to standard error. They carry the request id the service handed out, the check point,
-the failing stage, and SQLSTATE codes with Postgres's message, but never a token, a claim, an API
+the failing stage, and SQLSTATE codes with a fixed category, but never Postgres's own message
+(which can quote the bytes it refused), a token, a claim, an API
 key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
 
 ## Tests

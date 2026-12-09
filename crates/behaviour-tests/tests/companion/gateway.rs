@@ -701,3 +701,44 @@ async fn the_example_realms_claims_name_the_organization_and_its_budgets_apply()
     assert_eq!(body["error"]["budget"]["owner"], "organization");
     assert_eq!(setup.model_server.request_count(), 1);
 }
+
+/// A token whose team claim holds several values is charged to the first of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_claim_with_several_values_is_charged_to_the_first() {
+    let setup = Setup::start().await;
+    setup
+        .database
+        .execute(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos) VALUES
+                 ('team', 'ml-platform', 'day', 1000000000),
+                 ('team', 'other', 'day', 1000000000)",
+        )
+        .await;
+    let mut claims = setup.issuer.standard_claims("alice");
+    claims["team"] = json!(["ml-platform", "other"]);
+    let token = setup
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("token");
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let charged = poll_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let pool = setup.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let rows = client
+                .query(
+                    "SELECT b.owner_id, u.spent_nanos FROM budget_usage u
+                     JOIN budgets b ON b.id = u.budget_id ORDER BY 1",
+                    &[],
+                )
+                .await
+                .ok()?;
+            let rows: Vec<(String, i64)> =
+                rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+            (!rows.is_empty()).then_some(rows)
+        }
+    })
+    .await;
+    assert_eq!(charged, Some(vec![("ml-platform".to_owned(), 25_000)]));
+}
