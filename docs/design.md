@@ -222,16 +222,25 @@ the other items, such as token exchange and custom prices.
 - **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
   server groups are configured as AI providers that pass requests through unchanged, which enables
   failover and preserves the path and body byte for byte (tested). The failover rule for an `ai`
-  backend with several priority groups: after an attempt fails, the server is out of rotation for
-  later requests and for the second and later retries of the same request, but the first retry
-  still goes to it. A retry backoff made no difference. So:
+  backend with several priority groups: after an attempt fails, agentgateway takes the server out
+  of rotation (for 3 seconds by default), but it does so in background tasks after recording the
+  failure, so it is not immediate. Any attempt chosen before then, a retry of the same request or
+  another request, still goes to the failed server. The first retry is chosen at once and usually
+  still goes to it; later retries and requests usually do not, but on a heavily loaded gateway they
+  can (seen in CI and reproduced under CPU load), and agentgateway's own tests allow for it. Once
+  the server is out of rotation, the next attempt goes to the next group (tested). A retry backoff
+  does not help by itself: with no `health.eviction.duration` set on the provider, the server stays
+  out of rotation only as long as the backoff, so it is back just as the retry is chosen. So:
   - With no retry policy, the caller gets the error, and later requests go to the next group
-    (tested; the test allows a few requests for this because the very next one failed once in a
-    full-suite run).
-  - With `attempts: 1`, the retry goes to the same failing server and the caller gets its error;
-    the next request goes to the next group (8 of 8 runs by hand).
-  - With `attempts: 2`, the failing server is tried twice and the second retry goes to the next
-    group, so the request succeeds (tested for KServe and chat).
+    (tested; the test allows a few requests for this, because a request sent straight after the
+    failure can still reach the failed server).
+  - With `attempts: 1`, the retry usually goes to the same failing server and the caller gets its
+    error; the next request goes to the next group (8 of 8 runs by hand).
+  - With `attempts: 2`, the failing server is usually tried twice and the second retry goes to the
+    next group, so the request succeeds (tested for KServe and chat, with the failing server's
+    second answer held until it is out of rotation). If the gateway is so loaded that all three
+    attempts are chosen before the server is out of rotation, the caller gets the server's error
+    and the next request fails over.
 
   KServe routes and model group routes therefore retry 5xx answers (500, 502, 503, 504) with
   `attempts: 2`.
@@ -291,8 +300,8 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   backend-level `extAuthz` with `protocol.grpc.context: {server: <label>}` and
   `protocol.grpc.metadata` set to `{'model': llm.requestModel}`.
 - The route carries the retry policy, `attempts: 2` for 500, 502, 503, and 504, so a failing
-  server is tried twice and the request then fails over to the next priority group (tested; see
-  the rule under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
+  server is normally tried twice and the request then fails over to the next priority group
+  (tested; see the rule, and its limit under heavy load, under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
 - The route sets `policies.ai.routes` for each API path it serves, for example
   `/v1/embeddings: embeddings`; without it, an `ai` backend on a route parses every request as a
   chat completion (tested for embeddings).

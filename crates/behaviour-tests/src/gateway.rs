@@ -252,6 +252,32 @@ impl Gateway {
         format!("http://127.0.0.1:{}{path}", self.admin_port)
     }
 
+    /// Whether the gateway currently has the provider named `provider`, in any `ai` backend, out
+    /// of rotation after failures. Read from the admin API's configuration dump, which lists each
+    /// priority group's providers as `active` or `rejected`; the configuration must set
+    /// `config.adminAddr` (see [`ADMIN_PORT`]).
+    pub async fn provider_out_of_rotation(&self, provider: &str) -> Result<bool> {
+        let dump: Value = self
+            .client
+            .get(self.admin_url("/config_dump"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let backends = dump["backends"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        Ok(backends.iter().any(|backend| {
+            let groups = backend["backend"]["ai"]["target"]["providers"].as_array();
+            groups
+                .into_iter()
+                .flatten()
+                .any(|group| group["rejected"].get(provider).is_some())
+        }))
+    }
+
     /// An HTTP client for requests to the gateway.
     pub fn client(&self) -> &reqwest::Client {
         &self.client

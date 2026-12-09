@@ -190,9 +190,10 @@ request's `context_extensions`. The requested model is sent with
 agentgateway's documentation says the first request to a failing server returns its error, and
 failover applies from the next request. On 1.8.1, with no `retry` policy on the route, that is
 what happens: on every run, the first request went only to the failing group and the caller got
-its 503. The failure marks that server unhealthy, and the next request normally goes to the next
-group; in one run of the whole suite the second request did not succeed (the cause was not
-captured), so the test allows a few more requests before failover. With a `retry` policy that
+its 503. The failure takes that server out of rotation, and the next request normally goes to the
+next group. agentgateway takes the server out of rotation in background tasks, though, so a
+request sent straight after the failure can still reach it (this happened once in a run of the
+whole suite), and the test allows a few more requests before failover. With a `retry` policy that
 retries 5xx answers, the first request is retried (once more on the failing group, then on the next
 group) and succeeds. KServe routes should therefore retry 5xx answers.
 
@@ -269,12 +270,17 @@ routes:
 ```
 
 Each `extAuthz` also sets the deployment's 300 ms timeout (`policies: {http: {requestTimeout: 300ms}}`).
-After an attempt fails, the server is out of rotation for later requests and for the second and
-later retries, but the first retry of the same request still goes to it (with or without a retry
-backoff). So with no retry policy the caller gets the error and later requests go to the next
-group; with `attempts: 1` the retry goes to the same server, the caller gets its error, and the
-next request goes to the next group (8 of 8 runs by hand); with `attempts: 2` the failing server
-is tried twice and the request succeeds at the next group (tested for KServe and chat). Other mechanisms checked by hand are described in [the design](../../docs/design.md#sending-each-model-to-its-own-server-group).
+After an attempt fails, agentgateway takes the server out of rotation in background tasks, so an
+attempt chosen before they have run still goes to it. The first retry of the same request usually
+does; on a heavily loaded machine later retries can too. So with no retry policy the caller gets
+the error and later requests go to the next group; with `attempts: 1` the retry usually goes to the
+same server, the caller gets its error, and the next request goes to the next group (8 of 8 runs
+by hand); with `attempts: 2` the failing server is usually tried twice and the request succeeds at
+the next group (tested for KServe and chat). The failover tests hold the failing server's answers
+after its first until the gateway's admin API (`/config_dump`) lists it as `rejected`, so the
+request's last attempt is always chosen after it is out of rotation, however loaded the machine
+is. They also keep that server out of rotation for a minute (`health.eviction.duration`) instead
+of the default 3 seconds, so a slow test cannot miss the window. Other mechanisms checked by hand are described in [the design](../../docs/design.md#sending-each-model-to-its-own-server-group).
 
 ### Configuration reload on macOS
 
@@ -320,11 +326,11 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 
 - `model_server::ModelServer`: an OpenAI-compatible model server (chat completions, embeddings,
   Responses API, Anthropic messages, model list) that reports token usage, records each request,
-  and can be told to fail every request, or the next few, with a chosen status.
-  and can be told to fail with a chosen status. Its replies come from the
+  and can be told to fail every request, or the next few, with a chosen status, and to hold its
+  answers after the first until the test opens a gate (`wait::Gate`). Its replies come from the
   [`mock-model-server`](../mock-model-server) crate, which the examples also run.
 - `kserve::KServeServer`: a minimal KServe v2 server (health, metadata, readiness, inference)
-  that records each request.
+  that records each request, and can be told to fail and to hold its answers the same way.
 - `issuer::TokenIssuer`: serves a key set (JWKS) and mints RS256 tokens with chosen claims and
   `typ`, with key rotation and retirement. Its token endpoint answers OAuth token exchange
   requests (RFC 8693) with a token for the requested audience, and records each request.
@@ -337,7 +343,8 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
 - `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
   it is ready, can rewrite its configuration, and removes the container when dropped.
   It also publishes the metrics port and the admin port (the admin API is reachable only when the
-  configuration sets `config.adminAddr: 0.0.0.0:15000`).
+  configuration sets `config.adminAddr: 0.0.0.0:15000`), and can tell from the admin API whether
+  an `ai` provider is out of rotation.
 - `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
   agentgateway's or the companion service's database, and removes it when dropped. It can also
   publish the database on a loopback port of the test machine.

@@ -175,8 +175,9 @@ routes:
     - name: x-agw-plus-model-group
       value: {exact: general}
   policies:
-    # Two retries: after a failed attempt the first retry still goes to the same server, and the
-    # second goes to the next priority group, so the request fails over within itself.
+    # Two retries: after a failed attempt the first retry usually still goes to the same server,
+    # because agentgateway takes it out of rotation in the background, and the second goes to the
+    # next priority group, so the request normally fails over within itself.
     retry: &retry-server-errors
       attempts: 2
       codes: [500, 502, 503, 504]

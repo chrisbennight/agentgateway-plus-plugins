@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::recording::{RecordedRequest, Recorder};
+use crate::wait::Gate;
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 
 pub use mock_model_server::{INPUT_TOKENS, OUTPUT_TOKENS, REPLY_TEXT};
@@ -29,6 +30,8 @@ pub const LISTED_MODEL: &str = "fake-model-server-listed-model";
 struct ServerState {
     recorder: Recorder<RecordedRequest>,
     failure: Arc<Mutex<Failure>>,
+    /// When set, every request after the first waits at this gate before it is answered.
+    hold: Arc<Mutex<Option<Gate>>>,
 }
 
 /// Which requests the server fails, and with what status.
@@ -77,6 +80,7 @@ impl ModelServer {
         let state = ServerState {
             recorder: Recorder::default(),
             failure: Arc::default(),
+            hold: Arc::default(),
         };
         let app = Router::new().fallback(handle).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -137,6 +141,16 @@ impl ModelServer {
     pub fn recover(&self) {
         self.state.set_failure(Failure::default());
     }
+
+    /// Makes every request after the first wait until `gate` opens before it is answered. Each
+    /// request is still recorded as soon as it arrives.
+    pub fn hold_after_first(&self, gate: Gate) {
+        *self
+            .state
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
 }
 
 async fn handle(
@@ -148,7 +162,18 @@ async fn handle(
 ) -> Response {
     let request = RecordedRequest::new(method.clone(), &uri, headers, body.clone());
     let path = request.path.clone();
+    let earlier_requests = state.recorder.len();
     state.recorder.push(request);
+    let hold = state
+        .hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(gate) = hold
+        && earlier_requests > 0
+    {
+        gate.passed().await;
+    }
 
     if let Some(status) = state.take_failure() {
         let body = json!({"error": {"message": "The fake model server was told to fail.", "type": "server_error"}});
