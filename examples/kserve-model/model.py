@@ -86,8 +86,9 @@ class FraudDetector(kserve.Model):
             reported["azp"],
         )
 
-        values = [float(value) for value in payload.inputs[0].as_numpy().flatten()]
-        mean = sum(values) / len(values) if values else 0.0
+        # Take the mean in numpy, without copying the tensor into Python numbers.
+        tensor = payload.inputs[0].as_numpy()
+        mean = float(tensor.mean(dtype="float64")) if tensor.size else 0.0
         # The logistic function, written with tanh so a large input cannot overflow.
         score = 0.5 * (1.0 + math.tanh(mean / 2.0))
         output = InferOutput(name="fraud-score", shape=[1], datatype="FP32", data=[score])

@@ -1,5 +1,3 @@
-# yaml-language-server: $schema=https://agentgateway.dev/schema/config
-#
 # Example agentgateway configuration for agentgateway-plus-plugins. NOT FOR PRODUCTION as it
 # stands: host names are placeholders for the services in the examples, the API key entry is a
 # placeholder, and traffic is plain HTTP. Written for the agentgateway release pinned in

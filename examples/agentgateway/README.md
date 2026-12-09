@@ -31,8 +31,9 @@ server group"), and every setting the project relies on is explained by a commen
   | `premium` | `frontier-large` | `premium` |
   | `kserve-fraud` | `fraud-detector` (KServe v2) | `kserve-fraud-primary`, with `kserve-fraud-fallback` as the fallback |
 
-  Each route retries 500, 502, 503, and 504 with `attempts: 2`, so a failing server fails over
-  within the request. The OpenAI-style routes map each API path to its type in `policies.ai.routes`;
+  Each route retries 500, 502, 503, and 504 with `attempts: 2`. Where a route has a fallback
+  priority group (`general`, `kserve-fraud`), a failing server fails over within the request; the
+  single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`;
   the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
   the path for KServe), and the same three identity entries. Each KServe group exchanges the
@@ -82,6 +83,9 @@ docker run --rm --network agw-plus-example -p 127.0.0.1:3000:3000 -p 127.0.0.1:1
   -v "<directory holding keycloak-client-secret>:/etc/agentgateway/secrets:ro" \
   "$(cat deploy/agentgateway.image)" --file /etc/agentgateway/config.yaml
 ```
+
+`agentgateway --validate-only` also checks this file, but it reads the client secret file and
+fetches Keycloak's signing keys, so run it where both are available.
 
 Readiness is `GET /healthz/ready` on port 15021. While the companion service is down, every
 request that passes sign-in is refused with 403, because the gateway check fails closed.
