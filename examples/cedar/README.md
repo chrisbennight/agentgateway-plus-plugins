@@ -16,8 +16,9 @@ which loads [`schema.cedarschema`](schema.cedarschema) and every `*.cedar` file 
 Anything no policy permits is denied.
 
 The model group is not in the token or the request: the companion service looks it up by model
-name. These examples assume `general-chat` and `general-embed` are in `general`, `frontier-large`
-in `premium`, and `fraud-detector` in `kserve`. Team, organization, and roles come from the
+name, and uses the same group to choose the server group in the example agentgateway
+configuration. These examples assume `general-chat` and `general-embed` are in `general`,
+`frontier-large` in `premium`, and `fraud-detector` in `kserve-fraud`. Team, organization, and roles come from the
 token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)).
 
 ## Checking them

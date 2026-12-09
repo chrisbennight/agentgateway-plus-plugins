@@ -98,6 +98,14 @@ pub fn string_attribute<'a>(record: &'a LogRecord, key: &str) -> Option<&'a str>
     }
 }
 
+/// Returns the value of an attribute as a whole number, if it is an integer attribute.
+pub fn int_attribute(record: &LogRecord, key: &str) -> Option<i64> {
+    match attribute(record, key)?.value.as_ref()? {
+        any_value::Value::IntValue(value) => Some(*value),
+        _ => None,
+    }
+}
+
 fn find<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a AnyValue> {
     attributes
         .iter()

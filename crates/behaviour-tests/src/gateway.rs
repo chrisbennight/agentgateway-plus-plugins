@@ -25,6 +25,15 @@ pub const LISTENER_PORT: u16 = 3000;
 /// The port of the readiness endpoint inside the container.
 const READINESS_PORT: u16 = 15021;
 
+/// The port of the Prometheus metrics endpoint inside the container. The harness makes the
+/// gateway listen on it on all interfaces unless the configuration sets `config.statsAddr`.
+pub const STATS_PORT: u16 = 15020;
+
+/// The port of the admin API inside the container. The gateway only serves it to the test when
+/// the configuration sets `config.adminAddr` to `0.0.0.0:15000`; the default listens on the
+/// container's own loopback interface.
+pub const ADMIN_PORT: u16 = 15000;
+
 /// Where the configuration directory is mounted inside the container.
 const CONFIG_DIR_IN_CONTAINER: &str = "/etc/agentgateway";
 
@@ -81,6 +90,8 @@ pub struct Gateway {
     /// Where replacement configurations are prepared before being copied in.
     staging_dir: PathBuf,
     listener_port: u16,
+    stats_port: u16,
+    admin_port: u16,
     client: reqwest::Client,
 }
 
@@ -89,8 +100,8 @@ impl Gateway {
     /// waits until the gateway reports ready.
     ///
     /// `config` is an agentgateway configuration as JSON (JSON is valid YAML). The harness adds
-    /// `config.readinessAddr` so it can tell when the gateway is ready; HTTP listeners should use
-    /// [`LISTENER_PORT`].
+    /// `config.readinessAddr` so it can tell when the gateway is ready, and `config.statsAddr`
+    /// (unless set) so tests can read metrics; HTTP listeners should use [`LISTENER_PORT`].
     pub async fn start(config: Value) -> Result<Self> {
         Self::launch(Configuration::Json(config), &[]).await
     }
@@ -119,6 +130,8 @@ impl Gateway {
             config_dir: fs::canonicalize(&config_dir)?,
             staging_dir: fs::canonicalize(&staging_dir)?,
             listener_port: 0,
+            stats_port: 0,
+            admin_port: 0,
             client: http_client(),
         };
         match config {
@@ -147,6 +160,8 @@ impl Gateway {
         let add_host = format!("{HOST_FROM_GATEWAY}:host-gateway");
         let listener = format!("127.0.0.1::{LISTENER_PORT}");
         let readiness = format!("127.0.0.1::{READINESS_PORT}");
+        let stats = format!("127.0.0.1::{STATS_PORT}");
+        let admin = format!("127.0.0.1::{ADMIN_PORT}");
         let config_file = format!("{CONFIG_DIR_IN_CONTAINER}/{CONFIG_FILE_NAME}");
         let args: Vec<String> = [
             "run",
@@ -163,6 +178,10 @@ impl Gateway {
             &listener,
             "--publish",
             &readiness,
+            "--publish",
+            &stats,
+            "--publish",
+            &admin,
             image(),
             "--file",
             &config_file,
@@ -189,8 +208,25 @@ impl Gateway {
         ])
         .await?;
 
-        gateway.listener_port = published_port(&gateway.name, LISTENER_PORT).await?;
-        let readiness_port = published_port(&gateway.name, READINESS_PORT).await?;
+        // Docker reports no ports for a container that has already exited, for example on a bad
+        // configuration, so a failure here is reported with the gateway's own explanation.
+        let ports = async {
+            gateway.listener_port = published_port(&gateway.name, LISTENER_PORT).await?;
+            gateway.stats_port = published_port(&gateway.name, STATS_PORT).await?;
+            gateway.admin_port = published_port(&gateway.name, ADMIN_PORT).await?;
+            published_port(&gateway.name, READINESS_PORT).await
+        }
+        .await;
+        let readiness_port = match ports {
+            Ok(port) => port,
+            Err(error) => {
+                return Err(format!(
+                    "could not find the gateway's ports: {error}\n--- agentgateway logs ---\n{}",
+                    gateway.logs_now().await
+                )
+                .into());
+            }
+        };
         if let Err(error) = gateway.wait_until_ready(readiness_port).await {
             return Err(format!(
                 "agentgateway did not become ready: {error}\n--- agentgateway logs ---\n{}",
@@ -204,6 +240,16 @@ impl Gateway {
     /// The URL of `path` on the gateway's HTTP listener, as seen from the test.
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.listener_port)
+    }
+
+    /// The URL of `path` on the gateway's metrics endpoint, as seen from the test.
+    pub fn stats_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.stats_port)
+    }
+
+    /// The URL of `path` on the gateway's admin API, as seen from the test. See [`ADMIN_PORT`].
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.admin_port)
     }
 
     /// An HTTP client for requests to the gateway.
@@ -257,8 +303,9 @@ impl Gateway {
         }
     }
 
-    /// Like [`Gateway::logs`], but without blocking the async runtime.
-    async fn logs_now(&self) -> String {
+    /// Like [`Gateway::logs`], but without blocking the async runtime, and giving up (with a note
+    /// in place of the logs) if `docker logs` does not finish in time.
+    pub async fn logs_now(&self) -> String {
         let args = ["logs", "--timestamps", &self.name].map(str::to_owned);
         match docker_output(&args).await {
             Ok(output) => format!(
@@ -352,6 +399,9 @@ fn write_config(dir: &Path, mut config: Value) -> Result<PathBuf> {
         "readinessAddr".to_owned(),
         Value::String(format!("0.0.0.0:{READINESS_PORT}")),
     );
+    settings
+        .entry("statsAddr")
+        .or_insert_with(|| Value::String(format!("0.0.0.0:{STATS_PORT}")));
     let text = serde_json::to_string_pretty(&config)?;
     write_file(dir, CONFIG_FILE_NAME, &text)
 }
@@ -378,7 +428,7 @@ fn work_root() -> Result<PathBuf> {
     Ok(fs::canonicalize(root)?)
 }
 
-fn unique_name() -> String {
+pub(crate) fn unique_name() -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -397,7 +447,7 @@ fn path_text(path: &Path) -> Result<&str> {
 }
 
 /// Runs `docker` with `args` without blocking the async runtime, and returns its standard output.
-async fn run_docker(args: Vec<String>) -> Result<String> {
+pub(crate) async fn run_docker(args: Vec<String>) -> Result<String> {
     let output = docker_output(&args).await?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

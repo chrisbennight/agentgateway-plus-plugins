@@ -50,7 +50,7 @@ fn model(name: &str) -> Value {
     let group = match name {
         "general-chat" | "general-embed" => "general",
         "frontier-large" => "premium",
-        "fraud-detector" => "kserve",
+        "fraud-detector" => "kserve-fraud",
         other => panic!("not an example model: {other}"),
     };
     json!({"type": "model", "id": name, "properties": {"group": group}})

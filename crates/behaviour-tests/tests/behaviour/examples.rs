@@ -3,8 +3,9 @@
 //! The file is used as it is, with one exception: agentgateway fetches the identity provider's
 //! signing keys when it starts and refuses to start if it cannot, so the address of the key set
 //! is pointed at the fake token issuer. Every other upstream (the companion service, the model
-//! servers, the collector) is left unreachable on purpose: the gateway must still start, and
-//! must refuse requests whose authorization check cannot be made.
+//! servers, the collector) is left unreachable on purpose: the gateway must still start, sign-in
+//! must refuse credentials it cannot verify, and the gateway check, which cannot be made, must
+//! refuse everything else.
 
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::TokenIssuer;
@@ -89,12 +90,23 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
         send(request)
     };
 
-    // No credential: strict token checks refuse the request.
+    // No credential: sign-in lets the request through to the gateway check, whose service (the
+    // companion service) cannot be reached, so the check fails and the request is refused with
+    // 403. With the companion service running, it would refuse with 401 instead.
     let (status, body) = chat(None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "no token; body: {body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "no credential; body: {body}");
 
-    // A valid access token passes the token checks, but the companion service cannot be reached,
-    // so the route check fails and the request is refused.
+    // A credential that is neither a valid token nor a known API key is refused with 401 by
+    // sign-in itself, before the check.
+    let (status, body) = chat(Some("Bearer not-a-configured-key".to_owned())).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unknown API key; body: {body}"
+    );
+
+    // A valid access token passes sign-in, but the gateway check cannot be made, so the model
+    // request is refused and no route is chosen.
     let mut claims = issuer.standard_claims("alice");
     claims["iss"] = json!(EXAMPLE_ISSUER);
     claims["aud"] = json!(EXAMPLE_AUDIENCE);
@@ -105,20 +117,9 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
         StatusCode::FORBIDDEN,
         "valid token, unreachable companion service; body: {body}"
     );
-
-    // A credential with the API key prefix goes to the API key route, which refuses an unknown
-    // key.
-    let (status, body) = chat(Some("Bearer agwp_not-a-configured-key".to_owned())).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "unknown API key; body: {body}"
-    );
     let logs = gateway.logs();
     assert!(
-        logs.lines()
-            .any(|line| line.contains(r#""route":"default/chat-api-key""#)
-                && line.contains(r#""http.status":401"#)),
-        "the unknown API key was not handled by the API key route:\n{logs}"
+        !logs.contains(r#""route":"default/group-"#),
+        "a request reached a model group route without a check:\n{logs}"
     );
 }
