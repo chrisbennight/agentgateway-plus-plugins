@@ -1,0 +1,106 @@
+# Example agentgateway configuration
+
+**Not for production as it stands.** Host names are placeholders for the example services, the API
+key entry is a placeholder, and all traffic is plain HTTP.
+
+[`config.yaml`](config.yaml) is a configuration for the agentgateway release pinned in
+[`deploy/agentgateway.image`](../../deploy/agentgateway.image) (v1.8.1). It follows the design in
+[`docs/design.md`](../../docs/design.md) ("How a request flows" and "Sending each model to its own
+server group"), and every setting the project relies on is explained by a comment.
+
+## Structure
+
+- **Sign-in at the gateway** (`gateways.default`), before any route is chosen: `jwtAuth` in
+  `permissive` mode for the example Keycloak issuer, then `apiKey` in `optional` mode with keys
+  written as `keyHash` and a `team` in their metadata. Both read the `Authorization` header. A
+  credential that is neither a valid token nor a known key is refused with 401.
+- **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
+  timeout, the default failure mode (refuse), and no decision cache. Its metadata carries the
+  model (`json(request.body).model`) and the caller's identity in three entries:
+  `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
+  `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
+  access token or a key with a team, and answers with `x-agw-plus-model-group` and
+  `x-agw-plus-request-id`.
+- **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
+  `/v2/health/ready` to the companion service.
+- **One route per model group**, matching the group header:
+
+  | Group | Models | Servers |
+  |---|---|---|
+  | `general` | `general-chat`, `general-embed` | `general-primary`, with `general-fallback` as the fallback priority group |
+  | `premium` | `frontier-large` | `premium` |
+  | `kserve-fraud` | `fraud-detector` (KServe v2) | `kserve-fraud-primary`, with `kserve-fraud-fallback` as the fallback |
+
+  Each route retries 500, 502, 503, and 504 with `attempts: 2`. Where a route has a fallback
+  priority group (`general`, `kserve-fraud`), a failing server fails over within the request; the
+  single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`;
+  the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
+  server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
+  the path for KServe), and the same three identity entries. Each KServe group exchanges the
+  caller's token for one addressed to it (`jwt.rawToken.unredacted()`, one audience per group).
+- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
+  model in every accepted body; access log export over OpenTelemetry with `agw_plus.request_id`;
+  `config.standardAttributes.user`; custom prices in `config.modelCatalog`, keyed by provider and
+  model; the admin port bound to the container's loopback address; `config.session.key:
+  disabled`. MCP and A2A are not configured.
+
+The model groups match the example Cedar policies in [`examples/cedar`](../cedar/README.md).
+
+## Things to know
+
+- **Dollar signs.** agentgateway replaces environment variable references written with a dollar
+  sign anywhere in the file, comments included, and refuses to start if one is not set. The
+  commands for making an API key are therefore here rather than in the file.
+- **Keycloak must be up first.** agentgateway fetches the signing keys when it starts and exits
+  if it cannot.
+- **API keys and KServe.** API-key callers have no token to exchange, so the companion service
+  refuses their KServe requests.
+
+## Making an API key entry
+
+```sh
+key="$(openssl rand -hex 32)"
+printf '%s' "$key" | sha256sum    # on macOS: shasum -a 256
+```
+
+Write the digest as `keyHash: sha256:<digest>` with the key's `team` (and a `name`) in its
+metadata. Give the key itself to its owner through a secret store; it is never written in the
+configuration.
+
+## Running it
+
+The file expects the services under the placeholder names, and reads the token exchange client
+secret from `/etc/agentgateway/secrets/keycloak-client-secret` (for the example realm, the demo
+value `demo-gateway-secret-change-me`):
+
+Run it on the same Docker network as the Keycloak example (see that README), so the name
+`keycloak` in the signing-key address resolves:
+
+```sh
+docker network create agw-plus-example   # once
+docker run --rm --network agw-plus-example -p 127.0.0.1:3000:3000 -p 127.0.0.1:15021:15021 \
+  -v "$PWD/examples/agentgateway/config.yaml:/etc/agentgateway/config.yaml:ro" \
+  -v "<directory holding keycloak-client-secret>:/etc/agentgateway/secrets:ro" \
+  "$(cat deploy/agentgateway.image)" --file /etc/agentgateway/config.yaml
+```
+
+`agentgateway --validate-only` also checks this file, but it reads the client secret file and
+fetches Keycloak's signing keys, so run it where both are available.
+
+Readiness is `GET /healthz/ready` on port 15021. While the companion service is down, every
+request that passes sign-in is refused with 403, because the gateway check fails closed.
+
+## How it is checked
+
+The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
+[`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) starts the pinned image with
+this file, changing only the signing key address to the test's fake token issuer, and leaves the
+companion service unreachable. It checks that the gateway becomes ready with no warnings or errors
+in its log; that a request with no credential is refused with 403 (the gateway check cannot be
+made); that an unknown API key is refused with 401 by sign-in; and that a chat request with a
+valid access token is refused with 403 and reaches no model group route.
+
+It was also run by hand on 2026-12-09 next to the example Keycloak image on one Docker network:
+the gateway became ready with no warnings; a real token for alice passed sign-in and was refused
+with 403 on the chat and KServe paths because the companion service was not running; an unknown
+key got 401.

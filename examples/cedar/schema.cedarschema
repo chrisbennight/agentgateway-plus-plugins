@@ -1,0 +1,27 @@
+// Example schema for the examples. It declares the entity model the Cedar policy service builds
+// from each access question (see crates/cedar-pdp/README.md); the service refuses to start with a
+// schema that does not accept those entities.
+
+entity Organization;
+entity Team in [Organization];
+
+entity User in [Team, Organization] {
+  // From the token's `team` and `organization` claims. Absent when the identity provider does
+  // not set them, so policies must test `principal has team` before reading it.
+  team?: String,
+  organization?: String,
+  // From the token's `roles` claim. Empty when the claim is absent.
+  roles: Set<String>,
+};
+
+entity Model {
+  // The model group, which the companion service looks up by model name.
+  group: String,
+  // The server about to be tried: absent on the route check, set on each server check.
+  server?: String,
+};
+
+action chat, embeddings, messages, infer, list appliesTo {
+  principal: User,
+  resource: Model,
+};

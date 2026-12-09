@@ -1,0 +1,39 @@
+# Example chat model server: mock OpenAI-compatible server
+
+**Not for production.** It answers every request with a fixed reply and has no authentication.
+
+It stands in for chat and embedding model servers, so the examples need no model provider account
+and no GPU. Every reply reports the same token usage, 11 input tokens and 7 output tokens
+(embeddings: 11 input tokens), so cost reports and budget tests give the same numbers on every run.
+
+The server is the workspace crate [`crates/mock-model-server`](../../crates/mock-model-server); the
+behaviour tests use the same replies.
+
+## Endpoints
+
+| Method and path | Reply |
+|---|---|
+| `POST /v1/chat/completions` | A chat completion naming the requested model. With `"stream": true`, a server-sent event stream: the text, the finish reason, a usage chunk (always sent), and `[DONE]`. |
+| `POST /v1/embeddings` | One three-number embedding. |
+| `POST /v1/responses`, `POST /v1/messages` | A Responses API reply and an Anthropic messages reply. |
+| `GET /v1/models` | The models named in `MOCK_MODEL_SERVER_MODELS`. Any model name is answered, listed or not. |
+| `GET /healthz` | `{"status":"ok"}` |
+| anything else | A plain JSON success naming the path. |
+
+## Run it
+
+```sh
+docker build -f examples/mock-model-server/Dockerfile -t agw-plus-mock-model-server .
+docker run --rm -p 127.0.0.1:8000:8000 agw-plus-mock-model-server
+curl -s 127.0.0.1:8000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+| Variable | Meaning |
+|---|---|
+| `MOCK_MODEL_SERVER_LISTEN` | Address and port. The image sets `0.0.0.0:8000`; the binary's default is `127.0.0.1:8000`. |
+| `MOCK_MODEL_SERVER_MODELS` | Models in the model list, separated by commas. The image lists `general-chat,frontier-large,general-embed`, the models in the example agentgateway configuration. |
+
+The image is `gcr.io/distroless/cc-debian12` (pinned by digest), runs as the `nonroot` user, and
+has no shell. Its health check runs `mock-model-server --health-check`, which asks the running
+server for `/healthz` and exits 0 only on a 200 answer.

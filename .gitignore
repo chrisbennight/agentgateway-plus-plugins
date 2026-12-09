@@ -19,6 +19,10 @@ coverage.out
 .worktrees/
 .scratch/
 
+# Python virtual environments and caches, such as one made for examples/kserve-model
+.venv/
+__pycache__/
+
 # Editor and operating system files
 .idea/
 .vscode/

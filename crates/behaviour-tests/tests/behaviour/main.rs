@@ -9,6 +9,7 @@ mod budget_refusals;
 mod config_reload;
 mod cost_reports;
 mod embeddings;
+mod examples;
 mod ext_authz_failure;
 mod kserve;
 mod model_groups;

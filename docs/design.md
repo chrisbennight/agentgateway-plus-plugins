@@ -202,9 +202,12 @@ the other items, such as token exchange and custom prices.
   team on every attempt). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
   agentgateway also expands `${VAR}` references from its environment in the configuration file
   (documented, not yet tested).
-- **A dollar sign followed by a name or digit is expanded as an environment variable anywhere in
-  the configuration file, even in comments** (tested: a comment mentioning "$1" stopped the
-  gateway from starting with "environment variable not found").
+- **Environment references are expanded anywhere in the configuration file, even in comments.**
+  On a normal start, an unset `$NAME`, `${NAME}` or `$1` stops the gateway with "environment
+  variable not found", while the lowercase `$schema` in the usual `yaml-language-server` comment
+  does not. `--validate-only` is stricter and also fails on `$schema` (both checked by hand on
+  1.8.1). So a configuration check must not run `--validate-only` on a file with that comment,
+  and comments must not name other `$` references.
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
@@ -240,6 +243,11 @@ the other items, such as token exchange and custom prices.
   accepts `extAuthz` on each server of an `ai` backend, but routes match only on the path,
   headers, query, and method. The design joins the two with a header set by the route check
   (see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
+- **The identity provider must be up when agentgateway starts** (tested on 2026-12-08).
+  agentgateway fetches the `jwtAuth` key set at startup and exits if it cannot, so the gateway
+  starts after Keycloak is healthy.
+- **Dollar signs are expanded everywhere in the configuration file** (tested on 2026-12-08),
+  including in comments; a reference to an unset variable stops startup.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. Because
   tokens and API keys share the `Authorization` header, sign-in cannot use strict mode: it runs

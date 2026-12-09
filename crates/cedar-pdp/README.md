@@ -139,6 +139,9 @@ model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are 
 everyone may use the general models, only the `ml-platform` team may use an expensive model, and
 only users with the `researcher` role may run inference on a KServe model.
 
+The examples in [`examples/cedar`](../../examples/cedar/README.md) are a fuller version, written
+for the example Keycloak users; `tests/examples.rs` checks them.
+
 ### Example
 
 ```sh
