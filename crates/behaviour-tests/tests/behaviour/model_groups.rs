@@ -989,6 +989,35 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         .issuer
         .mint(None, &setup.issuer.standard_claims("alice"))
         .expect("mint token without a type");
+    // Well-formed, unexpired access tokens that must not count as verified: one signed by a key
+    // the gateway does not trust (another issuer's key, with the same key id and this issuer's
+    // claims), one from another issuer, and one for another audience.
+    let foreign_issuer = TokenIssuer::start().await.expect("start untrusted issuer");
+    let foreign_key = foreign_issuer
+        .mint(
+            Some(ACCESS_TOKEN_TYPE),
+            &setup.issuer.standard_claims("alice"),
+        )
+        .expect("mint token signed by an untrusted key");
+    let mut claims = setup.issuer.standard_claims("alice");
+    claims["iss"] = json!("https://issuer.example.invalid");
+    let wrong_issuer = setup
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("mint token with another issuer");
+    let mut claims = setup.issuer.standard_claims("alice");
+    claims["aud"] = json!("another-audience");
+    let wrong_audience = setup
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("mint token for another audience");
+    let application_type = setup
+        .issuer
+        .mint(
+            Some("application/at+jwt"),
+            &setup.issuer.standard_claims("alice"),
+        )
+        .expect("mint token of type application/at+jwt");
     let post = |credential: Option<&str>| {
         let request = setup.anonymous(reqwest::Method::POST, "/v1/chat/completions");
         match credential {
@@ -1002,6 +1031,23 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         ("no credential", None, false),
         ("an expired token", Some(expired.as_str()), true),
         ("a malformed token", Some("aaa.bbb.ccc"), true),
+        // Permissive `jwtAuth` does not verify these, so `apiKey` tries them as keys and refuses
+        // them; their claims never reach the check.
+        (
+            "a token signed by an untrusted key",
+            Some(foreign_key.as_str()),
+            true,
+        ),
+        (
+            "a token from another issuer",
+            Some(wrong_issuer.as_str()),
+            true,
+        ),
+        (
+            "a token for another audience",
+            Some(wrong_audience.as_str()),
+            true,
+        ),
         ("an unknown API key", Some("not-a-known-key"), true),
         // The default accepted types, which every issuer in these tests uses.
         ("a token of type JWT", Some(id_token.as_str()), false),
@@ -1027,8 +1073,19 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
     assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
     assert_eq!(setup.server_checks.check_count(), 0);
 
-    // A valid access token: both the gateway check and the server check see its claims and
-    // type, and the token does not go upstream.
+    // Both access token types in the default list are accepted.
+    let (status, body) = setup.chat_as(post(Some(&application_type)), MODEL_B).await;
+    assert_reply(status, &body, "an application/at+jwt token");
+    let typ = setup
+        .gateway_checks
+        .checks()
+        .last()
+        .and_then(|check| checked_metadata(check, TOKEN_TYPE_ENTRY))
+        .expect("the check sees the token's type");
+    assert_eq!(typ["typ"], "application/at+jwt", "{typ}");
+
+    // A valid at+jwt access token: both the gateway check and the server check see its claims
+    // and type, and the token does not go upstream.
     let (status, body) = setup.chat_as(post(Some(&setup.token)), MODEL_B).await;
     assert_reply(status, &body, "a valid access token");
     let gateway_checks = setup.gateway_checks.checks();
@@ -1059,9 +1116,9 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         assert_eq!(key["apiKey"]["key"], "<redacted>", "{which}: {key}");
         assert_eq!(verified_token(check), None, "{which}");
     }
-    assert_eq!(setup.server_checks.check_count(), 2);
+    assert_eq!(setup.server_checks.check_count(), 3);
 
-    assert_eq!(setup.server_requests(), [0, 0, 2, 0]);
+    assert_eq!(setup.server_requests(), [0, 0, 3, 0]);
     assert!(
         setup
             .b_only
