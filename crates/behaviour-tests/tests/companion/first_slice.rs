@@ -555,12 +555,13 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
                 record.status,
                 record.reason.as_str(),
                 record.policy_version.clone(),
+                record.policy_reason.clone(),
             )
         })
         .collect();
     assert_eq!(
         down,
-        vec![("gateway", 503, "the policy stage failed", None); 3]
+        vec![("gateway", 503, "the policy stage failed", None, None); 3]
     );
 
     slice.stop_companion().await;

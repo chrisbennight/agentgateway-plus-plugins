@@ -230,16 +230,21 @@ fn storable(value: Option<&str>) -> Result<Option<String>, ()> {
     }
 }
 
-/// Whether `text` is an http or https URL with a host: the scheme, then at least one character
-/// before any path, query, or fragment.
+/// Whether `text` is an http or https URL with a host: the scheme, then a non-empty host (after
+/// any user information and before any port, path, query, or fragment).
 pub fn is_http_url(text: &str) -> bool {
     let rest = text
         .strip_prefix("https://")
         .or_else(|| text.strip_prefix("http://"));
     rest.is_some_and(|rest| {
-        rest.split(['/', '?', '#'])
-            .next()
-            .is_some_and(|authority| !authority.is_empty())
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = match host.strip_prefix('[') {
+            // An IPv6 address in brackets, such as `[::1]:8080`.
+            Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+            None => host.split(':').next().unwrap_or_default(),
+        };
+        !host.is_empty()
     })
 }
 

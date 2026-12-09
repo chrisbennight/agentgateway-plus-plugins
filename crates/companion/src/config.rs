@@ -706,6 +706,8 @@ mod tests {
             "ftp://issuer",
             "https://",
             "http:///path",
+            "https://:8080",
+            "https://user@/x",
         ] {
             let text = format!("{MINIMAL}\n[[sign_in.issuers]]\nissuer = \"{issuer}\"\n");
             let error = Config::parse(&text).expect_err(issuer).to_string();
