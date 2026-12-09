@@ -1,0 +1,105 @@
+# The measurement setup for the ledger prototype: Postgres, the prototype, a fake model server,
+# two agentgateway instances, an OpenTelemetry Collector, and the load generator. Everything runs
+# on one internal Docker network, so the numbers do not include the host's port forwarding.
+#
+# Use run.sh rather than calling this directly; it sets the variables below.
+#   AGW_IMAGE       the agentgateway image, read from deploy/agentgateway.image
+#   GATEWAY_CONFIG  baseline, direct, or collector (a file in gateway/)
+#   MODEL_DELAY_MS  how long the fake model server waits before answering
+#   WORK_DIR        host directory holding keys/ and results/
+#   AUDIT_WRITERS   how many audit batches the prototype writes at the same time
+#   BENCH_USER      uid:gid the load generator runs as: the owner of WORK_DIR
+#   MEASURE_OVERSPEND  true to record charge batches and check snapshots (overspend only)
+name: ledger-prototype-bench
+
+x-bench-image: &bench-image
+  image: ledger-prototype-bench:local
+  build:
+    context: ../../..
+    dockerfile: crates/ledger-prototype/bench/Dockerfile
+
+x-gateway: &gateway
+  image: ${AGW_IMAGE:?set AGW_IMAGE to the agentgateway image}
+  command: ["--file", "/etc/agentgateway/config.yaml"]
+  volumes:
+    - ./gateway/${GATEWAY_CONFIG:-direct}.yaml:/etc/agentgateway/config.yaml:ro
+    - ${WORK_DIR:?set WORK_DIR}/keys:/keys:ro
+  depends_on:
+    model:
+      condition: service_started
+    ledger:
+      condition: service_healthy
+    collector:
+      condition: service_started
+
+services:
+  postgres:
+    image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    environment:
+      # No password: the database is reachable only on this internal network and holds only
+      # benchmark data.
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_USER: ledger
+      POSTGRES_DB: ledger
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "ledger", "--dbname", "ledger"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  ledger:
+    <<: *bench-image
+    command: ["ledger-prototype"]
+    environment:
+      DATABASE_URL: postgres://ledger@postgres:5432/ledger
+      AUDIT_WRITERS: ${AUDIT_WRITERS:-4}
+      # Set by run.sh for the overspend measurement only.
+      MEASURE_OVERSPEND: ${MEASURE_OVERSPEND:-false}
+    # Healthy once the schema is applied, so setup never races it.
+    healthcheck:
+      test: ["CMD", "ledger-bench", "probe", "--url", "http://127.0.0.1:9100/ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 120
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  model:
+    <<: *bench-image
+    command: ["ledger-bench", "model", "--listen", "0.0.0.0:8080", "--delay-ms", "${MODEL_DELAY_MS:-0}"]
+
+  # Gives the collector's queue directory to the collector's user. It reuses the Postgres image,
+  # which is already pinned and has a shell, so no other image is needed.
+  queue-permissions:
+    image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    entrypoint: ["chown", "10001:10001", "/var/lib/otelcol/queue"]
+    volumes:
+      - collector-queue:/var/lib/otelcol/queue
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    volumes:
+      - ./collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - collector-queue:/var/lib/otelcol/queue
+    depends_on:
+      queue-permissions:
+        condition: service_completed_successfully
+
+  gw1: *gateway
+  gw2: *gateway
+
+  # The load generator and checks; started with `docker compose run`.
+  bench:
+    <<: *bench-image
+    profiles: ["tools"]
+    entrypoint: ["ledger-bench"]
+    # The host user, so the tool can write keys and results into directories the host user owns
+    # (on Linux a bind mount keeps host ownership; the image's own user could not write there).
+    user: "${BENCH_USER:?set BENCH_USER to uid:gid}"
+    volumes:
+      - ${WORK_DIR:?set WORK_DIR}/keys:/keys
+      - ${WORK_DIR:?set WORK_DIR}/results:/results
+
+volumes:
+  collector-queue:

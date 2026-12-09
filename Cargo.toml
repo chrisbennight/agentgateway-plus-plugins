@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/companion", "crates/cedar-pdp", "crates/behaviour-tests", "crates/mock-model-server"]
+members = [
+    "crates/companion",
+    "crates/cedar-pdp",
+    "crates/behaviour-tests",
+    "crates/ledger-prototype",
+    "crates/mock-model-server",
+]
 
 [workspace.package]
 version = "0.1.0"
