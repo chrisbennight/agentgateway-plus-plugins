@@ -16,6 +16,9 @@ envoy-types = "0.8.0"
 # Request ids, from the operating system's secure random number generator.
 getrandom = "0.4.4"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs"] }
+# Asks the Cedar policy service over plain HTTP on the private network, so no TLS backend is
+# compiled in. Already in the lockfile through the behaviour tests.
+reqwest = { version = "0.13.5", default-features = false }
 # Prometheus metrics, from the Prometheus project's own Rust client.
 prometheus-client = "0.26.0"
 serde = { version = "1.0.230", features = ["derive"] }

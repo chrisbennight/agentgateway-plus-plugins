@@ -44,10 +44,14 @@ startup_wait_seconds = 60     # optional: how long to wait for Postgres at start
 group-a = ["model-a", "model-b"]
 group-k = ["fraud-detector"]
 
-# Required, with no default. "allow-signed-in" lets every signed-in caller use every model in a
-# group; it stands in until the Cedar policy service is connected.
+# Required, with no default. "cedar" asks the Cedar policy service on every check (see
+# "The policy check" below).
 [policy]
-kind = "allow-signed-in"
+kind = "cedar"
+url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
+timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 300 ms check timeout
+# kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
+#                             # Only for tests and trying things out; never a default.
 
 [sign_in.claims]              # optional; the defaults match examples/keycloak
 user = "sub"                  # the caller is issuer#<this claim>
@@ -85,7 +89,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
 | Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed with both headers removed, whatever model the body names; any other request naming no model gets 400. The server check requires a model in a group. | |
-| Policy | `PolicyStage` | `AllowSignedIn`, chosen explicitly in the settings. | the Cedar policy check |
+| Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned. | the audit log and its reconciliation |
 
@@ -95,6 +99,26 @@ recorded. If any step fails (returns an error), the request is refused with 503 
 503, so nothing is allowed without a durable record. Each stage is a trait with one method, so
 later work replaces one implementation without touching the others; the tests wrap the
 service's own stages to break each one.
+
+### The policy check
+
+[`src/check/policy.rs`](src/check/policy.rs) asks the Cedar policy service
+([`crates/cedar-pdp`](../cedar-pdp/README.md)) one AuthZEN question, `POST
+/access/v1/evaluation`, at the gateway check and again at every server check:
+
+| AuthZEN | Sent |
+|---|---|
+| subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. Any other path naming a model is refused with 403 without asking. |
+| resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
+
+Requests that name no model (the model list and KServe's server-level paths) reach no model
+server and are allowed without asking. Only a 200 answer with a JSON `decision` of `true` or
+`false` and a `context.policy_version` counts: `true` allows and `false` refuses with 403. No
+answer within `timeout_ms`, a refused connection, any other status, or an unclear body is a
+failure of the policy step, which refuses the request with 503. The service is called over plain
+HTTP, without a proxy or redirects. Each audit record stores the policy service's
+`policy_version` and `reason` (empty when it was not asked).
 
 ### The audit writer
 
@@ -317,12 +341,29 @@ two, so neither run settles it. The 16-request row, with fewer requests per seco
 40% to the prototype under identical conditions: the gateway check reading the body at the
 listener, the larger check metadata, and the larger audit records.
 
+## The first slice
+
+[`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings
+file for the first working slice, matching the other examples: the `general` group with the chat
+model `general-chat` and the `kserve-fraud` group with the KServe model `fraud-detector` (the
+groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); its other models are
+left out, so they get 404), the Cedar policy service at `cedar-pdp:8180` loaded with
+[`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. The one
+dollar budget is a database row, because budgets have no settings or admin interface yet:
+[`examples/companion/budget.sql`](../../examples/companion/budget.sql) gives the `ml-platform`
+team (alice and bob in [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day; run
+it once the service has created its tables.
+
+With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no
+role) may chat but is refused the KServe model with 403 at the gateway check, and once
+ml-platform's charges reach $1.00 its members get 429 until the next day (UTC).
+`first_slice::the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_down` runs
+exactly this behind agentgateway.
+
 ## Not built yet
 
 These belong to later work; the places they plug in are in place:
 
-- **Cedar policies**: a `PolicyStage` that asks the Cedar policy service over AuthZEN replaces
-  `AllowSignedIn`.
 - **User and team records, and blocking callers**: the identity stage (`SignInRule`).
 - **Budget rules**: whether a charge goes to the budgets recorded when the request was checked
   rather than those that exist when its report arrives, and whether a charge needs a server

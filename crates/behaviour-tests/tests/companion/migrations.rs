@@ -34,12 +34,12 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     let first = migrations::apply(&mut client, MIGRATIONS)
         .await
         .expect("first run");
-    assert_eq!(first.applied, vec![1]);
+    assert_eq!(first.applied, vec![1, 2]);
     let second = migrations::apply(&mut client, MIGRATIONS)
         .await
         .expect("second run");
     assert!(second.applied.is_empty());
-    assert_eq!(second.already_applied, vec![1]);
+    assert_eq!(second.already_applied, vec![1, 2]);
     drop(client);
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
 

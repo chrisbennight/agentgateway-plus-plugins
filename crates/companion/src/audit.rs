@@ -221,6 +221,8 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut allowed = Vec::with_capacity(batch.len());
     let mut statuses = Vec::with_capacity(batch.len());
     let mut reasons = Vec::with_capacity(batch.len());
+    let mut policy_versions = Vec::with_capacity(batch.len());
+    let mut policy_reasons = Vec::with_capacity(batch.len());
     for record in batch {
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_deref());
@@ -235,16 +237,20 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         allowed.push(record.allowed);
         statuses.push(record.status);
         reasons.push(record.reason.as_str());
+        policy_versions.push(record.policy_version.as_deref());
+        policy_reasons.push(record.policy_reason.as_deref());
     }
     let client = pool.get().await?;
     let statement = client
         .prepare_cached(
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
-                  org_id, model, model_group, allowed, status, reason)
+                  org_id, model, model_group, allowed, status, reason, policy_version,
+                  policy_reason)
              SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                                   $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
-                                  $10::text[], $11::bool[], $12::int2[], $13::text[])",
+                                  $10::text[], $11::bool[], $12::int2[], $13::text[],
+                                  $14::text[], $15::text[])",
         )
         .await?;
     client
@@ -264,6 +270,8 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &allowed,
                 &statuses,
                 &reasons,
+                &policy_versions,
+                &policy_reasons,
             ],
         )
         .await?;

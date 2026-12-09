@@ -16,16 +16,16 @@ use crate::audit::AuditLog;
 use crate::charging::Receiver;
 use crate::check::identity::SignInRule;
 use crate::check::pipeline::Pipeline;
-use crate::check::policy::AllowSignedIn;
+use crate::check::policy::ConfiguredPolicy;
 use crate::check::routing::ModelRouting;
 use crate::check::service::CheckService;
-use crate::config::{Config, Policy};
+use crate::config::Config;
 use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 
-/// The pipeline the service runs, with the stages built so far.
-pub type ServicePipeline = Pipeline<SignInRule, AllowSignedIn, LedgerBudgets, AuditLog>;
+/// The pipeline the service runs.
+pub type ServicePipeline = Pipeline<SignInRule, ConfiguredPolicy, LedgerBudgets, AuditLog>;
 
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
@@ -52,9 +52,7 @@ pub fn pipeline(
     pool: &Pool,
     metrics: &Arc<Metrics>,
 ) -> Result<ServicePipeline, Error> {
-    let policy = match config.policy {
-        Policy::AllowSignedIn => AllowSignedIn,
-    };
+    let policy = ConfiguredPolicy::new(&config.policy)?;
     Ok(Pipeline {
         identity: SignInRule::new(&config.sign_in),
         routing: ModelRouting::new(config.model_routes()?),

@@ -112,7 +112,7 @@ default supplies, an unknown semantic, or more than 1000 entries is `400`.
 | AuthZEN | Cedar |
 |---|---|
 | `subject.type` `"user"` | principal type `User`; any other type is denied |
-| `subject.id` | `User::"<id>"`; the companion service sends the issuer and subject |
+| `subject.id` | `User::"<id>"`; the companion service sends `issuer#subject` for a token, and `apikey:<team>` for an API key |
 | `subject.properties.team` (string) | attribute `User.team`, and the user is `in Team::"<team>"` |
 | `subject.properties.organization` (string) | attribute `User.organization`; the user and their team are `in Organization::"<organization>"` |
 | `subject.properties.roles` (array of strings) | attribute `User.roles`, a set; empty when absent |

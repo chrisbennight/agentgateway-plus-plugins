@@ -112,13 +112,34 @@ pub trait IdentityStage: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Identified, Error>> + Send;
 }
 
+/// What the policy stage decided, and, when a policy service decided, which policies it used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyDecision {
+    pub verdict: Verdict,
+    /// The version of the policies that decided, as the policy service reported it.
+    pub policy_version: Option<String>,
+    /// The policy service's reason, such as `permitted` or `no_permitting_policy`.
+    pub policy_reason: Option<String>,
+}
+
+impl From<Verdict> for PolicyDecision {
+    /// A decision no policy service took part in.
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            policy_version: None,
+            policy_reason: None,
+        }
+    }
+}
+
 /// Decides whether the caller may use the target.
 pub trait PolicyStage: Send + Sync + 'static {
     fn authorize(
         &self,
         caller: &Caller,
         target: &Target<'_>,
-    ) -> impl Future<Output = Result<Verdict, Error>> + Send;
+    ) -> impl Future<Output = Result<PolicyDecision, Error>> + Send;
 }
 
 /// Decides whether every budget that applies to the caller has money left at `now`.
@@ -156,6 +177,10 @@ pub struct AuditRecord {
     /// The HTTP status answered: 200 for an allow.
     pub status: i16,
     pub reason: String,
+    /// The version of the policies that decided, when the policy service was asked.
+    pub policy_version: Option<String>,
+    /// The policy service's reason for its decision, when it was asked.
+    pub policy_reason: Option<String>,
 }
 
 /// The answer to a check.
@@ -226,6 +251,8 @@ where
             allowed: false,
             status: 0,
             reason: String::new(),
+            policy_version: None,
+            policy_reason: None,
         };
         let (answer, failed_stage) = match self.decide(input, now, &mut record).await {
             Ok(answer) => (answer, None),
@@ -337,12 +364,14 @@ where
             group: group.as_deref(),
         };
 
-        if let Verdict::Refuse(refusal) = self
+        let decision = self
             .policy
             .authorize(&caller, &target)
             .await
-            .map_err(failure(Stage::Policy))?
-        {
+            .map_err(failure(Stage::Policy))?;
+        record.policy_version = decision.policy_version;
+        record.policy_reason = decision.policy_reason;
+        if let Verdict::Refuse(refusal) = decision.verdict {
             return Ok(Answer::Refuse(refusal));
         }
         if let Verdict::Refuse(refusal) = self
@@ -466,8 +495,12 @@ mod tests {
             &self,
             _caller: &Caller,
             _target: &Target<'_>,
-        ) -> Result<Verdict, Error> {
-            self.verdict()
+        ) -> Result<PolicyDecision, Error> {
+            Ok(PolicyDecision {
+                verdict: self.verdict()?,
+                policy_version: Some("sha256:test".to_owned()),
+                policy_reason: Some(self.name.to_owned()),
+            })
         }
     }
 
@@ -577,6 +610,8 @@ mod tests {
         assert!(record.allowed);
         assert_eq!(record.status, 200);
         assert_eq!(record.recorded_at, now());
+        assert_eq!(record.policy_version.as_deref(), Some("sha256:test"));
+        assert_eq!(record.policy_reason.as_deref(), Some("policy"));
     }
 
     #[tokio::test]
@@ -697,7 +732,14 @@ mod tests {
             assert_eq!(refusal(&outcome).reason, stage);
             assert_eq!(outcome.outcome, CheckOutcome::Refused);
             assert_eq!(log.stages(), ran);
-            assert_eq!(log.records()[0].reason, stage);
+            let record = &log.records()[0];
+            assert_eq!(record.reason, stage);
+            // Only a check that reached the policy stage records the policies' version.
+            assert_eq!(
+                record.policy_version.is_some(),
+                stage != "identity",
+                "{stage}"
+            );
         }
     }
 }

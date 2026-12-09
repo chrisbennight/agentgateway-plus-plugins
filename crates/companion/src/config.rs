@@ -187,14 +187,67 @@ fn default_token_types() -> Vec<String> {
     DEFAULT_TOKEN_TYPES.map(str::to_owned).to_vec()
 }
 
-/// What decides whether a signed-in caller may use a model.
+/// What decides whether a signed-in caller may use a model. There is no default.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Policy {
-    /// Every signed-in caller may use every model in a group. A stand-in until the Cedar policy
-    /// service is connected; it must be chosen explicitly, because it allows more than a real
-    /// policy would.
-    AllowSignedIn,
+    /// Every signed-in caller may use every model in a group. It must be chosen explicitly,
+    /// because it allows more than a real policy would; it suits tests and trying things out.
+    /// Written with braces so that settings of another policy given with it are refused.
+    AllowSignedIn {},
+    /// Ask the Cedar policy service over AuthZEN on every check.
+    Cedar(CedarSettings),
+}
+
+/// The longest time limit for one question to the policy service, in milliseconds. agentgateway
+/// gives a whole check 300 ms, and the budget and the audit record still need time after the
+/// policy answers.
+pub const MAX_POLICY_TIMEOUT_MS: u64 = 250;
+
+/// Where the Cedar policy service is, and how long to wait for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CedarSettings {
+    /// `http://host:port` of the policy service, on a private network: no path, user name,
+    /// password, query, or fragment. Only plain HTTP is supported.
+    pub url: String,
+    /// How long to wait for each answer before refusing the request, in milliseconds.
+    #[serde(default = "default_policy_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_policy_timeout_ms() -> u64 {
+    150
+}
+
+impl CedarSettings {
+    /// The policy service's URL, checked.
+    pub fn url(&self) -> Result<reqwest::Url, Error> {
+        // The parser's message can quote the URL, so it is not passed on.
+        let url =
+            reqwest::Url::parse(&self.url).map_err(|_| "policy.url is not a valid http:// URL")?;
+        if url.scheme() != "http" {
+            return Err(
+                "policy.url must start with http://; the policy service is reached over plain \
+                 HTTP on a private network"
+                    .into(),
+            );
+        }
+        if url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(
+                "policy.url must be http://host:port only, without a path, user name, password, \
+                 query, or fragment"
+                    .into(),
+            );
+        }
+        Ok(url)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -251,6 +304,16 @@ impl Config {
             );
         }
         self.model_routes()?;
+        if let Policy::Cedar(cedar) = &self.policy {
+            cedar.url()?;
+            if !(1..=MAX_POLICY_TIMEOUT_MS).contains(&cedar.timeout_ms) {
+                return Err(format!(
+                    "policy.timeout_ms must be from 1 to {MAX_POLICY_TIMEOUT_MS}, within \
+                     agentgateway's 300 ms check timeout"
+                )
+                .into());
+            }
+        }
         let claims = &self.sign_in.claims;
         if [
             &claims.user,
@@ -426,7 +489,7 @@ mod tests {
         );
         assert_eq!(config.listen.http, "127.0.0.1:9100".parse().unwrap());
         assert_eq!(config.database.pool_size, 48);
-        assert_eq!(config.policy, Policy::AllowSignedIn);
+        assert_eq!(config.policy, Policy::AllowSignedIn {});
         let routes = config.model_routes().expect("routes");
         assert_eq!(routes["model-b"], "group-a");
         assert_eq!(routes["fraud-detector"], "group-k");
@@ -451,6 +514,65 @@ mod tests {
         assert!(Config::parse(&without_policy).is_err());
         let unknown = MINIMAL.replace("allow-signed-in", "allow-everyone");
         assert!(Config::parse(&unknown).is_err());
+        let extra = MINIMAL.replace(
+            "kind = \"allow-signed-in\"",
+            "kind = \"allow-signed-in\"\nurl = \"http://cedar-pdp:8180\"",
+        );
+        assert!(
+            Config::parse(&extra).is_err(),
+            "settings of another policy are refused"
+        );
+    }
+
+    #[test]
+    fn the_cedar_policy_needs_a_plain_http_url_and_a_short_time_limit() {
+        let cedar = |policy: &str| {
+            MINIMAL.replace(
+                "[policy]\n        kind = \"allow-signed-in\"",
+                &format!("[policy]\nkind = \"cedar\"\n{policy}"),
+            )
+        };
+        let config = Config::parse(&cedar("url = \"http://cedar-pdp:8180\"")).expect("valid");
+        assert_eq!(
+            config.policy,
+            Policy::Cedar(CedarSettings {
+                url: "http://cedar-pdp:8180".to_owned(),
+                timeout_ms: 150,
+            })
+        );
+        let config = Config::parse(&cedar("url = \"http://10.0.0.5:8180/\"\ntimeout_ms = 250"))
+            .expect("valid");
+        assert!(matches!(
+            config.policy,
+            Policy::Cedar(CedarSettings {
+                timeout_ms: 250,
+                ..
+            })
+        ));
+        for broken in [
+            "",
+            "url = \"https://cedar-pdp:8180\"",
+            "url = \"http://cedar-pdp:8180/access\"",
+            "url = \"http://someone:FakeSecret123@cedar-pdp:8180\"",
+            "url = \"http://cedar-pdp:8180?x=1\"",
+            "url = \"not a url\"",
+            "url = \"http://cedar-pdp:8180\"\ntimeout_ms = 0",
+            "url = \"http://cedar-pdp:8180\"\ntimeout_ms = 300",
+            "url = \"http://cedar-pdp:8180\"\ntimeuot_ms = 100",
+        ] {
+            let error = Config::parse(&cedar(broken)).expect_err(broken).to_string();
+            assert!(!error.contains("FakeSecret123"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_first_slice_example_settings_are_valid() {
+        let config = Config::parse(include_str!("../../../examples/companion/companion.toml"))
+            .expect("the example settings are valid");
+        assert!(matches!(config.policy, Policy::Cedar(_)));
+        let routes = config.model_routes().expect("routes");
+        assert_eq!(routes["general-chat"], "general");
+        assert_eq!(routes["fraud-detector"], "kserve-fraud");
     }
 
     #[test]

@@ -206,6 +206,7 @@ name = "behaviour-tests"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "cedar-pdp",
  "companion",
  "deadpool-postgres",
  "envoy-types",
@@ -489,6 +490,7 @@ dependencies = [
  "getrandom",
  "opentelemetry-proto",
  "prometheus-client",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

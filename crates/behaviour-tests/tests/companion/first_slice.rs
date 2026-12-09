@@ -1,0 +1,565 @@
+//! The first working slice, end to end: the pinned agentgateway image, the companion service
+//! started from the example settings (`examples/companion/companion.toml`) with its own database,
+//! the Cedar policy service loaded with the example policies (`examples/cedar`), and the example
+//! one-dollar budget (`examples/companion/budget.sql`). One chat model and one KServe model sit
+//! behind it.
+//!
+//! The policy service runs inside the test process from the `cedar-pdp` crate: the same schema
+//! and policy loader and the same HTTP router its binary serves, without the command line.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use behaviour_tests::address_from_gateway;
+use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::kserve::KServeServer;
+use behaviour_tests::model_server::ModelServer;
+use behaviour_tests::wait::poll_until;
+use cedar_pdp::authzen::Metadata;
+use cedar_pdp::http::{AppState, router};
+use cedar_pdp::policy::PolicyStore;
+use companion::charging::REQUEST_ID_ATTRIBUTE;
+use companion::check::input::{
+    CHECK_CONTEXT, GATEWAY_CHECK, KEY_ENTRY, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY,
+    TOKEN_TYPE_ENTRY,
+};
+use companion::config::{CedarSettings, Config, Policy};
+use companion::{MODEL_GROUP_HEADER, REQUEST_ID_HEADER};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::support::Database;
+
+const CHAT_MODEL: &str = "general-chat";
+const CHAT_GROUP: &str = "general";
+const CHAT_SERVER: &str = "general-primary";
+const KSERVE_MODEL: &str = "fraud-detector";
+const KSERVE_GROUP: &str = "kserve-fraud";
+const KSERVE_SERVER: &str = "kserve-fraud-primary";
+const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
+
+/// The token type header, read from the raw token, as the example configuration sends it.
+const TOKEN_TYPE_EXPRESSION: &str =
+    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
+
+/// The repository's root directory.
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// An `extAuthz` policy calling the companion service as the example configuration does.
+fn check_policy(host: &str, context: Value, model: &str) -> Value {
+    json!({
+        "host": host,
+        "failureMode": "deny",
+        "protocol": {"grpc": {
+            "context": context,
+            "metadata": {
+                MODEL_ENTRY: format!("{{'model': {model}}}"),
+                TOKEN_ENTRY: "{'claims': jwt}",
+                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
+                KEY_ENTRY: "{'apiKey': apiKey}",
+            },
+        }},
+        "policies": {"http": {"requestTimeout": "300ms"}},
+    })
+}
+
+/// The Cedar policy service, serving the example policies on a loopback port.
+struct PolicyService {
+    address: SocketAddr,
+    version: String,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl PolicyService {
+    async fn start() -> Self {
+        let examples = repository().join("examples/cedar");
+        let store = PolicyStore::load(
+            &examples.join("schema.cedarschema"),
+            &examples.join("policies"),
+        )
+        .expect("the example policies load");
+        let version = store.version().to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let state = Arc::new(AppState {
+            store,
+            metadata: Metadata::new(&format!("http://{address}")).expect("metadata"),
+        });
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router(state))
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .expect("the policy service serves");
+        });
+        Self {
+            address,
+            version,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// Stops the service and waits until its connections are closed, so nothing answers on its
+    /// address any more.
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.await.expect("the policy service stopped");
+        }
+    }
+}
+
+/// Everything the slice runs.
+struct Slice {
+    database: Database,
+    policy: PolicyService,
+    stop_companion: Option<oneshot::Sender<()>>,
+    companion: Option<JoinHandle<Result<(), companion::Error>>>,
+    chat_server: ModelServer,
+    kserve_server: KServeServer,
+    issuer: TokenIssuer,
+    gateway: Gateway,
+}
+
+impl Drop for Slice {
+    fn drop(&mut self) {
+        if let Some(companion) = self.companion.take() {
+            companion.abort();
+        }
+    }
+}
+
+impl Slice {
+    async fn start() -> Self {
+        let database = Database::empty().await;
+        let policy = PolicyService::start().await;
+
+        // The example settings, with what only a test changes: free ports on all interfaces,
+        // this test's database, and the policy service's loopback address.
+        let mut settings = Config::parse(include_str!(
+            "../../../../examples/companion/companion.toml"
+        ))
+        .expect("the example settings are valid");
+        settings.listen.checks = "0.0.0.0:0".parse().expect("address");
+        settings.listen.cost_reports = "0.0.0.0:0".parse().expect("address");
+        settings.listen.http = "0.0.0.0:0".parse().expect("address");
+        settings.database.url = database.url.clone();
+        settings.database.pool_size = 16;
+        settings.database.audit_writers = 2;
+        let Policy::Cedar(cedar) = &settings.policy else {
+            panic!("the example settings ask the Cedar policy service");
+        };
+        settings.policy = Policy::Cedar(CedarSettings {
+            url: format!("http://{}", policy.address),
+            ..cedar.clone()
+        });
+        let (stop_companion, stopped) = oneshot::channel::<()>();
+        let started = companion::server::start(settings, async {
+            let _ = stopped.await;
+        })
+        .await
+        .expect("the companion service starts");
+        let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());
+        let client = http_client();
+        let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+            let request = client.get(&readyz);
+            async move {
+                let response = request.send().await.ok()?;
+                response.status().is_success().then_some(())
+            }
+        })
+        .await;
+        assert!(ready.is_some(), "the companion service never became ready");
+        database
+            .execute(include_str!("../../../../examples/companion/budget.sql"))
+            .await;
+
+        let host = address_from_gateway(started.checks.port());
+        let chat_server = ModelServer::start().await.expect("chat server");
+        let kserve_server = KServeServer::start().await.expect("KServe server");
+        let issuer = TokenIssuer::start().await.expect("issuer");
+        let gateway = Gateway::start(json!({
+            // The chat server reports 11 input and 7 output tokens. At these prices one request
+            // costs $1.100007, more than the example's one-dollar budget.
+            "config": {"modelCatalog": [{"inline": {"providers": {"custom": {"models": {
+                CHAT_MODEL: {"rates": {"input": "100000", "output": "1"}},
+            }}}}}]},
+            "frontendPolicies": {"accessLog": {
+                "add": {REQUEST_ID_ATTRIBUTE: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
+                "otlp": {
+                    "host": address_from_gateway(started.cost_reports.port()),
+                    "protocol": "grpc",
+                },
+            }},
+            "gateways": {"default": {
+                "port": LISTENER_PORT,
+                "jwtAuth": {
+                    "mode": "permissive",
+                    "issuer": issuer.issuer(),
+                    "audiences": [DEFAULT_AUDIENCE],
+                    "jwks": {"url": issuer.jwks_url_from_gateway()},
+                },
+                "extAuthz": check_policy(
+                    &host,
+                    json!({CHECK_CONTEXT: GATEWAY_CHECK}),
+                    "json(request.body).model",
+                ),
+            }},
+            "routes": [{
+                "name": CHAT_GROUP,
+                "matches": [{
+                    "path": {"pathPrefix": "/v1/"},
+                    "headers": [{"name": MODEL_GROUP_HEADER, "value": {"exact": CHAT_GROUP}}],
+                }],
+                "policies": {"ai": {"routes": {"/v1/chat/completions": "completions"}}},
+                "backends": [{"ai": {"groups": [{"providers": [{
+                    "name": CHAT_SERVER,
+                    "provider": {"custom": {"formats": [{"type": "completions"}]}},
+                    "hostOverride": chat_server.address_from_gateway(),
+                    "policies": {"extAuthz": check_policy(
+                        &host,
+                        json!({SERVER_CONTEXT: CHAT_SERVER}),
+                        "llm.requestModel",
+                    )},
+                }]}]}}],
+            }, {
+                "name": KSERVE_GROUP,
+                "matches": [{
+                    "path": {"pathPrefix": "/v2/"},
+                    "headers": [{"name": MODEL_GROUP_HEADER, "value": {"exact": KSERVE_GROUP}}],
+                }],
+                "backends": [{"ai": {"groups": [{"providers": [{
+                    "name": KSERVE_SERVER,
+                    "provider": {"custom": {}},
+                    "hostOverride": kserve_server.address_from_gateway(),
+                    "policies": {
+                        "ai": {"routes": {"*": "passthrough"}},
+                        "extAuthz": check_policy(
+                            &host,
+                            json!({SERVER_CONTEXT: KSERVE_SERVER}),
+                            "request.path.split('/')[3]",
+                        ),
+                    },
+                }]}]}}],
+            }],
+        }))
+        .await
+        .expect("gateway");
+        Self {
+            database,
+            policy,
+            stop_companion: Some(stop_companion),
+            companion: Some(started.finished),
+            chat_server,
+            kserve_server,
+            issuer,
+            gateway,
+        }
+    }
+
+    /// An access token for `subject`, with the claims the example identity provider gives.
+    fn token(&self, subject: &str, team: &str, organization: &str, roles: &[&str]) -> String {
+        let mut claims = self.issuer.standard_claims(subject);
+        claims["team"] = json!(team);
+        claims["organization"] = json!(organization);
+        // Keycloak leaves the claim out when the user has no role.
+        if !roles.is_empty() {
+            claims["roles"] = json!(roles);
+        }
+        self.issuer
+            .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+            .expect("token")
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> (StatusCode, Value) {
+        let response = request.send().await.expect("gateway answers");
+        let status = response.status();
+        let body = response.text().await.expect("body");
+        (
+            status,
+            serde_json::from_str(&body).unwrap_or(Value::String(body)),
+        )
+    }
+
+    async fn chat(&self, token: &str) -> (StatusCode, Value) {
+        self.send(
+            self.gateway
+                .client()
+                .post(self.gateway.url("/v1/chat/completions"))
+                .bearer_auth(token)
+                .json(
+                    &json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "Hi"}]}),
+                ),
+        )
+        .await
+    }
+
+    async fn infer(&self, token: &str) -> (StatusCode, Value) {
+        self.send(
+            self.gateway
+                .client()
+                .post(self.gateway.url(INFER_PATH))
+                .bearer_auth(token)
+                .json(&json!({"inputs": [{
+                    "name": "input-0", "shape": [1], "datatype": "FP32", "data": [1.5],
+                }]})),
+        )
+        .await
+    }
+
+    /// The audit records so far, oldest first.
+    async fn audit(&self) -> Vec<AuditRow> {
+        let client = self.database.pool.get().await.expect("connection");
+        client
+            .query(
+                "SELECT request_id, point, server_label, user_id, model, allowed, status, reason,
+                        policy_version, policy_reason
+                 FROM audit_log ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("audit rows")
+            .iter()
+            .map(|row| AuditRow {
+                request_id: row.get(0),
+                point: row.get(1),
+                server_label: row.get(2),
+                user: row.get(3),
+                model: row.get(4),
+                allowed: row.get(5),
+                status: row.get(6),
+                reason: row.get(7),
+                policy_version: row.get(8),
+                policy_reason: row.get(9),
+            })
+            .collect()
+    }
+
+    /// Waits until the request with `request_id` has been charged, and returns the charge.
+    async fn charged(&self, request_id: &str) -> Option<i64> {
+        poll_until(Duration::from_secs(15), Duration::from_millis(100), || {
+            let pool = self.database.pool.clone();
+            let request_id = request_id.to_owned();
+            async move {
+                let client = pool.get().await.ok()?;
+                let row = client
+                    .query_opt(
+                        "SELECT cost_nanos FROM charges WHERE request_id = $1",
+                        &[&request_id],
+                    )
+                    .await
+                    .ok()??;
+                Some(row.get::<_, i64>(0))
+            }
+        })
+        .await
+    }
+
+    /// Stops the companion service and checks it stopped cleanly.
+    async fn stop_companion(&mut self) {
+        if let Some(stop) = self.stop_companion.take() {
+            let _ = stop.send(());
+        }
+        if let Some(companion) = self.companion.take() {
+            companion
+                .await
+                .expect("task")
+                .expect("the companion service stopped cleanly");
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuditRow {
+    request_id: Option<String>,
+    point: String,
+    server_label: Option<String>,
+    user: Option<String>,
+    model: Option<String>,
+    allowed: bool,
+    status: i16,
+    reason: String,
+    policy_version: Option<String>,
+    policy_reason: Option<String>,
+}
+
+/// The first slice: a signed-in caller allowed by the example Cedar rules reaches the chat model
+/// and the KServe model; a caller the KServe rule does not allow is refused with 403 at the
+/// gateway check, before any server is reached; the example one-dollar team budget refuses with
+/// 429 once a charged request has used it up; and every decision is in the audit log with the
+/// version of the policies that made it. Then the policy service stops, and every request is
+/// refused with 503 before reaching a server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_down() {
+    let mut slice = Slice::start().await;
+    // alice: team ml-platform (which has the one-dollar budget), with the researcher role.
+    let alice = slice.token("alice", "ml-platform", "acme", &["researcher"]);
+    // dave: team support, no role, so the KServe rule does not allow him.
+    let dave = slice.token("dave", "support", "globex", &[]);
+    let alice_user = format!("{}#alice", slice.issuer.issuer());
+    let version = slice.policy.version.clone();
+
+    // alice reaches the chat model and the KServe model.
+    let (status, body) = slice.chat(&alice).await;
+    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
+    let chat_id = slice.chat_server.requests()[0]
+        .header(REQUEST_ID_HEADER)
+        .expect("the chat server receives the request id")
+        .to_owned();
+    let (status, body) = slice.infer(&alice).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "alice runs the KServe model: {body}"
+    );
+    assert_eq!(slice.kserve_server.requests().len(), 1);
+
+    // dave may chat (everyone may use the general models), but not run the KServe model: the
+    // gateway check refuses him, and no KServe server is reached.
+    let (status, body) = slice.chat(&dave).await;
+    assert_eq!(status, StatusCode::OK, "dave chats: {body}");
+    let (status, body) = slice.infer(&dave).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["type"], "forbidden");
+    assert_eq!(
+        slice.kserve_server.requests().len(),
+        1,
+        "no server was tried"
+    );
+
+    let records = slice.audit().await;
+    let allowed = |point: &str, label: Option<&str>, user: &str, model: &str| {
+        (
+            point.to_owned(),
+            label.map(str::to_owned),
+            Some(user.to_owned()),
+            Some(model.to_owned()),
+            true,
+            200,
+            Some(version.clone()),
+            Some("permitted".to_owned()),
+        )
+    };
+    let dave_user = format!("{}#dave", slice.issuer.issuer());
+    let summary: Vec<_> = records
+        .iter()
+        .map(|record| {
+            (
+                record.point.clone(),
+                record.server_label.clone(),
+                record.user.clone(),
+                record.model.clone(),
+                record.allowed,
+                record.status,
+                record.policy_version.clone(),
+                record.policy_reason.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            allowed("gateway", None, &alice_user, CHAT_MODEL),
+            allowed("server", Some(CHAT_SERVER), &alice_user, CHAT_MODEL),
+            allowed("gateway", None, &alice_user, KSERVE_MODEL),
+            allowed("server", Some(KSERVE_SERVER), &alice_user, KSERVE_MODEL),
+            allowed("gateway", None, &dave_user, CHAT_MODEL),
+            allowed("server", Some(CHAT_SERVER), &dave_user, CHAT_MODEL),
+            (
+                "gateway".to_owned(),
+                None,
+                Some(dave_user.clone()),
+                Some(KSERVE_MODEL.to_owned()),
+                false,
+                403,
+                Some(version.clone()),
+                Some("no_permitting_policy".to_owned()),
+            ),
+        ]
+    );
+    assert_eq!(records[0].request_id.as_deref(), Some(chat_id.as_str()));
+    assert_eq!(records[6].reason, "the policy does not allow the request");
+
+    // alice's chat request costs more than her team's one-dollar budget. Once it is charged,
+    // the server check refuses her next requests with 429, for either model.
+    let charge = slice.charged(&chat_id).await.expect("the chat is charged");
+    assert!(charge >= 1_000_000_000, "{charge}");
+    let (status, body) = slice.chat(&alice).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["type"], "budget_exceeded");
+    let (status, body) = slice.infer(&alice).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        slice.chat_server.request_count(),
+        2,
+        "alice's first and dave's"
+    );
+    assert_eq!(slice.kserve_server.requests().len(), 1);
+    let records = slice.audit().await;
+    let refusals: Vec<_> = records[7..]
+        .iter()
+        .map(|record| (record.point.as_str(), record.status))
+        .collect();
+    assert_eq!(
+        refusals,
+        [
+            ("gateway", 200),
+            ("server", 429),
+            ("gateway", 200),
+            ("server", 429)
+        ]
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record.policy_version.as_deref() == Some(version.as_str())),
+        "every decision names the policies' version: {records:?}"
+    );
+
+    // The policy service stops: every request is refused with 503 at the gateway check, whoever
+    // asks and whatever the model, and no server is reached.
+    slice.policy.stop().await;
+    for (what, (status, body)) in [
+        ("dave chats", slice.chat(&dave).await),
+        ("dave runs the KServe model", slice.infer(&dave).await),
+        ("alice chats", slice.chat(&alice).await),
+    ] {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {body}");
+        assert_eq!(body["error"]["type"], "check_unavailable", "{what}");
+    }
+    assert_eq!(slice.chat_server.request_count(), 2);
+    assert_eq!(slice.kserve_server.requests().len(), 1);
+    let records = slice.audit().await;
+    let down: Vec<_> = records[11..]
+        .iter()
+        .map(|record| {
+            (
+                record.point.as_str(),
+                record.status,
+                record.reason.as_str(),
+                record.policy_version.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        down,
+        vec![("gateway", 503, "the policy stage failed", None); 3]
+    );
+
+    slice.stop_companion().await;
+}
