@@ -51,7 +51,7 @@ kind = "allow-signed-in"
 
 [sign_in.claims]              # optional; the defaults match examples/keycloak
 user = "sub"                  # the caller is issuer#<this claim>
-team = "team"                 # also read from an API key's metadata
+team = "team"                 # also read from an API key's metadata; of several values, the first
 organization = "organization" # also read from an API key's metadata
 roles = "roles"               # a list; also read from an API key's metadata
 
@@ -64,8 +64,8 @@ accept_untyped = false
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
 
-Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An error names the file, the line and column, the setting's
-dotted name when it can be told, and one of these categories: invalid syntax, wrong type, unknown
+Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An error names the file, the line and column, and one of
+these categories: invalid syntax, wrong type, unknown
 setting, missing setting, or invalid value (or, for the checks the service adds, the rule
 broken). It never repeats the file's text, the parser's message, or a configured value.
 
@@ -194,7 +194,8 @@ Migrations are numbered SQL files in [`src/migrations/`](src/migrations/), built
 binary. At startup the service applies, in one transaction, every migration the database has not
 seen yet, and records each in `schema_migrations` with a SHA-256 checksum of its text. Running
 again applies nothing. A Postgres advisory lock makes instances that start at the same time take
-turns. Startup stops if an applied migration's text has changed, or if the database has a
+turns; the transaction runs at read committed whatever the database's default, so an instance
+that waited sees what the one before it recorded. Startup stops if an applied migration's text has changed, or if the database has a
 migration this version does not know (it was migrated by a newer version).
 
 Plain SQL files are used rather than a migration library because the service needs only a

@@ -26,7 +26,8 @@ async fn table_count(database: &Database) -> i64 {
 }
 
 /// Applying the migrations twice applies them once; four instances starting together on a fresh
-/// database also apply them exactly once between them, without an error.
+/// database also apply them exactly once between them, without an error, even when the
+/// database's default isolation level is repeatable read.
 #[tokio::test(flavor = "multi_thread")]
 async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     let database = Database::empty().await;
@@ -43,7 +44,23 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     drop(client);
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
 
-    let fresh = database.new_database("concurrent").await;
+    // Every session of this database defaults to repeatable read; the migration must still see
+    // what the instance that held the lock before it committed.
+    let fresh = database
+        .new_database_with(
+            "concurrent",
+            "ALTER DATABASE concurrent SET default_transaction_isolation = 'repeatable read'",
+        )
+        .await;
+    let isolation: String = fresh
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SHOW default_transaction_isolation", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(isolation, "repeatable read");
     let runs = (0..4).map(|_| {
         let pool = fresh.clone();
         tokio::spawn(async move {

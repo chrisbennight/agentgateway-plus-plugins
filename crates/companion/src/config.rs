@@ -338,8 +338,7 @@ impl Config {
     }
 }
 
-/// A description of a settings file error: where it is (line and column, and the setting's
-/// dotted name when it can be told) and a fixed category. The parser's own message is never
+/// A description of a settings file error: where it is (line and column) and a fixed category. The parser's own message is never
 /// shown, because it can quote the file's text or the value it rejects, and the line could hold a
 /// secret pasted by mistake.
 fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
@@ -370,46 +369,11 @@ fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
             .map_or(0, |part| part.chars().count())
             + 1;
         place.push(format!("line {line}, column {column}"));
-        if category != "invalid syntax"
-            && let Some(name) = setting_at(text, line)
-        {
-            place.push(format!("setting {name}"));
-        }
     }
     if place.is_empty() {
         category.into()
     } else {
         format!("{}: {category}", place.join(", ")).into()
-    }
-}
-
-/// The dotted name of the setting written on `line` (counted from 1), from the key before its
-/// `=` and the table header above it, if both are plain names: letters, digits, `_`, `-`, and
-/// `.`. Anything else could be a value, and is not shown.
-fn setting_at(text: &str, line: usize) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let written = lines.get(line.checked_sub(1)?)?;
-    let key = written.split_once('=')?.0.trim();
-    let plain = |name: &str| {
-        !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    };
-    if !plain(key) {
-        return None;
-    }
-    let table = lines[..line - 1]
-        .iter()
-        .rev()
-        .map(|line| line.trim())
-        .find(|line| line.starts_with('['))
-        .map(|header| header.trim_matches(|c| c == '[' || c == ']').trim());
-    match table {
-        None => Some(key.to_owned()),
-        Some(table) if plain(table) => Some(format!("{table}.{key}")),
-        Some(_) => None,
     }
 }
 
@@ -541,12 +505,25 @@ mod tests {
         );
         assert_eq!(
             Config::parse(&wrong_type).expect_err("refused").to_string(),
-            "line 4, column 13, setting database.pool_size: wrong type"
+            "line 4, column 13: wrong type"
         );
+        // A bracketed line inside a multi-line string, then a wrong type: only the place and
+        // the category are reported.
+        let bracketed = MINIMAL
+            .replace(
+                "[policy]",
+                "[log]\nlevel = \"\"\"\n[FakeSecret123]\nx\"\"\"\n\n[policy]",
+            )
+            .replace(
+                "url = \"postgres://companion@db:5432/companion\"",
+                "url = \"postgres://companion@db/companion\"\npool_size = \"many\"",
+            );
+        let error = Config::parse(&bracketed).expect_err("refused").to_string();
+        assert_eq!(error, "line 4, column 13: wrong type");
         let unknown = format!("{MINIMAL}\n[log]\nlevle = \"debug\"\n");
         let error = Config::parse(&unknown).expect_err("refused").to_string();
         assert!(
-            error.ends_with("setting log.levle: unknown setting"),
+            error.ends_with(": unknown setting") && !error.contains("levle"),
             "{error}"
         );
         let missing = MINIMAL.replace("[policy]\n        kind = \"allow-signed-in\"", "");
