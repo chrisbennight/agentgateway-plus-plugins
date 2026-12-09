@@ -669,7 +669,7 @@ async fn overspend(options: &Options) -> Result<()> {
             .collect();
         let decision_rows = database
             .query(
-                "SELECT request_id, allowed, reason,
+                "SELECT request_id, allowed,
                         (extract(epoch FROM budgets_read_from) * 1e6)::bigint,
                         (extract(epoch FROM budgets_read_until) * 1e6)::bigint
                  FROM audit_log WHERE user_id = $1 AND stage = 'backend'",
@@ -681,9 +681,8 @@ async fn overspend(options: &Options) -> Result<()> {
             .map(|row| Decision {
                 request_id: row.get(0),
                 allowed: row.get(1),
-                withdrawn: row.get::<_, String>(2).starts_with("refused"),
-                read_from: row.get(3),
-                read_until: row.get(4),
+                read_from: row.get(2),
+                read_until: row.get(3),
             })
             .collect();
         let spent: i64 = database
@@ -699,7 +698,8 @@ async fn overspend(options: &Options) -> Result<()> {
             .iter()
             .map(|(id, time)| (id.clone(), unix_micros(*time)))
             .collect();
-        let analysis = analyse(limit_nanos, spent, &charges, &decisions, &finished_micros);
+        let mut analysis = analyse(limit_nanos, spent, &charges, &decisions, &finished_micros);
+        analysis.answered_without_request_id = (answered - finished.len()) as u64;
         let result = json!({
             "run": run,
             "answered": answered,
@@ -730,9 +730,6 @@ struct ChargeRow {
 struct Decision {
     request_id: String,
     allowed: bool,
-    /// A refusal written because the check failed after deciding; any allow for the same request
-    /// was not delivered.
-    withdrawn: bool,
     read_from: Option<i64>,
     read_until: Option<i64>,
 }
@@ -774,7 +771,10 @@ fn classify(
 ///   commit (their budget read ended before it began, or overlapped it) and that were not charged
 ///   by an earlier batch: requests still running or whose report had not arrived.
 /// - An allow whose budget read began after the commit was done is a violation, and so is a
-///   charge for a request with no backend allow. Either makes the bound fail.
+///   charge for a request with no backend allow. Either makes the run fail.
+/// - The run also fails if it cannot be judged: the limit was never reached, the crossing
+///   commit's end time is missing, or an answered request has no charge (or no request id) when
+///   settling ends.
 #[derive(Debug, Default, PartialEq)]
 struct Analysis {
     limit_nanos: i64,
@@ -790,9 +790,11 @@ struct Analysis {
     overlap_max_ms: f64,
     allows_after: u64,
     allows_without_read_time: u64,
-    allows_withdrawn: u64,
     charged_without_allow: u64,
     allowed_never_charged: u64,
+    answered_without_charge: u64,
+    answered_without_request_id: u64,
+    commit_end_known: bool,
     commit_window_ms: Option<f64>,
     report_delay_ms: Vec<f64>,
 }
@@ -803,7 +805,11 @@ impl Analysis {
     }
 
     fn holds(&self) -> bool {
-        self.allows_after == 0
+        self.reached_limit
+            && self.commit_end_known
+            && self.answered_without_charge == 0
+            && self.answered_without_request_id == 0
+            && self.allows_after == 0
             && self.charged_without_allow == 0
             && self.overspend_nanos() <= self.bound_nanos
     }
@@ -825,9 +831,11 @@ impl Analysis {
             "overlap_max_ms": self.overlap_max_ms,
             "allows_after_commit": self.allows_after,
             "allows_without_read_time": self.allows_without_read_time,
-            "allows_withdrawn_after_failed_check": self.allows_withdrawn,
             "charged_without_allow": self.charged_without_allow,
             "allowed_never_charged": self.allowed_never_charged,
+            "answered_without_charge": self.answered_without_charge,
+            "answered_without_request_id": self.answered_without_request_id,
+            "crossing_commit_end_known": self.commit_end_known,
             "crossing_commit_window_ms": self.commit_window_ms,
             "report_delay_ms": {
                 "p50": quantile(&self.report_delay_ms, 0.5),
@@ -894,18 +902,9 @@ fn analyse(
     }
     analysis.report_delay_ms.sort_by(f64::total_cmp);
 
-    let withdrawn: HashSet<&str> = decisions
-        .iter()
-        .filter(|decision| decision.withdrawn)
-        .map(|decision| decision.request_id.as_str())
-        .collect();
     // The earliest-reading allow of each request admitted it.
     let mut admitted: HashMap<&str, &Decision> = HashMap::new();
     for decision in decisions.iter().filter(|decision| decision.allowed) {
-        if withdrawn.contains(decision.request_id.as_str()) {
-            analysis.allows_withdrawn += 1;
-            continue;
-        }
         let entry = admitted.entry(&decision.request_id).or_insert(decision);
         if decision.read_until < entry.read_until {
             *entry = decision;
@@ -920,10 +919,16 @@ fn analyse(
         .filter(|id| !cost_of.contains_key(*id))
         .count() as u64;
 
+    analysis.answered_without_charge = finished
+        .keys()
+        .filter(|id| !cost_of.contains_key(id.as_str()))
+        .count() as u64;
+
     let Some((commit_after, committed_by)) = crossing else {
         return analysis;
     };
     analysis.reached_limit = true;
+    analysis.commit_end_known = committed_by.is_some();
     analysis.commit_window_ms = committed_by.map(|done| (done - commit_after) as f64 / 1e3);
     for (id, decision) in &admitted {
         let (Some(read_from), Some(read_until)) = (decision.read_from, decision.read_until) else {
@@ -1244,7 +1249,6 @@ mod tests {
         Decision {
             request_id: id.to_owned(),
             allowed: true,
-            withdrawn: false,
             read_from: Some(read_from),
             read_until: Some(read_until),
         }
@@ -1334,6 +1338,74 @@ mod tests {
         assert_eq!(classify(206, 210, 200, Some(205)), Admission::After);
         // Without a known end of the commit, nothing can be shown to come after it.
         assert_eq!(classify(900, 901, 200, None), Admission::Overlapping);
+    }
+
+    fn holding_decisions() -> [Decision; 4] {
+        [
+            allow("a", 10, 11),
+            allow("b", 20, 21),
+            allow("c", 150, 151),
+            allow("d", 190, 199),
+        ]
+    }
+
+    #[test]
+    fn a_run_that_never_reaches_the_limit_fails() {
+        let analysis = analyse(
+            10 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &holding_decisions(),
+            &HashMap::new(),
+        );
+        assert!(!analysis.reached_limit);
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn a_run_whose_crossing_commit_end_is_missing_fails() {
+        let mut charges = charges();
+        for charge in charges.iter_mut().filter(|charge| charge.batch_id == 2) {
+            charge.committed_by = None;
+        }
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges,
+            &holding_decisions(),
+            &HashMap::new(),
+        );
+        assert!(analysis.reached_limit);
+        assert!(!analysis.commit_end_known);
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn an_answered_request_without_a_charge_fails() {
+        let finished = HashMap::from([("a".to_owned(), 5), ("e".to_owned(), 6)]);
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &holding_decisions(),
+            &finished,
+        );
+        assert_eq!(analysis.answered_without_charge, 1);
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn an_answer_without_a_request_id_fails() {
+        let mut analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &holding_decisions(),
+            &HashMap::new(),
+        );
+        assert!(analysis.holds());
+        analysis.answered_without_request_id = 1;
+        assert!(!analysis.holds());
     }
 
     #[test]

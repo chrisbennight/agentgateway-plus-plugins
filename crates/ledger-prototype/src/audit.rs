@@ -1,7 +1,10 @@
 //! The audit log, written with group commit.
 //!
-//! Every decision is recorded before it is returned, so a caller is never allowed without a
-//! durable record. Writing each record in its own transaction would make the audit log limit
+//! Every decision of the check service is recorded before it is returned, so the service never
+//! answers an allow without a durable record. The record is the service's decision, not
+//! necessarily what the caller received: if the gateway gives up waiting (its own timeout refuses
+//! the request), the record still says what the service decided. What the caller received is in
+//! agentgateway's access log, linked by the request id. Writing each record in its own transaction would make the audit log limit
 //! throughput, because every commit waits for Postgres to flush its write-ahead log to disk. So
 //! records are queued, and a few writer tasks each take everything queued so far and insert it in
 //! one statement (one commit). Each check waits until the batch holding its record has committed,
@@ -11,24 +14,15 @@
 //! a batch because of one record's data, the batch is written again record by record, so one bad
 //! record refuses only its own check.
 //!
-//! A check that gives up (it ran out of time or failed) answers 503 although it may already have
-//! queued an allow record. Each queued record therefore carries a [`Ticket`]: if the check gives
-//! up before a writer takes the record, the writer writes it as a refusal; if a writer already
-//! took it, the check queues a refusal record for the same request that is retried until it is
-//! written (see [`AuditLog::record_until_written`]). Either way the durable trail ends with the
-//! refusal the caller received.
-//!
 //! This approach is meant to carry over to the companion service.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::Pool;
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::Error;
-use crate::health::Health;
 
 /// The most records written in one statement.
 const MAX_BATCH: usize = 2_000;
@@ -39,89 +33,6 @@ const QUEUE_CAPACITY: usize = 20_000;
 
 /// Batches slower than this are logged, to explain slow checks.
 const SLOW_BATCH: Duration = Duration::from_millis(100);
-
-/// How many refusal records may be waiting to be retried at once. More than this means Postgres
-/// has been failing for a while; the service then stops being ready.
-const MAX_PENDING_REFUSALS: usize = 10_000;
-
-/// How long a refusal record is retried, and how long to wait between attempts.
-const REFUSAL_RETRY_FOR: Duration = Duration::from_secs(600);
-const REFUSAL_RETRY_EVERY: Duration = Duration::from_secs(1);
-
-const UNQUEUED: u8 = 0;
-const QUEUED: u8 = 1;
-const TAKEN: u8 = 2;
-const CANCELLED: u8 = 3;
-
-/// Shared by a check and the audit writer: whether the check's record was taken for writing, or
-/// the check gave up first.
-#[derive(Clone, Debug, Default)]
-pub struct Ticket(Arc<AtomicU8>);
-
-/// What giving up on a check means for its record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cancelled {
-    /// Nothing was queued, so nothing was written.
-    NothingQueued,
-    /// The record was queued but not yet taken; the writer will write it as a refusal.
-    WillBeWrittenAsRefusal,
-    /// A writer had already taken the record, which may be committed as it was decided. A
-    /// refusal record must follow it.
-    AlreadyTaken,
-}
-
-impl Ticket {
-    fn mark_queued(&self) {
-        let _ = self
-            .0
-            .compare_exchange(UNQUEUED, QUEUED, Ordering::SeqCst, Ordering::SeqCst);
-    }
-
-    /// Called by a writer before writing: true to write the record as decided, false if the
-    /// check gave up first, so the record must be written as a refusal.
-    fn take(&self) -> bool {
-        match self
-            .0
-            .compare_exchange(QUEUED, TAKEN, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => true,
-            // Records written without a ticket of their own are never cancelled.
-            Err(state) => state != CANCELLED,
-        }
-    }
-
-    /// Called by a check that answers with a refusal after all.
-    pub fn cancel(&self) -> Cancelled {
-        let mut state = self.0.load(Ordering::SeqCst);
-        loop {
-            let outcome = match state {
-                UNQUEUED => Cancelled::NothingQueued,
-                QUEUED => Cancelled::WillBeWrittenAsRefusal,
-                CANCELLED => return Cancelled::NothingQueued,
-                _ => return Cancelled::AlreadyTaken,
-            };
-            match self
-                .0
-                .compare_exchange(state, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return outcome,
-                Err(current) => state = current,
-            }
-        }
-    }
-}
-
-/// The record a writer writes for a queued record: as decided, or as a refusal if its check gave
-/// up before the record was taken.
-fn as_written(record: &mut AuditRecord, ticket: &Ticket) {
-    if !ticket.take() {
-        record.allowed = false;
-        record.reason = format!(
-            "refused: the check gave up before this record was written (decided: {})",
-            record.reason
-        );
-    }
-}
 
 /// Which check made a decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,43 +69,30 @@ pub struct AuditRecord {
 }
 
 type Waiter = oneshot::Sender<Result<(), String>>;
-type Queued = (AuditRecord, Ticket, Waiter);
 
 /// The queue in front of the audit log writers.
 #[derive(Clone)]
 pub struct AuditLog {
-    sender: mpsc::Sender<Queued>,
-    pending_refusals: Arc<Semaphore>,
-    health: Arc<Health>,
+    sender: mpsc::Sender<(AuditRecord, Waiter)>,
 }
 
 impl AuditLog {
     /// Starts `writers` writer tasks that insert queued records through `pool`.
-    pub fn start(pool: Pool, writers: usize, health: Arc<Health>) -> Self {
+    pub fn start(pool: Pool, writers: usize) -> Self {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let receiver = Arc::new(Mutex::new(receiver));
         for _ in 0..writers.max(1) {
             tokio::spawn(write_batches(pool.clone(), receiver.clone()));
         }
-        Self {
-            sender,
-            pending_refusals: Arc::new(Semaphore::new(MAX_PENDING_REFUSALS)),
-            health,
-        }
+        Self { sender }
     }
 
     /// Queues `record` and returns once it is durable in Postgres. An error means the record may
     /// or may not have been written, and the decision must not be returned as an allow.
     pub async fn record(&self, record: AuditRecord) -> Result<(), Error> {
-        self.record_with(record, &Ticket::default()).await
-    }
-
-    /// Like [`AuditLog::record`], with a ticket through which the check can give up later.
-    pub async fn record_with(&self, record: AuditRecord, ticket: &Ticket) -> Result<(), Error> {
         let (waiter, done) = oneshot::channel();
-        ticket.mark_queued();
         self.sender
-            .send((record, ticket.clone(), waiter))
+            .send((record, waiter))
             .await
             .map_err(|_| "the audit log writers have stopped")?;
         match done.await {
@@ -203,45 +101,11 @@ impl AuditLog {
             Err(_) => Err("an audit log writer stopped before reporting the outcome".into()),
         }
     }
-
-    /// Writes `record` in the background, retrying until it is written. Used for the refusal that
-    /// must follow an allow record already taken for writing. If too many are waiting, or one
-    /// cannot be written for [`REFUSAL_RETRY_FOR`], the service stops being ready.
-    pub fn record_until_written(&self, record: AuditRecord) {
-        let Ok(permit) = self.pending_refusals.clone().try_acquire_owned() else {
-            self.health.mark_failed(format!(
-                "too many refusal records waiting to be written; lost one for request {}",
-                record.request_id
-            ));
-            return;
-        };
-        let audit = self.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let started = Instant::now();
-            loop {
-                match audit.record(record.clone()).await {
-                    Ok(()) => return,
-                    Err(error) if started.elapsed() >= REFUSAL_RETRY_FOR => {
-                        audit.health.mark_failed(format!(
-                            "could not record the refusal of request {}: {error}",
-                            record.request_id
-                        ));
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, request_id = %record.request_id, "retrying a refusal record");
-                        tokio::time::sleep(REFUSAL_RETRY_EVERY).await;
-                    }
-                }
-            }
-        });
-    }
 }
 
 /// Takes everything queued (up to [`MAX_BATCH`]), writes it in one statement, and tells each
 /// waiting check the outcome. Runs until every sender is gone.
-async fn write_batches(pool: Pool, receiver: Arc<Mutex<mpsc::Receiver<Queued>>>) {
+async fn write_batches(pool: Pool, receiver: Arc<Mutex<mpsc::Receiver<(AuditRecord, Waiter)>>>) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     loop {
         {
@@ -253,17 +117,14 @@ async fn write_batches(pool: Pool, receiver: Arc<Mutex<mpsc::Receiver<Queued>>>)
             }
         }
         let started = Instant::now();
-        for (record, ticket, _) in &mut batch {
-            as_written(record, ticket);
-        }
-        let records: Vec<&AuditRecord> = batch.iter().map(|(record, _, _)| record).collect();
+        let records: Vec<&AuditRecord> = batch.iter().map(|(record, _)| record).collect();
         let outcomes = write(&pool, &records).await;
         if started.elapsed() > SLOW_BATCH {
             tracing::warn!(records = batch.len(), took = ?started.elapsed(), "slow audit batch");
         }
-        for ((_, _, waiter), outcome) in batch.drain(..).zip(outcomes) {
-            // A check that gave up waiting has dropped its receiver; its record's fate no longer
-            // changes its answer, which was a refusal.
+        for ((_, waiter), outcome) in batch.drain(..).zip(outcomes) {
+            // The receiver is gone only if the gateway closed the call; the record stands as the
+            // service's decision either way.
             let _ = waiter.send(outcome);
         }
     }
@@ -362,62 +223,6 @@ async fn insert(pool: &Pool, batch: &[&AuditRecord]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn allow() -> AuditRecord {
-        AuditRecord {
-            recorded_at: SystemTime::UNIX_EPOCH,
-            request_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            stage: Stage::Backend,
-            user: Some("alice".to_owned()),
-            team: Some("blue".to_owned()),
-            org: Some("acme".to_owned()),
-            allowed: true,
-            reason: "6 budgets have money left".to_owned(),
-            budgets_read_from: None,
-            budgets_read_until: None,
-        }
-    }
-
-    #[test]
-    fn a_check_that_gives_up_before_its_record_is_taken_gets_a_refusal_written() {
-        let ticket = Ticket::default();
-        ticket.mark_queued();
-        assert_eq!(ticket.cancel(), Cancelled::WillBeWrittenAsRefusal);
-        let mut record = allow();
-        as_written(&mut record, &ticket);
-        assert!(!record.allowed);
-        assert!(record.reason.starts_with("refused"), "{}", record.reason);
-    }
-
-    #[test]
-    fn a_check_that_gives_up_after_its_record_is_taken_needs_a_follow_up_refusal() {
-        let ticket = Ticket::default();
-        ticket.mark_queued();
-        let mut record = allow();
-        as_written(&mut record, &ticket);
-        assert!(record.allowed, "written as decided");
-        assert_eq!(ticket.cancel(), Cancelled::AlreadyTaken);
-    }
-
-    #[test]
-    fn giving_up_before_anything_was_queued_leaves_nothing_to_write() {
-        let ticket = Ticket::default();
-        assert_eq!(ticket.cancel(), Cancelled::NothingQueued);
-        // A record queued later with the same ticket (which a check does not do) is still never
-        // written as an allow.
-        let mut record = allow();
-        as_written(&mut record, &ticket);
-        assert!(!record.allowed);
-    }
-
-    #[test]
-    fn records_without_a_ticket_of_their_own_are_written_as_decided() {
-        let ticket = Ticket::default();
-        ticket.mark_queued();
-        let mut record = allow();
-        as_written(&mut record, &ticket);
-        assert!(record.allowed);
-    }
 
     #[test]
     fn only_errors_reported_by_postgres_cause_a_record_by_record_retry() {

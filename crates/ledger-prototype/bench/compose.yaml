@@ -9,6 +9,7 @@
 #   WORK_DIR        host directory holding keys/ and results/
 #   AUDIT_WRITERS   how many audit batches the prototype writes at the same time
 #   BENCH_USER      uid:gid the load generator runs as: the owner of WORK_DIR
+#   RECORD_CHARGE_TIMES  true to record each charge batch's commit time (overspend only)
 name: ledger-prototype-bench
 
 x-bench-image: &bench-image
@@ -52,6 +53,8 @@ services:
     environment:
       DATABASE_URL: postgres://ledger@postgres:5432/ledger
       AUDIT_WRITERS: ${AUDIT_WRITERS:-4}
+      # Set by run.sh for the overspend measurement only.
+      RECORD_CHARGE_TIMES: ${RECORD_CHARGE_TIMES:-false}
     # Healthy once the schema is applied, so setup never races it.
     healthcheck:
       test: ["CMD", "ledger-bench", "probe", "--url", "http://127.0.0.1:9100/ready"]

@@ -238,17 +238,31 @@ struct NewCharge {
 /// Nothing in one report can make the whole batch fail: costs are capped per request when they
 /// are parsed, running totals stop at the largest count rather than overflowing, and a report
 /// whose request cannot be charged to anyone is counted as unmatched.
-pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Error> {
+///
+/// With `record_times`, the batch also gets a `charge_batches` row with the times just before and
+/// just after its commit, which the overspend measurement needs; this costs three small
+/// statements per batch and is off in normal use.
+pub async fn charge(
+    pool: &Pool,
+    reports: &[Report],
+    record_times: bool,
+) -> Result<ChargeOutcome, Error> {
     let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    let batch_id: i64 = transaction
-        .query_one(
-            "INSERT INTO charge_batches DEFAULT VALUES RETURNING id",
-            &[],
+    let batch_id: Option<i64> = if record_times {
+        Some(
+            transaction
+                .query_one(
+                    "INSERT INTO charge_batches DEFAULT VALUES RETURNING id",
+                    &[],
+                )
+                .await?
+                .get(0),
         )
-        .await?
-        .get(0);
+    } else {
+        None
+    };
     let insert = transaction
         .prepare_cached(
             "WITH input AS (
@@ -387,24 +401,29 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
     Ok(outcome)
 }
 
-/// Writes the time just before the commit, then commits.
+/// Commits, first writing the time just before the commit if the batch's times are recorded.
 async fn commit_batch(
     transaction: deadpool_postgres::Transaction<'_>,
-    batch_id: i64,
+    batch_id: Option<i64>,
 ) -> Result<(), Error> {
-    transaction
-        .execute(
-            "UPDATE charge_batches SET commit_after = clock_timestamp() WHERE id = $1",
-            &[&batch_id],
-        )
-        .await?;
+    if let Some(batch_id) = batch_id {
+        transaction
+            .execute(
+                "UPDATE charge_batches SET commit_after = clock_timestamp() WHERE id = $1",
+                &[&batch_id],
+            )
+            .await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
 
 /// Writes the time just after a batch committed. The charge itself is already durable, so a
 /// failure here is only logged; the batch then has no upper bound on its commit time.
-async fn record_commit(client: &tokio_postgres::Client, batch_id: i64) {
+async fn record_commit(client: &tokio_postgres::Client, batch_id: Option<i64>) {
+    let Some(batch_id) = batch_id else {
+        return;
+    };
     let written = client
         .execute(
             "UPDATE charge_batches SET committed_by = clock_timestamp() WHERE id = $1",

@@ -123,11 +123,13 @@ overspend() {
     delay="${variant##*:}"
     label="overspend-$config-delay$delay"
     export MODEL_DELAY_MS="$delay"
+    # The overspend analysis needs each charge batch's commit time; nothing else records it.
+    export RECORD_CHARGE_TIMES=true
     start "$config"
     record_machine "$label"
     bench overspend --label "$label" --runs 5 --concurrency 50 --limit 0.05
   done
-  export MODEL_DELAY_MS=0
+  export MODEL_DELAY_MS=0 RECORD_CHARGE_TIMES=false
   compose down --volumes --remove-orphans
 }
 

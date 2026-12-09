@@ -6,9 +6,10 @@
 //! `UNAVAILABLE`, so a sender with a retry queue (an OpenTelemetry Collector) sends the export
 //! again; duplicates are harmless because each request is charged once.
 //!
-//! PROTOTYPE: the parsing and the reply rule are meant to carry over; records without a cost or
-//! with an unknown request id are only counted here, where the companion service must raise an
-//! alert.
+//! Meant to carry over: the record parser ([`parse_records`]) and the retry rule (answer only
+//! after the commit; `UNAVAILABLE` on failure). Throwaway: the alerting, which here only counts
+//! records without a cost, refused records, and unknown request ids, where the companion service
+//! must raise an alert.
 
 use std::sync::Arc;
 
@@ -39,6 +40,8 @@ const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
 pub struct Receiver {
     pub pool: Pool,
     pub stats: Arc<Stats>,
+    /// Record each batch's commit time (see `store::charge`).
+    pub record_times: bool,
 }
 
 #[tonic::async_trait]
@@ -64,7 +67,7 @@ impl LogsService for Receiver {
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
-        match store::charge(&self.pool, &parsed.reports).await {
+        match store::charge(&self.pool, &parsed.reports, self.record_times).await {
             Ok(outcome) => {
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(reports = parsed.reports.len(), took = ?started.elapsed(), "slow charge");

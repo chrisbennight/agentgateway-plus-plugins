@@ -16,12 +16,12 @@ the companion service; they are listed under [What the companion service must do
   and not yet charged, which is the bound the design states (see
   [Overspend at a limit](#overspend-at-a-limit) for how this is measured).
 - **How big the overspend is:** the requests not yet charged are the ones still running plus the
-  ones that finished within roughly the last second, because agentgateway sends its cost reports
-  in batches (about once a second, or sooner when a few hundred are waiting). With model calls
-  that take a second, 50 concurrent requests went over a $0.05 limit by exactly the 50 requests in
-  flight. With an instant fake model, one user sending as fast as possible went over by about
-  1,100 to 1,500 requests in the fraction of a second before the first report arrived. The design's description of the bound
-  is right; it now says how large it gets.
+  ones that finished within roughly the last second, because agentgateway sends its cost reports in
+  batches (about once a second, or sooner when a few hundred are waiting). With model calls that
+  take a second, 50 concurrent requests went over a $0.05 limit by exactly the 50 requests in
+  flight. With an instant fake model, one user sending as fast as possible went over by about 1,000
+  to 1,500 requests in the fraction of a second before the first report arrived. The design's
+  description of the bound is right; it now says how large it gets.
 - **Postgres ledger with group-committed audit records:** fast enough. Two gateways with the
   prototype handled about 7,200 requests per second (14,500 checks per second) on a shared laptop,
   with Postgres using about 2.5 CPU cores. One request at a time took 0.75 ms longer at the median
@@ -49,13 +49,22 @@ its README says which parts carry over to the companion service.
   reads every budget of the user, their team, and their organization in one query, writes an audit
   record, waits until Postgres has it on disk, and then answers. The route check also hands out
   `x-agw-plus-request-id`. A used-up budget is refused with 429, a body naming the budget, its
-  period, and reset time, and a `retry-after` header. Any error, or a check taking longer than
-  250 ms, is refused with 503 (agentgateway's own timeout is 300 ms).
+  period, and reset time, and a `retry-after` header. Any error is refused with 503. The
+  prototype sets no deadline of its own; a check slower than agentgateway's 300 ms timeout is
+  refused by the gateway. (The throughput and restart runs below used an earlier version with
+  its own 250 ms deadline; see [Changes after the measurements](#changes-after-the-measurements).)
 - **Ledger tables.** `budget_usage` holds one row per budget and period start with a running total.
   A check reads only the latest row of each budget; if it belongs to an earlier period, nothing
   has been spent in the current one. `charges` has the request id as its primary key.
 - **Audit log with group commit.** Checks queue their records; writer tasks each insert everything
   queued in one statement and one commit, and tell every waiting check when it is on disk.
+- **What an audit record means.** An audit record is the check service's *decision*, written
+  durably before the service replies; the service never replies with an allow whose record is not
+  on disk. It is not necessarily what the caller received: if the gateway's own timeout refuses
+  the request first, the record still shows the service's decision. What the caller received,
+  including a refusal by the gateway's timeout, is in agentgateway's access log, linked to the
+  audit records by `x-agw-plus-request-id`. Whether the companion service also needs one
+  reconciled outcome per request is for the audit log issue (#10) to decide.
 - **Charging.** An OpenTelemetry (OTLP) log receiver takes agentgateway's access log records,
   reads `agw.ai.usage.cost.total` and `agw_plus.request_id`, and charges a whole export in one
   transaction: insert each request into `charges` unless it is already there, then add the new
@@ -71,9 +80,10 @@ port forwarding into the Docker virtual machine:
 - Postgres 19 (`postgres:19-alpine`, pinned by digest), default settings, password-less access on
   the internal network only.
 - The prototype, one instance, with 48 database connections and 4 audit writers.
-- Two agentgateway 1.8.1 containers (the image in [`deploy/agentgateway.image`](../deploy/agentgateway.image))
-  with the same configuration: strict token checks, the two checks above, a custom price, and the
-  access log with the request id exported over OTLP. Configurations are in
+- Two agentgateway 1.8.1 containers (the image in
+  [`deploy/agentgateway.image`](../deploy/agentgateway.image)) with the same configuration: strict
+  token checks, the two checks above, a custom price, and the access log with the request id
+  exported over OTLP. Configurations are in
   [`crates/ledger-prototype/bench/gateway/`](../crates/ledger-prototype/bench/gateway/): `baseline`
   (no checks, no cost reports), `direct` (reports sent straight to the prototype), and `collector`
   (reports sent through the collector).
@@ -146,11 +156,12 @@ rest is within the variation between runs on this laptop (the one-worker rows, w
 plays no part, differ by a fifth).
 
 The laptop was busier during two earlier full runs (virtual machine load up to 13; flush tests at
-similar times took up to 44 ms): at 64 workers the prototype then handled 3,200 and 3,900 requests per second, the slowest
-1% took 98 and 133 ms, and 0.6% and 0.7% of requests were refused with 503 because a check waited
-more than 250 ms for its audit commit. Those refusals are the design working as intended (refuse
-when unsure), but they show that the companion service needs Postgres on storage whose flush time
-stays low.
+similar times took up to 44 ms): at 64 workers the prototype then handled 3,200 and 3,900 requests
+per second, the slowest 1% took 98 and 133 ms, and 0.6% and 0.7% of requests were refused with 503
+because a check waited more than the 250 ms deadline the prototype then had for its audit commit.
+(Without that deadline, the gateway's 300 ms timeout refuses such requests instead.) Those refusals
+are the design working as intended (refuse when unsure), but they show that the companion service
+needs Postgres on storage whose flush time stays low.
 
 ### Overspend at a limit
 
@@ -179,8 +190,11 @@ containers:
   it saw the charge; any such allow is a failure, counted with no margin), or **overlapping** (the
   read overlapped the commit, so it may have read the snapshot before it; these count toward the
   bound and are reported separately).
-- A run passes only if there is no allow after the commit, no charge without a backend allow, and
-  overspend is at most the bound. Unit tests in `ledger-bench` show each of these failing.
+- A run passes only if the limit was reached, the crossing commit's end time is known, every
+  answered request carries a request id and has a charge when settling ends, there is no allow
+  after the commit and no charge without a backend allow, and overspend is at most the bound.
+  Unit tests in `ledger-bench` show each of these failing.
+- Charge batch times are recorded only for these runs (`RECORD_CHARGE_TIMES=true`).
 
 In every instant-model run the first charge batch already crossed the limit, so nothing was
 charged before the crossing and the bound is the cost of every answered request; there the check
@@ -189,29 +203,32 @@ arithmetic. The 1-second runs crossed in a later batch.
 
 | Variant | Runs | Overspend (median, max) | Bound (median, max) | Allows after the commit | Allows overlapping the commit (per run; longest overlap) |
 |---|---|---|---|---|---|
-| Instant model, reports sent directly | 5 | $1.153, $1.174 (1,153 and 1,174 requests) | $1.203, $1.224 | 0 | 3 to 17; 1.1 ms |
+| Instant model, reports sent directly | 5 | $1.108, $1.138 (1,108 and 1,138 requests) | $1.158, $1.188 | 0 | 1 to 25; 2.9 ms |
 | Model takes 1 s, reports sent directly | 5 | $0.050, $0.050 (50 requests) | $0.075, $0.075 | 0 | 0 |
-| Instant model, reports through the collector | 5 | $1.431, $1.471 (1,431 and 1,471 requests) | $1.481, $1.521 | 0 | 1 to 15; 1.1 ms |
+| Instant model, reports through the collector | 5 | $1.333, $1.505 (1,333 and 1,505 requests) | $1.383, $1.555 | 0 | 3 to 20; 2.8 ms |
 
-- The bound held in all 15 runs: no allow after the crossing commit, no charge without an allow,
-  and overspend below the bound. The crossing commits took 0.8 to 1.6 ms from `commit_after` to
-  `committed_by`; 88 allows (0.7% of those in the instant-model runs) read during that window
-  and could not be placed on either side of it.
+- The bound held in all 15 runs: every run reached the limit, every crossing commit's end time
+  was recorded, every answered request carried a request id and was charged, there was no allow
+  after the crossing commit and no charge without an allow, and overspend was below the bound.
+  The crossing commits took 0.7 to 4.3 ms from `commit_after` to `committed_by`; 83 allows (0.7%
+  of those in the instant-model runs) read during that window and could not be placed on either
+  side of it.
 - With the instant model, this one user reached several thousand requests per second across both
-  gateways, and the cost reports arrived a median of 54 to 70 ms after their requests finished (94
-  to 107 ms through the collector, which adds its own batching). That was enough for about 1,100
-  to 1,500 requests to finish before the first charge landed: the bound is the request rate times
-  the reporting delay, plus the requests running. With the 1-second model, all 50 workers' first
-  and second requests were allowed before the crossing commit, so the overspend equals the 50
-  requests in flight; the 75 in the bound were 50 still running and 25 finished whose reports were
-  still on their way (reports took 0.5 to 0.8 s).
+  gateways, and the cost reports arrived a median of 99 to 131 ms after their requests finished (136
+  to 239 ms through the collector, which adds its own batching). That was enough for about 1,100 to
+  1,550 requests to finish before the first charge landed: the bound is the request rate times the
+  reporting delay, plus the requests running. With the 1-second model, all 50 workers' first and
+  second requests were allowed before the crossing commit, so the overspend equals the 50 requests
+  in flight; the 75 in the bound were 50 still running and 25 finished whose reports were still on
+  their way (reports took a median of 0.5 to 1 s).
 - Realistic model calls take seconds, so the realistic overspend is about the cost of a caller's
   concurrent requests. A caller who can make many cheap requests per second can overshoot a small
   limit by many times; a per-user concurrency or request-rate limit would cap that if it matters.
-- These runs were measured after the changes listed under
-  [Changes after the measurements](#changes-after-the-measurements), on a quieter laptop (load
-  average 4 to 6.5, virtual machine 1.3 to 4.9, disk flush 0.16 to 0.22 ms). An earlier method
-  that compared transaction start times with a 100 ms margin gave similar amounts.
+- These runs were measured after all the changes listed under
+  [Changes after the measurements](#changes-after-the-measurements) (laptop load average 9 to 12,
+  virtual machine 5 to 9, disk flush 0.23 to 0.49 ms). Two earlier versions of the measurement,
+  including one that compared transaction start times with a 100 ms margin, gave similar
+  amounts.
 
 ### Postgres restart under load
 
@@ -285,8 +302,8 @@ These follow from the results; none changes the design.
    audit records ([`crates/ledger-prototype`](../crates/ledger-prototype/README.md) lists the files).
 2. Receive cost reports only through the OpenTelemetry Collector with a disk-backed queue and
    unlimited retries; accept gzip; answer transient failures with `UNAVAILABLE`.
-3. Run Postgres on storage with low, steady flush times, and alert on 503 refusals; the check's
-   250 ms limit turns slow commits into refusals.
+3. Run Postgres on storage with low, steady flush times, and alert on refusals; the gateway's
+   300 ms check timeout turns slow commits into refusals.
 4. Test the query plans of the check and the charge, and do not analyse empty tables at setup.
 5. Describe the expected overspend in user documentation as the cost of a caller's requests in
    flight plus about one second of their requests; add a per-user concurrency limit later only if
@@ -294,45 +311,50 @@ These follow from the results; none changes the design.
 
 ## Changes after the measurements
 
-A review after the measurements fixed these faults in the code meant to carry over. The results
-above were not measured again.
+Reviews after the measurements fixed these faults. The throughput, restart, and duplicate results
+above were measured before these changes and not measured again; the overspend results were
+measured again after all of them.
 
 - A reported cost above $10,000 for one request, or a record whose request id is not one the
   route check could have handed out, is refused and counted; the rest of its export is still
   charged. Running totals stop at the largest 64-bit count instead of overflowing, so no report
   can make an export fail forever.
 - Charges are inserted in request id order, so overlapping exports cannot deadlock.
-- When a check fails or runs out of time after queuing an allow record, a refusal record for the
-  same request follows it, so the audit log ends with what the caller received.
 - Identity values that Postgres cannot store (a NUL character) or that are over 512 bytes make
   only that check refuse; if Postgres still refuses an audit batch for its data, the batch is
   written again record by record.
 - The check reads the latest usage row that starts no later than now, so an instance whose clock
   runs ahead cannot hide the current period's spending. Custom periods are limited to 366 days.
 
-Two of these touch the path every check takes: the usage lookup has one more condition on the
-index it already uses, and identity values get a length and character check. Neither adds a query
-or a write, so they are not expected to change the numbers measurably.
+- The overspend measurement was redone as described under [Overspend at a
+  limit](#overspend-at-a-limit) so that it can fail.
+- To support it, each check stores when it read the budgets (two timestamps from the existing
+  budget query, stored in its audit record). Charge batch times (`charge_batches`: one row and two
+  timestamp updates per export, one after the commit) are recorded only when the prototype runs
+  with `RECORD_CHARGE_TIMES=true`, which `run.sh` sets for the overspend runs alone.
+- The prototype's own 250 ms check deadline was removed, together with machinery that tried to
+  make the audit log end with a refusal when that deadline cut off an allow already queued. The
+  audit record is now defined as the service's decision (see
+  [What was built](#what-was-built)); a slow check is refused by the gateway's 300 ms timeout.
 
-A second review then led to these changes:
+Three of these touch the path every check takes: the usage lookup has one more condition on the
+index it already uses and returns two more values, identity values get a length and character
+check, and the service no longer cuts checks off at 250 ms. None adds a query or a write, so
+they are not expected to change the throughput or latency numbers measurably; during disk
+stalls, refusals now come from the gateway's timeout (at 300 ms) instead of the service (at
+250 ms).
 
-- The overspend measurement was redone as described under [Overspend at a limit](#overspend-at-a-limit)
-  so that it can fail, and the overspend runs were measured again with it.
-- To support it, each check stores when it read the budgets (two timestamps in its audit
-  record, read in the same query), and each charge batch writes one `charge_batches` row and two
-  timestamp updates, one of them after the commit. On the check path this adds two values to an
-  existing query and record; charging does three more small statements per export. The
-  throughput and restart results were not measured again.
-- A check that gives up after queuing an allow now never leaves the audit log ending with that
-  allow: if the record has not been taken for writing, it is written as a refusal; if it has, a
-  refusal record follows it and is retried until written, and the service stops being ready if
-  that fails for ten minutes or too many are waiting.
+Other changes:
+
 - The prototype answers `GET /ready` (port 9100) only once its schema is applied; the measurement
   setup waits for it before creating budgets.
 - Budget anchors must be finite timestamps, and a budget row the code cannot read is skipped when
   charging (its owner's checks refuse) instead of failing everyone's charges.
 - Answers without the echoed request id now count as failures in the restart verification
   (`answered_without_request_id`) instead of being dropped.
+- An overspend run now fails, rather than passes, if the limit was never reached, if the crossing
+  commit's end time is missing, or if an answered request has no charge or no request id when
+  settling ends.
 - The load generator runs as the user who runs `run.sh`, so it can write keys and results on
   Linux, where a bind mount keeps the host's ownership. Checked by writing keys into a Docker
   volume owned by the host user (uid 550): as the image's own user (65534) the tool failed with

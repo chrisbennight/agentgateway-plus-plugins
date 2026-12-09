@@ -38,8 +38,9 @@ pub struct Settings {
     pub pool_size: usize,
     /// `AUDIT_WRITERS`: tasks writing audit batches at the same time.
     pub audit_writers: usize,
-    /// `CHECK_DEADLINE_MS`: how long a check may take before it refuses.
-    pub check_deadline: Duration,
+    /// `RECORD_CHARGE_TIMES`: `true` to record when each charge batch committed, for the
+    /// overspend measurement. Off by default; it costs three small statements per export.
+    pub record_charge_times: bool,
 }
 
 impl Settings {
@@ -56,7 +57,7 @@ impl Settings {
             stats_addr: read("STATS_ADDR", "0.0.0.0:9100")?,
             pool_size: read("POOL_SIZE", "48")?,
             audit_writers: read("AUDIT_WRITERS", "4")?,
-            check_deadline: Duration::from_millis(read("CHECK_DEADLINE_MS", "250")?),
+            record_charge_times: read("RECORD_CHARGE_TIMES", "false")?,
         })
     }
 }
@@ -78,11 +79,14 @@ pub async fn run(settings: Settings) -> Result<(), Error> {
 
     let checks = Checks {
         pool: pool.clone(),
-        audit: AuditLog::start(pool.clone(), settings.audit_writers, health),
+        audit: AuditLog::start(pool.clone(), settings.audit_writers),
         stats: stats.clone(),
-        deadline: settings.check_deadline,
     };
-    let receiver = Receiver { pool, stats };
+    let receiver = Receiver {
+        pool,
+        stats,
+        record_times: settings.record_charge_times,
+    };
     tracing::info!(?settings.check_addr, ?settings.otlp_addr, ?settings.stats_addr, "serving");
     let check_server = Server::builder()
         .add_service(AuthorizationServer::new(checks))

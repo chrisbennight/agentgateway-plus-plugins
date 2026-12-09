@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS budget_usage (
     PRIMARY KEY (budget_id, period_start)
 );
 
--- One record for every decision, written before the decision is returned.
+-- One record for every decision of the check service, written before the decision is returned.
+-- It records what the service decided; what the caller received (for example a refusal by the
+-- gateway's own timeout) is in agentgateway's access log under the same request id.
 CREATE TABLE IF NOT EXISTS audit_log (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     recorded_at timestamptz NOT NULL,
@@ -45,14 +47,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
     budgets_read_until timestamptz
 );
 -- The route-level allow of a request says who made it and when it started, which is what a
--- charge needs. There is at most one per request id. A request can also have a later route-level
--- refusal: when an allow could not be delivered (the check ran out of time or failed after the
--- record was queued), a refusal record follows it, and the latest record for a request id and
--- stage is what the caller received.
+-- charge needs. There is at most one per request id.
 CREATE UNIQUE INDEX IF NOT EXISTS audit_log_route_allow ON audit_log (request_id)
     WHERE stage = 'route' AND allowed;
 
--- One row for every charging transaction, on Postgres's clock. The transaction commits after
+-- For the overspend measurement only (the service fills it when RECORD_CHARGE_TIMES is set):
+-- one row for every charging transaction, on Postgres's clock. The transaction commits after
 -- `commit_after` (written as its last statement) and before `committed_by` (written right after
 -- the commit; empty if that write failed). Checks whose budget read ended before `commit_after`
 -- cannot have seen the batch; checks whose read began after `committed_by` must have.
@@ -69,5 +69,6 @@ CREATE TABLE IF NOT EXISTS charges (
     request_id text PRIMARY KEY,
     cost_nanos bigint NOT NULL CHECK (cost_nanos >= 0),
     started_at timestamptz NOT NULL,
-    batch_id bigint NOT NULL REFERENCES charge_batches (id)
+    -- Set only when charge batch times are recorded.
+    batch_id bigint REFERENCES charge_batches (id)
 );
