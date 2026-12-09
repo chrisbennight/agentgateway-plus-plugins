@@ -67,8 +67,14 @@ pub fn router(listed_models: Vec<String>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .fallback(serve)
+        // Accept bodies as large as the example gateway buffers (16 MiB), so a request the
+        // gateway lets through is never refused here for its size.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(std::sync::Arc::new(listed_models))
 }
+
+/// The largest request body the mock server accepts, matching the example gateway's buffer.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 async fn serve(
     State(listed_models): State<std::sync::Arc<Vec<String>>>,
@@ -246,6 +252,19 @@ mod tests {
         assert_eq!(reply["model"], "general-chat");
         assert_eq!(reply["usage"]["prompt_tokens"], INPUT_TOKENS);
         assert_eq!(reply["usage"]["completion_tokens"], OUTPUT_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn bodies_larger_than_axum_default_limit_are_accepted() {
+        // 3 MiB of content: above axum's 2 MiB default, below the example gateway's buffer.
+        let content = "x".repeat(3 * 1024 * 1024);
+        let (status, _, _) = call(
+            Method::POST,
+            "/v1/chat/completions",
+            json!({"model": "general-chat", "messages": [{"role": "user", "content": content}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

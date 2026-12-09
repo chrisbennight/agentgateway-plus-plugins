@@ -17,7 +17,8 @@ tokens for tokens addressed to each KServe server group.
 
 ```sh
 docker build -f examples/keycloak/Dockerfile -t agw-plus-keycloak .
-docker run --rm -p 127.0.0.1:8080:8080 agw-plus-keycloak
+docker network create agw-plus-example   # once; the gateway example joins the same network
+docker run --rm --name keycloak --network agw-plus-example -p 127.0.0.1:8080:8080 agw-plus-keycloak
 ```
 
 The container reports healthy once `/health/ready` on the management port (9000) answers 200;
