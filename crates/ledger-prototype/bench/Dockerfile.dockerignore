@@ -1,0 +1,8 @@
+# Only what the build needs. rust-toolchain.toml is left out because the image already has the
+# same Rust release, and the file would make rustup download its extra components.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/**
+!deploy/**
+crates/**/target

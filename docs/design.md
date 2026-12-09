@@ -138,9 +138,11 @@ the other items, such as token exchange and custom prices.
   does not depend on the request's content (the gateway check reads only the model name, to choose
   a server group). Budgets are therefore approximate: a caller can go over by the cost of their requests
   not yet charged when the budget ran out, meaning requests still running or finished requests
-  whose cost report is still in the collector's queue. A lost report is found when the ledger is
-  compared with agentgateway's cost metric, which raises an alert. Tests measure and report this
-  overspend.
+  whose cost report is still in the collector's queue. agentgateway sends reports about once a
+  second, so this is roughly the cost of the caller's concurrent requests plus about a second of
+  their requests (measured in [the ledger prototype](ledger-prototype.md#overspend-at-a-limit):
+  50 concurrent one-second requests went over by exactly those 50). A lost report is found when
+  the ledger is compared with agentgateway's cost metric, which raises an alert.
 - **Prices.** Our price list overrides agentgateway's built-in prices by provider and model name
   (the `custom` provider is looked up as `custom`, `openAI` as `openai`); other models use
   agentgateway's price. Reports give the cost as text, such as `"0.025"`. A model with no price at all raises an alert and is refused after its
@@ -158,8 +160,11 @@ the other items, such as token exchange and custom prices.
   documentation now states this). The companion service refuses unpriced models, as described in
   [Budgets](#budgets).
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
-  can deliver a report more than once. The companion service writes the audit log itself; the
-  ledger ignores duplicate reports and reconciles against agentgateway's cost metric.
+  can deliver a report more than once. agentgateway does not resend an OTLP export that failed
+  (tested in [the ledger prototype](ledger-prototype.md#postgres-restart-under-load)), so cost
+  reports go through an OpenTelemetry Collector with a disk-backed queue. The companion service
+  writes the audit log itself; the ledger ignores duplicate reports and reconciles against
+  agentgateway's cost metric.
 - **Cost reports carry our prices** (tested). A price in our list, applied as a
   `config.modelCatalog` entry without `metadata`, replaces agentgateway's built-in price for that
   provider and model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
@@ -197,6 +202,9 @@ the other items, such as token exchange and custom prices.
   team on every attempt). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
   agentgateway also expands `${VAR}` references from its environment in the configuration file
   (documented, not yet tested).
+- **A dollar sign followed by a name or digit is expanded as an environment variable anywhere in
+  the configuration file, even in comments** (tested: a comment mentioning "$1" stopped the
+  gateway from starting with "environment variable not found").
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
@@ -351,15 +359,29 @@ work, added about 2.5 ms. Running the route check before route selection, to cho
 server group, costs nothing measurable over a route-level check (see
 [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)), which
 also gives the slowest 1% of requests in that measurement. Under load, the
-companion service rather than the gateway limits throughput, so it will be written in Rust and
-batch its database writes.
+companion service rather than the gateway limits throughput.
+
+Measured on a shared laptop against an instant fake model server, with two gateways and the
+[ledger prototype](ledger-prototype.md) doing both checks (6 budgets read from Postgres and an
+audit record written and committed before each answer) and charging every request:
+
+- One request at a time: 0.75 ms added at the median and 5.6 ms for the slowest 1%.
+- 64 concurrent requests: about 7,200 requests per second (14,500 checks per second), with 7 ms
+  added at the median and 15 ms for the slowest 1%; Postgres used about 2.5 CPU cores. The gateways
+  alone handled about 54,000 requests per second.
+
+The slowest answers wait for Postgres to flush its log to disk, so the companion service batches
+its database writes (group commit) and needs storage with low, steady flush times. No speed
+target was set before the measurement, so these numbers are observations rather than a pass;
+#20 records the target the companion service must meet.
 
 ## Order of work
 
 1. Set up the repository, and turn the agentgateway behaviours listed above into tests.
 2. Prototype the spend ledger and audit log, and measure them under load with two gateway
    instances. If the prototype misses its speed or overspend targets, change the design before
-   building further.
+   building further. (Done: the overspend bound and the failure behaviour hold; speed was
+   measured without a target, which #20 sets; see [the results](ledger-prototype.md).)
 3. Build a first end-to-end slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record.
 4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin interface,
