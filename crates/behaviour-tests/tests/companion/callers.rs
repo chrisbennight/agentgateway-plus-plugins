@@ -161,8 +161,30 @@ async fn first_requests_wait_for_a_record_being_created_and_then_create_nothing_
             })
         })
         .collect();
-    // The others are waiting for the uncommitted organization and team.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The others are waiting for the uncommitted organization and team: Postgres shows all eight
+    // waiting on a lock before the first transaction commits.
+    let watcher = database.pool.get().await.expect("connection");
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = watcher
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .expect("count waiting")
+            .get::<_, i64>(0);
+        if waiting == 8 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        waiting, 8,
+        "every other first request waits for the uncommitted records"
+    );
+    drop(watcher);
     assert!(others.iter().all(|task| !task.is_finished()));
     transaction.commit().await.expect("commit");
     for task in others {
