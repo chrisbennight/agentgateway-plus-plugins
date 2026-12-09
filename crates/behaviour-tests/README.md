@@ -321,6 +321,10 @@ They live here because they need Docker. Run them alone with
 | The budget read sees every budget of the user and team, only the current period's spending, and ignores a row for a later period written by a clock running ahead. | `ledger::the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead` |
 | On a filled ledger (40,000 budgets, 400,000 usage rows), the budget read uses the owner and usage indexes rather than scanning a table. | `ledger::the_budget_read_uses_indexes_on_a_filled_ledger` |
 | On a filled ledger (100,000 requests), the charge finds each request's gateway allow through the partial index on gateway allows rather than scanning the audit log. | `ledger::the_charge_finds_gateway_allows_by_index_on_a_filled_ledger` |
+| 48 first requests at the same time from two new users of one team and organization and that team's API key create each user, the team, and the organization once, each with each default budget of its kind once; seeing them again changes nothing, even after the defaults change. | `callers::simultaneous_first_requests_create_each_record_and_its_default_budgets_once` |
+| While one transaction has created a team and organization but not committed, eight first requests naming them wait, then create only their own users. | `callers::first_requests_wait_for_a_record_being_created_and_then_create_nothing_more` |
+| The identity stage creates the caller's records at the gateway check (the first of several teams); a blocked user, or a blocked team (for its members and its API keys), is refused with 403 at the next gateway check and let through again once unblocked; server checks do not read the records; a caller refused at sign-in creates nothing. | `callers::a_blocked_user_or_team_is_refused_at_the_next_gateway_check` |
+| Behind agentgateway, a first request creates the caller's user, team, and organization records, and once the user is blocked the next request is refused with 403 (`blocked`) at the gateway check, recorded under the user, and reaches no server. | `gateway::a_first_request_creates_the_callers_records_and_a_blocked_user_is_refused` |
 
 ## Compose stack tests
 

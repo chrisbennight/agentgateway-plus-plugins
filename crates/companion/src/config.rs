@@ -123,6 +123,34 @@ pub struct SignIn {
     /// organization, and roles.
     #[serde(default)]
     pub claims: Claims,
+    /// The token claims that grant a role in the admin interface. Empty by default: no claim
+    /// grants anything unless it is listed here.
+    #[serde(default)]
+    pub admin_claims: Vec<AdminClaim>,
+}
+
+/// One token claim value that grants an admin interface role to tokens of one issuer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminClaim {
+    /// The issuer, exactly as in the token's `iss` claim.
+    pub issuer: String,
+    /// The claim's name, such as `roles`.
+    pub claim: String,
+    /// The value that grants the role: the claim's text, or one entry of a list.
+    pub value: String,
+    /// The role granted.
+    pub role: AdminRole,
+}
+
+/// A role in the admin interface.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// May only read.
+    Viewer,
+    /// May read and make changes.
+    Admin,
 }
 
 /// The names of the claims the identity comes from. The defaults match the example identity
@@ -345,6 +373,20 @@ impl Config {
                 .into());
             }
         }
+        for (index, entry) in self.sign_in.admin_claims.iter().enumerate() {
+            if !crate::check::identity::is_http_url(&entry.issuer) {
+                return Err(format!(
+                    "sign_in.admin_claims[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
+                )
+                .into());
+            }
+            if entry.claim.is_empty() || entry.value.is_empty() {
+                return Err(format!(
+                    "sign_in.admin_claims[{index}]: the claim name and value must not be empty"
+                )
+                .into());
+            }
+        }
         if self.log.level.parse::<tracing::Level>().is_err() {
             return Err("log.level must be error, warn, info, debug, or trace".into());
         }
@@ -487,6 +529,42 @@ mod tests {
         assert!(config.sign_in.issuers.is_empty());
         assert_eq!(config.sign_in.claims.organization, "organization");
         assert_eq!(config.sign_in.claims.user, "sub");
+        assert!(
+            config.sign_in.admin_claims.is_empty(),
+            "no claim grants admin rights by default"
+        );
+    }
+
+    #[test]
+    fn admin_claims_name_an_issuer_a_claim_a_value_and_a_role() {
+        let entry = |issuer: &str, claim: &str, value: &str, role: &str| {
+            format!(
+                "{MINIMAL}\n[[sign_in.admin_claims]]\nissuer = \"{issuer}\"\nclaim = \"{claim}\"\n\
+                 value = \"{value}\"\nrole = \"{role}\"\n"
+            )
+        };
+        let config = Config::parse(&entry("https://issuer", "roles", "gateway-admin", "admin"))
+            .expect("valid");
+        assert_eq!(
+            config.sign_in.admin_claims,
+            vec![AdminClaim {
+                issuer: "https://issuer".to_owned(),
+                claim: "roles".to_owned(),
+                value: "gateway-admin".to_owned(),
+                role: AdminRole::Admin,
+            }]
+        );
+        let viewer =
+            Config::parse(&entry("https://issuer", "groups", "auditors", "viewer")).expect("valid");
+        assert_eq!(viewer.sign_in.admin_claims[0].role, AdminRole::Viewer);
+        for broken in [
+            entry("https://issuer", "roles", "gateway-admin", "owner"),
+            entry("apikey:blue", "roles", "gateway-admin", "admin"),
+            entry("https://issuer", "", "gateway-admin", "admin"),
+            entry("https://issuer", "roles", "", "admin"),
+        ] {
+            assert!(Config::parse(&broken).is_err(), "{broken}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::Error;
 use crate::audit::AuditLog;
+use crate::callers::CallerRecords;
 use crate::charging::Receiver;
 use crate::check::identity::SignInRule;
 use crate::check::pipeline::Pipeline;
@@ -25,7 +26,8 @@ use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 
 /// The pipeline the service runs.
-pub type ServicePipeline = Pipeline<SignInRule, ConfiguredPolicy, LedgerBudgets, AuditLog>;
+pub type ServicePipeline =
+    Pipeline<CallerRecords<SignInRule>, ConfiguredPolicy, LedgerBudgets, AuditLog>;
 
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
@@ -45,8 +47,8 @@ pub async fn run(
     start(config, shutdown).await?.finished.await?
 }
 
-/// The service's pipeline: the sign-in rule, the configured model routing and policy, budgets
-/// from the ledger, and the audit log. Starts the audit log's writers.
+/// The service's pipeline: the sign-in rule with caller records, the configured model routing
+/// and policy, budgets from the ledger, and the audit log. Starts the audit log's writers.
 pub fn pipeline(
     config: &Config,
     pool: &Pool,
@@ -54,7 +56,10 @@ pub fn pipeline(
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     Ok(Pipeline {
-        identity: SignInRule::new(&config.sign_in),
+        identity: CallerRecords {
+            sign_in: SignInRule::new(&config.sign_in),
+            pool: pool.clone(),
+        },
         routing: ModelRouting::new(config.model_routes()?),
         policy,
         budget: LedgerBudgets { pool: pool.clone() },
