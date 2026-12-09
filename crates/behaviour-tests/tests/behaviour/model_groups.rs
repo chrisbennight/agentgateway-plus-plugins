@@ -80,6 +80,9 @@ const API_KEY_TEAM: &str = "blue";
 /// An API key agentgateway knows but whose metadata names no team; the gateway check refuses it.
 const API_KEY_WITHOUT_TEAM: &str = "agw-plus-model-groups-key-without-team";
 
+/// An API key whose metadata names an empty team; the gateway check refuses it too.
+const API_KEY_WITH_EMPTY_TEAM: &str = "agw-plus-model-groups-key-with-empty-team";
+
 /// The body the gateway check refuses a request without a verified identity with.
 const SIGN_IN_BODY: &str = "sign in with an access token or an API key";
 
@@ -194,7 +197,12 @@ fn has_verified_identity(check: &CheckRequest) -> bool {
         let typ = typ.as_ref().and_then(|entry| entry["typ"].as_str());
         return accepted_token_types(issuer).contains(&typ);
     }
-    checked_metadata(check, KEY_ENTRY).is_some_and(|key| key["apiKey"]["team"].is_string())
+    // A key counts only with a non-empty team, because every charge needs a team to attribute.
+    checked_metadata(check, KEY_ENTRY).is_some_and(|key| {
+        key["apiKey"]["team"]
+            .as_str()
+            .is_some_and(|team| !team.is_empty())
+    })
 }
 
 /// The verified token's entry, if the request carries one: `jwt` is null without one.
@@ -440,6 +448,10 @@ impl Setup {
                         {
                             "keyHash": sha256_reference(API_KEY_WITHOUT_TEAM),
                             "metadata": {"name": "a key nobody assigned to a team"},
+                        },
+                        {
+                            "keyHash": sha256_reference(API_KEY_WITH_EMPTY_TEAM),
+                            "metadata": {"team": ""},
                         },
                     ],
                 },
@@ -1055,6 +1067,11 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         (
             "a known API key without a team",
             Some(API_KEY_WITHOUT_TEAM),
+            false,
+        ),
+        (
+            "a known API key with an empty team",
+            Some(API_KEY_WITH_EMPTY_TEAM),
             false,
         ),
     ];

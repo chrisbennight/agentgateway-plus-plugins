@@ -253,7 +253,16 @@ routes:
           policies:
             extAuthz:
               host: companion:9000
-              protocol: {grpc: {context: {server: a-primary}, metadata: {agw-plus: "{'model': llm.requestModel}"}}}
+              protocol:
+                grpc:
+                  context: {server: a-primary}
+                  metadata:
+                    agw-plus: "{'model': llm.requestModel}"
+                    # The same three identity entries as the gateway check, so every attempt's
+                    # check can apply Cedar and budgets to the caller and their team.
+                    agw-plus-token: "{'claims': jwt}"
+                    agw-plus-token-type: ...   # same expression as at the gateway
+                    agw-plus-key: "{'apiKey': apiKey}"
       - providers:
         - name: a-fallback   # same shape, with its own label
 ```
