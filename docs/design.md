@@ -237,14 +237,17 @@ audit record written and committed before each answer) and charging every reques
   alone handled about 54,000 requests per second.
 
 The slowest answers wait for Postgres to flush its log to disk, so the companion service batches
-its database writes (group commit) and needs storage with low, steady flush times.
+its database writes (group commit) and needs storage with low, steady flush times. No speed
+target was set before the measurement, so these numbers are observations rather than a pass;
+#20 records the target the companion service must meet.
 
 ## Order of work
 
 1. Set up the repository, and turn the agentgateway behaviours listed above into tests.
 2. Prototype the spend ledger and audit log, and measure them under load with two gateway
    instances. If the prototype misses its speed or overspend targets, change the design before
-   building further. (Done: the design holds; see [the results](ledger-prototype.md).)
+   building further. (Done: the overspend bound and the failure behaviour hold; speed was
+   measured without a target, which #20 sets; see [the results](ledger-prototype.md).)
 3. Build a first end-to-end slice: a signed-in caller, one chat model, one KServe model, one Cedar
    rule, one dollar budget, and an audit record.
 4. Complete OAuth sign-in, token exchange, Cedar model access, dollar budgets, the admin interface,

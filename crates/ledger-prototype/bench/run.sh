@@ -170,12 +170,16 @@ restart() {
     label="restart-$mode"
     start "$mode"
     record_machine "$label"
+    # The totals before the measured run, so only its traffic is reconciled.
+    bench totals --label "$label-before"
     bench load --label "$label" --concurrency 16 --duration-secs 40 --warmup-secs 0 \
       --bucket-ms 250 --ids-out "/results/$label-ids.txt" &
     local load_pid=$!
     sleep 10
     echo "restarting Postgres at $(date -u +%H:%M:%S)" | tee "$results/$label.restart.txt"
     compose restart postgres
+    local restarted_at
+    restarted_at="$(date +%s)"
     echo "Postgres restarted at $(date -u +%H:%M:%S)" | tee -a "$results/$label.restart.txt"
     wait "$load_pid"
     compose logs --no-color --timestamps postgres | grep -E "LOG: +(received fast shutdown|shutting down|database system is ready)" \
@@ -184,7 +188,10 @@ restart() {
     # comparing the ledger with agentgateway's cost counter finds exactly the gap.
     local reports=via-collector
     if [ "$mode" = direct ]; then reports=direct; fi
-    bench verify --label "$label-verify" --ids "/results/$label-ids.txt" --reports "$reports"
+    # The verdict also needs successful requests after the restart.
+    bench verify --label "$label-verify" --ids "/results/$label-ids.txt" --reports "$reports" \
+      --before "/results/$label-before.json" --load "/results/$label.json" \
+      --restarted-at "$restarted_at"
   done
   compose down --volumes --remove-orphans
 }

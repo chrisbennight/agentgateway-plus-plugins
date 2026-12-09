@@ -22,18 +22,19 @@ the companion service; they are listed under [What the companion service must do
   flight. With an instant fake model, one user sending as fast as possible went over by about 1,000
   to 1,200 requests in the fraction of a second before the first report arrived. The design's
   description of the bound is right; it now says how large it gets.
-- **Postgres ledger with group-committed audit records:** fast enough. Two gateways with the
-  prototype handled about 7,200 requests per second (14,500 checks per second) on a shared laptop,
-  with Postgres using about 2.5 CPU cores. One request at a time took 0.75 ms longer at the median
-  and 5.6 ms longer for the slowest 1%. The slowest answers come from Postgres waiting for the disk
-  to confirm writes, not from the queries.
+- **Postgres ledger with group-committed audit records:** measured, but not judged against a target,
+  because neither the issue nor the design set a number; #20 records the target the companion
+  service must meet. Two gateways with the prototype handled about 7,200 requests per second (14,500
+  checks per second) on a shared laptop, with Postgres using about 2.5 CPU cores. One request at a
+  time took 0.75 ms longer at the median and 5.6 ms longer for the slowest 1%. The slowest answers
+  come from Postgres waiting for the disk to confirm writes, not from the queries.
 - **Refusing when Postgres is down:** holds. During a Postgres restart, callers received
-  refusals for under a second, every answered request had both of its audit records, and service
-  resumed on its own within a quarter of a second of Postgres accepting connections again.
+  refusals for about a second, every answered request had both of its audit records, and service
+  resumed on its own within half a second of Postgres accepting connections again.
 - **No charge lost or doubled:** holds with the OpenTelemetry Collector and its disk-backed queue:
   reports that failed during the restart were sent again and charged once, and the ledger matched
   agentgateway's cost counter exactly. Without the collector, agentgateway drops reports that
-  fail and 427 requests went uncharged; the comparison with the cost counter found exactly that
+  fail and 171 requests went uncharged; the comparison with the cost counter found exactly that
   amount. Reports sent again are never charged twice.
 
 ## What was built
@@ -201,8 +202,9 @@ After the run, the measurement waits until every answered request is charged.
 - The **bound** is the eventual cost of every request whose backend allows all did not see the
   crossing charge and that no earlier batch had charged: requests still running, or finished with
   their report still on its way, when the limit was reached.
-- A run passes only if the running total reached the limit (overspend is not negative), the
-  charges also cross it, at least one check refused the user after seeing the crossing charge,
+- A run passes only if the running total equals the sum of the user's charge rows exactly (in
+  nano-dollars), the running total reached the limit (overspend is not negative), the charges
+  also cross it, at least one check refused the user after seeing the crossing charge,
   every backend allow has a snapshot, no backend allow saw the crossing charge, no charge lacks a
   backend allow, every answered request carries a request id and has a charge when settling ends,
   and overspend is at most the bound. Unit tests in `ledger-bench` show each of these failing,
@@ -250,8 +252,12 @@ After the run, the measurement waits until every answered request is charged.
 
 16 workers for 40 seconds; after 10 seconds `docker compose restart postgres` (a fast shutdown
 and restart). Afterwards the measurement waits until no new charges arrive for 15 seconds, then
-gives its verdict and exits with an error if it fails: every answered request must have a
-request id and both audit records, and every running total must equal its charges. Through the
+gives its verdict and exits with an error if it fails: some requests must succeed in the
+measured run after the restart (at least a whole second after `docker compose restart`
+returned), every answered request must have a request id and both audit records, and every
+running total must equal its charges. Reconciliation covers only the measured run: the ledger
+total and agentgateway's cost counter are recorded once the warm-up's charges have settled, just
+before the run, and subtracted. Through the
 collector no answered request may be uncharged. With reports sent directly, lost reports are
 expected (agentgateway does not resend a failed export), so the verdict requires instead that
 agentgateway's cost counter exceed the ledger by exactly the cost of the uncharged requests:
@@ -260,33 +266,33 @@ reconciliation must find exactly the gap. These runs used the final version of t
 
 | | Reports sent directly | Reports through the collector |
 |---|---|---|
-| Requests answered | 229,862 | 208,128 |
-| Refused with 503 by the prototype during the restart | 1,322 | 1,325 |
+| Requests answered in the measured run | 191,992 | 147,129 |
+| Of which answered at least a second after the restart | 146,250 | 113,535 |
+| Refused with 503 by the prototype during the restart | 1,680 | 1,739 |
 | Refused with 403 by the gateway's own 300 ms timeout | 16 | 16 |
-| Time from shutdown to the first successful request | at most 0.64 s | at most 0.74 s |
-| Of which Postgres was not accepting connections | 0.40 s | 0.45 s |
+| Time from shutdown to the first successful request | at most 1.03 s | at most 1.02 s |
+| Of which Postgres was not accepting connections | 0.62 s | 0.74 s |
 | Answered requests without a request id, a route, or a backend audit record | 0 | 0 |
-| Answered requests never charged | 427 | 0 |
-| Ledger total compared with agentgateway's cost counter | $358.116 against $358.543 | $365.362 against $365.362 |
+| Answered requests never charged | 171 | 0 |
+| Measured run: ledger compared with agentgateway's cost counter | $191.821 against $191.992 | $147.129 against $147.129 |
 | Running totals that differ from the sum of their charges | 0 | 0 |
-| Verdict | passed: the gap is exactly the 427 uncharged requests | passed |
+| Verdict | passed: the gap is exactly the 171 uncharged requests | passed |
 
 - Callers saw only refusals, never an allow without a check: every answered request has both
   audit records. The 16 refusals with 403 came from the gateway's own timeout while checks were
   waiting on the restarting database; the audit records of those checks, if any were written,
   show the service's decision (see [What was built](#what-was-built)).
 - The prototype needed no restart: its connection pool replaced the closed connections, and
-  checks succeeded again within 0.25 s of Postgres accepting connections.
+  checks succeeded again within half a second of Postgres accepting connections.
 - agentgateway does not resend an export that failed, so without the collector the reports in
   the exports refused during the restart were lost. The comparison with
-  `agentgateway_gen_ai_client_cost_usd_total` shows the missing $0.427 exactly, as the design's
-  reconciliation expects. With the collector, its queue sent the refused exports again, and
-  nothing was lost.
+  `agentgateway_gen_ai_client_cost_usd_total` over the measured run shows the missing $0.171
+  exactly, as the design's reconciliation expects. With the collector, its queue sent the
+  refused exports again, and nothing was lost.
 - The running totals were recomputed from the charges with Postgres's own date functions, which
   also cross-checks the prototype's period arithmetic.
-- An earlier run, with the prototype's own 250 ms deadline and a collector `batch` processor, gave
-  the same picture: 349 uncharged requests found exactly by reconciliation when sent directly,
-  none through the collector.
+- Two earlier runs of each variant gave the same picture: 349 and 427 uncharged requests found
+  exactly by reconciliation when sent directly, none through the collector.
 
 ### Duplicate reports
 
@@ -342,7 +348,9 @@ These follow from the results; none changes the design.
 Two known gaps in the carry-over code are left for later issues. Charging adds to the budgets that
 exist when the report arrives, not the ones that applied when the request was checked; #11
 decides which is right. A failed audit batch is retried one record at a time, serially, which is
-slow for a large batch; #20 revisits that.
+slow for a large batch; and the audit writer treats every error Postgres reports for a batch as
+a problem with the batch's data, so it retries record by record even when the cause is, for
+example, a full disk. #20 revisits both.
 
 ## Changes after the measurements
 
@@ -393,8 +401,12 @@ Other changes:
 - The restart verification exits with an error on any answered request without a request id or
   an audit record, or on running totals that differ from their charges. Through the collector
   any uncharged answered request fails it; with reports sent directly, lost reports are allowed
-  only if the cost counter exceeds the ledger by exactly their cost. The restart runs were
-  measured again with this verdict.
+  only if the cost counter exceeds the ledger by exactly their cost. It also requires successful
+  requests after the restart and reconciles only the measured run, not the warm-up. The restart
+  runs were measured again with this verdict.
+- An overspend run also fails if the user's running total differs from the sum of their charge
+  rows. The overspend runs above were not measured again for this: in every one of them the
+  running total equalled the charged amount (one $0.001 charge per answered request).
 - The collector has no `batch` processor (see [Setup](#setup)).
 - `run.sh` verifies the agentgateway image's signature before starting (see
   [How to rerun](#how-to-rerun)).

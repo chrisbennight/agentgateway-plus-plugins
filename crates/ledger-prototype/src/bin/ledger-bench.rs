@@ -15,6 +15,7 @@
 //! - `verify`: after a run, check that every answered request has its audit records and a charge,
 //!   and that the running totals equal the charges.
 //! - `duplicates`: send cost reports again and check that nothing is charged twice.
+//! - `totals`: record the ledger total and agentgateway's cost counter before a measured run.
 //! - `probe`: exit successfully if a URL answers with success (the ledger's health check).
 
 use std::collections::{HashMap, HashSet};
@@ -71,10 +72,11 @@ async fn main() -> std::process::ExitCode {
         "load" => load(&options).await,
         "overspend" => overspend(&options).await,
         "verify" => verify(&options).await,
+        "totals" => totals(&options).await,
         "duplicates" => duplicates(&options).await,
         "probe" => probe(&options).await,
         _ => Err(format!(
-            "unknown command {command:?}; expected keys, model, setup, load, overspend, verify, duplicates, or probe"
+            "unknown command {command:?}; expected keys, model, setup, load, overspend, verify, totals, duplicates, or probe"
         )
         .into()),
     };
@@ -800,7 +802,8 @@ fn find_crossing(limit_nanos: i64, charges: &[ChargeRow]) -> Option<Crossing> {
 /// - The bound is the eventual cost of the requests whose backend allows all did not see the
 ///   crossing batch and that no earlier batch charged: requests still running or whose report had
 ///   not arrived when the limit was reached.
-/// - The run fails on any violation, any charge without a backend allow, overspend above the
+/// - The run fails if the running total differs at all from the sum of the user's charge rows
+///   (a lost or doubled addition), on any violation, any charge without a backend allow, overspend above the
 ///   bound, and whenever it cannot be judged: the limit was never reached, the charges never
 ///   cross it, no check refused the user after seeing the crossing batch, a backend allow has no
 ///   snapshot, or an answered request has no charge (or no request id) when settling ends.
@@ -809,6 +812,8 @@ struct Analysis {
     limit_nanos: i64,
     spent_nanos: i64,
     reached_limit: bool,
+    /// The sum of the user's charge rows, which the running total must equal exactly.
+    charged_nanos: i64,
     crossing_found: bool,
     spent_before_crossing_nanos: i64,
     bound_nanos: i64,
@@ -832,7 +837,8 @@ impl Analysis {
     }
 
     fn holds(&self) -> bool {
-        self.reached_limit
+        self.spent_nanos == self.charged_nanos
+            && self.reached_limit
             && self.overspend_nanos() >= 0
             && self.crossing_found
             && self.refusals_that_saw_crossing > 0
@@ -848,6 +854,8 @@ impl Analysis {
         json!({
             "limit": format_dollars(self.limit_nanos),
             "spent": format_dollars(self.spent_nanos),
+            "charged": format_dollars(self.charged_nanos),
+            "running_total_equals_charges": self.spent_nanos == self.charged_nanos,
             "reached_limit": self.reached_limit,
             "crossing_found_in_charges": self.crossing_found,
             "overspend": format_dollars(self.overspend_nanos()),
@@ -885,6 +893,7 @@ fn analyse(
         limit_nanos,
         spent_nanos,
         reached_limit: spent_nanos >= limit_nanos,
+        charged_nanos: charges.iter().map(|charge| charge.cost_nanos).sum(),
         ..Analysis::default()
     };
     let charged: HashMap<&str, &ChargeRow> = charges
@@ -1117,15 +1126,40 @@ async fn verify(options: &Options) -> Result<()> {
         .get(0);
     let metric_total_nanos = gateway_cost_metric_nanos(options).await?;
     let stats = ledger_stats(options).await?;
+    // Reconcile only the measured run: subtract the totals recorded just before it.
+    let (ledger_before, metric_before) = match options.0.get("before") {
+        Some(path) => {
+            let before: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let read = |name: &str| {
+                before[name]
+                    .as_i64()
+                    .ok_or_else(|| format!("{path} has no {name}"))
+            };
+            (read("ledger_total_nanos")?, read("metric_total_nanos")?)
+        }
+        None => (0, 0),
+    };
+    let ok_after_restart = match (options.0.get("load"), options.0.get("restarted-at")) {
+        (Some(load), Some(restarted_at)) => {
+            if !options.0.contains_key("before") {
+                return Err("--restarted-at needs --before, to reconcile the measured run".into());
+            }
+            let load: Value = serde_json::from_slice(&std::fs::read(load)?)?;
+            Some(successes_after(&load, restarted_at.parse()?)?)
+        }
+        (None, None) => None,
+        _ => return Err("--load and --restarted-at go together".into()),
+    };
     let check = RestartCheck {
+        ok_after_restart,
         reports: Reports::parse(&options.text("reports", "via-collector"))?,
         answered_without_request_id: answered_without_request_id as u64,
         without_route_record: without_route_record as u64,
         without_backend_record: without_backend_record as u64,
         without_charge: without_charge as u64,
         mismatched_totals: mismatched as u64,
-        ledger_total_nanos: ledger_total,
-        metric_total_nanos,
+        ledger_total_nanos: ledger_total - ledger_before,
+        metric_total_nanos: metric_total_nanos - metric_before,
     };
     let failures = check.failures();
     let report = json!({
@@ -1139,6 +1173,9 @@ async fn verify(options: &Options) -> Result<()> {
         "running_totals_not_matching_charges": mismatched,
         "ledger_total": format_dollars(ledger_total),
         "gateway_cost_metric_total": format_dollars(metric_total_nanos),
+        "measured_run_ledger_total": format_dollars(ledger_total - ledger_before),
+        "measured_run_cost_metric_total": format_dollars(metric_total_nanos - metric_before),
+        "successes_after_restart": ok_after_restart,
         "ledger_stats": stats,
         "reports": options.text("reports", "via-collector"),
         "failures": failures,
@@ -1174,6 +1211,8 @@ impl Reports {
 
 /// The verdict of a verification after a run.
 struct RestartCheck {
+    /// Successful requests in the measured run after the restart, when a restart was made.
+    ok_after_restart: Option<u64>,
     reports: Reports,
     answered_without_request_id: u64,
     without_route_record: u64,
@@ -1192,6 +1231,9 @@ impl RestartCheck {
     /// Why the run fails; empty if it passes.
     fn failures(&self) -> Vec<String> {
         let mut failures = Vec::new();
+        if self.ok_after_restart == Some(0) {
+            failures.push("no request succeeded after the restart".to_owned());
+        }
         for (count, what) in [
             (
                 self.answered_without_request_id,
@@ -1234,6 +1276,69 @@ impl RestartCheck {
     }
 }
 
+/// Successful answers in a load result that finished in a time bucket starting at least a whole
+/// second after `restarted_at` (seconds since the epoch, rounded down).
+fn successes_after(load: &Value, restarted_at: i64) -> Result<u64> {
+    let started = load["started_at_unix_ms"]
+        .as_i64()
+        .ok_or("the load result has no start time")?;
+    let bucket = load["timeline_bucket_ms"]
+        .as_i64()
+        .ok_or("the load result has no bucket size")?;
+    let timeline = load["timeline"]
+        .as_array()
+        .ok_or("the load result has no timeline")?;
+    let after = (restarted_at + 1) * 1_000;
+    Ok(timeline
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| started + *index as i64 * bucket >= after)
+        .map(|(_, counts)| counts["200"].as_u64().unwrap_or(0))
+        .sum())
+}
+
+/// Waits until no new charges arrive for five seconds, then records the ledger total and
+/// agentgateway's cost counter, so a later verification can reconcile only what came after.
+async fn totals(options: &Options) -> Result<()> {
+    let label = options.text("label", "totals");
+    let database = database(options).await?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = -1_i64;
+    let mut unchanged_since = Instant::now();
+    loop {
+        let count: i64 = database
+            .query_one("SELECT count(*) FROM charges", &[])
+            .await?
+            .get(0);
+        if count != last {
+            last = count;
+            unchanged_since = Instant::now();
+        }
+        if unchanged_since.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("charges kept arriving for a minute; cannot take a stable total".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let ledger_total_nanos: i64 = database
+        .query_one(
+            "SELECT coalesce(sum(cost_nanos), 0)::bigint FROM charges",
+            &[],
+        )
+        .await?
+        .get(0);
+    let metric_total_nanos = gateway_cost_metric_nanos(options).await?;
+    let report = json!({
+        "label": label,
+        "ledger_total_nanos": ledger_total_nanos,
+        "metric_total_nanos": metric_total_nanos,
+    });
+    println!("{}", serde_json::to_string(&report)?);
+    write_result(options, &label, &report)
+}
+
 /// The sum of agentgateway's cost counter over both gateways, in nano-dollars.
 async fn gateway_cost_metric_nanos(options: &Options) -> Result<i64> {
     let client = http_client(2)?;
@@ -1274,7 +1379,7 @@ async fn duplicates(options: &Options) -> Result<()> {
     if picked.is_empty() {
         return Err("no charges to send again; run some load first".into());
     }
-    let before = totals(&database).await?;
+    let before = charge_totals(&database).await?;
     let stats_before = ledger_stats(options).await?;
 
     // Each picked report twice in one export, the same export sent three times, and one report
@@ -1305,7 +1410,7 @@ async fn duplicates(options: &Options) -> Result<()> {
     for _ in 0..3 {
         client.export(export.clone()).await?;
     }
-    let after = totals(&database).await?;
+    let after = charge_totals(&database).await?;
     let stats_after = ledger_stats(options).await?;
     let counter = |stats: &Value, name: &str| stats[name].as_u64().unwrap_or(0);
     let report = json!({
@@ -1328,7 +1433,7 @@ async fn duplicates(options: &Options) -> Result<()> {
 }
 
 /// The number of charges and the sum of every running total.
-async fn totals(database: &tokio_postgres::Client) -> Result<(i64, i64)> {
+async fn charge_totals(database: &tokio_postgres::Client) -> Result<(i64, i64)> {
     let row = database
         .query_one(
             "SELECT (SELECT count(*) FROM charges),
@@ -1463,6 +1568,25 @@ mod tests {
     }
 
     #[test]
+    fn a_running_total_below_its_charges_fails() {
+        // $0.10 of charges, but the running total says $0.075, against a $0.05 limit.
+        let quarter = |id: &str, batch_id: i64| ChargeRow {
+            cost_nanos: 25_000_000,
+            ..charge(id, batch_id)
+        };
+        let charges = [
+            quarter("a", 1),
+            quarter("b", 2),
+            quarter("c", 2),
+            quarter("d", 3),
+        ];
+        let analysis = run(50_000_000, 75_000_000, &charges, &holding_decisions());
+        assert_eq!(analysis.charged_nanos, 100_000_000);
+        assert!(analysis.reached_limit);
+        assert!(!analysis.holds());
+    }
+
+    #[test]
     fn spending_beyond_the_charges_fails_the_bound() {
         // The running total says more was spent than these requests cost (a double charge).
         let analysis = run(2 * COST, 6 * COST, &charges(), &holding_decisions());
@@ -1518,6 +1642,7 @@ mod tests {
 
     fn clean(reports: Reports) -> RestartCheck {
         RestartCheck {
+            ok_after_restart: Some(100),
             reports,
             answered_without_request_id: 0,
             without_route_record: 0,
@@ -1557,6 +1682,29 @@ mod tests {
         assert_eq!(lost.failures().len(), 1);
         lost.reports = Reports::Direct;
         assert!(lost.failures().is_empty());
+    }
+
+    #[test]
+    fn a_restart_without_a_success_afterwards_fails() {
+        let mut check = clean(Reports::ViaCollector);
+        check.ok_after_restart = Some(0);
+        assert_eq!(check.failures().len(), 1);
+        check.ok_after_restart = None;
+        assert!(check.failures().is_empty(), "no restart was made");
+    }
+
+    #[test]
+    fn only_successes_a_second_after_the_restart_count() {
+        let load = json!({
+            "started_at_unix_ms": 1_000_000,
+            "timeline_bucket_ms": 500,
+            "timeline": [{"200": 5}, {"503": 3}, {"503": 2}, {"200": 7}, {"200": 1, "503": 1}],
+        });
+        // Restarted during second 1,000; buckets starting at 1,001,000 ms or later count.
+        assert_eq!(successes_after(&load, 1_000).expect("valid"), 8);
+        assert_eq!(successes_after(&load, 999).expect("valid"), 13);
+        assert_eq!(successes_after(&load, 1_001).expect("valid"), 1);
+        assert_eq!(successes_after(&load, 1_002).expect("valid"), 0);
     }
 
     #[test]

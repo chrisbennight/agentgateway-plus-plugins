@@ -2,7 +2,7 @@
 
 **This is a prototype for measurement, not the companion service.** It exists to check, before the
 companion service is built, that the budget design in [the design](../../docs/design.md#budgets)
-works in Postgres at the required speed. The setup, how to rerun it, the results, and the verdict
+works in Postgres, and how fast. The setup, how to rerun it, the results, and the verdict
 are in [docs/ledger-prototype.md](../../docs/ledger-prototype.md).
 
 ## What it does
