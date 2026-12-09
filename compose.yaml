@@ -31,7 +31,9 @@
 # which nothing else can reach.
 #
 # Images: the project's services and the example servers are built from their Dockerfiles in
-# this repository; every pulled image is pinned by digest. The agentgateway image is the one in
+# this repository, again on every `up` (`pull_policy: build`; unchanged layers come from the build
+# cache), so an image built from another checkout is never reused. Every pulled image is pinned
+# by digest. The agentgateway image is the one in
 # deploy/agentgateway.image, the single place the project pins it. Compose cannot read an image
 # reference from a file, so it is repeated below, and a test
 # (`compose::compose_runs_the_pinned_agentgateway_image` in crates/behaviour-tests) fails if the
@@ -53,6 +55,7 @@ x-gateway-config: &gateway-config
 services:
   gateway-config-check:
     image: agw-plus-gateway-config-check:local
+    pull_policy: build
     build:
       context: .
       dockerfile: crates/gateway-config-check/Dockerfile
@@ -88,6 +91,7 @@ services:
 
   cedar-pdp:
     image: agw-plus-cedar-pdp:local
+    pull_policy: build
     build:
       context: .
       dockerfile: crates/cedar-pdp/Dockerfile
@@ -105,6 +109,7 @@ services:
 
   companion:
     image: agw-plus-companion:local
+    pull_policy: build
     build:
       context: .
       dockerfile: crates/companion/Dockerfile
@@ -160,6 +165,7 @@ services:
 
   keycloak:
     image: agw-plus-keycloak:local
+    pull_policy: build
     build:
       context: .
       dockerfile: examples/keycloak/Dockerfile
@@ -183,6 +189,7 @@ services:
   # One mock server answers for every chat and embedding server the agentgateway example names.
   mock-model:
     image: agw-plus-mock-model-server:local
+    pull_policy: build
     build:
       context: .
       dockerfile: examples/mock-model-server/Dockerfile
@@ -194,6 +201,7 @@ services:
   # One KServe server answers for both KServe server groups.
   kserve-model:
     image: agw-plus-kserve-model:local
+    pull_policy: build
     build:
       context: .
       dockerfile: examples/kserve-model/Dockerfile

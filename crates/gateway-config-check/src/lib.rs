@@ -11,6 +11,8 @@
 //!   request timeout whose context is exactly `{check: gateway}`;
 //! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout
 //!   whose context is exactly `{server: <label>}`, so the companion service applies budgets to it;
+//! - every `extAuthz` sends the caller's identity exactly as agentgateway verified it (the
+//!   token's claims, that token's type header, the API key) and no metadata besides the model;
 //! - every `extAuthz`, anywhere in the file, calls the companion service's check address (by
 //!   default `companion:9000`, the address in the example configuration);
 //! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
@@ -209,6 +211,9 @@ fn walk(
                             .to_owned(),
                     ));
                 }
+                if name == "extAuthz" && matches!(value, Yaml::Hash(_)) {
+                    check_identity_metadata(value, &here, problems);
+                }
                 walk(value, path, name == "extAuthz", companion_check, problems);
                 path.pop();
             }
@@ -221,6 +226,63 @@ fn walk(
             }
         }
         _ => {}
+    }
+}
+
+/// The metadata entries that carry the caller's identity to the companion service, and the only
+/// expressions allowed for them. The companion service trusts this identity as verified, so each
+/// must read agentgateway's own verification results (the verified token's claims, the token
+/// header of that same token, the verified API key) and nothing a caller could supply.
+const IDENTITY_METADATA: [(&str, &str); 3] = [
+    ("agw-plus-token", "{'claims': jwt}"),
+    (
+        "agw-plus-token-type",
+        "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}",
+    ),
+    ("agw-plus-key", "{'apiKey': apiKey}"),
+];
+
+/// The metadata entry carrying the model, the one other entry a check may send.
+const MODEL_METADATA: &str = "agw-plus";
+
+/// Every check must send the identity entries exactly as [`IDENTITY_METADATA`] writes them, and
+/// no entry other than those and the model.
+fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let metadata = &check["protocol"]["grpc"]["metadata"];
+    let Yaml::Hash(entries) = metadata else {
+        problems.push(problem(
+            &format!("{base}.protocol.grpc.metadata"),
+            "must be set: it carries the caller's verified identity to the companion service"
+                .to_owned(),
+        ));
+        return;
+    };
+    for (name, expected) in IDENTITY_METADATA {
+        if entries
+            .get(&Yaml::String(name.to_owned()))
+            .and_then(Yaml::as_str)
+            != Some(expected)
+        {
+            problems.push(problem(
+                &format!("{base}.protocol.grpc.metadata.{name}"),
+                format!(
+                    "must be exactly `{expected}`: the companion service trusts it as the \
+                     verified identity"
+                ),
+            ));
+        }
+    }
+    for key in entries.keys() {
+        let known = key.as_str().is_some_and(|key| {
+            key == MODEL_METADATA || IDENTITY_METADATA.iter().any(|(name, _)| *name == key)
+        });
+        if !known {
+            let name = key.as_str().unwrap_or("(not text)");
+            problems.push(problem(
+                &format!("{base}.protocol.grpc.metadata.{name}"),
+                "is not an entry the companion service reads".to_owned(),
+            ));
+        }
     }
 }
 
@@ -586,6 +648,24 @@ mod tests {
             ),
             // A section the check does not understand.
             (format!("{EXAMPLE}\nbinds: []\n"), "binds"),
+            // A gateway check whose identity comes from something other than the verified token.
+            (
+                edit(
+                    "agw-plus-token: &token-entry \"{'claims': jwt}\"",
+                    "agw-plus-token: &token-entry \"{'claims': {'sub': request.headers['x-user']}}\"",
+                    0,
+                ),
+                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus-token",
+            ),
+            // A server check sending an entry the companion service does not read.
+            (
+                edit(
+                    "agw-plus-key: *key-entry\n",
+                    "agw-plus-key: *key-entry\n                    agw-plus-extra: \"{}\"\n",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.protocol.grpc.metadata.agw-plus-extra",
+            ),
             // A server check labelled as the gateway check, which would skip the budgets.
             (
                 edit(

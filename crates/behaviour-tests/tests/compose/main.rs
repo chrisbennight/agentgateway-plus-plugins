@@ -479,17 +479,24 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
             "--dbname",
             "companion",
             "--command",
-            "SELECT count(*) FROM charges",
+            "SELECT count(*), count(*) FILTER (WHERE cost_nanos > 0) FROM charges",
         ]);
-        if charged.trim().parse::<u32>().is_ok_and(|count| count >= 2) {
+        if charged
+            .trim()
+            .split('|')
+            .next()
+            .and_then(|count| count.parse::<u32>().ok())
+            .is_some_and(|count| count >= 2)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // Two charges, both above zero: a pricing mistake that charged nothing would fail here.
     assert_eq!(
         charged.trim(),
-        "2",
-        "the chat and the embedding request are charged"
+        "2|2",
+        "the chat and the embedding request are charged a positive cost"
     );
 
     // `down -v` removes every container, network, and volume of the project.
