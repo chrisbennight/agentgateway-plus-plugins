@@ -330,6 +330,14 @@ impl Config {
             if issuer.issuer.is_empty() {
                 return Err(format!("sign_in.issuers[{index}]: the issuer is empty").into());
             }
+            // Issuers are URLs. Requiring that keeps token users' policy subjects
+            // (`issuer#subject`) from ever taking the form reserved for API-key teams.
+            if !(issuer.issuer.starts_with("https://") || issuer.issuer.starts_with("http://")) {
+                return Err(format!(
+                    "sign_in.issuers[{index}]: the issuer must be an http or https URL"
+                )
+                .into());
+            }
             if issuer.token_types.is_empty() && !issuer.accept_untyped {
                 return Err(format!(
                     "sign_in.issuers[{index}]: the issuer accepts no token at all"
@@ -688,6 +696,18 @@ mod tests {
             "{MINIMAL}\n[[sign_in.issuers]]\nissuer = \"https://legacy\"\ntoken_types = []\n"
         );
         assert!(Config::parse(&none).is_err());
+    }
+
+    #[test]
+    fn issuers_must_be_urls_so_users_never_look_like_api_key_teams() {
+        for issuer in ["apikey:blue", "legacy", "ftp://issuer"] {
+            let text = format!("{MINIMAL}\n[[sign_in.issuers]]\nissuer = \"{issuer}\"\n");
+            let error = Config::parse(&text).expect_err(issuer).to_string();
+            assert!(
+                error.contains("must be an http or https URL"),
+                "{issuer}: {error}"
+            );
+        }
     }
 
     #[test]
