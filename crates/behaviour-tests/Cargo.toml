@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The Cedar policy service, run inside the test process with the example policies.
+cedar-pdp = { path = "../cedar-pdp", version = "0.1.0" }
 # The companion service, run inside the test process against Postgres and agentgateway.
 companion = { path = "../companion", version = "0.1.0" }
 deadpool-postgres = "0.15.0"

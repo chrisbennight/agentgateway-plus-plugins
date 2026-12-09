@@ -21,6 +21,14 @@ use crate::mapping::{self, ACTIONS};
 /// The file extension of policy files read from a policy directory.
 pub const POLICY_EXTENSION: &str = "cedar";
 
+/// The most policy ids one decision lists; the first ones in sorted order are kept, and the
+/// decision says `policies_truncated` when more decided.
+pub const MAX_LISTED_POLICIES: usize = 32;
+
+/// The longest policy id, in bytes. With [`MAX_LISTED_POLICIES`] this keeps every decision a few
+/// kilobytes, well inside the size callers accept.
+pub const MAX_POLICY_ID_BYTES: usize = 256;
+
 /// Whether a directory entry is a policy file: its name ends in `.cedar`. The check works on the
 /// raw bytes of the name, so a file named exactly `.cedar`, or one whose name is not valid UTF-8,
 /// is still loaded (and then fails loudly if it cannot be read) rather than silently skipped.
@@ -189,6 +197,14 @@ impl PolicyStore {
                     .annotation("id")
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{}#{}", file.name, position + 1));
+                if id.len() > MAX_POLICY_ID_BYTES {
+                    problems.push(format!(
+                        "{}: policy {}: the id is longer than {MAX_POLICY_ID_BYTES} bytes",
+                        file.path,
+                        position + 1
+                    ));
+                    continue;
+                }
                 let id = PolicyId::new(id);
                 if let Err(error) = policies.add(policy.new_id(id.clone())) {
                     problems.push(format!("{}: policy {id}: {error}", file.path));
@@ -302,9 +318,13 @@ impl PolicyStore {
         &self,
         allowed: bool,
         reason: &str,
-        policies: Vec<String>,
+        mut policies: Vec<String>,
         message: Option<String>,
     ) -> Decision {
+        // A decision stays small however many policies matched: callers read answers with a
+        // size limit, and a permit must not turn into a refusal because many policies agreed.
+        let truncated = policies.len() > MAX_LISTED_POLICIES;
+        policies.truncate(MAX_LISTED_POLICIES);
         let mut context = Map::new();
         context.insert(
             "policy_version".to_owned(),
@@ -316,6 +336,9 @@ impl PolicyStore {
                 "policies".to_owned(),
                 Value::Array(policies.into_iter().map(Value::String).collect()),
             );
+        }
+        if truncated {
+            context.insert("policies_truncated".to_owned(), Value::Bool(true));
         }
         if let Some(message) = message {
             context.insert("message".to_owned(), Value::String(message));
@@ -643,6 +666,58 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_lists_at_most_32_policies_in_order_and_says_when_it_cut_the_list() {
+        // 100 permits that all match, with long ids, as a large policy set could have.
+        let many: String = (0..100)
+            .map(|index| {
+                format!(
+                    "@id(\"permit-{index:03}-{}\")\npermit (principal, action, resource);\n",
+                    "x".repeat(200)
+                )
+            })
+            .collect();
+        let mut files = fixture_files();
+        files.push(file("many.cedar", &many));
+        let many_store = PolicyStore::from_sources(schema_file(), files).expect("valid policies");
+        let d = ask(
+            &many_store,
+            "sales",
+            &[],
+            "chat",
+            "general-small",
+            "general",
+            None,
+        );
+        assert!(d.decision);
+        let listed: Vec<&str> = d.context["policies"]
+            .as_array()
+            .expect("policies")
+            .iter()
+            .map(|id| id.as_str().expect("id"))
+            .collect();
+        assert_eq!(listed.len(), MAX_LISTED_POLICIES);
+        let mut sorted = listed.clone();
+        sorted.sort_unstable();
+        assert_eq!(listed, sorted, "the first ids in order");
+        assert_eq!(d.context["policies_truncated"], json!(true));
+        // The companion service reads answers of up to 64 KiB.
+        let size = serde_json::to_vec(&d).expect("serializes").len();
+        assert!(size < 16 * 1024, "{size} bytes");
+
+        // A short list is complete and says nothing about cutting.
+        let d = ask(
+            &store(),
+            "sales",
+            &[],
+            "chat",
+            "general-small",
+            "general",
+            None,
+        );
+        assert!(d.context.get("policies_truncated").is_none());
+    }
+
+    #[test]
     fn evaluation_error_denies_even_when_a_permit_matches() {
         // Integer overflow fails at evaluation time, which Cedar would otherwise skip, letting
         // the permit through.
@@ -789,6 +864,16 @@ mod tests {
         );
 
         assert!(load_error(Vec::new()).starts_with("no policy files found"));
+
+        let long = format!(
+            "@id(\"{}\") permit (principal, action, resource);",
+            "x".repeat(MAX_POLICY_ID_BYTES + 1)
+        );
+        let error = load_error(vec![file("long.cedar", &long)]);
+        assert!(
+            error.contains("policy 1: the id is longer than 256 bytes"),
+            "{error}"
+        );
     }
 
     #[test]

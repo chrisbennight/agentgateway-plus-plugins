@@ -16,8 +16,8 @@ use companion::check::input::{
     TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
 };
 use companion::check::pipeline::{
-    AuditRecord, AuditStage, BudgetStage, Identified, IdentityStage, Pipeline, PolicyStage, Target,
-    Verdict,
+    AuditRecord, AuditStage, BudgetStage, Identified, IdentityStage, Pipeline, PolicyDecision,
+    PolicyStage, Target, Verdict,
 };
 use companion::check::service::CheckService;
 use companion::metrics::Metrics;
@@ -105,7 +105,11 @@ impl<S: IdentityStage> IdentityStage for Breakable<S> {
 }
 
 impl<S: PolicyStage> PolicyStage for Breakable<S> {
-    async fn authorize(&self, caller: &Caller, target: &Target<'_>) -> Result<Verdict, Error> {
+    async fn authorize(
+        &self,
+        caller: &Caller,
+        target: &Target<'_>,
+    ) -> Result<PolicyDecision, Error> {
         self.breaker.check(self.step, point_name(target.point))?;
         self.inner.authorize(caller, target).await
     }

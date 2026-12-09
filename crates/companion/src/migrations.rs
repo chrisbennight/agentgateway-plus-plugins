@@ -36,11 +36,18 @@ pub struct Migration {
 
 /// Every migration, in the order they are applied. Append new ones; never edit or remove one
 /// that has been released.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "ledger_and_audit_log",
-    sql: include_str!("migrations/0001_ledger_and_audit_log.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "ledger_and_audit_log",
+        sql: include_str!("migrations/0001_ledger_and_audit_log.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "audit_policy_decision",
+        sql: include_str!("migrations/0002_audit_policy_decision.sql"),
+    },
+];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.

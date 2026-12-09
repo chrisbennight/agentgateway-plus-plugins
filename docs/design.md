@@ -92,9 +92,12 @@ the other items, such as token exchange and custom prices.
    key was refused as an invalid token, because both read the same header (checked by hand), and
    `strict` additionally refuses requests without a token, so API keys could not be used at all.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
-   write the audit record. agentgateway sends it the verified token's claims and type, or the API
-   key's metadata, through `protocol.grpc.metadata`. The companion service refuses with 401 a
-   request with neither, a token whose type its issuer is not configured to accept, or an API key
+   write the audit record. It asks the Cedar policy service one AuthZEN question (the user, or
+   `apikey:<team>` for an API key; an action read from the path; the model and its group) and
+   records the decision with the policies' version; a deny is 403, and no clear answer within the
+   configured time limit (150 ms by default) refuses the request with 503 (tested). agentgateway
+   sends it the verified token's claims and type, or the API key's metadata, through
+   `protocol.grpc.metadata`. The companion service refuses with 401 a request with neither, a token whose type its issuer is not configured to accept, or an API key
    without a team (tested), so no request
    reaches a policy check, a budget, or a model without sign-in. The route check is attached to
    the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
@@ -109,8 +112,8 @@ the other items, such as token exchange and custom prices.
    lists the group's servers in priority order. agentgateway selects a server. Before each
    attempt, including retries and fallbacks, the server check calls the companion service again
    with the server's label, the model, the request id, and the same identity metadata as the
-   route check to get the Cedar decision for that
-   server, check that every budget that applies has money left, and write the audit record
+   route check to get the Cedar decision for that server (the same question, with the server's
+   label added), check that every budget that applies has money left, and write the audit record
    (tested). See
    [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that

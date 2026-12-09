@@ -1,0 +1,30 @@
+# Companion service settings for the first working slice. NOT FOR PRODUCTION as it stands: host
+# names are the placeholders of the other examples, and every connection is plain HTTP on the
+# examples' private network. See crates/companion/README.md ("The first slice").
+#
+# It matches examples/agentgateway/config.yaml (the "general" chat group and the "kserve-fraud"
+# KServe group), the example Cedar rules in examples/cedar, and the demo users of
+# examples/keycloak. The one dollar budget is a database row, in budget.sql next to this file.
+
+[listen]
+# On all interfaces of the container, so agentgateway can reach it. Keep the container on a
+# private network: the service has no sign-in of its own on these ports.
+checks = "0.0.0.0:9000"
+cost_reports = "0.0.0.0:4317"
+http = "0.0.0.0:9100"
+
+[database]
+# No password here: set COMPANION_DATABASE_PASSWORD if Postgres needs one.
+url = "postgres://companion@postgres:5432/companion"
+
+# One chat group and one KServe group, named as in the agentgateway example's routes.
+[model_groups]
+general = ["general-chat"]
+kserve-fraud = ["fraud-detector"]
+
+# Every check asks the Cedar policy service (crates/cedar-pdp, loaded with examples/cedar), and
+# refuses the request if it does not answer clearly within 150 ms.
+[policy]
+kind = "cedar"
+url = "http://cedar-pdp:8180"
+timeout_ms = 150

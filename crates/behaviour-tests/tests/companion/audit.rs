@@ -24,6 +24,8 @@ fn record(index: usize) -> AuditRecord {
         allowed: true,
         status: 200,
         reason: "allowed".to_owned(),
+        policy_version: Some("sha256:0123".to_owned()),
+        policy_reason: Some("permitted".to_owned()),
     }
 }
 

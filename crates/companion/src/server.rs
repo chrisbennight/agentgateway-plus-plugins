@@ -16,16 +16,16 @@ use crate::audit::AuditLog;
 use crate::charging::Receiver;
 use crate::check::identity::SignInRule;
 use crate::check::pipeline::Pipeline;
-use crate::check::policy::AllowSignedIn;
+use crate::check::policy::ConfiguredPolicy;
 use crate::check::routing::ModelRouting;
 use crate::check::service::CheckService;
-use crate::config::{Config, Policy};
+use crate::config::Config;
 use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 
-/// The pipeline the service runs, with the stages built so far.
-pub type ServicePipeline = Pipeline<SignInRule, AllowSignedIn, LedgerBudgets, AuditLog>;
+/// The pipeline the service runs.
+pub type ServicePipeline = Pipeline<SignInRule, ConfiguredPolicy, LedgerBudgets, AuditLog>;
 
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
@@ -52,9 +52,7 @@ pub fn pipeline(
     pool: &Pool,
     metrics: &Arc<Metrics>,
 ) -> Result<ServicePipeline, Error> {
-    let policy = match config.policy {
-        Policy::AllowSignedIn => AllowSignedIn,
-    };
+    let policy = ConfiguredPolicy::new(&config.policy)?;
     Ok(Pipeline {
         identity: SignInRule::new(&config.sign_in),
         routing: ModelRouting::new(config.model_routes()?),
@@ -191,19 +189,51 @@ pub async fn start(
         let mut http = Box::pin(served(http_task));
         let mut checks = Box::pin(served(checks_task));
         let mut cost_reports = Box::pin(served(cost_reports_task));
-        // Polled in this order, so once a stop is requested it is seen before any server that
-        // has finished because of it.
+        // A server that ends while no stop has been requested ended early. One that ends after
+        // the stop has simply stopped first, even if the select sees it before the stop: its
+        // result is kept and used in the wait below.
+        let (mut http_done, mut checks_done, mut cost_reports_done) = (None, None, None);
         tokio::select! {
             biased;
             () = stopped(stop.clone()) => {}
-            result = &mut http => return Err(ended_early("HTTP", result)),
-            result = &mut checks => return Err(ended_early("check", result)),
-            result = &mut cost_reports => return Err(ended_early("cost report", result)),
+            result = &mut http => http_done = Some(result),
+            result = &mut checks => checks_done = Some(result),
+            result = &mut cost_reports => cost_reports_done = Some(result),
+        }
+        if !stop_requested(&stop) {
+            for (server, done) in [
+                ("HTTP", http_done),
+                ("check", checks_done),
+                ("cost report", cost_reports_done),
+            ] {
+                if let Some(result) = done {
+                    return Err(ended_early(server, result));
+                }
+            }
+            unreachable!("the select ends only on a stop or a server ending");
         }
         // Each server has stopped accepting connections and finishes the calls in progress:
         // checks waiting for their audit record, and cost report exports waiting for their
         // charge to commit. Wait for all of them, within a limit.
         tracing::info!("stopping: finishing the calls in progress");
+        let http = async move {
+            match http_done {
+                Some(result) => result,
+                None => http.await,
+            }
+        };
+        let checks = async move {
+            match checks_done {
+                Some(result) => result,
+                None => checks.await,
+            }
+        };
+        let cost_reports = async move {
+            match cost_reports_done {
+                Some(result) => result,
+                None => cost_reports.await,
+            }
+        };
         match tokio::time::timeout(DRAIN_LIMIT, async {
             tokio::join!(http, checks, cost_reports)
         })
@@ -270,6 +300,12 @@ async fn until_stopped<T>(
 fn stopped_during_startup(pool: &Pool, step: &str) {
     pool.close();
     tracing::info!(step, "stopped during startup, before taking any checks");
+}
+
+/// Whether a stop has been requested: the stop was sent, or its sender is gone, which
+/// [`stopped`] also treats as a stop.
+fn stop_requested(stop: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
 }
 
 /// Resolves once a stop has been requested.

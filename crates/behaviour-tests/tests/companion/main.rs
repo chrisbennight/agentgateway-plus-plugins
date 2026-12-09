@@ -4,6 +4,7 @@
 
 mod audit;
 mod charging;
+mod first_slice;
 mod gateway;
 mod ledger;
 mod migrations;

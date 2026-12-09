@@ -69,7 +69,7 @@ echo "the companion container is healthy"
 
 docker restart "$name" > /dev/null
 wait_until_healthy
-if ! docker logs "$name" 2>&1 | grep -q 'already_applied=\[1\]'; then
+if ! docker logs "$name" 2>&1 | grep -q 'already_applied=\[1, 2\]'; then
   echo "after a restart the migrations should already be applied" >&2
   docker logs "$name" >&2
   exit 1
