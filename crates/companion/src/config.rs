@@ -338,60 +338,79 @@ impl Config {
     }
 }
 
-/// A description of a settings file error that names where it is and what rule it breaks, but
-/// never repeats the file's text or a value from it: the line could hold a secret pasted by
-/// mistake, and serde's messages quote the value they reject.
+/// A description of a settings file error: where it is (line and column, and the setting's
+/// dotted name when it can be told) and a fixed category. The parser's own message is never
+/// shown, because it can quote the file's text or the value it rejects, and the line could hold a
+/// secret pasted by mistake.
 fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
-    let place = match error.span() {
-        Some(span) => {
-            let before = &text[..span.start.min(text.len())];
-            let line = before.matches('\n').count() + 1;
-            let column = before
-                .rsplit('\n')
-                .next()
-                .map_or(0, |part| part.chars().count())
-                + 1;
-            format!("line {line}, column {column}")
-        }
-        None => "the file".to_owned(),
+    let message = error.message();
+    // The message is only classified, never shown.
+    let category = if message.starts_with("unknown field") {
+        "unknown setting"
+    } else if message.starts_with("missing field") {
+        "missing setting"
+    } else if message.starts_with("invalid type") {
+        "wrong type"
+    } else if message.starts_with("invalid value")
+        || message.starts_with("unknown variant")
+        || message.starts_with("invalid length")
+    {
+        "invalid value"
+    } else {
+        "invalid syntax"
     };
-    format!("{place}: {}", redact_values(error.message())).into()
-}
-
-/// `message` with every value it quotes replaced by `…`: text in double quotes, and the
-/// backquoted number or character after the kinds of value serde names. Backquoted setting
-/// names, which serde also writes, are kept.
-fn redact_values(message: &str) -> String {
-    let mut redacted = String::with_capacity(message.len());
-    let mut rest = message;
-    loop {
-        let next_string = rest.find('"');
-        let next_value = ["integer `", "floating point `", "character `", "boolean `"]
-            .iter()
-            .filter_map(|kind| rest.find(kind).map(|at| (at + kind.len() - 1, *kind)))
-            .min_by_key(|(at, _)| *at)
-            .map(|(at, _)| at);
-        let (start, close) = match (next_string, next_value) {
-            (Some(string), Some(value)) if value < string => (value, '`'),
-            (Some(string), _) => (string, '"'),
-            (None, Some(value)) => (value, '`'),
-            (None, None) => break,
-        };
-        redacted.push_str(&rest[..=start]);
-        redacted.push('…');
-        match rest[start + 1..].find(close) {
-            Some(end) => {
-                redacted.push(close);
-                rest = &rest[start + 1 + end + 1..];
-            }
-            None => {
-                rest = "";
-                break;
-            }
+    let mut place = Vec::new();
+    if let Some(span) = error.span() {
+        let start = span.start.min(text.len());
+        let before = text.get(..start).unwrap_or_default();
+        let line = before.matches('\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map_or(0, |part| part.chars().count())
+            + 1;
+        place.push(format!("line {line}, column {column}"));
+        if category != "invalid syntax"
+            && let Some(name) = setting_at(text, line)
+        {
+            place.push(format!("setting {name}"));
         }
     }
-    redacted.push_str(rest);
-    redacted
+    if place.is_empty() {
+        category.into()
+    } else {
+        format!("{}: {category}", place.join(", ")).into()
+    }
+}
+
+/// The dotted name of the setting written on `line` (counted from 1), from the key before its
+/// `=` and the table header above it, if both are plain names: letters, digits, `_`, `-`, and
+/// `.`. Anything else could be a value, and is not shown.
+fn setting_at(text: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let written = lines.get(line.checked_sub(1)?)?;
+    let key = written.split_once('=')?.0.trim();
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    };
+    if !plain(key) {
+        return None;
+    }
+    let table = lines[..line - 1]
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| line.starts_with('['))
+        .map(|header| header.trim_matches(|c| c == '[' || c == ']').trim());
+    match table {
+        None => Some(key.to_owned()),
+        Some(table) if plain(table) => Some(format!("{table}.{key}")),
+        Some(_) => None,
+    }
 }
 
 fn is_plain_name(name: &str) -> bool {
@@ -492,36 +511,53 @@ mod tests {
                 ),
                 "line 4",
             ),
+            // A value with an escaped quote inside it.
+            (
+                MINIMAL.replace(
+                    "url = \"postgres://companion@db:5432/companion\"",
+                    "url = \"postgres://companion@db/companion\"\npool_size = \"Fake\\\"Secret123\"",
+                ),
+                "line 4",
+            ),
+            // An unterminated value that contains an escaped quote.
+            (
+                MINIMAL.replace(
+                    "url = \"postgres://companion@db:5432/companion\"",
+                    "url = \"postgres://companion:Fake\\\"Secret123@db",
+                ),
+                "line 3",
+            ),
         ] {
             let error = Config::parse(&broken).expect_err("refused").to_string();
             assert!(!error.contains("FakeSecret123"), "{error}");
+            assert!(!error.contains("Secret123"), "{error}");
             assert!(!error.contains("98765"), "{error}");
             assert!(!error.contains("postgres://"), "{error}");
             assert!(error.contains(place), "{error}");
         }
+        let wrong_type = MINIMAL.replace(
+            "url = \"postgres://companion@db:5432/companion\"",
+            "url = \"postgres://companion@db/companion\"\npool_size = \"many\"",
+        );
+        assert_eq!(
+            Config::parse(&wrong_type).expect_err("refused").to_string(),
+            "line 4, column 13, setting database.pool_size: wrong type"
+        );
+        let unknown = format!("{MINIMAL}\n[log]\nlevle = \"debug\"\n");
+        let error = Config::parse(&unknown).expect_err("refused").to_string();
+        assert!(
+            error.ends_with("setting log.levle: unknown setting"),
+            "{error}"
+        );
+        let missing = MINIMAL.replace("[policy]\n        kind = \"allow-signed-in\"", "");
+        let error = Config::parse(&missing).expect_err("refused").to_string();
+        assert!(error.ends_with("missing setting"), "{error}");
         let twice = MINIMAL.replace("[\"fraud-detector\"]", "[\"fraud-detector\", \"model-a\"]");
         let error = Config::parse(&twice).expect_err("refused").to_string();
         assert!(
             !error.contains("model-a") && !error.contains("group-"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn redaction_keeps_setting_names_and_hides_values() {
-        assert_eq!(
-            redact_values("invalid type: string \"secret\", expected usize"),
-            "invalid type: string \"…\", expected usize"
-        );
-        assert_eq!(
-            redact_values("invalid value: integer `-5`, expected usize"),
-            "invalid value: integer `…`, expected usize"
-        );
-        assert_eq!(
-            redact_values("unknown field `levle`, expected `level`"),
-            "unknown field `levle`, expected `level`"
-        );
-        assert_eq!(redact_values("cut \"off"), "cut \"…");
     }
 
     #[test]

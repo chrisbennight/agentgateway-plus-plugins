@@ -43,7 +43,7 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.
-const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
+pub const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
 
 /// What [`apply`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

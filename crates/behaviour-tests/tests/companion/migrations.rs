@@ -177,3 +177,94 @@ async fn the_service_migrates_at_startup_and_reports_ready_each_time() {
         .get(0);
     assert_eq!(recorded, MIGRATIONS.len() as i64);
 }
+
+/// A stop requested while startup is still waiting ends it at once, whether it is waiting for
+/// Postgres to accept connections or for another instance's migration lock; a migration waiting
+/// for the lock is cancelled inside Postgres and leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_startup_ends_it_promptly() {
+    // Postgres never answers: nothing listens on this port.
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(config("postgres://nobody@127.0.0.1:1/none"), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.send(()).expect("running");
+    tokio::time::timeout(Duration::from_secs(3), started.finished)
+        .await
+        .expect("stops within 3 seconds while waiting for Postgres")
+        .expect("task")
+        .expect("a requested stop is not an error");
+
+    // Another instance holds the migration lock.
+    let database = Database::empty().await;
+    let holder = database.pool.get().await.expect("connection");
+    holder
+        .execute(
+            "SELECT pg_advisory_lock($1)",
+            &[&companion::migrations::MIGRATION_LOCK],
+        )
+        .await
+        .expect("lock");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(config(&database.url), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    let waiting_migrations = || {
+        let pool = database.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = 'agentgateway-plus-companion'
+                       AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                    &[],
+                )
+                .await
+                .ok()?;
+            Some(row.get::<_, i64>(0))
+        }
+    };
+    let waiting = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let check = waiting_migrations();
+        async move { check.await.filter(|count| *count > 0) }
+    })
+    .await;
+    assert!(waiting.is_some(), "the migration never waited for the lock");
+    stop.send(()).expect("running");
+    tokio::time::timeout(Duration::from_secs(3), started.finished)
+        .await
+        .expect("stops within 3 seconds while waiting for the migration lock")
+        .expect("task")
+        .expect("a requested stop is not an error");
+    let cancelled = poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
+        let check = waiting_migrations();
+        async move { check.await.filter(|count| *count == 0) }
+    })
+    .await;
+    assert!(
+        cancelled.is_some(),
+        "the migration still waits inside Postgres"
+    );
+    holder
+        .execute(
+            "SELECT pg_advisory_unlock($1)",
+            &[&companion::migrations::MIGRATION_LOCK],
+        )
+        .await
+        .expect("unlock");
+    let tables: i64 = holder
+        .query_one(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(tables, 0, "a cancelled migration leaves nothing behind");
+}

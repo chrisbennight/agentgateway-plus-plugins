@@ -64,14 +64,19 @@ accept_untyped = false
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
 
-Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. Errors name the file, the line and column or the setting,
-and the rule broken, but never repeat the file's text or a configured value.
+Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An error names the file, the line and column, the setting's
+dotted name when it can be told, and one of these categories: invalid syntax, wrong type, unknown
+setting, missing setting, or invalid value (or, for the checks the service adds, the rule
+broken). It never repeats the file's text, the parser's message, or a configured value.
 
 ## Stopping
 
 On SIGTERM or Ctrl-C the service stops accepting connections on all three ports, lets the calls
 in progress finish (checks waiting for their audit record, cost report exports waiting for their
-charge), and then exits. If they have not finished within 20 seconds it exits with an error.
+charge), and then exits. If they have not finished within 20 seconds it exits with an error. A
+stop that comes while startup is still waiting, for Postgres or for another instance's
+migration, ends it at once: a migration waiting for the lock is cancelled inside Postgres, and
+the service exits without taking any checks.
 
 ## The check pipeline
 
