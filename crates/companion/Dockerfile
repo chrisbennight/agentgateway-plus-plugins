@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Container image for the companion service. Build from the repository root:
 #   docker build -f crates/companion/Dockerfile -t companion .
 
@@ -9,8 +8,11 @@ FROM docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a1662
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# The caches are shared by every Rust image in this repository; `locked` makes builds that
+# run at the same time (as `docker compose build` does) take turns instead of unpacking the
+# same crate at once.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p companion \
     && cp target/release/companion /companion
 

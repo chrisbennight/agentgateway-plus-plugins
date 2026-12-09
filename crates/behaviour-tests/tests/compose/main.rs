@@ -303,6 +303,12 @@ async fn post(gateway: &str, path: &str, token: &str, body: Value) -> (StatusCod
 /// project pins it, so `compose.yaml` repeats it; this keeps the two the same.
 #[test]
 fn compose_runs_the_pinned_agentgateway_image() {
+    assert_compose_runs_the_pinned_agentgateway_image();
+}
+
+/// Also called before the stack starts, so a stack test never runs an agentgateway image other
+/// than the one CI verified, whatever order the tests run in.
+fn assert_compose_runs_the_pinned_agentgateway_image() {
     let root = repository();
     let pinned = std::fs::read_to_string(root.join("deploy/agentgateway.image"))
         .expect("deploy/agentgateway.image");
@@ -354,6 +360,7 @@ fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
+    assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("stack");
     stack.build_and_pull();
     let up = ["up", "--wait", "--wait-timeout", "600"];

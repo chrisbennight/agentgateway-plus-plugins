@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Demo identity provider for the examples. NOT FOR PRODUCTION: it runs Keycloak in development
 # mode with its built-in file database and imports a realm whose users and client secret are
 # published demo values. Build from the repository root:

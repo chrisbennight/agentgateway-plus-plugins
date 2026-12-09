@@ -8,8 +8,9 @@
 //! from a cache. This crate refuses a file that breaks any of these rules:
 //!
 //! - every gateway has `jwtAuth` in `permissive` mode, and an `extAuthz` gateway check with a
-//!   request timeout;
-//! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout;
+//!   request timeout whose context is exactly `{check: gateway}`;
+//! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout
+//!   whose context is exactly `{server: <label>}`, so the companion service applies budgets to it;
 //! - every `extAuthz`, anywhere in the file, calls the companion service's check address (by
 //!   default `companion:9000`, the address in the example configuration);
 //! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
@@ -290,6 +291,13 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
         let check = &gateway["extAuthz"];
         if matches!(check, Yaml::Hash(_)) {
             require_timeout(check, &format!("{base}.extAuthz"), problems);
+            require_context(
+                check,
+                &format!("{base}.extAuthz"),
+                "check",
+                Some("gateway"),
+                problems,
+            );
         } else {
             problems.push(problem(
                 &format!("{base}.extAuthz"),
@@ -315,6 +323,36 @@ fn host_name(address: Option<&str>) -> Option<String> {
         _ => address,
     };
     Some(host.to_owned())
+}
+
+/// The companion service tells the gateway check from a server check by the check's context, and
+/// applies budgets only at server checks. So the context must hold exactly one entry: `key`, a
+/// non-empty string, equal to `value` when given. Anything else could make a server check read
+/// as a gateway check and skip the budgets, or be refused at every request.
+fn require_context(
+    check: &Yaml,
+    base: &str,
+    key: &str,
+    value: Option<&str>,
+    problems: &mut Vec<Problem>,
+) {
+    let wanted = match value {
+        Some(value) => format!("must be exactly `{{{key}: {value}}}`"),
+        None => format!("must be exactly `{{{key}: <server label>}}`"),
+    };
+    let fits = match &check["protocol"]["grpc"]["context"] {
+        Yaml::Hash(context) => {
+            context.len() == 1
+                && context
+                    .get(&Yaml::String(key.to_owned()))
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|text| !text.is_empty() && value.is_none_or(|value| text == value))
+        }
+        _ => false,
+    };
+    if !fits {
+        problems.push(problem(&format!("{base}.protocol.grpc.context"), wanted));
+    }
 }
 
 /// Every check needs a request timeout, so a slow companion service refuses the request quickly
@@ -419,6 +457,13 @@ fn check_server(server: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     let check = &server["policies"]["extAuthz"];
     if matches!(check, Yaml::Hash(_)) {
         require_timeout(check, &format!("{base}.policies.extAuthz"), problems);
+        require_context(
+            check,
+            &format!("{base}.policies.extAuthz"),
+            "server",
+            None,
+            problems,
+        );
     } else {
         problems.push(problem(
             &format!("{base}.policies.extAuthz"),
@@ -541,6 +586,33 @@ mod tests {
             ),
             // A section the check does not understand.
             (format!("{EXAMPLE}\nbinds: []\n"), "binds"),
+            // A server check labelled as the gateway check, which would skip the budgets.
+            (
+                edit(
+                    "context: {server: general-primary}",
+                    "context: {check: gateway}",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.protocol.grpc.context",
+            ),
+            // A server check carrying both labels.
+            (
+                edit(
+                    "context: {server: general-primary}",
+                    "context: {server: general-primary, check: gateway}",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.protocol.grpc.context",
+            ),
+            // A gateway check labelled as a server check.
+            (
+                edit(
+                    "context: {check: gateway}",
+                    "context: {server: general-primary}",
+                    0,
+                ),
+                "gateways.default.extAuthz.protocol.grpc.context",
+            ),
             // A gateway check sent somewhere other than the companion service.
             (
                 edit(

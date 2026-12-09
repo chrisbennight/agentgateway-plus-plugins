@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Mock OpenAI-compatible model server for the examples. NOT FOR PRODUCTION: it answers every
 # request with a fixed reply. Build from the repository root:
 #   docker build -f examples/mock-model-server/Dockerfile -t agw-plus-mock-model-server .
@@ -10,8 +9,11 @@ FROM docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a1662
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# The caches are shared by every Rust image in this repository; `locked` makes builds that
+# run at the same time (as `docker compose build` does) take turns instead of unpacking the
+# same crate at once.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p mock-model-server \
     && cp target/release/mock-model-server /mock-model-server
 
