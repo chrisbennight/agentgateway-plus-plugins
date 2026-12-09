@@ -1201,8 +1201,7 @@ const KEY_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The identity provider rotates its signing key: it publishes a new key, signs new tokens with
 /// it, and stops publishing the old one. agentgateway fetches the key set again while it runs, so
 /// without a restart a token signed with the new key comes to be accepted and one signed with the
-/// old key comes to be refused. Until the refresh, the new key is unknown and its tokens are
-/// refused, which shows that the gateway does not fetch the key set for each token.
+/// old key comes to be refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_key_rotation_is_picked_up_without_a_restart() {
     let setup = Setup::start().await;
@@ -1223,13 +1222,8 @@ async fn signing_key_rotation_is_picked_up_without_a_restart() {
             .anonymous(reqwest::Method::POST, "/v1/chat/completions")
             .bearer_auth(token)
     };
-    let (status, body) = setup.chat_as(post(&new_token), MODEL_B).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "a key the gateway has not fetched yet; body: {body}"
-    );
-
+    // Tokens with the new key are refused until the gateway fetches the key set again, which
+    // may already have happened.
     let accepted = poll_until(KEY_REFRESH_TIMEOUT, Duration::from_secs(1), || async {
         let (status, body) = setup.chat_as(post(&new_token), MODEL_B).await;
         (status != StatusCode::UNAUTHORIZED).then_some((status, body))

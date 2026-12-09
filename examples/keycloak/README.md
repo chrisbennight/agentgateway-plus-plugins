@@ -105,7 +105,8 @@ asking for `agw-plus-demo-cli` was refused.
 
 The realm has one RSA signing key provider, `rsa-signing-1`. agentgateway reads the key set from
 `http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs` and refreshes it every 15
-minutes by default. To rotate, add a second `rsa-generated` key provider with a higher priority
+minutes: Keycloak answers with `Cache-Control: no-cache` and no `Expires` header, so agentgateway
+keeps its default (checked on 2026-12-09). To rotate, add a second `rsa-generated` key provider with a higher priority
 (in the admin console: Realm settings, Keys, Providers): new tokens are signed with the new key
 while the old key stays published, so tokens already issued keep working. Once they have expired
 (5 minutes here) and the gateway has refreshed its key set, disable or delete the old provider.

@@ -783,7 +783,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 /// valid, from another issuer, or signed with a shared secret) are signed by the test with its
 /// own key and name Keycloak's key, so agentgateway checks them against it and refuses them; the
 /// behaviour tests show that each of these is refused for its own reason. A known API key is
-/// accepted, and its checks are recorded under its team.
+/// accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model with
+/// 403, and its checks are recorded under its team.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
@@ -890,12 +891,24 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         }
     }
 
-    // The API key reaches the chat model.
+    // The API key is signed in: it reaches the chat model, and the gateway check refuses it the
+    // KServe model with 403 from the example Cedar rule, which allows that model only to
+    // researchers, not to an API key's team.
     let (status, body) = post_with(gateway, "/v1/chat/completions", Some(api_key), chat).await;
     assert_eq!(status, StatusCode::OK, "the API key chats: {body}");
+    let (kserve_path, kserve_body) = &paths[1];
+    let (status, body) = post_with(gateway, kserve_path, Some(api_key), kserve_body.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the API key may not run the KServe model: {body}"
+    );
+    let refusal: Value = serde_json::from_str(&body).expect("a JSON refusal");
+    assert_eq!(refusal["error"]["type"], "forbidden", "{body}");
 
     // Only the refusals the companion service made are in the audit log, then the API key's
-    // gateway and server checks, charged to its team.
+    // gateway and server checks for its chat and the gateway check that refused its KServe
+    // request, all under its team.
     let query = format!(
         "SELECT point, coalesce(caller_kind, '-'), coalesce(team_id, '-'), coalesce(model, '-'), \
                 allowed, status \
@@ -909,6 +922,7 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         "gateway|-|-|-|f|401",
         "gateway|api_key|support|general-chat|t|200",
         "server|api_key|support|general-chat|t|200",
+        "gateway|api_key|support|fraud-detector|f|403",
     ];
     let mut records = Vec::new();
     for _ in 0..60 {
