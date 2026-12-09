@@ -308,7 +308,9 @@ noisy. Moving the check to the listener costs nothing measurable.
 - The gateway holds the body before choosing a route only up to
   `frontendPolicies.http.maxBufferSize`, 2 MiB by default. A larger body leaves the model unknown
   to the route check, which refuses it (tested). Set the limit to the largest request body the
-  deployment accepts, for example one with images.
+  deployment accepts, for example one with images. KServe requests name their model in the path,
+  so this limit does not bound their size through the check; limit KServe body size separately if
+  needed.
 - Routes are chosen per request by header, so the model list served by the `llm` section is not
   available; the companion service will serve `/v1/models` instead.
 

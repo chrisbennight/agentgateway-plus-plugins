@@ -248,7 +248,7 @@ routes:
       groups:   # in priority order
       - providers:
         - name: a-primary
-          provider: {custom: {formats: [{type: completions}]}}
+          provider: {custom: {formats: [{type: completions}, {type: embeddings}]}}
           hostOverride: a-primary:8000
           policies:
             extAuthz:

@@ -712,6 +712,21 @@ async fn each_model_reaches_its_own_server_group_through_one_entry_point() {
         checked_groups,
         vec![Some(GROUP_A), Some(GROUP_B), Some(GROUP_B)]
     );
+
+    // The model each server received is the one its checks authorised, not just the right server.
+    let delivered = |server: &ModelServer| -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("a JSON request body");
+                body["model"].as_str().unwrap_or_default().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(delivered(&setup.a_primary), vec![MODEL_A]);
+    assert_eq!(delivered(&setup.b_only), vec![MODEL_B, MODEL_B]);
 }
 
 /// A request that names no model cannot reach a server group, even with a valid group header
