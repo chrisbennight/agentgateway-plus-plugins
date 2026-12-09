@@ -47,7 +47,7 @@ const CLEARED_VARIABLES: [&str; 9] = [
 /// The forbidden settings the configuration check must refuse, each made by one edit of the
 /// example agentgateway configuration: (description, text replaced, replacement, occurrence of
 /// the replaced text counted from 0, the setting the refusal must name).
-const FORBIDDEN: [(&str, &str, &str, usize, &str); 8] = [
+const FORBIDDEN: [(&str, &str, &str, usize, &str); 9] = [
     (
         "a gateway check that allows requests when it fails",
         "failureMode: deny",
@@ -96,6 +96,13 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 8] = [
         "adminAddr: 0.0.0.0:15000",
         0,
         "config.adminAddr",
+    ),
+    (
+        "a gateway check sent somewhere other than the companion service",
+        "    extAuthz:\n      host: companion:9000\n",
+        "    extAuthz:\n      host: elsewhere:9000\n",
+        0,
+        "gateways.default.extAuthz.host",
     ),
     (
         "an MCP backend",
@@ -180,11 +187,17 @@ impl Stack {
         let output = self.compose(args);
         assert!(
             output.status.success(),
-            "docker compose {args:?} failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "docker compose {args:?} failed: {}",
+            shown(&output)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Builds the stack's own images and pulls the others, so a build or download problem fails
+    /// the test as such, with Compose's output, before anything starts.
+    fn build_and_pull(&self) {
+        self.compose_ok(&["build"]);
+        self.compose_ok(&["pull", "--ignore-buildable"]);
     }
 
     /// The `127.0.0.1:port` address a service's container port is published on.
@@ -227,6 +240,16 @@ impl Drop for Stack {
         // Only test files live there; a failure to remove them leaves clutter, nothing else.
         let _ = std::fs::remove_dir_all(configs);
     }
+}
+
+/// A finished command's exit status and output, for a failing test's message.
+fn shown(output: &Output) -> String {
+    format!(
+        "{}\nstandard output:\n{}\nstandard error:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 /// An HTTP client for the published ports.
@@ -332,32 +355,73 @@ fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let mut stack = Stack::new("stack");
+    stack.build_and_pull();
+    let up = ["up", "--wait", "--wait-timeout", "600"];
 
-    // A forbidden setting: `up` fails, and agentgateway's container is never started.
+    // A forbidden setting: `up` fails because the configuration check refuses it, and
+    // agentgateway's container is never started.
     let (_, from, to, occurrence, setting) = FORBIDDEN[0];
     stack.gateway_config = Some(write_config(
         &stack.project,
         "forbidden",
         &edited_example(from, to, occurrence),
     ));
-    let output = stack.compose(&["up", "--build", "--wait", "--wait-timeout", "600"]);
-    assert!(!output.status.success(), "up refuses the configuration");
+    let output = stack.compose(&up);
+    let up_output = shown(&output);
+    assert!(
+        !output.status.success(),
+        "up refuses the configuration: {up_output}"
+    );
+    let states = stack.compose_ok(&[
+        "ps",
+        "--all",
+        "--format",
+        "{{.Service}} {{.State}} {{.ExitCode}}",
+    ]);
+    assert!(
+        states
+            .lines()
+            .any(|line| line == "gateway-config-check exited 1"),
+        "the configuration check ran and refused the configuration: {states}\nup: {up_output}"
+    );
     let check_logs = stack.compose_ok(&["logs", "--no-color", "gateway-config-check"]);
-    assert!(check_logs.contains(setting), "{check_logs}");
-    let states = stack.compose_ok(&["ps", "--all", "--format", "{{.Service}} {{.State}}"]);
+    assert!(
+        check_logs.contains(setting),
+        "the refusal names {setting}: {check_logs}\nup: {up_output}"
+    );
     assert!(
         states
             .lines()
             .filter(|line| line.starts_with("agentgateway "))
-            .all(|line| line == "agentgateway created"),
-        "agentgateway never ran: {states}"
+            .all(|line| line.starts_with("agentgateway created ")),
+        "agentgateway never ran: {states}\nup: {up_output}"
     );
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
 
     // The example configuration: every service becomes healthy (or, for the one-shot services,
     // finishes successfully).
     stack.gateway_config = None;
-    stack.compose_ok(&["up", "--build", "--wait", "--wait-timeout", "600"]);
+    stack.compose_ok(&up);
+
+    // The model servers are on a network of their own with agentgateway: they cannot reach the
+    // companion service, whose check and cost-report ports have no sign-in.
+    let reach = stack.compose_ok(&[
+        "exec",
+        "-T",
+        "kserve-model",
+        "python",
+        "-I",
+        "-c",
+        "import socket\n\
+         try:\n    socket.create_connection(('companion', 9000), timeout=3)\n\
+         except OSError:\n    print('unreachable')\n\
+         else:\n    print('reachable')",
+    ]);
+    assert_eq!(
+        reach.trim(),
+        "unreachable",
+        "a model server cannot reach the companion service"
+    );
     let gateway = stack.published("agentgateway", "3000");
     let keycloak = stack.published("keycloak", "8080");
 

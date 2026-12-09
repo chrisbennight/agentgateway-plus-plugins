@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Container image for the agentgateway configuration check. Build from the repository root:
 #   docker build -f crates/gateway-config-check/Dockerfile -t gateway-config-check .
 

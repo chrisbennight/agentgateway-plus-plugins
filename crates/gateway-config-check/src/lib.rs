@@ -7,13 +7,17 @@
 //! there, always refuse a request when the companion service cannot answer, and never answer
 //! from a cache. This crate refuses a file that breaks any of these rules:
 //!
-//! - every gateway has `jwtAuth`, and an `extAuthz` gateway check with a request timeout;
+//! - every gateway has `jwtAuth` in `permissive` mode, and an `extAuthz` gateway check with a
+//!   request timeout;
 //! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout;
+//! - every `extAuthz`, anywhere in the file, calls the companion service's check address (by
+//!   default `companion:9000`, the address in the example configuration);
 //! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
 //! - no `extAuthz` has a `cache`, which would skip both the decision and the audit record;
 //! - the admin interface, which has no sign-in, listens on a loopback address only;
 //! - no MCP or A2A settings, and no backend other than `ai` servers and the companion service's
-//!   own HTTP routes (a plain `host` backend on the gateway check's host name);
+//!   own HTTP routes (a plain `host` backend on the host name of the companion service's check
+//!   address);
 //! - nothing the check cannot read with certainty: one YAML document, no merge keys (`<<`), and
 //!   only the top-level sections it knows.
 //!
@@ -49,9 +53,14 @@ impl fmt::Display for Problem {
 /// see, so it is refused.
 const KNOWN_SECTIONS: [&str; 4] = ["config", "frontendPolicies", "gateways", "routes"];
 
-/// Checks the text of an agentgateway configuration file. Returns every problem found, or an
-/// empty list if the file keeps all the rules.
-pub fn check(text: &str) -> Vec<Problem> {
+/// The companion service's check address (`host:port`, as agentgateway's `extAuthz.host` writes
+/// it) used when none is given: the address in the example configuration and the Compose stack.
+pub const DEFAULT_COMPANION_CHECK: &str = "companion:9000";
+
+/// Checks the text of an agentgateway configuration file. `companion_check` is the companion
+/// service's check address (`host:port`), which every `extAuthz` must call. Returns every problem
+/// found, or an empty list if the file keeps all the rules.
+pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
     let documents = match YamlLoader::load_from_str(text) {
         Ok(documents) => documents,
         Err(error) => {
@@ -81,7 +90,7 @@ pub fn check(text: &str) -> Vec<Problem> {
     };
 
     let mut problems = Vec::new();
-    walk(root, &mut Vec::new(), false, &mut problems);
+    walk(root, &mut Vec::new(), false, companion_check, &mut problems);
     for key in sections.keys() {
         match key.as_str() {
             Some(name) if KNOWN_SECTIONS.contains(&name) => {}
@@ -98,7 +107,9 @@ pub fn check(text: &str) -> Vec<Problem> {
         }
     }
     check_admin_address(root, &mut problems);
-    let companion_host = check_gateways(root, &mut problems);
+    // The companion service's HTTP routes are on the same host as its check, on another port.
+    let companion_host = host_name(Some(companion_check));
+    check_gateways(root, companion_host.as_deref(), &mut problems);
     check_routes(
         &root["routes"],
         "routes",
@@ -129,9 +140,16 @@ fn join(path: &[String]) -> String {
     joined
 }
 
-/// Applies the rules that hold anywhere in the file: failure modes, decision caches, merge keys,
-/// and MCP or A2A settings. `in_ext_authz` is true inside an `extAuthz` mapping.
-fn walk(node: &Yaml, path: &mut Vec<String>, in_ext_authz: bool, problems: &mut Vec<Problem>) {
+/// Applies the rules that hold anywhere in the file: failure modes, decision caches, where checks
+/// are sent, merge keys, and MCP or A2A settings. `in_ext_authz` is true inside an `extAuthz`
+/// mapping.
+fn walk(
+    node: &Yaml,
+    path: &mut Vec<String>,
+    in_ext_authz: bool,
+    companion_check: &str,
+    problems: &mut Vec<Problem>,
+) {
     match node {
         Yaml::Hash(entries) => {
             for (key, value) in entries {
@@ -179,14 +197,25 @@ fn walk(node: &Yaml, path: &mut Vec<String>, in_ext_authz: bool, problems: &mut 
                             .to_owned(),
                     ));
                 }
-                walk(value, path, name == "extAuthz", problems);
+                if name == "extAuthz"
+                    && matches!(value, Yaml::Hash(_))
+                    && value["host"].as_str() != Some(companion_check)
+                {
+                    problems.push(problem(
+                        &format!("{here}.host"),
+                        "must be the companion service's check address: a check sent anywhere \
+                         else skips the companion service's decision and audit record"
+                            .to_owned(),
+                    ));
+                }
+                walk(value, path, name == "extAuthz", companion_check, problems);
                 path.pop();
             }
         }
         Yaml::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 path.push(format!("[{index}]"));
-                walk(item, path, false, problems);
+                walk(item, path, false, companion_check, problems);
                 path.pop();
             }
         }
@@ -220,39 +249,47 @@ fn check_admin_address(root: &Yaml, problems: &mut Vec<Problem>) {
     }
 }
 
-/// Checks each gateway's sign-in and gateway check, and each gateway's own routes. Returns the
-/// host name of the gateway checks (the companion service), when every gateway names the same.
-fn check_gateways(root: &Yaml, problems: &mut Vec<Problem>) -> Option<String> {
+/// Checks each gateway's sign-in and gateway check, and each gateway's own routes.
+/// `companion_host` is the companion service's host name.
+fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<Problem>) {
     let Yaml::Hash(gateways) = &root["gateways"] else {
         problems.push(problem(
             "gateways",
             "must list at least one gateway: the checks are configured on it".to_owned(),
         ));
-        return None;
+        return;
     };
     if gateways.is_empty() {
         problems.push(problem(
             "gateways",
             "must list at least one gateway: the checks are configured on it".to_owned(),
         ));
-        return None;
+        return;
     }
-    let mut hosts = Vec::new();
     for (name, gateway) in gateways {
         let name = name.as_str().unwrap_or("(key that is not text)");
         let base = format!("gateways.{name}");
-        if !matches!(gateway["jwtAuth"], Yaml::Hash(_)) {
+        let sign_in = &gateway["jwtAuth"];
+        if !matches!(sign_in, Yaml::Hash(_)) {
             problems.push(problem(
                 &format!("{base}.jwtAuth"),
                 "must be set: without it no access token is verified, so no signed-in user can \
                  be identified"
                     .to_owned(),
             ));
+        } else if sign_in["mode"].as_str() != Some("permissive") {
+            // Left out, agentgateway's default is not permissive either.
+            problems.push(problem(
+                &format!("{base}.jwtAuth.mode"),
+                "must be permissive: API keys share the Authorization header with access \
+                 tokens, so any other mode refuses every API key (or every request without a \
+                 token) before the companion service's check"
+                    .to_owned(),
+            ));
         }
         let check = &gateway["extAuthz"];
         if matches!(check, Yaml::Hash(_)) {
             require_timeout(check, &format!("{base}.extAuthz"), problems);
-            hosts.push(host_name(check["host"].as_str()));
         } else {
             problems.push(problem(
                 &format!("{base}.extAuthz"),
@@ -264,15 +301,10 @@ fn check_gateways(root: &Yaml, problems: &mut Vec<Problem>) -> Option<String> {
         check_routes(
             &gateway["routes"],
             &format!("{base}.routes"),
-            None,
+            companion_host,
             problems,
         );
     }
-    let first = hosts.first().cloned().flatten()?;
-    hosts
-        .iter()
-        .all(|host| host.as_deref() == Some(first.as_str()))
-        .then_some(first)
 }
 
 /// The host name of a `host:port` address.
@@ -301,8 +333,8 @@ fn require_timeout(check: &Yaml, base: &str, problems: &mut Vec<Problem>) {
 
 /// Checks the backends of every route. Requests that name a model must reach a server only
 /// through an `ai` backend whose every server has a server check; a plain `host` backend is
-/// allowed only to the companion service itself (`companion_host`, the gateway check's host
-/// name), which serves the paths that name no model.
+/// allowed only to the companion service itself (`companion_host`, the host name of its check
+/// address), which serves the paths that name no model.
 fn check_routes(
     routes: &Yaml,
     base: &str,
@@ -339,7 +371,7 @@ fn check_routes(
                 if companion_host.is_none() || host.as_deref() != companion_host {
                     problems.push(problem(
                         &format!("{backend_path}.host"),
-                        "must be the companion service (the gateway check's host): a plain \
+                        "must be the companion service (the host of its check address): a plain \
                          backend has no server check, so it may only serve the paths that name \
                          no model"
                             .to_owned(),
@@ -418,12 +450,19 @@ mod tests {
     }
 
     fn settings(text: &str) -> Vec<String> {
-        check(text).into_iter().map(|p| p.setting).collect()
+        settings_for(text, DEFAULT_COMPANION_CHECK)
+    }
+
+    fn settings_for(text: &str, companion_check: &str) -> Vec<String> {
+        check(text, companion_check)
+            .into_iter()
+            .map(|p| p.setting)
+            .collect()
     }
 
     #[test]
     fn the_example_configuration_passes() {
-        assert_eq!(check(EXAMPLE), vec![]);
+        assert_eq!(check(EXAMPLE, DEFAULT_COMPANION_CHECK), vec![]);
     }
 
     #[test]
@@ -502,6 +541,52 @@ mod tests {
             ),
             // A section the check does not understand.
             (format!("{EXAMPLE}\nbinds: []\n"), "binds"),
+            // A gateway check sent somewhere other than the companion service.
+            (
+                edit(
+                    gateway_check,
+                    &gateway_check.replace("companion:9000", "other:9000"),
+                    0,
+                ),
+                "gateways.default.extAuthz.host",
+            ),
+            // A gateway check sent to the companion service's host but not its check port.
+            (
+                edit(
+                    gateway_check,
+                    &gateway_check.replace("companion:9000", "companion:9100"),
+                    0,
+                ),
+                "gateways.default.extAuthz.host",
+            ),
+            // A server check sent somewhere other than the companion service.
+            (
+                edit(
+                    "              host: companion:9000",
+                    "              host: mock-model-premium:9000",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.host",
+            ),
+            // A server check with no address of its own.
+            (
+                edit(
+                    "              host: companion:9000\n",
+                    "              notHost: companion:9000\n",
+                    3,
+                ),
+                "routes[3].backends[0].ai.groups[0].providers[0].policies.extAuthz.host",
+            ),
+            // Sign-in that refuses API keys.
+            (
+                edit("mode: permissive", "mode: strict", 0),
+                "gateways.default.jwtAuth.mode",
+            ),
+            // Sign-in with agentgateway's default mode, which is not permissive.
+            (
+                edit("      mode: permissive\n", "", 0),
+                "gateways.default.jwtAuth.mode",
+            ),
         ];
         for (text, setting) in cases {
             assert_ne!(text, EXAMPLE);
@@ -514,6 +599,32 @@ mod tests {
     }
 
     #[test]
+    fn the_companion_check_address_can_be_given() {
+        let moved = EXAMPLE.replace("companion:", "authz.internal:");
+        assert_eq!(check(&moved, "authz.internal:9000"), vec![]);
+        // The example's checks and plain backend do not call the companion service there.
+        let found = settings_for(EXAMPLE, "authz.internal:9000");
+        for setting in [
+            "gateways.default.extAuthz.host",
+            "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.host",
+            "routes[3].backends[0].ai.groups[1].providers[0].policies.extAuthz.host",
+            "routes[0].backends[0].host",
+        ] {
+            assert!(
+                found.iter().any(|found| found == setting),
+                "{setting}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ext_authz_anywhere_must_call_the_companion_service() {
+        let text =
+            format!("{EXAMPLE}\n- name: extra\n  policies:\n    extAuthz: {{host: other:9000}}\n");
+        assert!(settings(&text).contains(&"routes[4].policies.extAuthz.host".to_owned()));
+    }
+
+    #[test]
     fn a_failure_mode_left_out_is_the_default_refusal() {
         let text: String = EXAMPLE
             .lines()
@@ -521,17 +632,21 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         assert!(!text.contains("failureMode"));
-        assert_eq!(check(&text), vec![]);
+        assert_eq!(check(&text, DEFAULT_COMPANION_CHECK), vec![]);
     }
 
     #[test]
     fn values_are_never_repeated() {
-        let text = edit("failureMode: deny", "failureMode: FakeSecret123", 0);
-        for problem in check(&text) {
+        let text = edit("failureMode: deny", "failureMode: FakeSecret123", 0)
+            .replace("companion:9000", "FakeSecret123:9000")
+            .replace("mode: permissive", "mode: FakeSecret123");
+        let problems = check(&text, DEFAULT_COMPANION_CHECK);
+        assert!(problems.len() > 2, "{problems:?}");
+        for problem in problems {
             assert!(!problem.to_string().contains("FakeSecret123"), "{problem}");
         }
         let broken = "config:\n  adminAddr: \"FakeSecret123\n";
-        let problems = check(broken);
+        let problems = check(broken, DEFAULT_COMPANION_CHECK);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(!problems[0].to_string().contains("FakeSecret123"));
     }
@@ -560,7 +675,7 @@ mod tests {
                 &format!("adminAddr: \"{address}\""),
                 0,
             );
-            assert_eq!(check(&text), vec![], "{address}");
+            assert_eq!(check(&text, DEFAULT_COMPANION_CHECK), vec![], "{address}");
         }
     }
 }

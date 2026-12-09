@@ -24,8 +24,11 @@
 # Networks: only agentgateway (port 3000) and Keycloak (port 8080, for the demo sign-in) are
 # published, and only on 127.0.0.1. Everything else is on internal networks with no route out
 # and no published port: `gateway-private` joins agentgateway to the companion service, the
-# collector, Keycloak, and the model servers; `companion-private` joins the companion service to
-# Postgres and the Cedar policy service, which nothing else can reach.
+# collector, and Keycloak; `model-private` joins agentgateway to the model servers only, so a
+# model server cannot reach the companion service's unauthenticated check and cost-report ports
+# (the example KServe server does not verify tokens, so it needs no path to Keycloak either);
+# `companion-private` joins the companion service to Postgres and the Cedar policy service,
+# which nothing else can reach.
 #
 # Images: the project's services and the example servers are built from their Dockerfiles in
 # this repository; every pulled image is pinned by digest. The agentgateway image is the one in
@@ -184,7 +187,7 @@ services:
       context: .
       dockerfile: examples/mock-model-server/Dockerfile
     networks:
-      gateway-private:
+      model-private:
         aliases: [mock-model-general-primary, mock-model-general-fallback, mock-model-premium]
     # The image's own health check (mock-model-server --health-check).
 
@@ -195,7 +198,7 @@ services:
       context: .
       dockerfile: examples/kserve-model/Dockerfile
     networks:
-      gateway-private:
+      model-private:
         aliases: [kserve-fraud-primary, kserve-fraud-fallback]
     # The image's own health check (/v2/health/ready).
 
@@ -211,7 +214,7 @@ services:
         target: /etc/agentgateway/secrets/keycloak-client-secret
     ports:
       - 127.0.0.1:${AGW_PLUS_GATEWAY_PORT:-3000}:3000
-    networks: [edge, gateway-private]
+    networks: [edge, gateway-private, model-private]
     healthcheck:
       test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:15021/healthz/ready"]
       interval: 2s
@@ -244,6 +247,8 @@ secrets:
 networks:
   edge: {}
   gateway-private:
+    internal: true
+  model-private:
     internal: true
   companion-private:
     internal: true

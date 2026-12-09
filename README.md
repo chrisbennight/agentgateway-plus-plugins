@@ -67,7 +67,9 @@ that would weaken the checks, naming the setting, and agentgateway then does not
 runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
 runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
 file, then start it again with `docker compose up --wait`. Stop the stack and remove all its data
-with `docker compose down -v`.
+with `docker compose down -v`. Changes made in the Keycloak admin console are lost whenever the
+Keycloak container is recreated (for example by `docker compose down` and `up`), because Keycloak
+keeps its data inside the container and a new container imports the demo realm fresh.
 
 ## Planned order of work
 

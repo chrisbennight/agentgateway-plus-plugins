@@ -135,10 +135,30 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Refuse to run an image that agentgateway's release workflow did not sign for this exact
+      # version. The version comes from the tag in the image reference, for example v1.8.1.
+      - name: Verify the agentgateway image signature
+        run: |
+          image="$(cat deploy/agentgateway.image)"
+          # The digest is what Docker runs; without it a moved tag could run an unverified image.
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "deploy/agentgateway.image must pin a digest, such as ...:v1.8.1@sha256:..." >&2; exit 1 ;;
+          esac
+          version="${image%@*}"
+          version="${version##*:}"
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "deploy/agentgateway.image must name a release tag, such as :v1.8.1" >&2; exit 1 ;;
+          esac
+          cosign verify "$image" \
+            --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
       # Starts from a clean state with .env.example as the only setting, checks that the
       # configuration check refuses each forbidden setting, starts the stack, sends the first
-      # slice's requests, and removes everything with `docker compose down -v`. The behaviour job
-      # verifies the agentgateway image's signature; compose.yaml must name the same image.
+      # slice's requests, and removes everything with `docker compose down -v`. compose.yaml must
+      # name the image verified above (a test in this run checks that).
       - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
 
   dependencies:

@@ -94,8 +94,10 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 The configuration check in [`crates/gateway-config-check`](../../crates/gateway-config-check/src/lib.rs)
 reads this file without the network or the secret file, and refuses settings that would weaken the
-checks: a missing gateway or server check, a failure mode other than `deny`, a decision cache, no
-`jwtAuth`, an admin address that is not loopback, and MCP or A2A settings. The Compose stack
+checks: a missing gateway or server check, a check that does not call the companion service's
+check address (`companion:9000` unless `--companion-check HOST:PORT` gives another), a failure mode
+other than `deny`, a decision cache, no `jwtAuth` or one not in `permissive` mode, an admin address
+that is not loopback, and MCP or A2A settings. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
 fails. It runs only at startup: agentgateway reloads edits to this file while it runs, without the
 check, so stop the stack before editing it. Run it by hand with
