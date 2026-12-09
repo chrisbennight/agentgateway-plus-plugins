@@ -513,6 +513,8 @@ mod tests {
     #[derive(Clone)]
     enum Answer {
         Status(StatusCode, &'static str),
+        /// A redirect to a path on the same service that answers with an allow.
+        Redirect(StatusCode),
         Slow(Duration),
     }
 
@@ -537,6 +539,9 @@ mod tests {
                             .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                         match answer {
                             Answer::Status(status, body) => (status, body).into_response(),
+                            Answer::Redirect(status) => {
+                                (status, [("location", "/allow")], "").into_response()
+                            }
                             Answer::Slow(delay) => {
                                 tokio::time::sleep(delay).await;
                                 (StatusCode::OK, ALLOW).into_response()
@@ -544,6 +549,10 @@ mod tests {
                         }
                     },
                 ),
+            )
+            .route(
+                "/allow",
+                axum::routing::any(|| async { (StatusCode::OK, ALLOW) }),
             )
             .with_state((answer, bodies.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -627,7 +636,9 @@ mod tests {
         for answer in [
             Answer::Status(StatusCode::INTERNAL_SERVER_ERROR, ALLOW),
             Answer::Status(StatusCode::BAD_REQUEST, ALLOW),
-            Answer::Status(StatusCode::FOUND, ALLOW),
+            // Redirects are not followed, even to an allow.
+            Answer::Redirect(StatusCode::FOUND),
+            Answer::Redirect(StatusCode::TEMPORARY_REDIRECT),
             Answer::Status(StatusCode::OK, "{not json"),
             Answer::Status(StatusCode::OK, r#"{"context": {"policy_version": "v"}}"#),
             Answer::Status(StatusCode::OK, r#"{"decision": true}"#),
