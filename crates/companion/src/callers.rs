@@ -26,9 +26,9 @@
 //! wait for each other.
 //!
 //! Like charging, this expects the database's default isolation level, read committed. Under a
-//! stricter default, a first request that collides with another's record not yet committed fails
-//! with a serialization error, and is refused with 503, instead of waiting; records are still
-//! created only once.
+//! stricter default, a first request that collides with another's record not yet committed still
+//! waits for that transaction to end, and then fails with a serialization error and is refused
+//! with 503; records are still created only once.
 
 use deadpool_postgres::Pool;
 
