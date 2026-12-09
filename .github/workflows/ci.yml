@@ -161,14 +161,17 @@ jobs:
       # failing test prints every service's log before removing its stack. compose.yaml must name
       # the image verified above (a test in this run checks that).
       - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+        # Ends the tests well before the job's limit, so the step below still runs.
+        timeout-minutes: 45
       # A test removes its stack itself, also when it fails, but not when the run is cancelled or
       # times out. Print the logs of any stack left behind and remove it.
       - name: Remove any stack a cancelled run left behind
         if: always()
         run: |
           for project in $(docker compose ls --all --quiet --filter name=agw-plus-test-); do
+            # Failing to read the logs must not stop the stack being removed.
             docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
-              logs --no-color --tail 200
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
             docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
               down --volumes --remove-orphans
           done

@@ -294,6 +294,13 @@ fn client() -> reqwest::Client {
         .expect("client")
 }
 
+/// The `sub` claim of an access token. The signature is not checked: this reads a token the test
+/// itself just received from Keycloak, to compare with what the audit log recorded.
+fn subject(token: &str) -> String {
+    let claims: Value = jsonwebtoken::dangerous::insecure_decode_claims(token).expect("a JWT");
+    claims["sub"].as_str().expect("a subject").to_owned()
+}
+
 /// Signs in a demo user at Keycloak with the demo client and returns the access token.
 async fn token(keycloak: &str, user: &str) -> String {
     let body = form_urlencoded::Serializer::new(String::new())
@@ -596,14 +603,30 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 5, "each request has its own id: {records:?}");
-    // alice's records all name one user, and dave's another.
-    let alice_user = records[0][3];
-    let dave_user = records[4][3];
+    // Every record names the caller whose token sent the request: the issuer and the token's
+    // subject.
+    let alice_user = format!("{issuer}{}", subject(&alice));
+    let dave_user = format!("{issuer}{}", subject(&dave));
     assert_ne!(alice_user, dave_user);
     for (index, record) in records.iter().enumerate() {
-        let user = if index == 4 { dave_user } else { alice_user };
+        let user = if index == 4 { &dave_user } else { &alice_user };
         assert_eq!(record[3], user, "record {index}: {records:?}");
     }
+
+    // Each charge is for the request it priced: the embedding (record 0) at a positive cost
+    // below the budget, and the first chat (record 5) above it.
+    let mut charges: Vec<String> = stack
+        .sql("SELECT request_id, cost_nanos > 1000000000 FROM charges")
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect();
+    charges.sort_unstable();
+    let mut expected = vec![
+        format!("{}|f", records[0][0]),
+        format!("{}|t", records[5][0]),
+    ];
+    expected.sort_unstable();
+    assert_eq!(charges, expected, "the charges, by request id");
 
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
