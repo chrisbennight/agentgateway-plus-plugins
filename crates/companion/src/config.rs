@@ -563,6 +563,7 @@ mod tests {
         assert!(matches!(config.policy, Policy::Cedar(_)));
         let routes = config.model_routes().expect("routes");
         assert_eq!(routes["general-chat"], "general");
+        assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
     }
 

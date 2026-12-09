@@ -1,7 +1,8 @@
 # Examples
 
 **Not for production.** These are the pieces the first working slice needs, each runnable on its
-own with no external account. Running them together is a separate step.
+own with no external account. [`compose.yaml`](../compose.yaml) in the repository root runs them
+together (see "Run the stack" in the [README](../README.md)).
 
 | Folder | What it is | Health check |
 |---|---|---|

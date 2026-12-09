@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Container image for the Cedar policy service. Build from the repository root:
 #   docker build -f crates/cedar-pdp/Dockerfile -t cedar-pdp .
 
@@ -9,8 +8,11 @@ FROM docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a1662
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# The caches are shared by every Rust image in this repository; `locked` makes builds that
+# run at the same time (as `docker compose build` does) take turns instead of unpacking the
+# same crate at once.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p cedar-pdp \
     && cp target/release/cedar-pdp /cedar-pdp
 
@@ -26,4 +28,7 @@ ENV CEDAR_PDP_LISTEN=0.0.0.0:8180 \
     CEDAR_PDP_SCHEMA=/etc/cedar-pdp/schema.cedarschema \
     CEDAR_PDP_POLICIES=/etc/cedar-pdp/policies
 EXPOSE 8180
+# The image has no shell or HTTP client, so the binary checks its own /healthz.
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/cedar-pdp", "--health-check"]
 ENTRYPOINT ["/usr/local/bin/cedar-pdp"]

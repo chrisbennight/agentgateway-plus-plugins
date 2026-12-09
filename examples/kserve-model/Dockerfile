@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Tiny KServe v2 model server for the examples. NOT FOR PRODUCTION: it reports the claims of the
 # token it receives without verifying it. Build from the repository root:
 #   docker build -f examples/kserve-model/Dockerfile -t agw-plus-kserve-model .

@@ -23,6 +23,7 @@ cargo run --release -p cedar-pdp -- \
 | `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only: no path, and no user name or password. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
 | `--log-level` | `CEDAR_PDP_LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, or `trace`. |
 | `--check` | | Validate the schema and policies, print the policy version, and exit. Useful in CI for policy repositories. |
+| `--health-check` | | Ask the running service at the listen address for `GET /healthz` and exit 0 only on a 200 answer. The container image uses this as its health check. Needs no schema, policies, or URL. |
 
 ### Startup checks
 
@@ -182,8 +183,8 @@ docker run --rm -p 127.0.0.1:8180:8180 \
 The build runs from the repository root. The final image is `gcr.io/distroless/cc-debian12`
 (pinned by digest), runs as the `nonroot` user, and contains only the binary. It reads the schema
 from `/etc/cedar-pdp/schema.cedarschema` and policies from `/etc/cedar-pdp/policies` unless
-`CEDAR_PDP_SCHEMA` and `CEDAR_PDP_POLICIES` say otherwise. The image has no shell, so health
-checks should call `GET /healthz` from outside the container.
+`CEDAR_PDP_SCHEMA` and `CEDAR_PDP_POLICIES` say otherwise. The image has no shell; its health
+check runs `cedar-pdp --health-check`, which asks the running service for `GET /healthz`.
 
 ### Exposure
 

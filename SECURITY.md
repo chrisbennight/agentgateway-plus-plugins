@@ -13,7 +13,7 @@ credit you in the advisory unless you prefer otherwise.
 ## Scope
 
 This policy covers the code and configuration in this repository: the companion service and the
-Cedar policy service, and the Docker Compose deployment and examples once they are added.
+Cedar policy service, and the Docker Compose deployment and examples.
 
 Problems in agentgateway itself should go to the agentgateway project, following its
 [security policy](https://github.com/agentgateway/agentgateway/security/policy). If you are not

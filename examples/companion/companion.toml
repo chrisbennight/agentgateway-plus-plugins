@@ -2,8 +2,8 @@
 # names are the placeholders of the other examples, and every connection is plain HTTP on the
 # examples' private network. See crates/companion/README.md ("The first slice").
 #
-# It matches examples/agentgateway/config.yaml (the "general" chat group and the "kserve-fraud"
-# KServe group), the example Cedar rules in examples/cedar, and the demo users of
+# It matches examples/agentgateway/config.yaml (the "general" chat and embedding group and the
+# "kserve-fraud" KServe group), the example Cedar rules in examples/cedar, and the demo users of
 # examples/keycloak. The one dollar budget is a database row, in budget.sql next to this file.
 
 [listen]
@@ -14,12 +14,13 @@ cost_reports = "0.0.0.0:4317"
 http = "0.0.0.0:9100"
 
 [database]
-# No password here: set COMPANION_DATABASE_PASSWORD if Postgres needs one.
+# No password here: set COMPANION_DATABASE_PASSWORD if Postgres needs one (compose.yaml sets it
+# from the environment file).
 url = "postgres://companion@postgres:5432/companion"
 
-# One chat group and one KServe group, named as in the agentgateway example's routes.
+# One chat and embedding group and one KServe group, named as in the agentgateway example's routes.
 [model_groups]
-general = ["general-chat"]
+general = ["general-chat", "general-embed"]
 kserve-fraud = ["fraud-detector"]
 
 # Every check asks the Cedar policy service (crates/cedar-pdp, loaded with examples/cedar), and
