@@ -12,6 +12,7 @@
 pub mod audit;
 pub mod authz;
 pub mod charging;
+pub mod health;
 pub mod money;
 pub mod period;
 pub mod server;

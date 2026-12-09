@@ -8,6 +8,7 @@
 #   MODEL_DELAY_MS  how long the fake model server waits before answering
 #   WORK_DIR        host directory holding keys/ and results/
 #   AUDIT_WRITERS   how many audit batches the prototype writes at the same time
+#   BENCH_USER      uid:gid the load generator runs as: the owner of WORK_DIR
 name: ledger-prototype-bench
 
 x-bench-image: &bench-image
@@ -26,7 +27,7 @@ x-gateway: &gateway
     model:
       condition: service_started
     ledger:
-      condition: service_started
+      condition: service_healthy
     collector:
       condition: service_started
 
@@ -51,6 +52,12 @@ services:
     environment:
       DATABASE_URL: postgres://ledger@postgres:5432/ledger
       AUDIT_WRITERS: ${AUDIT_WRITERS:-4}
+    # Healthy once the schema is applied, so setup never races it.
+    healthcheck:
+      test: ["CMD", "ledger-bench", "probe", "--url", "http://127.0.0.1:9100/ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 120
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,6 +91,9 @@ services:
     <<: *bench-image
     profiles: ["tools"]
     entrypoint: ["ledger-bench"]
+    # The host user, so the tool can write keys and results into directories the host user owns
+    # (on Linux a bind mount keeps host ownership; the image's own user could not write there).
+    user: "${BENCH_USER:?set BENCH_USER to uid:gid}"
     volumes:
       - ${WORK_DIR:?set WORK_DIR}/keys:/keys
       - ${WORK_DIR:?set WORK_DIR}/results:/results

@@ -15,6 +15,7 @@
 //! - `verify`: after a run, check that every answered request has its audit records and a charge,
 //!   and that the running totals equal the charges.
 //! - `duplicates`: send cost reports again and check that nothing is charged twice.
+//! - `probe`: exit successfully if a URL answers with success (the ledger's health check).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -71,8 +72,9 @@ async fn main() -> std::process::ExitCode {
         "overspend" => overspend(&options).await,
         "verify" => verify(&options).await,
         "duplicates" => duplicates(&options).await,
+        "probe" => probe(&options).await,
         _ => Err(format!(
-            "unknown command {command:?}; expected keys, model, setup, load, overspend, verify, or duplicates"
+            "unknown command {command:?}; expected keys, model, setup, load, overspend, verify, duplicates, or probe"
         )
         .into()),
     };
@@ -254,10 +256,42 @@ async fn database(options: &Options) -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
+/// Exits successfully if `--url` answers with a success status; used as a container health check.
+async fn probe(options: &Options) -> Result<()> {
+    let url = options.text("url", "http://127.0.0.1:9100/ready");
+    let reply = http_client(1)?.get(&url).send().await?;
+    if reply.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("{url} answered {}", reply.status()).into())
+    }
+}
+
+/// Waits until the ledger reports ready, which it does only once its schema is applied.
+async fn wait_for_ledger(options: &Options) -> Result<()> {
+    let url = options.text("ledger-ready", "http://ledger:9100/ready");
+    let client = http_client(1)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Ok(reply) = client.get(&url).send().await
+            && reply.status().is_success()
+        {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the ledger at {url} did not become ready").into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn setup(options: &Options) -> Result<()> {
+    wait_for_ledger(options).await?;
     let client = database(options).await?;
     client
-        .batch_execute("TRUNCATE budgets, budget_usage, audit_log, charges RESTART IDENTITY")
+        .batch_execute(
+            "TRUNCATE budgets, budget_usage, audit_log, charges, charge_batches RESTART IDENTITY",
+        )
         .await?;
     let population = options.population()?;
     let mut kinds = Vec::new();
@@ -310,6 +344,9 @@ fn http_client(concurrency: usize) -> Result<reqwest::Client> {
         .pool_max_idle_per_host(concurrency)
         .build()?)
 }
+
+/// Written in place of the request id of an answer that did not carry one.
+const MISSING_ID: &str = "answered-without-request-id";
 
 const CHAT_BODY: &str = r#"{"model":"bench-model","messages":[{"role":"user","content":"Hello"}]}"#;
 
@@ -443,10 +480,12 @@ async fn load(options: &Options) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&report)?);
     write_result(options, &label, &report)?;
     if let Some(path) = options.0.get("ids-out") {
+        // An answer without the echoed id is written as a line that is not an id, so the
+        // verification counts it as a failure instead of losing it.
         let ids: Vec<&str> = outcomes
             .iter()
             .filter(|outcome| outcome.status == 200)
-            .filter_map(|outcome| outcome.request_id.as_deref())
+            .map(|outcome| outcome.request_id.as_deref().unwrap_or(MISSING_ID))
             .collect();
         std::fs::write(path, ids.join("\n"))?;
     }
@@ -605,78 +644,48 @@ async fn overspend(options: &Options) -> Result<()> {
         let other = outcomes.len() - answered - refused;
         let charged = settle(&database, &user, answered as i64).await?;
 
-        // Every charge of this user, oldest batch first. A batch is one transaction; `now()`
-        // gives all its rows the same time, the moment the transaction began.
-        let rows = database
+        let charge_rows = database
             .query(
-                "SELECT c.request_id, c.cost_nanos,
-                        (extract(epoch FROM c.charged_at) * 1e6)::bigint
+                "SELECT c.request_id, c.cost_nanos, c.batch_id,
+                        (extract(epoch FROM b.commit_after) * 1e6)::bigint,
+                        (extract(epoch FROM b.committed_by) * 1e6)::bigint
                  FROM charges c
-                 JOIN audit_log a ON a.request_id = c.request_id AND a.stage = 'route'
-                 WHERE a.user_id = $1
-                 ORDER BY c.charged_at",
+                 JOIN charge_batches b ON b.id = c.batch_id
+                 JOIN audit_log a
+                   ON a.request_id = c.request_id AND a.stage = 'route' AND a.allowed
+                 WHERE a.user_id = $1",
                 &[&user],
             )
             .await?;
-        let mut cumulative = 0_i64;
-        let mut crossing: Option<i64> = None;
-        let mut spent_before_crossing = 0_i64;
-        let mut batch_times = Vec::new();
-        for row in &rows {
-            let cost: i64 = row.get(1);
-            let at: i64 = row.get(2);
-            if batch_times.last() != Some(&at) {
-                batch_times.push(at);
-            }
-            if crossing.is_none() && cumulative + cost >= limit_nanos {
-                crossing = Some(at);
-            }
-            cumulative += cost;
-        }
-        let total_nanos = cumulative;
-        let mut uncharged_at_crossing = 0_i64;
-        let mut uncharged_count = 0_u64;
-        let mut finished_but_unreported = 0_u64;
-        let mut report_delays_ms = Vec::new();
-        if let Some(crossing) = crossing {
-            for row in &rows {
-                let id: String = row.get(0);
-                let cost: i64 = row.get(1);
-                let at: i64 = row.get(2);
-                if at < crossing {
-                    spent_before_crossing += cost;
-                } else {
-                    uncharged_at_crossing += cost;
-                    uncharged_count += 1;
-                    if finished
-                        .get(&id)
-                        .is_some_and(|done| unix_micros(*done) < crossing)
-                    {
-                        finished_but_unreported += 1;
-                    }
-                }
-            }
-        }
-        for row in &rows {
-            let id: String = row.get(0);
-            let at: i64 = row.get(2);
-            if let Some(done) = finished.get(&id) {
-                report_delays_ms.push((at - unix_micros(*done)) as f64 / 1e3);
-            }
-        }
-        report_delays_ms.sort_by(f64::total_cmp);
-        let allows_after_crossing: i64 = match crossing {
-            None => 0,
-            Some(crossing) => database
-                .query_one(
-                    "SELECT count(*) FROM audit_log
-                     WHERE user_id = $1 AND stage = 'backend' AND allowed
-                       AND recorded_at > to_timestamp($2::float8 / 1e6) + interval '100 milliseconds'",
-                    &[&user, &(crossing as f64)],
-                )
-                .await?
-                .get(0),
-        };
+        let charges: Vec<ChargeRow> = charge_rows
+            .iter()
+            .map(|row| ChargeRow {
+                request_id: row.get(0),
+                cost_nanos: row.get(1),
+                batch_id: row.get(2),
+                commit_after: row.get(3),
+                committed_by: row.get(4),
+            })
+            .collect();
+        let decision_rows = database
+            .query(
+                "SELECT request_id, allowed, reason,
+                        (extract(epoch FROM budgets_read_from) * 1e6)::bigint,
+                        (extract(epoch FROM budgets_read_until) * 1e6)::bigint
+                 FROM audit_log WHERE user_id = $1 AND stage = 'backend'",
+                &[&user],
+            )
+            .await?;
+        let decisions: Vec<Decision> = decision_rows
+            .iter()
+            .map(|row| Decision {
+                request_id: row.get(0),
+                allowed: row.get(1),
+                withdrawn: row.get::<_, String>(2).starts_with("refused"),
+                read_from: row.get(3),
+                read_until: row.get(4),
+            })
+            .collect();
         let spent: i64 = database
             .query_one(
                 "SELECT coalesce(sum(u.spent_nanos), 0)::bigint FROM budget_usage u
@@ -686,30 +695,18 @@ async fn overspend(options: &Options) -> Result<()> {
             )
             .await?
             .get(0);
-        let overspend = spent - limit_nanos;
+        let finished_micros: HashMap<String, i64> = finished
+            .iter()
+            .map(|(id, time)| (id.clone(), unix_micros(*time)))
+            .collect();
+        let analysis = analyse(limit_nanos, spent, &charges, &decisions, &finished_micros);
         let result = json!({
             "run": run,
             "answered": answered,
             "refused_429": refused,
             "other_outcomes": other,
             "charged": charged,
-            "limit": format_dollars(limit_nanos),
-            "spent": format_dollars(spent),
-            "ledger_total_equals_spent": total_nanos == spent,
-            "overspend": format_dollars(overspend),
-            "overspend_requests": overspend as f64 / COST_PER_REQUEST_NANOS as f64,
-            "spent_before_crossing": format_dollars(spent_before_crossing),
-            "uncharged_at_crossing": format_dollars(uncharged_at_crossing),
-            "uncharged_requests_at_crossing": uncharged_count,
-            "of_which_finished_but_unreported": finished_but_unreported,
-            "of_which_still_running": uncharged_count - finished_but_unreported,
-            "overspend_within_bound": overspend <= uncharged_at_crossing,
-            "allows_starting_100ms_after_crossing": allows_after_crossing,
-            "charge_batches": batch_times.len(),
-            "report_delay_ms": {
-                "p50": quantile(&report_delays_ms, 0.5),
-                "max": report_delays_ms.last(),
-            },
+            "analysis": analysis.to_json(),
         });
         println!("{}", serde_json::to_string(&result)?);
         results.push(result);
@@ -717,6 +714,246 @@ async fn overspend(options: &Options) -> Result<()> {
     let report = json!({"label": label, "concurrency": concurrency, "runs": results});
     write_result(options, &label, &report)?;
     Ok(())
+}
+
+/// One charge of the user under test, with its batch's commit window (microseconds since the
+/// epoch on Postgres's clock).
+struct ChargeRow {
+    request_id: String,
+    cost_nanos: i64,
+    batch_id: i64,
+    commit_after: i64,
+    committed_by: Option<i64>,
+}
+
+/// One backend check decision for the user under test.
+struct Decision {
+    request_id: String,
+    allowed: bool,
+    /// A refusal written because the check failed after deciding; any allow for the same request
+    /// was not delivered.
+    withdrawn: bool,
+    read_from: Option<i64>,
+    read_until: Option<i64>,
+}
+
+/// How an allow relates to the commit of the charge that took spending past the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    /// The budget read ended before the commit began: it cannot have seen the charge.
+    Before,
+    /// The budget read overlapped the commit: it may have read the snapshot before it.
+    Overlapping,
+    /// The budget read began after the commit was known to be done: it saw the charge, so an
+    /// allow is a failure of the check.
+    After,
+}
+
+fn classify(
+    read_from: i64,
+    read_until: i64,
+    commit_after: i64,
+    committed_by: Option<i64>,
+) -> Admission {
+    if read_until < commit_after {
+        Admission::Before
+    } else if committed_by.is_some_and(|committed| read_from > committed) {
+        Admission::After
+    } else {
+        Admission::Overlapping
+    }
+}
+
+/// The overspend of one run compared with the design's bound.
+///
+/// - Overspend is the final spending of the user's hourly budget (read from the running totals)
+///   minus its limit.
+/// - The crossing batch is the first charge batch, in commit order, after which the charges of
+///   this user reach the limit. Its commit happened between `commit_after` and `committed_by`.
+/// - The bound is the eventual cost of the requests whose backend check allowed them before that
+///   commit (their budget read ended before it began, or overlapped it) and that were not charged
+///   by an earlier batch: requests still running or whose report had not arrived.
+/// - An allow whose budget read began after the commit was done is a violation, and so is a
+///   charge for a request with no backend allow. Either makes the bound fail.
+#[derive(Debug, Default, PartialEq)]
+struct Analysis {
+    limit_nanos: i64,
+    spent_nanos: i64,
+    reached_limit: bool,
+    spent_before_crossing_nanos: i64,
+    bound_nanos: i64,
+    bound_requests: u64,
+    bound_requests_finished_before_commit: u64,
+    allows_before: u64,
+    allows_overlapping: u64,
+    /// How far the overlapping reads extended past the start of the commit, at most (ms).
+    overlap_max_ms: f64,
+    allows_after: u64,
+    allows_without_read_time: u64,
+    allows_withdrawn: u64,
+    charged_without_allow: u64,
+    allowed_never_charged: u64,
+    commit_window_ms: Option<f64>,
+    report_delay_ms: Vec<f64>,
+}
+
+impl Analysis {
+    fn overspend_nanos(&self) -> i64 {
+        self.spent_nanos - self.limit_nanos
+    }
+
+    fn holds(&self) -> bool {
+        self.allows_after == 0
+            && self.charged_without_allow == 0
+            && self.overspend_nanos() <= self.bound_nanos
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "limit": format_dollars(self.limit_nanos),
+            "spent": format_dollars(self.spent_nanos),
+            "reached_limit": self.reached_limit,
+            "overspend": format_dollars(self.overspend_nanos()),
+            "overspend_requests": self.overspend_nanos() as f64 / COST_PER_REQUEST_NANOS as f64,
+            "bound": format_dollars(self.bound_nanos),
+            "bound_requests": self.bound_requests,
+            "bound_requests_finished_before_commit": self.bound_requests_finished_before_commit,
+            "spent_before_crossing": format_dollars(self.spent_before_crossing_nanos),
+            "bound_holds": self.holds(),
+            "allows_before_commit": self.allows_before,
+            "allows_overlapping_commit": self.allows_overlapping,
+            "overlap_max_ms": self.overlap_max_ms,
+            "allows_after_commit": self.allows_after,
+            "allows_without_read_time": self.allows_without_read_time,
+            "allows_withdrawn_after_failed_check": self.allows_withdrawn,
+            "charged_without_allow": self.charged_without_allow,
+            "allowed_never_charged": self.allowed_never_charged,
+            "crossing_commit_window_ms": self.commit_window_ms,
+            "report_delay_ms": {
+                "p50": quantile(&self.report_delay_ms, 0.5),
+                "max": self.report_delay_ms.last(),
+            },
+        })
+    }
+}
+
+fn analyse(
+    limit_nanos: i64,
+    spent_nanos: i64,
+    charges: &[ChargeRow],
+    decisions: &[Decision],
+    finished: &HashMap<String, i64>,
+) -> Analysis {
+    let mut analysis = Analysis {
+        limit_nanos,
+        spent_nanos,
+        ..Analysis::default()
+    };
+    // Batches in commit order. Batches charging the same user update the same running-total row,
+    // so they commit one after another, in the order of their `commit_after`.
+    let mut batches: Vec<(i64, i64, Option<i64>, i64)> = Vec::new();
+    for charge in charges {
+        match batches.iter_mut().find(|batch| batch.0 == charge.batch_id) {
+            Some(batch) => batch.3 += charge.cost_nanos,
+            None => batches.push((
+                charge.batch_id,
+                charge.commit_after,
+                charge.committed_by,
+                charge.cost_nanos,
+            )),
+        }
+    }
+    batches.sort_by_key(|batch| batch.1);
+    let mut cumulative = 0;
+    let mut crossing = None;
+    let mut earlier_batches = HashSet::new();
+    for (id, commit_after, committed_by, cost) in &batches {
+        if cumulative + cost >= limit_nanos {
+            crossing = Some((*commit_after, *committed_by));
+            break;
+        }
+        cumulative += cost;
+        earlier_batches.insert(*id);
+    }
+    analysis.spent_before_crossing_nanos = cumulative;
+    let cost_of: HashMap<&str, (i64, i64)> = charges
+        .iter()
+        .map(|charge| {
+            (
+                charge.request_id.as_str(),
+                (charge.cost_nanos, charge.batch_id),
+            )
+        })
+        .collect();
+    for charge in charges {
+        if let Some(done) = finished.get(&charge.request_id) {
+            analysis
+                .report_delay_ms
+                .push((charge.commit_after - done) as f64 / 1e3);
+        }
+    }
+    analysis.report_delay_ms.sort_by(f64::total_cmp);
+
+    let withdrawn: HashSet<&str> = decisions
+        .iter()
+        .filter(|decision| decision.withdrawn)
+        .map(|decision| decision.request_id.as_str())
+        .collect();
+    // The earliest-reading allow of each request admitted it.
+    let mut admitted: HashMap<&str, &Decision> = HashMap::new();
+    for decision in decisions.iter().filter(|decision| decision.allowed) {
+        if withdrawn.contains(decision.request_id.as_str()) {
+            analysis.allows_withdrawn += 1;
+            continue;
+        }
+        let entry = admitted.entry(&decision.request_id).or_insert(decision);
+        if decision.read_until < entry.read_until {
+            *entry = decision;
+        }
+    }
+    analysis.charged_without_allow = charges
+        .iter()
+        .filter(|charge| !admitted.contains_key(charge.request_id.as_str()))
+        .count() as u64;
+    analysis.allowed_never_charged = admitted
+        .keys()
+        .filter(|id| !cost_of.contains_key(*id))
+        .count() as u64;
+
+    let Some((commit_after, committed_by)) = crossing else {
+        return analysis;
+    };
+    analysis.reached_limit = true;
+    analysis.commit_window_ms = committed_by.map(|done| (done - commit_after) as f64 / 1e3);
+    for (id, decision) in &admitted {
+        let (Some(read_from), Some(read_until)) = (decision.read_from, decision.read_until) else {
+            analysis.allows_without_read_time += 1;
+            continue;
+        };
+        match classify(read_from, read_until, commit_after, committed_by) {
+            Admission::Before => analysis.allows_before += 1,
+            Admission::Overlapping => {
+                analysis.allows_overlapping += 1;
+                analysis.overlap_max_ms = analysis
+                    .overlap_max_ms
+                    .max((read_until - commit_after) as f64 / 1e3);
+            }
+            Admission::After => {
+                analysis.allows_after += 1;
+                continue;
+            }
+        }
+        if let Some((cost, batch)) = cost_of.get(id)
+            && !earlier_batches.contains(batch)
+        {
+            analysis.bound_nanos += cost;
+            analysis.bound_requests += 1;
+            if finished.get(*id).is_some_and(|done| *done < commit_after) {
+                analysis.bound_requests_finished_before_commit += 1;
+            }
+        }
+    }
+    analysis
 }
 
 fn quantile(sorted: &[f64], quantile: f64) -> Option<f64> {
@@ -772,10 +1009,15 @@ async fn settle(database: &tokio_postgres::Client, user: &str, expected: i64) ->
 async fn verify(options: &Options) -> Result<()> {
     let label = options.text("label", "verify");
     let ids_path = options.text("ids", "/results/ids.txt");
-    let answered: Vec<String> = std::fs::read_to_string(&ids_path)?
+    let lines: Vec<String> = std::fs::read_to_string(&ids_path)?
         .lines()
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
+        .collect();
+    let answered_without_request_id = lines.iter().filter(|line| *line == MISSING_ID).count();
+    let answered: Vec<String> = lines
+        .into_iter()
+        .filter(|line| line != MISSING_ID)
         .collect();
     let database = database(options).await?;
 
@@ -863,7 +1105,8 @@ async fn verify(options: &Options) -> Result<()> {
     let stats = ledger_stats(options).await?;
     let report = json!({
         "label": label,
-        "answered": answered.len(),
+        "answered": answered.len() + answered_without_request_id,
+        "answered_without_request_id": answered_without_request_id,
         "answered_without_route_audit_record": without_route_record,
         "answered_without_backend_audit_record": without_backend_record,
         "answered_without_charge": without_charge,
@@ -911,7 +1154,7 @@ async fn duplicates(options: &Options) -> Result<()> {
     let database = database(options).await?;
     let picked = database
         .query(
-            "SELECT request_id, cost_nanos FROM charges ORDER BY charged_at LIMIT $1",
+            "SELECT request_id, cost_nanos FROM charges ORDER BY batch_id, request_id LIMIT $1",
             &[&sample],
         )
         .await?;
@@ -981,4 +1224,129 @@ async fn totals(database: &tokio_postgres::Client) -> Result<(i64, i64)> {
         )
         .await?;
     Ok((row.get(0), row.get(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn charge(id: &str, batch_id: i64, commit_after: i64) -> ChargeRow {
+        ChargeRow {
+            request_id: id.to_owned(),
+            cost_nanos: COST_PER_REQUEST_NANOS,
+            batch_id,
+            commit_after,
+            committed_by: Some(commit_after + 5),
+        }
+    }
+
+    fn allow(id: &str, read_from: i64, read_until: i64) -> Decision {
+        Decision {
+            request_id: id.to_owned(),
+            allowed: true,
+            withdrawn: false,
+            read_from: Some(read_from),
+            read_until: Some(read_until),
+        }
+    }
+
+    /// Limit of two requests. Batch 1 (commit at 100) charges a; batch 2 (commit at 200) charges
+    /// b and c and crosses the limit; d is charged later.
+    fn charges() -> Vec<ChargeRow> {
+        vec![
+            charge("a", 1, 100),
+            charge("b", 2, 200),
+            charge("c", 2, 200),
+            charge("d", 3, 300),
+        ]
+    }
+
+    #[test]
+    fn requests_admitted_before_the_crossing_commit_make_up_the_bound() {
+        let decisions = [
+            allow("a", 10, 11),
+            allow("b", 20, 21),
+            allow("c", 150, 151),
+            allow("d", 190, 199),
+        ];
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &decisions,
+            &HashMap::new(),
+        );
+        assert!(analysis.reached_limit);
+        assert_eq!(analysis.spent_before_crossing_nanos, COST_PER_REQUEST_NANOS);
+        assert_eq!(analysis.bound_nanos, 3 * COST_PER_REQUEST_NANOS);
+        assert_eq!(analysis.overspend_nanos(), 2 * COST_PER_REQUEST_NANOS);
+        assert_eq!(analysis.allows_after, 0);
+        assert!(analysis.holds());
+    }
+
+    #[test]
+    fn an_allow_after_the_crossing_commit_fails_the_bound() {
+        let decisions = [
+            allow("a", 10, 11),
+            allow("b", 20, 21),
+            allow("c", 150, 151),
+            // Read after the crossing batch was committed, and still allowed.
+            allow("d", 210, 211),
+        ];
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &decisions,
+            &HashMap::new(),
+        );
+        assert_eq!(analysis.allows_after, 1);
+        assert_eq!(analysis.bound_nanos, 2 * COST_PER_REQUEST_NANOS);
+        // The amounts alone would still pass (the limit had a request's worth of room left), so
+        // the late allow itself fails the run.
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn spending_beyond_the_charges_fails_the_bound() {
+        let decisions = [
+            allow("a", 10, 11),
+            allow("b", 20, 21),
+            allow("c", 150, 151),
+            allow("d", 190, 199),
+        ];
+        // The running total says more was spent than these requests cost (a double charge).
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            6 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &decisions,
+            &HashMap::new(),
+        );
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn reads_overlapping_the_commit_are_counted_separately() {
+        assert_eq!(classify(190, 199, 200, Some(205)), Admission::Before);
+        assert_eq!(classify(198, 201, 200, Some(205)), Admission::Overlapping);
+        assert_eq!(classify(204, 210, 200, Some(205)), Admission::Overlapping);
+        assert_eq!(classify(206, 210, 200, Some(205)), Admission::After);
+        // Without a known end of the commit, nothing can be shown to come after it.
+        assert_eq!(classify(900, 901, 200, None), Admission::Overlapping);
+    }
+
+    #[test]
+    fn a_charge_without_an_allow_fails_the_bound() {
+        let decisions = [allow("a", 10, 11), allow("b", 20, 21), allow("c", 150, 151)];
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &decisions,
+            &HashMap::new(),
+        );
+        assert_eq!(analysis.charged_without_allow, 1);
+        assert!(!analysis.holds());
+    }
 }

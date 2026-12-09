@@ -86,17 +86,14 @@ impl BudgetState {
 /// zero; no period arithmetic is needed in SQL. Rows starting after `now` are ignored, so an
 /// instance whose clock runs ahead and charges the next period early cannot hide this period's
 /// spending.
-pub async fn budgets_for(
-    pool: &Pool,
-    identity: &Identity,
-    now: i64,
-) -> Result<Vec<BudgetState>, Error> {
+pub async fn budgets_for(pool: &Pool, identity: &Identity, now: i64) -> Result<BudgetRead, Error> {
     let client = pool.get().await?;
     let statement = client
         .prepare_cached(
             "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
                     floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
-                    floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos
+                    floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos,
+                    statement_timestamp(), clock_timestamp()
              FROM budgets b
              LEFT JOIN LATERAL (
                  SELECT period_start, spent_nanos FROM budget_usage
@@ -114,35 +111,52 @@ pub async fn budgets_for(
             &[&identity.user, &identity.team, &identity.org, &(now as f64)],
         )
         .await?;
-    rows.iter()
-        .map(|row| {
-            let definition = BudgetDefinition::from_columns(
-                row.try_get(0)?,
-                row.try_get(1)?,
-                row.try_get(2)?,
-                row.try_get(3)?,
-                row.try_get(4)?,
-                row.try_get(5)?,
-                row.try_get(6)?,
-            )?;
-            let latest_start: Option<i64> = row.try_get(7)?;
-            let latest_spent: Option<i64> = row.try_get(8)?;
-            let period_start = definition.period.start(now);
-            let spent_nanos = match (latest_start, latest_spent) {
-                (Some(start), Some(spent)) if start == period_start => spent,
-                _ => 0,
-            };
-            Ok(BudgetState {
-                id: definition.id,
-                owner_kind: definition.owner_kind,
-                owner_id: definition.owner_id,
-                period: definition.period,
-                limit_nanos: definition.limit_nanos,
-                period_start,
-                spent_nanos,
-            })
-        })
-        .collect()
+    let mut read = BudgetRead::default();
+    for row in &rows {
+        let definition = BudgetDefinition::from_columns(
+            row.try_get(0)?,
+            row.try_get(1)?,
+            row.try_get(2)?,
+            row.try_get(3)?,
+            row.try_get(4)?,
+            row.try_get(5)?,
+            row.try_get(6)?,
+        )?;
+        let latest_start: Option<i64> = row.try_get(7)?;
+        let latest_spent: Option<i64> = row.try_get(8)?;
+        let read_from: SystemTime = row.try_get(9)?;
+        let read_until: SystemTime = row.try_get(10)?;
+        read.read_from = Some(read.read_from.map_or(read_from, |time| time.min(read_from)));
+        read.read_until = Some(
+            read.read_until
+                .map_or(read_until, |time| time.max(read_until)),
+        );
+        let period_start = definition.period.start(now);
+        let spent_nanos = match (latest_start, latest_spent) {
+            (Some(start), Some(spent)) if start == period_start => spent,
+            _ => 0,
+        };
+        read.budgets.push(BudgetState {
+            id: definition.id,
+            owner_kind: definition.owner_kind,
+            owner_id: definition.owner_id,
+            period: definition.period,
+            limit_nanos: definition.limit_nanos,
+            period_start,
+            spent_nanos,
+        });
+    }
+    Ok(read)
+}
+
+/// The budgets that apply to a request and when they were read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BudgetRead {
+    pub budgets: Vec<BudgetState>,
+    /// When the read began and ended on Postgres's clock; the snapshot it read was taken in
+    /// between. Empty when no budget applies.
+    pub read_from: Option<SystemTime>,
+    pub read_until: Option<SystemTime>,
 }
 
 /// A budget as stored, without its spending.
@@ -228,6 +242,13 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
     let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
+    let batch_id: i64 = transaction
+        .query_one(
+            "INSERT INTO charge_batches DEFAULT VALUES RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
     let insert = transaction
         .prepare_cached(
             "WITH input AS (
@@ -240,8 +261,8 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
                    ON a.request_id = i.request_id AND a.stage = 'route' AND a.allowed
              ),
              inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at)
-                 SELECT request_id, cost_nanos, recorded_at FROM matched
+                 INSERT INTO charges (request_id, cost_nanos, started_at, batch_id)
+                 SELECT request_id, cost_nanos, recorded_at, $3 FROM matched
                  -- Overlapping batches insert in the same order, so they cannot deadlock.
                  ORDER BY request_id
                  ON CONFLICT (request_id) DO NOTHING
@@ -252,7 +273,9 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
              FROM matched m LEFT JOIN inserted ins USING (request_id)",
         )
         .await?;
-    let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
+    let rows = transaction
+        .query(&insert, &[&request_ids, &costs, &batch_id])
+        .await?;
     let mut new_charges = Vec::new();
     let mut duplicates = within_batch_duplicates;
     let mut without_identity = 0_u64;
@@ -283,7 +306,8 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
         unmatched: (request_ids.len() - rows.len()) as u64 + without_identity,
     };
     if new_charges.is_empty() {
-        transaction.commit().await?;
+        commit_batch(transaction, batch_id).await?;
+        record_commit(&client, batch_id).await;
         return Ok(outcome);
     }
 
@@ -312,7 +336,7 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
         .await?;
     let mut budgets = Vec::with_capacity(budget_rows.len());
     for row in &budget_rows {
-        budgets.push(BudgetDefinition::from_columns(
+        let definition = BudgetDefinition::from_columns(
             row.try_get(0)?,
             row.try_get(1)?,
             row.try_get(2)?,
@@ -320,7 +344,14 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
             row.try_get(4)?,
             row.try_get(5)?,
             row.try_get(6)?,
-        )?);
+        );
+        match definition {
+            Ok(definition) => budgets.push(definition),
+            // A budget the code cannot read is not charged, so it cannot hold up the charges of
+            // everyone else in the batch. Its owner's checks fail on the same budget and refuse,
+            // so the owner cannot spend while it is broken.
+            Err(error) => tracing::error!(%error, "skipping a budget that cannot be read"),
+        }
     }
 
     let additions = usage_additions(&budgets, &new_charges);
@@ -351,8 +382,38 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
         .await?;
     let parameters: [&(dyn ToSql + Sync); 3] = [&budget_ids, &period_starts, &amounts];
     transaction.execute(&upsert, &parameters).await?;
-    transaction.commit().await?;
+    commit_batch(transaction, batch_id).await?;
+    record_commit(&client, batch_id).await;
     Ok(outcome)
+}
+
+/// Writes the time just before the commit, then commits.
+async fn commit_batch(
+    transaction: deadpool_postgres::Transaction<'_>,
+    batch_id: i64,
+) -> Result<(), Error> {
+    transaction
+        .execute(
+            "UPDATE charge_batches SET commit_after = clock_timestamp() WHERE id = $1",
+            &[&batch_id],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Writes the time just after a batch committed. The charge itself is already durable, so a
+/// failure here is only logged; the batch then has no upper bound on its commit time.
+async fn record_commit(client: &tokio_postgres::Client, batch_id: i64) {
+    let written = client
+        .execute(
+            "UPDATE charge_batches SET committed_by = clock_timestamp() WHERE id = $1",
+            &[&batch_id],
+        )
+        .await;
+    if let Err(error) = written {
+        tracing::warn!(%error, batch_id, "could not record when a charge batch committed");
+    }
 }
 
 /// The distinct request ids of a batch, sorted, with their costs, and how many reports repeated

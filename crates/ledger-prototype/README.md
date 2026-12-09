@@ -13,7 +13,9 @@ are in [docs/ledger-prototype.md](../../docs/ledger-prototype.md).
   budget of the user, their team, and their organization in one query, writes an audit record,
   waits until it is durable, and only then answers. The route check also hands out the request id
   `x-agw-plus-request-id`. A used-up budget gets a 429 naming the budget, its period, and its reset
-  time; any error or a check slower than 250 ms gets a 503 refusal.
+  time; any error or a check slower than 250 ms gets a 503 refusal, and the audit log then ends
+  with a refusal for that check even if an allow record was already queued. The service answers
+  `GET /ready` on port 9100 once its schema is applied.
 - **Audit log with group commit** (`src/audit.rs`): records are queued, and a few writer tasks
   each insert everything queued so far in one statement, so many checks share one commit while
   each still waits for its own record.

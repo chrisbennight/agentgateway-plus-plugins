@@ -18,6 +18,7 @@ use crate::Error;
 use crate::audit::AuditLog;
 use crate::authz::Checks;
 use crate::charging::Receiver;
+use crate::health::Health;
 use crate::stats::{self, Stats};
 use crate::store;
 
@@ -62,21 +63,26 @@ impl Settings {
 
 /// Connects to Postgres, applies the schema, and serves until a serve loop fails.
 pub async fn run(settings: Settings) -> Result<(), Error> {
+    // The counters and the readiness endpoint come up first, so a caller can wait for `/ready`,
+    // which answers 200 only once the schema is applied.
+    let stats = Arc::new(Stats::default());
+    let health = Arc::new(Health::default());
+    let stats_listener = tokio::net::TcpListener::bind(settings.stats_addr).await?;
+    let stats_server = axum::serve(stats_listener, stats::router(stats.clone(), health.clone()));
+    let stats_task = tokio::spawn(async move { stats_server.await });
+
     let pool = connect(&settings.database_url, settings.pool_size)?;
     wait_for_database(&pool).await?;
     store::apply_schema(&pool).await?;
+    health.mark_schema_applied();
 
-    let stats = Arc::new(Stats::default());
     let checks = Checks {
         pool: pool.clone(),
-        audit: AuditLog::start(pool.clone(), settings.audit_writers),
+        audit: AuditLog::start(pool.clone(), settings.audit_writers, health),
         stats: stats.clone(),
         deadline: settings.check_deadline,
     };
-    let receiver = Receiver {
-        pool,
-        stats: stats.clone(),
-    };
+    let receiver = Receiver { pool, stats };
     tracing::info!(?settings.check_addr, ?settings.otlp_addr, ?settings.stats_addr, "serving");
     let check_server = Server::builder()
         .add_service(AuthorizationServer::new(checks))
@@ -85,12 +91,10 @@ pub async fn run(settings: Settings) -> Result<(), Error> {
         // The OpenTelemetry Collector compresses exports with gzip by default.
         .add_service(LogsServiceServer::new(receiver).accept_compressed(CompressionEncoding::Gzip))
         .serve(settings.otlp_addr);
-    let stats_listener = tokio::net::TcpListener::bind(settings.stats_addr).await?;
-    let stats_server = axum::serve(stats_listener, stats::router(stats));
     tokio::select! {
         result = check_server => result?,
         result = otlp_server => result?,
-        result = stats_server => result?,
+        result = stats_task => result??,
     }
     Err("a server stopped".into())
 }

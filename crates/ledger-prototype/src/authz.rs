@@ -28,7 +28,7 @@ use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::rpc;
 use tonic::{Request, Response, Status};
 
-use crate::audit::{AuditLog, AuditRecord, Stage};
+use crate::audit::{AuditLog, AuditRecord, Cancelled, Stage, Ticket};
 use crate::money::format_dollars;
 use crate::period::rfc3339;
 use crate::stats::Stats;
@@ -69,14 +69,16 @@ impl Authorization for Checks {
                 return Ok(Response::new(unavailable()));
             }
         };
-        let failure = match tokio::time::timeout(self.deadline, self.decide(&subject)).await {
+        let ticket = Ticket::default();
+        let decided = tokio::time::timeout(self.deadline, self.decide(&subject, &ticket)).await;
+        let failure = match decided {
             Ok(Ok(answer)) => return Ok(Response::new(answer)),
             Ok(Err(error)) => error.to_string(),
             Err(_) => format!("ran out of time after {:?}", self.deadline),
         };
         self.stats.count_check_failure();
         tracing::warn!(error = %failure, "check failed; refusing");
-        self.record_refusal_after_failure(subject, failure);
+        self.record_refusal_after_failure(subject, &ticket, failure);
         Ok(Response::new(unavailable()))
     }
 }
@@ -120,33 +122,41 @@ impl Subject {
             org: self.identity.as_ref().map(|identity| identity.org.clone()),
             allowed,
             reason,
+            budgets_read_from: None,
+            budgets_read_until: None,
         }
     }
 }
 
 impl Checks {
-    /// Records that the caller was refused because the check failed or ran out of time.
+    /// Makes the audit log end with the refusal the caller received after a failed check.
     ///
-    /// The check may already have queued an allow record, which then commits although the caller
-    /// never received the allow. The refusal record follows it for the same request id and
-    /// stage, so the latest record is always what the caller received. It is written in the
-    /// background because the caller's answer does not depend on it; if Postgres is unavailable
-    /// it cannot be written, and the failure is logged.
-    fn record_refusal_after_failure(&self, subject: Subject, failure: String) {
+    /// If the check's record was queued but not yet taken by a writer, the writer now writes it as
+    /// a refusal. If a writer had already taken it, it may be committed as an allow, so a refusal
+    /// record for the same request id and stage follows it, retried until it is written (the
+    /// service stops being ready if it cannot be). If nothing was queued, a refusal record is
+    /// written once in the background; no allow exists that it would need to correct.
+    fn record_refusal_after_failure(&self, subject: Subject, ticket: &Ticket, failure: String) {
         let record = subject.record(
             SystemTime::now(),
             false,
             format!("refused because the check failed: {failure}"),
         );
-        let audit = self.audit.clone();
-        tokio::spawn(async move {
-            if let Err(error) = audit.record(record).await {
-                tracing::warn!(%error, "could not record a refusal after a failed check");
+        match ticket.cancel() {
+            Cancelled::WillBeWrittenAsRefusal => {}
+            Cancelled::AlreadyTaken => self.audit.record_until_written(record),
+            Cancelled::NothingQueued => {
+                let audit = self.audit.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = audit.record(record).await {
+                        tracing::warn!(%error, "could not record a refusal after a failed check");
+                    }
+                });
             }
-        });
+        }
     }
 
-    async fn decide(&self, subject: &Subject) -> Result<CheckResponse, Error> {
+    async fn decide(&self, subject: &Subject, ticket: &Ticket) -> Result<CheckResponse, Error> {
         let recorded_at = SystemTime::now();
         let started = Instant::now();
         let stage = subject.stage;
@@ -154,7 +164,7 @@ impl Checks {
         let Some(identity) = &subject.identity else {
             let record =
                 subject.record(recorded_at, false, "no usable identity in the check".into());
-            self.audit.record(record).await?;
+            self.audit.record_with(record, ticket).await?;
             self.stats.count_refusal(stage);
             return Ok(denied(
                 403,
@@ -164,8 +174,11 @@ impl Checks {
         };
         let mut record = subject.record(recorded_at, false, String::new());
 
-        let budgets =
+        let read =
             store::budgets_for(&self.pool, identity, store::epoch_seconds(recorded_at)).await?;
+        let budgets = read.budgets;
+        record.budgets_read_from = read.read_from;
+        record.budgets_read_until = read.read_until;
         let budgets_read = started.elapsed();
         // When several budgets are used up, the caller must wait for the last of them to reset.
         let blocking = budgets
@@ -187,7 +200,7 @@ impl Checks {
             }
         };
         let allowed = record.allowed;
-        self.audit.record(record).await?;
+        self.audit.record_with(record, ticket).await?;
         let total = started.elapsed();
         if total > SLOW_CHECK {
             tracing::warn!(?budgets_read, audit_write = ?(total - budgets_read), "slow check");

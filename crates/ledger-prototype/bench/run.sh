@@ -25,7 +25,12 @@ AGW_IMAGE="$(tr -d '[:space:]' < "$root/deploy/agentgateway.image")"
 export AGW_IMAGE
 export GATEWAY_CONFIG="${GATEWAY_CONFIG:-direct}"
 export MODEL_DELAY_MS="${MODEL_DELAY_MS:-0}"
+# The load generator runs as the user running this script, who owns the key and result
+# directories it writes into.
+BENCH_USER="$(id -u):$(id -g)"
+export BENCH_USER
 results="$WORK_DIR/results"
+mkdir -p "$WORK_DIR/keys" "$results"
 
 compose() {
   docker compose --file "$here/compose.yaml" "$@"

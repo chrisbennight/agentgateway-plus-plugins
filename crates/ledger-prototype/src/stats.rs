@@ -1,4 +1,4 @@
-//! Counters the measurements read over HTTP (`GET /stats`).
+//! Counters the measurements read over HTTP (`GET /stats`), and readiness (`GET /ready`).
 //!
 //! PROTOTYPE: the companion service will export metrics in Prometheus format instead.
 
@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::get;
 use serde_json::{Value, json};
 
 use crate::audit::Stage;
+use crate::health::Health;
 use crate::store::ChargeOutcome;
 
 #[derive(Default)]
@@ -93,11 +95,24 @@ impl Stats {
     }
 }
 
-/// The HTTP routes serving the counters.
-pub fn router(stats: Arc<Stats>) -> Router {
-    Router::new().route("/stats", get(serve)).with_state(stats)
+/// The HTTP routes serving the counters (`/stats`) and readiness (`/ready`).
+pub fn router(stats: Arc<Stats>, health: Arc<Health>) -> Router {
+    Router::new()
+        .route("/stats", get(serve))
+        .with_state(stats)
+        .route("/ready", get(ready).with_state(health))
 }
 
 async fn serve(State(stats): State<Arc<Stats>>) -> Json<Value> {
     Json(stats.snapshot())
+}
+
+async fn ready(State(health): State<Arc<Health>>) -> (StatusCode, String) {
+    match health.status() {
+        Ok(()) => (StatusCode::OK, "ready\n".to_owned()),
+        Err(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("not ready: {reason}\n"),
+        ),
+    }
 }

@@ -10,17 +10,17 @@ request after the response from agentgateway's cost reports.
 **The design holds. No change to the architecture is needed.** Several details must be built into
 the companion service; they are listed under [What the companion service must do](#what-the-companion-service-must-do).
 
-- **Check first, charge after:** holds. In 15 overspend runs, no check that started more than
-  100 ms after the transaction of the charge that pushed the budget past its limit began allowed a
-  request (the measurement does not look closer than that), and spending never went over by more
-  than the cost of the requests not yet charged at that moment, which is the bound the design
-  states.
+- **Check first, charge after:** holds. In 15 overspend runs, no backend check whose budget read
+  began after the commit of the charge that pushed the budget past its limit allowed a request,
+  and spending never went over by more than the cost of the requests allowed before that commit
+  and not yet charged, which is the bound the design states (see
+  [Overspend at a limit](#overspend-at-a-limit) for how this is measured).
 - **How big the overspend is:** the requests not yet charged are the ones still running plus the
   ones that finished within roughly the last second, because agentgateway sends its cost reports
-  in batches (about once a second, or sooner when a few hundred are waiting). With model calls that take a second,
-  50 concurrent requests went over a $0.05 limit by exactly the 50 requests in flight. With an
-  instant fake model, one user sending as fast as possible went over by about 1,100 requests in
-  the fraction of a second before the first report arrived. The design's description of the bound
+  in batches (about once a second, or sooner when a few hundred are waiting). With model calls
+  that take a second, 50 concurrent requests went over a $0.05 limit by exactly the 50 requests in
+  flight. With an instant fake model, one user sending as fast as possible went over by about
+  1,100 to 1,500 requests in the fraction of a second before the first report arrived. The design's description of the bound
   is right; it now says how large it gets.
 - **Postgres ledger with group-committed audit records:** fast enough. Two gateways with the
   prototype handled about 7,200 requests per second (14,500 checks per second) on a shared laptop,
@@ -156,29 +156,62 @@ stays low.
 
 One new user per run with a $0.05 hourly limit (50 requests' worth) and no other limit in reach.
 50 workers send requests as the same user, split over both gateways; each stops at its first 429.
-After the run, the measurement waits until every answered request is charged. "Uncharged when the
-limit was reached" is the cost of every request allowed but not yet charged when the charge that
-crossed the limit was committed: the bound the design states.
+After the run, the measurement waits until every answered request is charged.
 
-| Variant | Runs | Overspend (median, max) | Uncharged when the limit was reached (median, max) | Allowed by checks starting over 100 ms after the crossing charge's transaction began |
-|---|---|---|---|---|
-| Instant model, reports sent directly | 5 | $1.075, $1.102 (1,075 and 1,102 requests) | $1.125, $1.152 | 0 |
-| Model takes 1 s, reports sent directly | 5 | $0.050, $0.050 (50 requests) | $0.075, $0.075 | 0 |
-| Instant model, reports through the collector | 5 | $1.214, $1.379 (1,214 and 1,379 requests) | $1.264, $1.429 | 0 |
+**Method.** Both sides are timed on Postgres's own clock, so there is no clock difference between
+containers:
 
-- Overspend stayed within the bound in every run, and no check that started more than 100 ms
-  after the crossing charge's transaction began allowed a request.
+- Each charge batch records `clock_timestamp()` as the last statement before its commit
+  (`commit_after`) and again right after the commit (`committed_by`); the commit happened in
+  between. Batches charging the same user update the same running-total row, so they commit one
+  after another.
+- Each check records when its budget read began (`statement_timestamp()`) and ended
+  (`clock_timestamp()` in the query); the snapshot it read was taken in between.
+- The **crossing batch** is the first batch, in commit order, after which the user's charges reach
+  the limit.
+- **Overspend** is the final spending of the user's hourly budget, read from the running totals,
+  minus the limit.
+- The **bound** is the eventual cost of every request whose backend check allowed it before the
+  crossing commit and that no earlier batch had charged: requests still running or whose report had
+  not arrived.
+- Each allow is classified by its budget read: **before** (the read ended before `commit_after`,
+  so it cannot have seen the crossing charge), **after** (the read began after `committed_by`, so
+  it saw the charge; any such allow is a failure, counted with no margin), or **overlapping** (the
+  read overlapped the commit, so it may have read the snapshot before it; these count toward the
+  bound and are reported separately).
+- A run passes only if there is no allow after the commit, no charge without a backend allow, and
+  overspend is at most the bound. Unit tests in `ledger-bench` show each of these failing.
+
+In every instant-model run the first charge batch already crossed the limit, so nothing was
+charged before the crossing and the bound is the cost of every answered request; there the check
+that could fail is the count of allows after the commit (and charges without an allow), not the
+arithmetic. The 1-second runs crossed in a later batch.
+
+| Variant | Runs | Overspend (median, max) | Bound (median, max) | Allows after the commit | Allows overlapping the commit (per run; longest overlap) |
+|---|---|---|---|---|---|
+| Instant model, reports sent directly | 5 | $1.153, $1.174 (1,153 and 1,174 requests) | $1.203, $1.224 | 0 | 3 to 17; 1.1 ms |
+| Model takes 1 s, reports sent directly | 5 | $0.050, $0.050 (50 requests) | $0.075, $0.075 | 0 | 0 |
+| Instant model, reports through the collector | 5 | $1.431, $1.471 (1,431 and 1,471 requests) | $1.481, $1.521 | 0 | 1 to 15; 1.1 ms |
+
+- The bound held in all 15 runs: no allow after the crossing commit, no charge without an allow,
+  and overspend below the bound. The crossing commits took 0.8 to 1.6 ms from `commit_after` to
+  `committed_by`; 88 allows (0.7% of those in the instant-model runs) read during that window
+  and could not be placed on either side of it.
 - With the instant model, this one user reached several thousand requests per second across both
-  gateways, and the cost reports arrived a median of 70 to 90 ms after their requests finished
-  (80 to 240 ms through the collector, which adds its own batching). That was enough for about
-  1,000 requests to finish before the first charge landed: the bound is the request rate times
-  the reporting delay, plus the requests running. With the 1-second model, all 50 workers' first and
-  second requests were allowed before the first charge landed, so the overspend equals the 50
-  requests in flight; the 75 uncharged at the crossing were 50 still running and 25 finished
-  whose reports were still on their way (reports took about 0.9 s, the gateway's export interval).
+  gateways, and the cost reports arrived a median of 54 to 70 ms after their requests finished (94
+  to 107 ms through the collector, which adds its own batching). That was enough for about 1,100
+  to 1,500 requests to finish before the first charge landed: the bound is the request rate times
+  the reporting delay, plus the requests running. With the 1-second model, all 50 workers' first
+  and second requests were allowed before the crossing commit, so the overspend equals the 50
+  requests in flight; the 75 in the bound were 50 still running and 25 finished whose reports were
+  still on their way (reports took 0.5 to 0.8 s).
 - Realistic model calls take seconds, so the realistic overspend is about the cost of a caller's
   concurrent requests. A caller who can make many cheap requests per second can overshoot a small
   limit by many times; a per-user concurrency or request-rate limit would cap that if it matters.
+- These runs were measured after the changes listed under
+  [Changes after the measurements](#changes-after-the-measurements), on a quieter laptop (load
+  average 4 to 6.5, virtual machine 1.3 to 4.9, disk flush 0.16 to 0.22 ms). An earlier method
+  that compared transaction start times with a 100 ms margin gave similar amounts.
 
 ### Postgres restart under load
 
@@ -280,6 +313,30 @@ above were not measured again.
 Two of these touch the path every check takes: the usage lookup has one more condition on the
 index it already uses, and identity values get a length and character check. Neither adds a query
 or a write, so they are not expected to change the numbers measurably.
+
+A second review then led to these changes:
+
+- The overspend measurement was redone as described under [Overspend at a limit](#overspend-at-a-limit)
+  so that it can fail, and the overspend runs were measured again with it.
+- To support it, each check stores when it read the budgets (two timestamps in its audit
+  record, read in the same query), and each charge batch writes one `charge_batches` row and two
+  timestamp updates, one of them after the commit. On the check path this adds two values to an
+  existing query and record; charging does three more small statements per export. The
+  throughput and restart results were not measured again.
+- A check that gives up after queuing an allow now never leaves the audit log ending with that
+  allow: if the record has not been taken for writing, it is written as a refusal; if it has, a
+  refusal record follows it and is retried until written, and the service stops being ready if
+  that fails for ten minutes or too many are waiting.
+- The prototype answers `GET /ready` (port 9100) only once its schema is applied; the measurement
+  setup waits for it before creating budgets.
+- Budget anchors must be finite timestamps, and a budget row the code cannot read is skipped when
+  charging (its owner's checks refuse) instead of failing everyone's charges.
+- Answers without the echoed request id now count as failures in the restart verification
+  (`answered_without_request_id`) instead of being dropped.
+- The load generator runs as the user who runs `run.sh`, so it can write keys and results on
+  Linux, where a bind mount keeps the host's ownership. Checked by writing keys into a Docker
+  volume owned by the host user (uid 550): as the image's own user (65534) the tool failed with
+  "Permission denied"; as the host user it succeeded.
 
 ## Limits of these measurements
 
