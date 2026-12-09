@@ -25,6 +25,10 @@ pub const POLICY_EXTENSION: &str = "cedar";
 /// decision says `policies_truncated` when more decided.
 pub const MAX_LISTED_POLICIES: usize = 32;
 
+/// The longest policy id, in bytes. With [`MAX_LISTED_POLICIES`] this keeps every decision a few
+/// kilobytes, well inside the size callers accept.
+pub const MAX_POLICY_ID_BYTES: usize = 256;
+
 /// Whether a directory entry is a policy file: its name ends in `.cedar`. The check works on the
 /// raw bytes of the name, so a file named exactly `.cedar`, or one whose name is not valid UTF-8,
 /// is still loaded (and then fails loudly if it cannot be read) rather than silently skipped.
@@ -193,6 +197,14 @@ impl PolicyStore {
                     .annotation("id")
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{}#{}", file.name, position + 1));
+                if id.len() > MAX_POLICY_ID_BYTES {
+                    problems.push(format!(
+                        "{}: policy {}: the id is longer than {MAX_POLICY_ID_BYTES} bytes",
+                        file.path,
+                        position + 1
+                    ));
+                    continue;
+                }
                 let id = PolicyId::new(id);
                 if let Err(error) = policies.add(policy.new_id(id.clone())) {
                     problems.push(format!("{}: policy {id}: {error}", file.path));
@@ -852,6 +864,16 @@ mod tests {
         );
 
         assert!(load_error(Vec::new()).starts_with("no policy files found"));
+
+        let long = format!(
+            "@id(\"{}\") permit (principal, action, resource);",
+            "x".repeat(MAX_POLICY_ID_BYTES + 1)
+        );
+        let error = load_error(vec![file("long.cedar", &long)]);
+        assert!(
+            error.contains("policy 1: the id is longer than 256 bytes"),
+            "{error}"
+        );
     }
 
     #[test]

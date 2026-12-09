@@ -131,7 +131,7 @@ impl SignInRule {
             // Issuers are URLs, also those not named in the settings. Refusing any other issuer
             // keeps a token user's policy subject (`issuer#subject`) from ever taking the form
             // reserved for API-key teams (`apikey:<team>`).
-            if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
+            if !is_http_url(issuer) {
                 return refused("the token's issuer is not an http or https URL");
             }
             let user = format!("{issuer}#{subject}");
@@ -228,6 +228,19 @@ fn storable(value: Option<&str>) -> Result<Option<String>, ()> {
         }
         Some(_) => Err(()),
     }
+}
+
+/// Whether `text` is an http or https URL with a host: the scheme, then at least one character
+/// before any path, query, or fragment.
+pub fn is_http_url(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"));
+    rest.is_some_and(|rest| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| !authority.is_empty())
+    })
 }
 
 #[cfg(test)]

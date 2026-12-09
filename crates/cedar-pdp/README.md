@@ -46,7 +46,8 @@ policy id:
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
 
 A policy is identified by its `@id("...")` annotation. A policy without one is named
-`<file name>#<position>`, for example `general.cedar#2`.
+`<file name>#<position>`, for example `general.cedar#2`. An id longer than 256 bytes stops
+loading, so a decision that lists ids stays small.
 
 ### Policy version
 

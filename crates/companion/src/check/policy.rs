@@ -264,6 +264,14 @@ pub fn read_decision(body: &[u8]) -> Result<PolicyDecision, Error> {
     // Read into typed fields rather than a JSON value: a value keeps only the last of two
     // members with the same name, so `{"decision": false, "decision": true}` could read as an
     // allow. Derived fields refuse a repeated name as an error, which refuses the request.
+    // Derived fields would also read a JSON array by position, so first require the answer and
+    // its context to be JSON objects.
+    let shape: Value = serde_json::from_slice(body)
+        .map_err(|_| "the policy service's answer is not a clear decision")?;
+    if !matches!(&shape, Value::Object(top) if matches!(top.get("context"), Some(Value::Object(_))))
+    {
+        return Err("the policy service's answer is not a clear decision".into());
+    }
     let answer: EvaluationAnswer = serde_json::from_slice(body)
         .map_err(|_| "the policy service's answer is not a clear decision")?;
     if !storable(&answer.context.policy_version) {
@@ -457,6 +465,9 @@ mod tests {
         for unclear in [
             "not json",
             "[]",
+            // Positional arrays in place of the answer or its context.
+            r#"[true, {"policy_version": "v"}]"#,
+            r#"{"decision": true, "context": ["v", "r"]}"#,
             r#"{"context": {"policy_version": "v"}}"#,
             r#"{"decision": "true", "context": {"policy_version": "v"}}"#,
             r#"{"decision": 1, "context": {"policy_version": "v"}}"#,
@@ -479,9 +490,9 @@ mod tests {
     #[test]
     fn a_large_but_valid_answer_from_many_matching_policies_is_read() {
         // What the policy service sends when many policies permit: 32 listed ids (its limit),
-        // each long, and a note that the list was cut.
+        // each as long as it allows (256 bytes), and a note that the list was cut.
         let ids: Vec<String> = (0..32)
-            .map(|index| format!("permit-{index:03}-{}", "x".repeat(250)))
+            .map(|index| format!("permit-{index:03}-{}", "x".repeat(245)))
             .collect();
         let body = serde_json::to_vec(&json!({
             "decision": true,
