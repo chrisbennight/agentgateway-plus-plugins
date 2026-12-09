@@ -4,8 +4,7 @@
 //! requests with fixed replies that report token usage, answers any other path with a plain
 //! success, and records every request so tests can check exactly what the gateway sent upstream.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::Router;
@@ -31,8 +30,39 @@ pub const LISTED_MODEL: &str = "fake-model-server-listed-model";
 #[derive(Clone)]
 struct ServerState {
     recorder: Recorder<RecordedRequest>,
-    /// The HTTP status to fail every request with, or 0 to answer normally.
-    failure_status: Arc<AtomicU16>,
+    failure: Arc<Mutex<Failure>>,
+}
+
+/// Which requests the server fails, and with what status.
+#[derive(Clone, Copy, Debug, Default)]
+struct Failure {
+    /// The status to fail with, or `None` to answer normally.
+    status: Option<StatusCode>,
+    /// How many more requests fail; `None` means every request.
+    remaining: Option<usize>,
+}
+
+impl ServerState {
+    /// The status the current request should fail with, if any, counting it against the
+    /// remaining failures.
+    fn take_failure(&self) -> Option<StatusCode> {
+        // Each update leaves the value whole, so a panic while holding the lock cannot leave it
+        // half changed.
+        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = failure.status?;
+        match failure.remaining {
+            None => Some(status),
+            Some(0) => None,
+            Some(left) => {
+                failure.remaining = Some(left - 1);
+                Some(status)
+            }
+        }
+    }
+
+    fn set_failure(&self, failure: Failure) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = failure;
+    }
 }
 
 /// A running fake model server. It stops when dropped.
@@ -48,7 +78,7 @@ impl ModelServer {
         let (listener, port) = bind_any_port().await?;
         let state = ServerState {
             recorder: Recorder::default(),
-            failure_status: Arc::new(AtomicU16::new(0)),
+            failure: Arc::default(),
         };
         let app = Router::new().fallback(handle).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -90,14 +120,24 @@ impl ModelServer {
 
     /// Makes every later request fail with `status` and an error body.
     pub fn fail_with(&self, status: StatusCode) {
-        self.state
-            .failure_status
-            .store(status.as_u16(), Ordering::SeqCst);
+        self.state.set_failure(Failure {
+            status: Some(status),
+            remaining: None,
+        });
+    }
+
+    /// Makes the next `count` requests fail with `status` and an error body; later requests
+    /// succeed.
+    pub fn fail_next(&self, count: usize, status: StatusCode) {
+        self.state.set_failure(Failure {
+            status: Some(status),
+            remaining: Some(count),
+        });
     }
 
     /// Makes later requests succeed again.
     pub fn recover(&self) {
-        self.state.failure_status.store(0, Ordering::SeqCst);
+        self.state.set_failure(Failure::default());
     }
 }
 
@@ -116,9 +156,7 @@ async fn handle(
     let path = request.path.clone();
     state.recorder.push(request);
 
-    let failure = state.failure_status.load(Ordering::SeqCst);
-    if failure != 0 {
-        let status = StatusCode::from_u16(failure).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if let Some(status) = state.take_failure() {
         let body = json!({"error": {"message": "The fake model server was told to fail.", "type": "server_error"}});
         return (status, Json(body)).into_response();
     }
