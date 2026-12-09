@@ -40,8 +40,8 @@ const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
 pub struct Receiver {
     pub pool: Pool,
     pub stats: Arc<Stats>,
-    /// Record each batch's commit time (see `store::charge`).
-    pub record_times: bool,
+    /// Record each batch for the overspend measurement (see `store::charge`).
+    pub record_batches: bool,
 }
 
 #[tonic::async_trait]
@@ -67,7 +67,7 @@ impl LogsService for Receiver {
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
-        match store::charge(&self.pool, &parsed.reports, self.record_times).await {
+        match store::charge(&self.pool, &parsed.reports, self.record_batches).await {
             Ok(outcome) => {
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(reports = parsed.reports.len(), took = ?started.elapsed(), "slow charge");

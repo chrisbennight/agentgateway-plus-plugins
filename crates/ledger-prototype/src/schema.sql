@@ -40,27 +40,24 @@ CREATE TABLE IF NOT EXISTS audit_log (
     org_id text,
     allowed boolean NOT NULL,
     reason text NOT NULL,
-    -- When the check read the budgets, on Postgres's clock: the read's snapshot was taken no
-    -- earlier than the first time and no later than the second. Together with the charge batch
-    -- times below, this tells whether a check could have seen a given charge.
-    budgets_read_from timestamptz,
-    budgets_read_until timestamptz
+    -- For the overspend measurement only (empty unless MEASURE_OVERSPEND is set): the snapshot
+    -- the check's budget read saw, so it can be tested exactly whether a given charge batch was
+    -- visible to it.
+    budgets_snapshot pg_snapshot
 );
 -- The route-level allow of a request says who made it and when it started, which is what a
 -- charge needs. There is at most one per request id.
 CREATE UNIQUE INDEX IF NOT EXISTS audit_log_route_allow ON audit_log (request_id)
     WHERE stage = 'route' AND allowed;
 
--- For the overspend measurement only (the service fills it when RECORD_CHARGE_TIMES is set):
--- one row for every charging transaction, on Postgres's clock. The transaction commits after
--- `commit_after` (written as its last statement) and before `committed_by` (written right after
--- the commit; empty if that write failed). Checks whose budget read ended before `commit_after`
--- cannot have seen the batch; checks whose read began after `committed_by` must have.
+-- For the overspend measurement only (filled when MEASURE_OVERSPEND is set): one row for every
+-- charging transaction, with its transaction id, so a check's snapshot shows whether it saw the
+-- batch, and the time of its last statement before the commit. Batches charging the same budget
+-- update the same running-total row, so they commit one after another in that order.
 CREATE TABLE IF NOT EXISTS charge_batches (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    began_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    commit_after timestamptz,
-    committed_by timestamptz
+    xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    commit_after timestamptz
 );
 
 -- One row for every request charged. The primary key makes charging idempotent: a cost report
@@ -69,6 +66,6 @@ CREATE TABLE IF NOT EXISTS charges (
     request_id text PRIMARY KEY,
     cost_nanos bigint NOT NULL CHECK (cost_nanos >= 0),
     started_at timestamptz NOT NULL,
-    -- Set only when charge batch times are recorded.
+    -- Set only when MEASURE_OVERSPEND is set.
     batch_id bigint REFERENCES charge_batches (id)
 );

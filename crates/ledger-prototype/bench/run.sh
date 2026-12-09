@@ -81,7 +81,36 @@ warm_up() {
   compose exec -T postgres psql --username ledger --dbname ledger --command CHECKPOINT > /dev/null
 }
 
+# Refuses to run an agentgateway image that its release workflow did not sign for this exact
+# version, as CI does. Without cosign, it stops unless SKIP_SIGNATURE_CHECK=1 is set, and says so.
+verify_signature() {
+  case "$AGW_IMAGE" in
+    *@sha256:*) ;;
+    *) echo "deploy/agentgateway.image must pin a digest" >&2; exit 1 ;;
+  esac
+  local version="${AGW_IMAGE%@*}"
+  version="${version##*:}"
+  case "$version" in
+    v[0-9]*) ;;
+    *) echo "deploy/agentgateway.image must name a release tag, such as :v1.8.1" >&2; exit 1 ;;
+  esac
+  if ! command -v cosign > /dev/null 2>&1; then
+    if [ "${SKIP_SIGNATURE_CHECK:-}" = 1 ]; then
+      echo "WARNING: cosign is not installed; NOT verifying the signature of $AGW_IMAGE" \
+        "(SKIP_SIGNATURE_CHECK=1)" >&2
+      return
+    fi
+    echo "cosign is needed to verify $AGW_IMAGE; install it, or set SKIP_SIGNATURE_CHECK=1" >&2
+    exit 1
+  fi
+  cosign verify "$AGW_IMAGE" \
+    --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+  echo "verified the signature of $AGW_IMAGE"
+}
+
 ensure_keys() {
+  verify_signature
   mkdir -p "$WORK_DIR/keys" "$results"
   if [ ! -f "$WORK_DIR/keys/jwks.json" ]; then
     bench keys --out /keys
@@ -123,13 +152,13 @@ overspend() {
     delay="${variant##*:}"
     label="overspend-$config-delay$delay"
     export MODEL_DELAY_MS="$delay"
-    # The overspend analysis needs each charge batch's commit time; nothing else records it.
-    export RECORD_CHARGE_TIMES=true
+    # The overspend analysis needs each charge batch's transaction id and each check's snapshot.
+    export MEASURE_OVERSPEND=true
     start "$config"
     record_machine "$label"
     bench overspend --label "$label" --runs 5 --concurrency 50 --limit 0.05
   done
-  export MODEL_DELAY_MS=0 RECORD_CHARGE_TIMES=false
+  export MODEL_DELAY_MS=0 MEASURE_OVERSPEND=false
   compose down --volumes --remove-orphans
 }
 
@@ -151,7 +180,11 @@ restart() {
     wait "$load_pid"
     compose logs --no-color --timestamps postgres | grep -E "LOG: +(received fast shutdown|shutting down|database system is ready)" \
       >> "$results/$label.restart.txt" || true
-    bench verify --label "$label-verify" --ids "/results/$label-ids.txt"
+    # Through the collector no report may be lost; sent directly, lost reports are allowed only if
+    # comparing the ledger with agentgateway's cost counter finds exactly the gap.
+    local reports=via-collector
+    if [ "$mode" = direct ]; then reports=direct; fi
+    bench verify --label "$label-verify" --ids "/results/$label-ids.txt" --reports "$reports"
   done
   compose down --volumes --remove-orphans
 }
@@ -161,7 +194,8 @@ duplicates() {
   record_machine duplicates
   bench load --label duplicates-load --concurrency 16 --duration-secs 10 --warmup-secs 0 \
     --ids-out /results/duplicates-ids.txt
-  bench verify --label duplicates-verify-before --ids /results/duplicates-ids.txt
+  bench verify --label duplicates-verify-before --ids /results/duplicates-ids.txt \
+    --reports direct
   bench duplicates --label duplicates
   compose down --volumes --remove-orphans
 }

@@ -86,14 +86,22 @@ impl BudgetState {
 /// zero; no period arithmetic is needed in SQL. Rows starting after `now` are ignored, so an
 /// instance whose clock runs ahead and charges the next period early cannot hide this period's
 /// spending.
-pub async fn budgets_for(pool: &Pool, identity: &Identity, now: i64) -> Result<BudgetRead, Error> {
+///
+/// With `with_snapshot`, the read also returns the snapshot it saw (for the overspend
+/// measurement); otherwise Postgres does not produce it.
+pub async fn budgets_for(
+    pool: &Pool,
+    identity: &Identity,
+    now: i64,
+    with_snapshot: bool,
+) -> Result<BudgetRead, Error> {
     let client = pool.get().await?;
     let statement = client
         .prepare_cached(
             "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
                     floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
                     floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos,
-                    statement_timestamp(), clock_timestamp()
+                    CASE WHEN $5 THEN pg_current_snapshot()::text END
              FROM budgets b
              LEFT JOIN LATERAL (
                  SELECT period_start, spent_nanos FROM budget_usage
@@ -108,7 +116,13 @@ pub async fn budgets_for(pool: &Pool, identity: &Identity, now: i64) -> Result<B
     let rows = client
         .query(
             &statement,
-            &[&identity.user, &identity.team, &identity.org, &(now as f64)],
+            &[
+                &identity.user,
+                &identity.team,
+                &identity.org,
+                &(now as f64),
+                &with_snapshot,
+            ],
         )
         .await?;
     let mut read = BudgetRead::default();
@@ -124,13 +138,8 @@ pub async fn budgets_for(pool: &Pool, identity: &Identity, now: i64) -> Result<B
         )?;
         let latest_start: Option<i64> = row.try_get(7)?;
         let latest_spent: Option<i64> = row.try_get(8)?;
-        let read_from: SystemTime = row.try_get(9)?;
-        let read_until: SystemTime = row.try_get(10)?;
-        read.read_from = Some(read.read_from.map_or(read_from, |time| time.min(read_from)));
-        read.read_until = Some(
-            read.read_until
-                .map_or(read_until, |time| time.max(read_until)),
-        );
+        // One statement has one snapshot, so every row carries the same one.
+        read.snapshot = row.try_get(9)?;
         let period_start = definition.period.start(now);
         let spent_nanos = match (latest_start, latest_spent) {
             (Some(start), Some(spent)) if start == period_start => spent,
@@ -149,14 +158,12 @@ pub async fn budgets_for(pool: &Pool, identity: &Identity, now: i64) -> Result<B
     Ok(read)
 }
 
-/// The budgets that apply to a request and when they were read.
+/// The budgets that apply to a request, and the snapshot they were read from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BudgetRead {
     pub budgets: Vec<BudgetState>,
-    /// When the read began and ended on Postgres's clock; the snapshot it read was taken in
-    /// between. Empty when no budget applies.
-    pub read_from: Option<SystemTime>,
-    pub read_until: Option<SystemTime>,
+    /// The read's snapshot as text (`pg_snapshot`), when requested and a budget applies.
+    pub snapshot: Option<String>,
 }
 
 /// A budget as stored, without its spending.
@@ -239,18 +246,18 @@ struct NewCharge {
 /// are parsed, running totals stop at the largest count rather than overflowing, and a report
 /// whose request cannot be charged to anyone is counted as unmatched.
 ///
-/// With `record_times`, the batch also gets a `charge_batches` row with the times just before and
-/// just after its commit, which the overspend measurement needs; this costs three small
+/// With `record_batch`, the batch also gets a `charge_batches` row with its transaction id and
+/// the time just before its commit, which the overspend measurement needs; this costs two small
 /// statements per batch and is off in normal use.
 pub async fn charge(
     pool: &Pool,
     reports: &[Report],
-    record_times: bool,
+    record_batch: bool,
 ) -> Result<ChargeOutcome, Error> {
     let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    let batch_id: Option<i64> = if record_times {
+    let batch_id: Option<i64> = if record_batch {
         Some(
             transaction
                 .query_one(
@@ -321,7 +328,6 @@ pub async fn charge(
     };
     if new_charges.is_empty() {
         commit_batch(transaction, batch_id).await?;
-        record_commit(&client, batch_id).await;
         return Ok(outcome);
     }
 
@@ -397,11 +403,10 @@ pub async fn charge(
     let parameters: [&(dyn ToSql + Sync); 3] = [&budget_ids, &period_starts, &amounts];
     transaction.execute(&upsert, &parameters).await?;
     commit_batch(transaction, batch_id).await?;
-    record_commit(&client, batch_id).await;
     Ok(outcome)
 }
 
-/// Commits, first writing the time just before the commit if the batch's times are recorded.
+/// Commits, first writing the time just before the commit if the batch is recorded.
 async fn commit_batch(
     transaction: deadpool_postgres::Transaction<'_>,
     batch_id: Option<i64>,
@@ -416,23 +421,6 @@ async fn commit_batch(
     }
     transaction.commit().await?;
     Ok(())
-}
-
-/// Writes the time just after a batch committed. The charge itself is already durable, so a
-/// failure here is only logged; the batch then has no upper bound on its commit time.
-async fn record_commit(client: &tokio_postgres::Client, batch_id: Option<i64>) {
-    let Some(batch_id) = batch_id else {
-        return;
-    };
-    let written = client
-        .execute(
-            "UPDATE charge_batches SET committed_by = clock_timestamp() WHERE id = $1",
-            &[&batch_id],
-        )
-        .await;
-    if let Err(error) = written {
-        tracing::warn!(%error, batch_id, "could not record when a charge batch committed");
-    }
 }
 
 /// The distinct request ids of a batch, sorted, with their costs, and how many reports repeated

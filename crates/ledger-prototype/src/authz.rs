@@ -48,6 +48,8 @@ pub struct Checks {
     pub pool: Pool,
     pub audit: AuditLog,
     pub stats: Arc<Stats>,
+    /// Store each budget read's snapshot in its audit record, for the overspend measurement.
+    pub record_snapshots: bool,
 }
 
 #[tonic::async_trait]
@@ -119,8 +121,7 @@ impl Subject {
             org: self.identity.as_ref().map(|identity| identity.org.clone()),
             allowed,
             reason,
-            budgets_read_from: None,
-            budgets_read_until: None,
+            budgets_snapshot: None,
         }
     }
 }
@@ -144,11 +145,15 @@ impl Checks {
         };
         let mut record = subject.record(recorded_at, false, String::new());
 
-        let read =
-            store::budgets_for(&self.pool, identity, store::epoch_seconds(recorded_at)).await?;
+        let read = store::budgets_for(
+            &self.pool,
+            identity,
+            store::epoch_seconds(recorded_at),
+            self.record_snapshots,
+        )
+        .await?;
         let budgets = read.budgets;
-        record.budgets_read_from = read.read_from;
-        record.budgets_read_until = read.read_until;
+        record.budgets_snapshot = read.snapshot;
         let budgets_read = started.elapsed();
         // When several budgets are used up, the caller must wait for the last of them to reset.
         let blocking = budgets

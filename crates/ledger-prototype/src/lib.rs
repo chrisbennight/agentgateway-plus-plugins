@@ -6,7 +6,8 @@
 //! agentgateway's cost reports. See `README.md` in this crate and `docs/ledger-prototype.md`.
 //!
 //! Meant to carry over to the companion service: [`period`], [`money`], the schema and queries in
-//! [`store`], and the group commit in [`audit`]. The rest ([`authz`], [`charging`], [`stats`],
+//! [`store`], the group commit in [`audit`], and the record parser and retry rule in
+//! [`charging`]. The rest ([`authz`], the alerting in [`charging`], [`health`], [`stats`],
 //! [`server`], and the `ledger-bench` tool) is throwaway.
 
 pub mod audit;

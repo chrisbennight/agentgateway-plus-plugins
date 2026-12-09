@@ -9,10 +9,8 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
-processors:
-  batch:
-    timeout: 200ms
-    send_batch_size: 1000
+# No batch processor: it holds records in memory before the queue, where a collector crash would
+# lose them. Records go straight from the receiver to the disk-backed sending queue.
 exporters:
   otlp_grpc:
     endpoint: ledger:4317
@@ -32,5 +30,4 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      processors: [batch]
       exporters: [otlp_grpc]

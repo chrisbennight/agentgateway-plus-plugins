@@ -63,9 +63,8 @@ pub struct AuditRecord {
     pub org: Option<String>,
     pub allowed: bool,
     pub reason: String,
-    /// When the check read the budgets (see `store::BudgetRead`), if it did.
-    pub budgets_read_from: Option<SystemTime>,
-    pub budgets_read_until: Option<SystemTime>,
+    /// The snapshot the check's budget read saw, for the overspend measurement only.
+    pub budgets_snapshot: Option<String>,
 }
 
 type Waiter = oneshot::Sender<Result<(), String>>;
@@ -175,11 +174,9 @@ async fn insert(pool: &Pool, batch: &[&AuditRecord]) -> Result<(), Error> {
     let mut orgs = Vec::with_capacity(batch.len());
     let mut allowed = Vec::with_capacity(batch.len());
     let mut reasons = Vec::with_capacity(batch.len());
-    let mut read_from = Vec::with_capacity(batch.len());
-    let mut read_until = Vec::with_capacity(batch.len());
+    let mut snapshots = Vec::with_capacity(batch.len());
     for record in batch {
-        read_from.push(record.budgets_read_from);
-        read_until.push(record.budgets_read_until);
+        snapshots.push(record.budgets_snapshot.as_deref());
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_str());
         stages.push(record.stage.name());
@@ -194,10 +191,13 @@ async fn insert(pool: &Pool, batch: &[&AuditRecord]) -> Result<(), Error> {
         .prepare_cached(
             "INSERT INTO audit_log
                  (recorded_at, request_id, stage, user_id, team_id, org_id, allowed, reason,
-                  budgets_read_from, budgets_read_until)
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
-                                  $5::text[], $6::text[], $7::bool[], $8::text[],
-                                  $9::timestamptz[], $10::timestamptz[])",
+                  budgets_snapshot)
+             SELECT recorded_at, request_id, stage, user_id, team_id, org_id, allowed, reason,
+                    snapshot::pg_snapshot
+             FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[],
+                         $6::text[], $7::bool[], $8::text[], $9::text[])
+                  AS t(recorded_at, request_id, stage, user_id, team_id, org_id, allowed, reason,
+                       snapshot)",
         )
         .await?;
     client
@@ -212,8 +212,7 @@ async fn insert(pool: &Pool, batch: &[&AuditRecord]) -> Result<(), Error> {
                 &orgs,
                 &allowed,
                 &reasons,
-                &read_from,
-                &read_until,
+                &snapshots,
             ],
         )
         .await?;
