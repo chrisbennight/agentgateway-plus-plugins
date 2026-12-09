@@ -66,7 +66,7 @@ the other items, such as token exchange and custom prices.
 
 | Need | How |
 |---|---|
-| Token type check | agentgateway reads the verified token's type from its header with a CEL expression (tested with `at+jwt` and `application/at+jwt`) and sends it to the companion service's route check, which accepts only access tokens and refuses other types, or none, with 401 (tested). An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. Whether a missing type is accepted is set per identity provider, because some providers do not set it. |
+| Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
 | API keys | Each key is written in agentgateway's configuration file under the listener-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
 | Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `permissive` mode, then `apiKey` in `optional` mode, both reading the `Authorization` header. The route check refuses with 401 any request without a verified access token or a known API key (see [How a request flows](#how-a-request-flows)). |
@@ -92,7 +92,8 @@ the other items, such as token exchange and custom prices.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
    write the audit record. agentgateway sends it the verified token's claims and type, or the API
    key's metadata, through `protocol.grpc.metadata`. The companion service refuses with 401 a
-   request with neither, or with a token that is not an access token (tested), so no request
+   request with neither, a token whose type its issuer is not configured to accept, or an API key
+   without a team (tested), so no request
    reaches a policy check, a budget, or a model without sign-in. The route check is attached to
    the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
    requested model, read from the request body (or, for KServe, from the path). The
@@ -105,7 +106,8 @@ the other items, such as token exchange and custom prices.
 3. The route matching that header sends the request to its server group: an `ai` backend that
    lists the group's servers in priority order. agentgateway selects a server. Before each
    attempt, including retries and fallbacks, the server check calls the companion service again
-   with the server's label, the model, and the request id to get the Cedar decision for that
+   with the server's label, the model, the request id, and the same identity metadata as the
+   route check to get the Cedar decision for that
    server, check that every budget that applies has money left, and write the audit record
    (tested). See
    [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
@@ -187,7 +189,9 @@ the other items, such as token exchange and custom prices.
   in Postgres work only with the `apiKey` policy of the `llm` section, which has no backend-level
   check, and its models cannot use a backend that has one. So API keys are written in the
   configuration file under an `apiKey` policy in the routes form, where both checks see their
-  metadata (tested at the route level, and at the listener level together with `jwtAuth`). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
+  metadata when both send `{'apiKey': apiKey}` in `protocol.grpc.metadata` (tested at the route
+  level, and at the listener level together with `jwtAuth`, where the server check sees the key's
+  team on every attempt). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
   agentgateway also expands `${VAR}` references from its environment in the configuration file
   (documented, not yet tested).
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
@@ -246,10 +250,12 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
 
 - The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
   `protocol.grpc.metadata` set to `{'model': json(request.body).model}`, so the companion service
-  receives the requested model without receiving the body. Two more metadata entries carry the
-  identity: `{'claims': jwt, 'typ': <the token type expression>}`, which agentgateway leaves out
-  when there is no verified token, and `{'apiKey': apiKey}`, where `apiKey` is null without a
-  verified key.
+  receives the requested model without receiving the body. Three more metadata entries carry the
+  identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
+  key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
+  has no type. Each server's backend-level check sends the same three entries, so Cedar policies
+  and budgets apply to the caller on every attempt (tested for a token and an API key, including
+  retries).
 - KServe names the model in the path, not the body, and binary tensor bodies have no model
   field. Under `/v2/`, the companion service reads the model only from the check request's path,
   for `/v2/models/{name}` and everything under it (`/ready`, `/infer`, `/versions/{version}/...`),

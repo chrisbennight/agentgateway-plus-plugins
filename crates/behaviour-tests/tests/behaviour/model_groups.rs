@@ -45,12 +45,16 @@ const GROUP_HEADER: &str = "x-agw-plus-model-group";
 /// The metadata entry both checks put the requested model in.
 const METADATA_ENTRY: &str = "agw-plus";
 
-/// The metadata entry the gateway check gets a verified token's claims and type in. agentgateway
-/// leaves it out when the request carries no verified token, because its expression fails.
+/// The metadata entry the checks get a verified token's claims in; `jwt` is null when the request
+/// carries no verified token.
 const TOKEN_ENTRY: &str = "agw-plus-token";
 
-/// The metadata entry the gateway check gets a verified API key's metadata in; `apiKey` is null
-/// when the request carries no verified key.
+/// The metadata entry carrying a verified token's type header. agentgateway leaves it out when the
+/// token has no type, so a token without a type still shows its claims in `TOKEN_ENTRY`.
+const TOKEN_TYPE_ENTRY: &str = "agw-plus-token-type";
+
+/// The metadata entry the checks get a verified API key's metadata in; `apiKey` is null when the
+/// request carries no verified key.
 const KEY_ENTRY: &str = "agw-plus-key";
 
 /// The token type header, read from the raw token. `jwtAuth` has already verified the signature
@@ -58,12 +62,23 @@ const KEY_ENTRY: &str = "agw-plus-key";
 const TOKEN_TYPE_EXPRESSION: &str =
     r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
-/// The token types the gateway check accepts: access tokens (RFC 9068).
-const ACCESS_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
+/// The token types the gateway check accepts from an issuer unless that issuer is configured
+/// otherwise: access tokens (RFC 9068). `None` stands for a token without a type.
+const DEFAULT_ACCEPTED_TOKEN_TYPES: &[Option<&str>] = &[Some("at+jwt"), Some("application/at+jwt")];
+
+/// The token types the gateway check accepts from `issuer`. The deployment sets this per issuer,
+/// so an issuer that sets no type can be configured to accept `None`; every issuer in these tests
+/// uses the default.
+fn accepted_token_types(_issuer: &str) -> &'static [Option<&'static str>] {
+    DEFAULT_ACCEPTED_TOKEN_TYPES
+}
 
 /// An API key the gateway accepts, stored only as its hash, with the team it is charged to.
 const API_KEY: &str = "agw-plus-model-groups-test-key";
 const API_KEY_TEAM: &str = "blue";
+
+/// An API key agentgateway knows but whose metadata names no team; the gateway check refuses it.
+const API_KEY_WITHOUT_TEAM: &str = "agw-plus-model-groups-key-without-team";
 
 /// The body the gateway check refuses a request without a verified identity with.
 const SIGN_IN_BODY: &str = "sign in with an access token or an API key";
@@ -171,14 +186,20 @@ fn gateway_check(check: &CheckRequest) -> Decision {
 
 /// True when the check carries a verified access token or a verified API key with a team.
 fn has_verified_identity(check: &CheckRequest) -> bool {
-    if let Some(token) = checked_metadata(check, TOKEN_ENTRY) {
-        // A verified token decides on its own: one that is not an access token is refused even
-        // if the request could carry something else.
-        return token["typ"]
-            .as_str()
-            .is_some_and(|typ| ACCESS_TOKEN_TYPES.contains(&typ));
+    if let Some(token) = verified_token(check) {
+        // A verified token decides on its own: one whose type its issuer is not configured to
+        // accept is refused.
+        let issuer = token["claims"]["iss"].as_str().unwrap_or_default();
+        let typ = checked_metadata(check, TOKEN_TYPE_ENTRY);
+        let typ = typ.as_ref().and_then(|entry| entry["typ"].as_str());
+        return accepted_token_types(issuer).contains(&typ);
     }
     checked_metadata(check, KEY_ENTRY).is_some_and(|key| key["apiKey"]["team"].is_string())
+}
+
+/// The verified token's entry, if the request carries one: `jwt` is null without one.
+fn verified_token(check: &CheckRequest) -> Option<Value> {
+    checked_metadata(check, TOKEN_ENTRY).filter(|token| token["claims"].is_object())
 }
 
 /// The model a request names. Under `/v2/` (KServe) it comes only from the path
@@ -209,12 +230,20 @@ fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
 
 /// Like [`check_policy`], calling the authorization service at `host` (`host:port`), with the
 /// default failure mode, which refuses the request when the service fails.
+///
+/// Every check also gets the caller's verified identity: the gateway check to decide sign-in, and
+/// the server check to apply Cedar policies and budgets for that caller on each attempt.
 fn check_policy_at(host: &str, context: Value, model: &str) -> Value {
     json!({
         "host": host,
         "protocol": {"grpc": {
             "context": context,
-            "metadata": {METADATA_ENTRY: format!("{{'model': {model}}}")},
+            "metadata": {
+                METADATA_ENTRY: format!("{{'model': {model}}}"),
+                TOKEN_ENTRY: "{'claims': jwt}",
+                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
+                KEY_ENTRY: "{'apiKey': apiKey}",
+            },
         }},
         "policies": {"http": {"requestTimeout": CHECK_TIMEOUT}},
     })
@@ -223,15 +252,11 @@ fn check_policy_at(host: &str, context: Value, model: &str) -> Value {
 /// The gateway-level `extAuthz` policy: it sends the model from the body and the verified
 /// identity, if any, in the check's metadata.
 fn gateway_check_policy(host: &str) -> Value {
-    let mut policy = check_policy_at(
+    check_policy_at(
         host,
         json!({"check": "gateway"}),
         "json(request.body).model",
-    );
-    let metadata = &mut policy["protocol"]["grpc"]["metadata"];
-    metadata[TOKEN_ENTRY] = json!(format!("{{'claims': jwt, 'typ': {TOKEN_TYPE_EXPRESSION}}}"));
-    metadata[KEY_ENTRY] = json!("{'apiKey': apiKey}");
-    policy
+    )
 }
 
 /// One OpenAI-compatible server in a group that serves chat completions, with the server check
@@ -407,10 +432,16 @@ impl Setup {
                 },
                 "apiKey": {
                     "mode": "optional",
-                    "keys": [{
-                        "keyHash": sha256_reference(API_KEY),
-                        "metadata": {"team": API_KEY_TEAM},
-                    }],
+                    "keys": [
+                        {
+                            "keyHash": sha256_reference(API_KEY),
+                            "metadata": {"team": API_KEY_TEAM},
+                        },
+                        {
+                            "keyHash": sha256_reference(API_KEY_WITHOUT_TEAM),
+                            "metadata": {"name": "a key nobody assigned to a team"},
+                        },
+                    ],
                 },
                 // Runs before a route is chosen, so the header it sets can choose the route.
                 "extAuthz": gateway_check_policy(&gateway_check_host),
@@ -834,6 +865,28 @@ async fn server_check_runs_before_every_attempt_including_retries_and_failover()
         Some(2),
         "the failover request's record should show its last attempt: {failover:?}"
     );
+
+    // Every attempt's check saw the caller's verified token, so per-attempt policies and budgets
+    // apply to that caller.
+    for check in setup.server_checks.checks() {
+        let token = verified_token(&check).expect("an attempt saw no token");
+        assert_eq!(token["claims"]["sub"], "alice", "{token}");
+    }
+
+    // The same for an API key: a retried request's attempts both see the key's team.
+    let checks_before = setup.server_checks.check_count();
+    setup.b_only.fail_next(1, StatusCode::SERVICE_UNAVAILABLE);
+    let request = setup
+        .anonymous(reqwest::Method::POST, "/v1/chat/completions")
+        .bearer_auth(API_KEY);
+    let (status, body) = setup.chat_as(request, MODEL_B).await;
+    assert_reply(status, &body, "model B with an API key after a retry");
+    let attempts = &setup.server_checks.checks()[checks_before..];
+    assert_eq!(attempts.len(), 2, "the API key request was not retried");
+    for check in attempts {
+        let key = checked_metadata(check, KEY_ENTRY).expect("an attempt saw no API key");
+        assert_eq!(key["apiKey"]["team"], API_KEY_TEAM, "{key}");
+    }
 }
 
 /// Embedding requests take the same path: the gateway check sends `/v1/embeddings` to the
@@ -950,8 +1003,14 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         ("an expired token", Some(expired.as_str()), true),
         ("a malformed token", Some("aaa.bbb.ccc"), true),
         ("an unknown API key", Some("not-a-known-key"), true),
+        // The default accepted types, which every issuer in these tests uses.
         ("a token of type JWT", Some(id_token.as_str()), false),
         ("a token without a type", Some(untyped.as_str()), false),
+        (
+            "a known API key without a team",
+            Some(API_KEY_WITHOUT_TEAM),
+            false,
+        ),
     ];
     for (what, credential, before_the_check) in refused {
         let checks_before = setup.gateway_checks.check_count();
@@ -968,24 +1027,39 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
     assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
     assert_eq!(setup.server_checks.check_count(), 0);
 
-    // A valid access token: the check sees its claims, and the token does not go upstream.
+    // A valid access token: both the gateway check and the server check see its claims and
+    // type, and the token does not go upstream.
     let (status, body) = setup.chat_as(post(Some(&setup.token)), MODEL_B).await;
     assert_reply(status, &body, "a valid access token");
-    let checks = setup.gateway_checks.checks();
-    let token = checked_metadata(checks.last().expect("checked"), TOKEN_ENTRY)
-        .expect("the check sees the verified token");
-    assert_eq!(token["claims"]["sub"], "alice", "{token}");
-    assert_eq!(token["typ"], ACCESS_TOKEN_TYPE, "{token}");
+    let gateway_checks = setup.gateway_checks.checks();
+    let server_checks = setup.server_checks.checks();
+    for (which, check) in [
+        ("gateway check", gateway_checks.last().expect("checked")),
+        ("server check", server_checks.last().expect("checked")),
+    ] {
+        let token = verified_token(check)
+            .unwrap_or_else(|| panic!("the {which} does not see the verified token"));
+        assert_eq!(token["claims"]["sub"], "alice", "{which}: {token}");
+        let typ = checked_metadata(check, TOKEN_TYPE_ENTRY).expect("the token's type");
+        assert_eq!(typ["typ"], ACCESS_TOKEN_TYPE, "{which}: {typ}");
+    }
 
-    // A known API key: the check sees its team, and the key does not go upstream.
+    // A known API key: both checks see its team, and the key does not go upstream.
     let (status, body) = setup.chat_as(post(Some(API_KEY)), MODEL_B).await;
     assert_reply(status, &body, "a known API key");
-    let checks = setup.gateway_checks.checks();
-    let check = checks.last().expect("checked");
-    let key = checked_metadata(check, KEY_ENTRY).expect("the check sees the API key");
-    assert_eq!(key["apiKey"]["team"], API_KEY_TEAM, "{key}");
-    assert_eq!(key["apiKey"]["key"], "<redacted>", "{key}");
-    assert_eq!(checked_metadata(check, TOKEN_ENTRY), None);
+    let gateway_checks = setup.gateway_checks.checks();
+    let server_checks = setup.server_checks.checks();
+    for (which, check) in [
+        ("gateway check", gateway_checks.last().expect("checked")),
+        ("server check", server_checks.last().expect("checked")),
+    ] {
+        let key = checked_metadata(check, KEY_ENTRY)
+            .unwrap_or_else(|| panic!("the {which} does not see the API key"));
+        assert_eq!(key["apiKey"]["team"], API_KEY_TEAM, "{which}: {key}");
+        assert_eq!(key["apiKey"]["key"], "<redacted>", "{which}: {key}");
+        assert_eq!(verified_token(check), None, "{which}");
+    }
+    assert_eq!(setup.server_checks.check_count(), 2);
 
     assert_eq!(setup.server_requests(), [0, 0, 2, 0]);
     assert!(
@@ -1047,6 +1121,24 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
         vec![pair(K_ONLY, MODEL_K), pair(K_ONLY, MODEL_K)]
     );
 
+    // The path decides, not the body: a valid KServe path whose body names another grouped model
+    // goes to the path's group, and both checks see the path's model.
+    let gateway_checks_before = setup.gateway_checks.check_count();
+    let request = setup
+        .post(INFER_PATH)
+        .json(&json!({"model": MODEL_A, "inputs": []}));
+    let (status, body) = send(request).await;
+    assert_inference_reply(
+        status,
+        &body,
+        "a KServe path with another model in the body",
+    );
+    assert_eq!(setup.k_only.requests().len(), 3);
+    assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
+    let gateway_check = &setup.gateway_checks.checks()[gateway_checks_before];
+    assert_eq!(requested_model(gateway_check).as_deref(), Some(MODEL_K));
+    assert_eq!(setup.server_checks()[2], pair(K_ONLY, MODEL_K));
+
     let (status, body) = send(
         setup
             .post("/v2/models/model-in-no-group/infer")
@@ -1077,8 +1169,8 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
         assert_eq!(body, NO_MODEL_BODY, "{path}");
     }
 
-    assert_eq!(setup.k_only.requests().len(), 2);
-    assert_eq!(setup.server_checks.check_count(), 2);
+    assert_eq!(setup.k_only.requests().len(), 3);
+    assert_eq!(setup.server_checks.check_count(), 3);
     assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
 }
 
