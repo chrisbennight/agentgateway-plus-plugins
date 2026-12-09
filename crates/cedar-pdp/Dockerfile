@@ -26,4 +26,7 @@ ENV CEDAR_PDP_LISTEN=0.0.0.0:8180 \
     CEDAR_PDP_SCHEMA=/etc/cedar-pdp/schema.cedarschema \
     CEDAR_PDP_POLICIES=/etc/cedar-pdp/policies
 EXPOSE 8180
+# The image has no shell or HTTP client, so the binary checks its own /healthz.
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/cedar-pdp", "--health-check"]
 ENTRYPOINT ["/usr/local/bin/cedar-pdp"]

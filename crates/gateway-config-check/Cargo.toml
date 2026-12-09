@@ -1,0 +1,17 @@
+[package]
+name = "gateway-config-check"
+description = "Refuses an agentgateway configuration that would weaken the project's checks, before the gateway starts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# A maintained YAML 1.2 parser that resolves anchors and aliases as agentgateway does. Without the
+# default `encoding` feature: the configuration is UTF-8 text.
+yaml-rust2 = { version = "0.13.2", default-features = false }

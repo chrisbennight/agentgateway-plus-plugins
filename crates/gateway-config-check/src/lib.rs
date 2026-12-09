@@ -1,0 +1,552 @@
+//! Checks an agentgateway configuration file for settings that would weaken the project's checks.
+//!
+//! Sign-in at the gateway cannot be strict, because access tokens and API keys share the
+//! `Authorization` header: `jwtAuth` runs in permissive mode and `apiKey` in optional mode, and the
+//! companion service's gateway check is what refuses a request without a verified identity. So the
+//! configuration is only safe if that check and the check before every model server are always
+//! there, always refuse a request when the companion service cannot answer, and never answer
+//! from a cache. This crate refuses a file that breaks any of these rules:
+//!
+//! - every gateway has `jwtAuth`, and an `extAuthz` gateway check with a request timeout;
+//! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout;
+//! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
+//! - no `extAuthz` has a `cache`, which would skip both the decision and the audit record;
+//! - the admin interface, which has no sign-in, listens on a loopback address only;
+//! - no MCP or A2A settings, and no backend other than `ai` servers and the companion service's
+//!   own HTTP routes (a plain `host` backend on the gateway check's host name);
+//! - nothing the check cannot read with certainty: one YAML document, no merge keys (`<<`), and
+//!   only the top-level sections it knows.
+//!
+//! Each problem names the setting by its path in the file, such as
+//! `gateways.default.extAuthz.failureMode`, and never repeats the value written there.
+//!
+//! It deliberately does not run `agentgateway --validate-only`: that also refuses the usual
+//! `$schema` editor comment, and it reads secret files and fetches signing keys over the network,
+//! so it cannot run before the identity provider is up.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+use yaml_rust2::{Yaml, YamlLoader};
+
+/// One broken rule: the setting's path in the file and what is wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Where in the file, such as `gateways.default.extAuthz.failureMode`.
+    pub setting: String,
+    /// The rule it breaks, in a sentence.
+    pub rule: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.setting, self.rule)
+    }
+}
+
+/// The top-level sections this check understands. Anything else (for example the older `binds`
+/// form, or `llm`, `mcp` and `backends`) could add a listener or a backend the rules below never
+/// see, so it is refused.
+const KNOWN_SECTIONS: [&str; 4] = ["config", "frontendPolicies", "gateways", "routes"];
+
+/// Checks the text of an agentgateway configuration file. Returns every problem found, or an
+/// empty list if the file keeps all the rules.
+pub fn check(text: &str) -> Vec<Problem> {
+    let documents = match YamlLoader::load_from_str(text) {
+        Ok(documents) => documents,
+        Err(error) => {
+            // The parser's message can quote the file, so only the position is reported.
+            let marker = error.marker();
+            return vec![problem(
+                "(file)",
+                format!(
+                    "is not valid YAML (line {}, column {})",
+                    marker.line(),
+                    marker.col() + 1
+                ),
+            )];
+        }
+    };
+    let [root] = documents.as_slice() else {
+        return vec![problem(
+            "(file)",
+            "must hold exactly one YAML document".to_owned(),
+        )];
+    };
+    let Yaml::Hash(sections) = root else {
+        return vec![problem(
+            "(file)",
+            "must be a mapping of sections".to_owned(),
+        )];
+    };
+
+    let mut problems = Vec::new();
+    walk(root, &mut Vec::new(), false, &mut problems);
+    for key in sections.keys() {
+        match key.as_str() {
+            Some(name) if KNOWN_SECTIONS.contains(&name) => {}
+            Some(name) => problems.push(problem(
+                name,
+                "is a section this check does not understand, so it could add a listener or \
+                 backend without the companion service's checks; remove it"
+                    .to_owned(),
+            )),
+            None => problems.push(problem(
+                "(file)",
+                "has a top-level key that is not text".to_owned(),
+            )),
+        }
+    }
+    check_admin_address(root, &mut problems);
+    let companion_host = check_gateways(root, &mut problems);
+    check_routes(
+        &root["routes"],
+        "routes",
+        companion_host.as_deref(),
+        &mut problems,
+    );
+    problems
+}
+
+fn problem(setting: &str, rule: String) -> Problem {
+    Problem {
+        setting: setting.to_owned(),
+        rule,
+    }
+}
+
+/// Joins a path for display: `a.b`, and `a[0]` for list entries.
+fn join(path: &[String]) -> String {
+    let mut joined = String::new();
+    for part in path {
+        if part.starts_with('[') || joined.is_empty() {
+            joined.push_str(part);
+        } else {
+            joined.push('.');
+            joined.push_str(part);
+        }
+    }
+    joined
+}
+
+/// Applies the rules that hold anywhere in the file: failure modes, decision caches, merge keys,
+/// and MCP or A2A settings. `in_ext_authz` is true inside an `extAuthz` mapping.
+fn walk(node: &Yaml, path: &mut Vec<String>, in_ext_authz: bool, problems: &mut Vec<Problem>) {
+    match node {
+        Yaml::Hash(entries) => {
+            for (key, value) in entries {
+                let Some(name) = key.as_str() else {
+                    path.push("(key that is not text)".to_owned());
+                    problems.push(problem(
+                        &join(path),
+                        "keys must be text for this check to read them".to_owned(),
+                    ));
+                    path.pop();
+                    continue;
+                };
+                path.push(name.to_owned());
+                let here = join(path);
+                if name == "<<" {
+                    problems.push(problem(
+                        &here,
+                        "merge keys are refused because this check cannot be sure how \
+                         agentgateway reads them; write the settings out (anchors and aliases \
+                         are fine)"
+                            .to_owned(),
+                    ));
+                }
+                if name == "failureMode" && value.as_str() != Some("deny") {
+                    problems.push(problem(
+                        &here,
+                        "must be deny (or left out, which also refuses): a check that allows \
+                         requests when it fails lets unchecked requests through"
+                            .to_owned(),
+                    ));
+                }
+                if in_ext_authz && name == "cache" {
+                    problems.push(problem(
+                        &here,
+                        "must not be set: a cached decision skips both the companion service's \
+                         decision and its audit record"
+                            .to_owned(),
+                    ));
+                }
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("mcp") || lower.starts_with("a2a") {
+                    problems.push(problem(
+                        &here,
+                        "MCP and A2A are not supported: this project only checks model traffic"
+                            .to_owned(),
+                    ));
+                }
+                walk(value, path, name == "extAuthz", problems);
+                path.pop();
+            }
+        }
+        Yaml::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                path.push(format!("[{index}]"));
+                walk(item, path, false, problems);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The admin interface has no sign-in, so it must listen on a loopback address. Left out,
+/// agentgateway's default is the loopback address.
+fn check_admin_address(root: &Yaml, problems: &mut Vec<Problem>) {
+    let address = &root["config"]["adminAddr"];
+    if address.is_badvalue() {
+        return;
+    }
+    let loopback = address.as_str().is_some_and(|text| {
+        if let Ok(socket) = text.parse::<SocketAddr>() {
+            socket.ip().is_loopback()
+        } else if let Ok(ip) = text.parse::<IpAddr>() {
+            ip.is_loopback()
+        } else {
+            text == "localhost" || text.starts_with("localhost:")
+        }
+    });
+    if !loopback {
+        problems.push(problem(
+            "config.adminAddr",
+            "must be a loopback address such as 127.0.0.1:15000: the admin interface has no \
+             sign-in"
+                .to_owned(),
+        ));
+    }
+}
+
+/// Checks each gateway's sign-in and gateway check, and each gateway's own routes. Returns the
+/// host name of the gateway checks (the companion service), when every gateway names the same.
+fn check_gateways(root: &Yaml, problems: &mut Vec<Problem>) -> Option<String> {
+    let Yaml::Hash(gateways) = &root["gateways"] else {
+        problems.push(problem(
+            "gateways",
+            "must list at least one gateway: the checks are configured on it".to_owned(),
+        ));
+        return None;
+    };
+    if gateways.is_empty() {
+        problems.push(problem(
+            "gateways",
+            "must list at least one gateway: the checks are configured on it".to_owned(),
+        ));
+        return None;
+    }
+    let mut hosts = Vec::new();
+    for (name, gateway) in gateways {
+        let name = name.as_str().unwrap_or("(key that is not text)");
+        let base = format!("gateways.{name}");
+        if !matches!(gateway["jwtAuth"], Yaml::Hash(_)) {
+            problems.push(problem(
+                &format!("{base}.jwtAuth"),
+                "must be set: without it no access token is verified, so no signed-in user can \
+                 be identified"
+                    .to_owned(),
+            ));
+        }
+        let check = &gateway["extAuthz"];
+        if matches!(check, Yaml::Hash(_)) {
+            require_timeout(check, &format!("{base}.extAuthz"), problems);
+            hosts.push(host_name(check["host"].as_str()));
+        } else {
+            problems.push(problem(
+                &format!("{base}.extAuthz"),
+                "must be set: the gateway check at the companion service is what refuses \
+                 requests without a verified identity, because sign-in cannot be strict"
+                    .to_owned(),
+            ));
+        }
+        check_routes(
+            &gateway["routes"],
+            &format!("{base}.routes"),
+            None,
+            problems,
+        );
+    }
+    let first = hosts.first().cloned().flatten()?;
+    hosts
+        .iter()
+        .all(|host| host.as_deref() == Some(first.as_str()))
+        .then_some(first)
+}
+
+/// The host name of a `host:port` address.
+fn host_name(address: Option<&str>) -> Option<String> {
+    let address = address?;
+    let host = match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => address,
+    };
+    Some(host.to_owned())
+}
+
+/// Every check needs a request timeout, so a slow companion service refuses the request quickly
+/// instead of holding it for agentgateway's default.
+fn require_timeout(check: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    if check["policies"]["http"]["requestTimeout"]
+        .as_str()
+        .is_none()
+    {
+        problems.push(problem(
+            &format!("{base}.policies.http.requestTimeout"),
+            "must be set, so a slow companion service gets the request refused quickly".to_owned(),
+        ));
+    }
+}
+
+/// Checks the backends of every route. Requests that name a model must reach a server only
+/// through an `ai` backend whose every server has a server check; a plain `host` backend is
+/// allowed only to the companion service itself (`companion_host`, the gateway check's host
+/// name), which serves the paths that name no model.
+fn check_routes(
+    routes: &Yaml,
+    base: &str,
+    companion_host: Option<&str>,
+    problems: &mut Vec<Problem>,
+) {
+    let routes = match routes {
+        Yaml::BadValue | Yaml::Null => return,
+        Yaml::Array(routes) => routes,
+        _ => {
+            problems.push(problem(base, "must be a list of routes".to_owned()));
+            return;
+        }
+    };
+    for (index, route) in routes.iter().enumerate() {
+        let route_path = format!("{base}[{index}]");
+        let Yaml::Array(backends) = &route["backends"] else {
+            continue;
+        };
+        for (number, backend) in backends.iter().enumerate() {
+            let backend_path = format!("{route_path}.backends[{number}]");
+            if let Yaml::Hash(_) = backend["ai"] {
+                check_ai_backend(&backend["ai"], &format!("{backend_path}.ai"), problems);
+            } else if let Some(host) = backend["host"].as_str() {
+                let host = host_name(Some(host));
+                if companion_host.is_none() || host.as_deref() != companion_host {
+                    problems.push(problem(
+                        &format!("{backend_path}.host"),
+                        "must be the companion service (the gateway check's host): a plain \
+                         backend has no server check, so it may only serve the paths that name \
+                         no model"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                problems.push(problem(
+                    &backend_path,
+                    "must be an `ai` backend or the companion service's `host`: other backends \
+                     are not checked"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// Every server of an `ai` backend, in priority groups or written alone, needs its own server
+/// check.
+fn check_ai_backend(ai: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let Yaml::Array(groups) = &ai["groups"] else {
+        // A single server written directly under `ai`.
+        check_server(ai, base, problems);
+        return;
+    };
+    for (group_index, group) in groups.iter().enumerate() {
+        let Yaml::Array(providers) = &group["providers"] else {
+            problems.push(problem(
+                &format!("{base}.groups[{group_index}].providers"),
+                "must be a list of servers".to_owned(),
+            ));
+            continue;
+        };
+        for (index, provider) in providers.iter().enumerate() {
+            check_server(
+                provider,
+                &format!("{base}.groups[{group_index}].providers[{index}]"),
+                problems,
+            );
+        }
+    }
+}
+
+fn check_server(server: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let check = &server["policies"]["extAuthz"];
+    if matches!(check, Yaml::Hash(_)) {
+        require_timeout(check, &format!("{base}.policies.extAuthz"), problems);
+    } else {
+        problems.push(problem(
+            &format!("{base}.policies.extAuthz"),
+            "must be set: every model server needs the server check, which applies the policy \
+             and budgets before each attempt"
+                .to_owned(),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../examples/agentgateway/config.yaml");
+
+    /// Replaces the `occurrence`-th (from 0) match of `from` in the example with `to`.
+    fn edit(from: &str, to: &str, occurrence: usize) -> String {
+        let (start, _) = EXAMPLE
+            .match_indices(from)
+            .nth(occurrence)
+            .unwrap_or_else(|| panic!("the example contains {from:?} {occurrence} times or more"));
+        format!(
+            "{}{}{}",
+            &EXAMPLE[..start],
+            to,
+            &EXAMPLE[start + from.len()..]
+        )
+    }
+
+    fn settings(text: &str) -> Vec<String> {
+        check(text).into_iter().map(|p| p.setting).collect()
+    }
+
+    #[test]
+    fn the_example_configuration_passes() {
+        assert_eq!(check(EXAMPLE), vec![]);
+    }
+
+    #[test]
+    fn each_forbidden_setting_is_refused_by_name() {
+        let gateway_check = "    extAuthz:\n      host: companion:9000\n      # Refuse";
+        let cases = [
+            // A gateway check that allows requests when the companion service fails.
+            (
+                edit("failureMode: deny", "failureMode: allow", 0),
+                "gateways.default.extAuthz.failureMode",
+            ),
+            // A server check that allows requests on failure.
+            (
+                edit("failureMode: deny", "failureMode: allow", 1),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.failureMode",
+            ),
+            // A decision cache on the gateway check.
+            (
+                edit(
+                    "      failureMode: deny\n      policies: &check-timeout",
+                    "      failureMode: deny\n      cache: {}\n      policies: &check-timeout",
+                    0,
+                ),
+                "gateways.default.extAuthz.cache",
+            ),
+            // No gateway check.
+            (
+                edit(
+                    gateway_check,
+                    "    extAuthzRemoved:\n      host: companion:9000\n      # Refuse",
+                    0,
+                ),
+                "gateways.default.extAuthz",
+            ),
+            // No timeout on the gateway check.
+            (
+                edit("requestTimeout: 300ms", "otherTimeout: 300ms", 0),
+                "gateways.default.extAuthz.policies.http.requestTimeout",
+            ),
+            // A model server without its server check.
+            (
+                edit(
+                    "          policies:\n            # The server check,",
+                    "          policiesRemoved:\n            # The server check,",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz",
+            ),
+            // No token verification.
+            (
+                edit("    jwtAuth:\n", "    jwtAuthRemoved:\n", 0),
+                "gateways.default.jwtAuth",
+            ),
+            // The admin interface on every interface.
+            (
+                edit("adminAddr: 127.0.0.1:15000", "adminAddr: 0.0.0.0:15000", 0),
+                "config.adminAddr",
+            ),
+            // An MCP backend.
+            (
+                edit(
+                    "  backends:\n  - host: companion:9100",
+                    "  backends:\n  - mcp: {targets: []}",
+                    0,
+                ),
+                "routes[0].backends[0].mcp",
+            ),
+            // A plain backend that is not the companion service.
+            (
+                edit(
+                    "  - host: companion:9100",
+                    "  - host: mock-model-premium:8000",
+                    0,
+                ),
+                "routes[0].backends[0].host",
+            ),
+            // A section the check does not understand.
+            (format!("{EXAMPLE}\nbinds: []\n"), "binds"),
+        ];
+        for (text, setting) in cases {
+            assert_ne!(text, EXAMPLE);
+            let found = settings(&text);
+            assert!(
+                found.iter().any(|found| found == setting),
+                "{setting} not refused; problems: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_mode_left_out_is_the_default_refusal() {
+        let text: String = EXAMPLE
+            .lines()
+            .filter(|line| line.trim() != "failureMode: deny")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(!text.contains("failureMode"));
+        assert_eq!(check(&text), vec![]);
+    }
+
+    #[test]
+    fn values_are_never_repeated() {
+        let text = edit("failureMode: deny", "failureMode: FakeSecret123", 0);
+        for problem in check(&text) {
+            assert!(!problem.to_string().contains("FakeSecret123"), "{problem}");
+        }
+        let broken = "config:\n  adminAddr: \"FakeSecret123\n";
+        let problems = check(broken);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(!problems[0].to_string().contains("FakeSecret123"));
+    }
+
+    #[test]
+    fn merge_keys_repeated_keys_and_several_documents_are_refused() {
+        let merged = "gateways:\n  default:\n    <<: {extAuthz: {failureMode: deny}}\n";
+        assert!(settings(merged).contains(&"gateways.default.<<".to_owned()));
+        assert_eq!(settings("config: {}\n---\nconfig: {}\n"), ["(file)"]);
+        // A key written twice could be read either way, so the parser refuses it.
+        let repeated = "gateways:\n  a:\n    extAuthz: {failureMode: allow, failureMode: deny}\n";
+        assert_eq!(settings(repeated), ["(file)"]);
+    }
+
+    #[test]
+    fn loopback_admin_addresses_are_accepted() {
+        for address in ["127.0.0.1:15000", "[::1]:15000", "localhost:15000"] {
+            let text = edit(
+                "adminAddr: 127.0.0.1:15000",
+                &format!("adminAddr: \"{address}\""),
+                0,
+            );
+            assert_eq!(check(&text), vec![], "{address}");
+        }
+    }
+}

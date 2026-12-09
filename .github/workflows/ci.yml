@@ -122,6 +122,25 @@ jobs:
             docker rm --force "$container" > /dev/null
           done
 
+  compose:
+    name: Compose stack starts healthy and serves the first slice
+    runs-on: ubuntu-24.04
+    # Building every image of the stack from scratch takes most of this.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Starts from a clean state with .env.example as the only setting, checks that the
+      # configuration check refuses each forbidden setting, starts the stack, sends the first
+      # slice's requests, and removes everything with `docker compose down -v`. The behaviour job
+      # verifies the agentgateway image's signature; compose.yaml must name the same image.
+      - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+
   dependencies:
     name: Licences, advisories, and sources
     runs-on: ubuntu-24.04

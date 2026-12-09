@@ -35,6 +35,9 @@ tonic = { version = "0.14.9", default-features = false, features = ["channel", "
 # SHA-256, to write test API keys in the hashed form agentgateway accepts. Already in the lockfile
 # through the RSA and token crates.
 sha2 = "0.11.3"
+# Reads compose.yaml, to compare its agentgateway image with deploy/agentgateway.image. Already in
+# the lockfile through the configuration check.
+yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [lints]
 workspace = true

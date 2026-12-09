@@ -1,0 +1,252 @@
+# The first working slice as one Docker Compose stack. NOT FOR PRODUCTION as it stands: it runs
+# the example identity provider with published demo passwords, the mock model servers, and plain
+# HTTP everywhere. Start it from the repository root:
+#
+#   cp .env.example .env
+#   docker compose up --wait
+#
+# and stop it, removing every container, network, and volume, with `docker compose down -v`.
+# The README's "Run the stack" section shows how to sign in and send requests.
+#
+# What runs, in start order:
+#   gateway-config-check  refuses to let agentgateway start with a configuration that weakens
+#                         the checks (crates/gateway-config-check); runs once and exits
+#   postgres, cedar-pdp   the companion service's database and the Cedar policy service
+#   companion             the companion service (crates/companion), once both are healthy
+#   budget-seed           adds the example one-dollar team budget (examples/companion/budget.sql);
+#                         runs once after the companion service has created its tables
+#   otel-collector        forwards agentgateway's cost reports to the companion service
+#   keycloak, mock-model, kserve-model
+#   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
+#                         signing keys, and refuses every request while the companion service is
+#                         down
+#
+# Networks: only agentgateway (port 3000) and Keycloak (port 8080, for the demo sign-in) are
+# published, and only on 127.0.0.1. Everything else is on internal networks with no route out
+# and no published port: `gateway-private` joins agentgateway to the companion service, the
+# collector, Keycloak, and the model servers; `companion-private` joins the companion service to
+# Postgres and the Cedar policy service, which nothing else can reach.
+#
+# Images: the project's services and the example servers are built from their Dockerfiles in
+# this repository; every pulled image is pinned by digest. The agentgateway image is the one in
+# deploy/agentgateway.image, the single place the project pins it. Compose cannot read an image
+# reference from a file, so it is repeated below, and a test
+# (`compose::compose_runs_the_pinned_agentgateway_image` in crates/behaviour-tests) fails if the
+# two ever differ. It is not in the environment file, because a copied .env would silently keep
+# an old image after the pin changes.
+name: agw-plus
+
+# The configuration agentgateway loads, mounted identically into the check and the gateway, so
+# the check always reads the very file the gateway will run. AGW_PLUS_GATEWAY_CONFIG points at
+# another file to try one.
+x-gateway-config: &gateway-config
+  type: bind
+  source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}
+  target: /etc/agentgateway/config.yaml
+  read_only: true
+
+services:
+  gateway-config-check:
+    image: agw-plus-gateway-config-check:local
+    build:
+      context: .
+      dockerfile: crates/gateway-config-check/Dockerfile
+    network_mode: none
+    volumes:
+      - *gateway-config
+
+  # Copies a small static HTTP client (BusyBox's wget) into a volume for the health checks of
+  # agentgateway and the collector, whose images have no shell or HTTP client; and gives the
+  # collector's queue volume to the collector's user (10001).
+  volume-setup:
+    image: docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+    network_mode: none
+    command: ["sh", "-c", "cp /bin/busybox /probe/busybox && chown 10001:10001 /queue"]
+    volumes:
+      - probe:/probe
+      - collector-queue:/queue
+
+  postgres:
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    environment:
+      POSTGRES_USER: companion
+      POSTGRES_DB: companion
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks: [companion-private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "companion", "--dbname", "companion"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  cedar-pdp:
+    image: agw-plus-cedar-pdp:local
+    build:
+      context: .
+      dockerfile: crates/cedar-pdp/Dockerfile
+    environment:
+      CEDAR_PDP_URL: http://cedar-pdp:8180
+    volumes:
+      - ./examples/cedar/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro
+      - ./examples/cedar/policies:/etc/cedar-pdp/policies:ro
+    networks: [companion-private]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/cedar-pdp", "--health-check"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  companion:
+    image: agw-plus-companion:local
+    build:
+      context: .
+      dockerfile: crates/companion/Dockerfile
+    environment:
+      COMPANION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+    volumes:
+      - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
+    networks: [companion-private, gateway-private]
+    # The service waits up to 20 seconds for checks and cost reports in progress when it is
+    # stopped; Docker's default of 10 seconds would kill it first.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/companion", "--ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cedar-pdp:
+        condition: service_healthy
+
+  budget-seed:
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    command: ["psql", "--no-psqlrc", "--set", "ON_ERROR_STOP=1", "--host", "postgres", "--username", "companion", "--dbname", "companion", "--file", "/seed/budget.sql"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+    volumes:
+      - ./examples/companion/budget.sql:/seed/budget.sql:ro
+    networks: [companion-private]
+    depends_on:
+      # Healthy means the migrations have created the tables.
+      companion:
+        condition: service_healthy
+
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    volumes:
+      - ./deploy/compose/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - collector-queue:/var/lib/otelcol/queue
+      - probe:/probe:ro
+    networks: [gateway-private]
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+      companion:
+        condition: service_healthy
+
+  keycloak:
+    image: agw-plus-keycloak:local
+    build:
+      context: .
+      dockerfile: examples/keycloak/Dockerfile
+    environment:
+      # An administrator for the demo's admin console (http://127.0.0.1:8080/admin).
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?copy .env.example to .env}
+    ports:
+      - 127.0.0.1:${AGW_PLUS_KEYCLOAK_PORT:-8080}:8080
+    networks: [edge, gateway-private]
+    # The image's own health check (/health/ready on the management port), with more time:
+    # Keycloak builds its configuration on first start, which takes minutes on a busy machine,
+    # and agentgateway cannot start before it is ready.
+    healthcheck:
+      start_period: 300s
+      start_interval: 5s
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # One mock server answers for every chat and embedding server the agentgateway example names.
+  mock-model:
+    image: agw-plus-mock-model-server:local
+    build:
+      context: .
+      dockerfile: examples/mock-model-server/Dockerfile
+    networks:
+      gateway-private:
+        aliases: [mock-model-general-primary, mock-model-general-fallback, mock-model-premium]
+    # The image's own health check (mock-model-server --health-check).
+
+  # One KServe server answers for both KServe server groups.
+  kserve-model:
+    image: agw-plus-kserve-model:local
+    build:
+      context: .
+      dockerfile: examples/kserve-model/Dockerfile
+    networks:
+      gateway-private:
+        aliases: [kserve-fraud-primary, kserve-fraud-fallback]
+    # The image's own health check (/v2/health/ready).
+
+  agentgateway:
+    # Must equal deploy/agentgateway.image (see the top of this file).
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
+    command: ["--file", "/etc/agentgateway/config.yaml"]
+    volumes:
+      - *gateway-config
+      - probe:/probe:ro
+    secrets:
+      - source: keycloak-client-secret
+        target: /etc/agentgateway/secrets/keycloak-client-secret
+    ports:
+      - 127.0.0.1:${AGW_PLUS_GATEWAY_PORT:-3000}:3000
+    networks: [edge, gateway-private]
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:15021/healthz/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      gateway-config-check:
+        condition: service_completed_successfully
+      volume-setup:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+      companion:
+        condition: service_healthy
+      budget-seed:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_healthy
+      mock-model:
+        condition: service_healthy
+      kserve-model:
+        condition: service_healthy
+
+secrets:
+  # The client secret agentgateway uses for token exchange at Keycloak, from the environment
+  # file, mounted as the file the agentgateway example reads.
+  keycloak-client-secret:
+    environment: KEYCLOAK_GATEWAY_CLIENT_SECRET
+
+networks:
+  edge: {}
+  gateway-private:
+    internal: true
+  companion-private:
+    internal: true
+
+volumes:
+  postgres-data:
+  collector-queue:
+  probe:

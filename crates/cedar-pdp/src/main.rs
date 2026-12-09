@@ -1,10 +1,11 @@
 //! Command-line entry point for the Cedar policy service.
 
-use std::io::IsTerminal;
-use std::net::SocketAddr;
+use std::io::{IsTerminal, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cedar_pdp::authzen::Metadata;
 use cedar_pdp::http::{AppState, router};
@@ -22,16 +23,29 @@ struct Args {
     listen: SocketAddr,
 
     /// Cedar schema file, in Cedar schema syntax.
-    #[arg(long, env = "CEDAR_PDP_SCHEMA")]
-    schema: PathBuf,
+    #[arg(
+        long,
+        env = "CEDAR_PDP_SCHEMA",
+        required_unless_present = "health_check"
+    )]
+    schema: Option<PathBuf>,
 
     /// A Cedar policy file, or a directory whose *.cedar files are all loaded.
-    #[arg(long, env = "CEDAR_PDP_POLICIES")]
-    policies: PathBuf,
+    #[arg(
+        long,
+        env = "CEDAR_PDP_POLICIES",
+        required_unless_present = "health_check"
+    )]
+    policies: Option<PathBuf>,
 
     /// The URL callers use to reach this service. It is the PDP identifier in the metadata
-    /// document, and the endpoint URLs are built from it. Not needed with `--check`.
-    #[arg(long, env = "CEDAR_PDP_URL", required_unless_present = "check")]
+    /// document, and the endpoint URLs are built from it. Not needed with `--check` or
+    /// `--health-check`.
+    #[arg(
+        long,
+        env = "CEDAR_PDP_URL",
+        required_unless_present_any = ["check", "health_check"]
+    )]
     pdp_url: Option<String>,
 
     /// Log level: error, warn, info, debug, or trace.
@@ -41,10 +55,30 @@ struct Args {
     /// Validate the schema and policies, print the policy version, and exit.
     #[arg(long)]
     check: bool,
+
+    /// Instead of serving, ask the service at the listen address for `GET /healthz` and exit 0
+    /// if it answers 200, or 1 otherwise. Used as the container's health check, because the
+    /// image has no shell or HTTP client.
+    #[arg(long, conflicts_with = "check")]
+    health_check: bool,
 }
+
+/// How long the health check waits to connect, and then for each read and write.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.health_check {
+        return match health_check(args.listen) {
+            Ok(true) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
+    }
+    // The argument parser requires both unless `--health-check` is given.
+    let (Some(schema), Some(policies)) = (args.schema.as_deref(), args.policies.as_deref()) else {
+        eprintln!("--schema and --policies are required");
+        return ExitCode::FAILURE;
+    };
     tracing_subscriber::fmt()
         .with_max_level(args.log_level)
         .with_writer(std::io::stderr)
@@ -68,7 +102,7 @@ fn main() -> ExitCode {
         );
     }
 
-    let store = match PolicyStore::load(&args.schema, &args.policies) {
+    let store = match PolicyStore::load(schema, policies) {
         Ok(store) => store,
         Err(error) => {
             tracing::error!("cannot load the Cedar schema and policies:\n{error}");
@@ -111,6 +145,27 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Sends `GET /healthz` to the service listening on `listen` and reports whether it answered
+/// 200. A service listening on every interface is reached through the loopback address.
+fn health_check(listen: SocketAddr) -> std::io::Result<bool> {
+    let target = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), listen.port())
+        }
+        _ => listen,
+    };
+    let mut stream = TcpStream::connect_timeout(&target, HEALTH_CHECK_TIMEOUT)?;
+    stream.set_read_timeout(Some(HEALTH_CHECK_TIMEOUT))?;
+    stream.set_write_timeout(Some(HEALTH_CHECK_TIMEOUT))?;
+    stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer)?;
+    Ok(answer.starts_with(b"HTTP/1.0 200") || answer.starts_with(b"HTTP/1.1 200"))
 }
 
 async fn serve(listen: SocketAddr, state: Arc<AppState>) -> std::io::Result<()> {

@@ -1,0 +1,44 @@
+# OpenTelemetry Collector for the Compose stack (compose.yaml): it receives agentgateway's access
+# log records, which carry each request's cost, and forwards them to the companion service's
+# cost report receiver. agentgateway does not resend an export that failed, so the collector is
+# what keeps a report until the companion service has charged it: a disk-backed queue, and
+# retries that never give up.
+extensions:
+  # Keeps the sending queue on disk (a named volume), so a collector restart loses nothing.
+  file_storage:
+    directory: /var/lib/otelcol/queue
+  # Answers on the container's loopback address only, for the container's health check.
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+# No batch processor: it holds records in memory before the queue, where a collector crash would
+# lose them. Records go straight from the receiver to the disk-backed sending queue.
+exporters:
+  otlp_grpc:
+    endpoint: companion:4317
+    # Plain gRPC on the stack's private network.
+    tls:
+      insecure: true
+    # The companion service accepts gzip, the collector's default; written out because a
+    # receiver that refused it once made the collector drop every report as a permanent error.
+    compression: gzip
+    sending_queue:
+      enabled: true
+      storage: file_storage
+    retry_on_failure:
+      enabled: true
+      initial_interval: 500ms
+      max_interval: 5s
+      # Zero means keep retrying: a cost report is never dropped because the companion service
+      # was down.
+      max_elapsed_time: 0s
+service:
+  extensions: [file_storage, health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_grpc]

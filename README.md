@@ -37,6 +37,35 @@ Design stage; no code has been written yet. The plan is tracked in
 [docs/design.md](docs/design.md) covers the design, what agentgateway already provides, what this
 project builds, and the agentgateway behaviours the design relies on.
 
+## Run the stack
+
+**Not for production.** [`compose.yaml`](compose.yaml) runs the first working slice on one machine
+with Docker Compose: agentgateway, the companion service, the Cedar policy service, Postgres, an
+OpenTelemetry Collector, the example Keycloak, a mock chat and embedding model server, and a
+KServe model server. It uses published demo passwords and plain HTTP.
+
+```sh
+cp .env.example .env            # placeholder passwords that work for a local demo
+docker compose up --wait        # builds the images on the first run; takes a few minutes
+```
+
+Only the gateway (`127.0.0.1:3000`) and Keycloak (`127.0.0.1:8080`) are published. Sign in as a
+demo user (see [`examples/keycloak`](examples/keycloak/README.md)) and send a request:
+
+```sh
+token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=agw-plus-demo-cli \
+  -d username=alice -d password=alice-demo-password | jq -r .access_token)"
+curl -s http://127.0.0.1:3000/v1/chat/completions -H "authorization: Bearer $token" \
+  -H 'content-type: application/json' \
+  -d '{"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+Before agentgateway starts, a configuration check
+([`crates/gateway-config-check`](crates/gateway-config-check/src/lib.rs)) refuses a configuration
+that would weaken the checks, naming the setting, and agentgateway then does not start. Stop the
+stack and remove all its data with `docker compose down -v`.
+
 ## Planned order of work
 
 1. Set up the repository and turn the agentgateway behaviours the design relies on into tests that

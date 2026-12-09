@@ -314,6 +314,26 @@ They live here because they need Docker. Run them alone with
 | On a filled ledger (40,000 budgets, 400,000 usage rows), the budget read uses the owner and usage indexes rather than scanning a table. | `ledger::the_budget_read_uses_indexes_on_a_filled_ledger` |
 | On a filled ledger (100,000 requests), the charge finds each request's gateway allow through the partial index on gateway allows rather than scanning the audit log. | `ledger::the_charge_finds_gateway_allows_by_index_on_a_filled_ledger` |
 
+## Compose stack tests
+
+[`tests/compose/`](tests/compose/) runs the stack in [`compose.yaml`](../../compose.yaml) with
+Docker Compose, from the repository root and with [`.env.example`](../../.env.example) as the only
+setting. Each test uses its own Compose project and free ports on 127.0.0.1, and runs `docker
+compose down -v` when it ends.
+
+| Behaviour | Test |
+|---|---|
+| `compose.yaml` runs the agentgateway image pinned in `deploy/agentgateway.image`. | `compose_runs_the_pinned_agentgateway_image` |
+| The stack's configuration check passes the example configuration and refuses each forbidden setting (a failure mode that allows requests at the gateway or a server check, a decision cache, no gateway check, a model server without a server check, no `jwtAuth`, the admin interface on every interface, an MCP backend), naming the setting. | `the_configuration_check_refuses_each_forbidden_setting_by_name` |
+| From a clean state: with a forbidden setting `docker compose up` fails and agentgateway's container never runs; with the example configuration the stack becomes healthy, alice (a Keycloak demo user) gets 200 for a chat, an embedding, and a KServe request (which reaches the KServe server with an exchanged token), dave gets 403 for the KServe model, the chat and embedding are charged through the collector, and `docker compose down -v` leaves no container, network, or volume. | `the_stack_starts_healthy_serves_the_first_slice_and_is_removed` |
+
+The two tests that start containers build every image of the stack, so they are ignored in a
+normal run and have their own CI job:
+
+```sh
+cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+```
+
 ## The fakes
 
 The library in [`src/`](src/) holds fakes that later tests can reuse:

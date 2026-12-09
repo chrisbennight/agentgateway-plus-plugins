@@ -365,14 +365,15 @@ listener, the larger check metadata, and the larger audit records.
 
 [`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings
 file for the first working slice, matching the other examples: the `general` group with the chat
-model `general-chat` and the `kserve-fraud` group with the KServe model `fraud-detector` (the
+model `general-chat` and the embedding model `general-embed`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
 groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); its other models are
 left out, so they get 404), the Cedar policy service at `cedar-pdp:8180` loaded with
 [`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. The one
 dollar budget is a database row, because budgets have no settings or admin interface yet:
 [`examples/companion/budget.sql`](../../examples/companion/budget.sql) gives the `ml-platform`
 team (alice and bob in [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day; run
-it once the service has created its tables.
+it once the service has created its tables. Running it again adds nothing, so the Compose stack
+([`compose.yaml`](../../compose.yaml)) runs it on every start.
 
 With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no
 role) may chat but is refused the KServe model with 403 at the gateway check, and once

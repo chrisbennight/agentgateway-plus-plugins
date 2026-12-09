@@ -1,0 +1,429 @@
+//! Tests of the Compose stack in `compose.yaml`, run with Docker Compose exactly as a person
+//! would: from the repository root, with the example environment file `.env.example` as the
+//! only setting.
+//!
+//! The tests that start containers build every image of the stack and take several minutes, so
+//! they are ignored in the normal behaviour test run and have a CI job of their own:
+//!
+//! ```sh
+//! cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+//! ```
+//!
+//! Each test uses its own Compose project name, publishes its ports on free ports of 127.0.0.1
+//! (so a stack a person is running is left alone), and removes its containers, networks, and
+//! volumes when it ends, also when it fails.
+
+use std::path::PathBuf;
+use std::process::Output;
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use yaml_rust2::YamlLoader;
+
+/// The repository's root directory, where `compose.yaml` is.
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository root exists")
+}
+
+/// The variables the environment file sets, and those Compose reads from the environment that
+/// would change what the tests run. They are removed from the environment of every `docker
+/// compose` call, because the caller's environment takes priority over the environment file.
+const CLEARED_VARIABLES: [&str; 9] = [
+    "POSTGRES_PASSWORD",
+    "KEYCLOAK_ADMIN_PASSWORD",
+    "KEYCLOAK_GATEWAY_CLIENT_SECRET",
+    "AGW_PLUS_GATEWAY_CONFIG",
+    "COMPOSE_FILE",
+    "COMPOSE_PROJECT_NAME",
+    "COMPOSE_PROFILES",
+    "COMPOSE_ENV_FILES",
+    "COMPOSE_PATH_SEPARATOR",
+];
+
+/// The forbidden settings the configuration check must refuse, each made by one edit of the
+/// example agentgateway configuration: (description, text replaced, replacement, occurrence of
+/// the replaced text counted from 0, the setting the refusal must name).
+const FORBIDDEN: [(&str, &str, &str, usize, &str); 8] = [
+    (
+        "a gateway check that allows requests when it fails",
+        "failureMode: deny",
+        "failureMode: allow",
+        0,
+        "gateways.default.extAuthz.failureMode",
+    ),
+    (
+        "a server check that allows requests when it fails",
+        "failureMode: deny",
+        "failureMode: allow",
+        4,
+        "routes[3].backends[0].ai.groups[0].providers[0].policies.extAuthz.failureMode",
+    ),
+    (
+        "a decision cache on the gateway check",
+        "      failureMode: deny\n      policies: &check-timeout",
+        "      failureMode: deny\n      cache: {}\n      policies: &check-timeout",
+        0,
+        "gateways.default.extAuthz.cache",
+    ),
+    (
+        "no gateway check",
+        "    extAuthz:\n      host: companion:9000\n      # Refuse",
+        "    notExtAuthz:\n      host: companion:9000\n      # Refuse",
+        0,
+        "gateways.default.extAuthz",
+    ),
+    (
+        "a model server without its server check",
+        "          policies:\n            # The server check,",
+        "          notPolicies:\n            # The server check,",
+        0,
+        "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz",
+    ),
+    (
+        "no token verification",
+        "    jwtAuth:\n",
+        "    notJwtAuth:\n",
+        0,
+        "gateways.default.jwtAuth",
+    ),
+    (
+        "the admin interface on every interface",
+        "adminAddr: 127.0.0.1:15000",
+        "adminAddr: 0.0.0.0:15000",
+        0,
+        "config.adminAddr",
+    ),
+    (
+        "an MCP backend",
+        "  backends:\n  - host: companion:9100",
+        "  backends:\n  - mcp: {targets: []}",
+        0,
+        "routes[0].backends[0].mcp",
+    ),
+];
+
+/// The example agentgateway configuration with one edit.
+fn edited_example(from: &str, to: &str, occurrence: usize) -> String {
+    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
+        .expect("the example configuration");
+    let (start, _) = example
+        .match_indices(from)
+        .nth(occurrence)
+        .unwrap_or_else(|| panic!("the example contains {from:?} more than {occurrence} times"));
+    format!(
+        "{}{}{}",
+        &example[..start],
+        to,
+        &example[start + from.len()..]
+    )
+}
+
+/// Writes a configuration file where Docker can mount it: under `target/` in the checkout,
+/// because Docker on macOS can mount only some host directories, and the checkout is normally
+/// one of them.
+fn write_config(project: &str, name: &str, text: &str) -> PathBuf {
+    let directory = repository()
+        .join("target/behaviour-tests/compose")
+        .join(project);
+    std::fs::create_dir_all(&directory).expect("configuration directory");
+    let path = directory.join(format!("{name}.yaml"));
+    std::fs::write(&path, text).expect("configuration file");
+    path
+}
+
+/// One Compose project of the stack. Dropping it removes everything it started.
+struct Stack {
+    project: String,
+    /// The agentgateway configuration to use instead of the example, if any.
+    gateway_config: Option<PathBuf>,
+}
+
+impl Stack {
+    fn new(name: &str) -> Self {
+        let stack = Self {
+            project: format!("agw-plus-test-{name}-{}", std::process::id()),
+            gateway_config: None,
+        };
+        // Start from a clean state, whatever an earlier interrupted run left.
+        stack.compose(&["down", "--volumes", "--remove-orphans"]);
+        stack
+    }
+
+    /// Runs `docker compose` for this project with the example environment file, and returns
+    /// its output. The arguments are passed as a list, never through a shell.
+    fn compose(&self, args: &[&str]) -> Output {
+        let root = repository();
+        let mut command = std::process::Command::new("docker");
+        command
+            .current_dir(&root)
+            .args(["compose", "--project-name", &self.project])
+            .args(["--file", "compose.yaml", "--env-file", ".env.example"])
+            .args(args)
+            // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
+            .env("AGW_PLUS_GATEWAY_PORT", "0")
+            .env("AGW_PLUS_KEYCLOAK_PORT", "0");
+        for variable in CLEARED_VARIABLES {
+            command.env_remove(variable);
+        }
+        if let Some(config) = &self.gateway_config {
+            command.env("AGW_PLUS_GATEWAY_CONFIG", config);
+        }
+        command.output().expect("docker compose runs")
+    }
+
+    /// Like [`Stack::compose`], but fails the test, with Compose's output, unless it succeeds.
+    fn compose_ok(&self, args: &[&str]) -> String {
+        let output = self.compose(args);
+        assert!(
+            output.status.success(),
+            "docker compose {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// The `127.0.0.1:port` address a service's container port is published on.
+    fn published(&self, service: &str, port: &str) -> String {
+        self.compose_ok(&["port", service, port]).trim().to_owned()
+    }
+
+    /// The services' logs, for a failing test's output.
+    fn logs(&self) -> String {
+        let output = self.compose(&["logs", "--no-color", "--tail", "200"]);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Docker objects of `kind` (`ps`, `volume`, `network`) labelled with this project.
+    fn leftovers(&self, kind: &str) -> String {
+        let label = format!("label=com.docker.compose.project={}", self.project);
+        let mut command = std::process::Command::new("docker");
+        match kind {
+            "ps" => command.args(["ps", "--all"]),
+            other => command.args([other, "ls"]),
+        };
+        let output = command
+            .args(["--quiet", "--filter", &label])
+            .output()
+            .expect("docker runs");
+        assert!(output.status.success(), "docker {kind} failed");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("logs of {}:\n{}", self.project, self.logs());
+        }
+        self.compose(&["down", "--volumes", "--remove-orphans"]);
+        let configs = repository()
+            .join("target/behaviour-tests/compose")
+            .join(&self.project);
+        // Only test files live there; a failure to remove them leaves clutter, nothing else.
+        let _ = std::fs::remove_dir_all(configs);
+    }
+}
+
+/// An HTTP client for the published ports.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+}
+
+/// Signs in a demo user at Keycloak with the demo client and returns the access token.
+async fn token(keycloak: &str, user: &str) -> String {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "password")
+        .append_pair("client_id", "agw-plus-demo-cli")
+        .append_pair("username", user)
+        .append_pair("password", &format!("{user}-demo-password"))
+        .finish();
+    let response = client()
+        .post(format!(
+            "http://{keycloak}/realms/agw-plus/protocol/openid-connect/token"
+        ))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("Keycloak answers");
+    let status = response.status();
+    let body: Value = response.json().await.expect("a JSON answer");
+    assert_eq!(status, StatusCode::OK, "sign-in for {user}: {body}");
+    body["access_token"]
+        .as_str()
+        .expect("an access token")
+        .to_owned()
+}
+
+/// Sends a JSON request through the gateway and returns the status and body.
+async fn post(gateway: &str, path: &str, token: &str, body: Value) -> (StatusCode, String) {
+    let response = client()
+        .post(format!("http://{gateway}{path}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .expect("the gateway answers");
+    let status = response.status();
+    (status, response.text().await.expect("body"))
+}
+
+/// Compose cannot read the agentgateway image from `deploy/agentgateway.image`, the one place the
+/// project pins it, so `compose.yaml` repeats it; this keeps the two the same.
+#[test]
+fn compose_runs_the_pinned_agentgateway_image() {
+    let root = repository();
+    let pinned = std::fs::read_to_string(root.join("deploy/agentgateway.image"))
+        .expect("deploy/agentgateway.image");
+    let compose =
+        std::fs::read_to_string(root.join("compose.yaml")).expect("compose.yaml in the root");
+    let documents = YamlLoader::load_from_str(&compose).expect("compose.yaml is YAML");
+    let image = documents[0]["services"]["agentgateway"]["image"]
+        .as_str()
+        .expect("the agentgateway service names its image");
+    assert_eq!(image, pinned.trim());
+}
+
+/// The configuration check refuses each forbidden setting, naming it, when run as the stack's
+/// own one-shot service on the very file agentgateway would load, and passes the example.
+#[test]
+#[ignore = "builds the configuration check image; run with the compose CI job"]
+fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
+    let mut stack = Stack::new("check");
+    stack.compose_ok(&["build", "gateway-config-check"]);
+    let run = ["run", "--rm", "--no-deps", "gateway-config-check"];
+
+    let output = stack.compose(&run);
+    assert!(
+        output.status.success(),
+        "the example configuration passes: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for (index, (what, from, to, occurrence, setting)) in FORBIDDEN.into_iter().enumerate() {
+        let text = edited_example(from, to, occurrence);
+        stack.gateway_config = Some(write_config(
+            &stack.project,
+            &format!("forbidden-{index}"),
+            &text,
+        ));
+        let output = stack.compose(&run);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{what}: {errors}");
+        assert!(
+            errors.contains(&format!("  {setting}: ")),
+            "{what}: the refusal names {setting}: {errors}"
+        );
+    }
+}
+
+/// The whole stack from a clean state, with the example environment file as the only setting:
+/// it starts healthy; a forbidden setting keeps agentgateway from starting at all; the first
+/// slice works end to end through the gateway; and `docker compose down -v` leaves nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
+async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
+    let mut stack = Stack::new("stack");
+
+    // A forbidden setting: `up` fails, and agentgateway's container is never started.
+    let (_, from, to, occurrence, setting) = FORBIDDEN[0];
+    stack.gateway_config = Some(write_config(
+        &stack.project,
+        "forbidden",
+        &edited_example(from, to, occurrence),
+    ));
+    let output = stack.compose(&["up", "--build", "--wait", "--wait-timeout", "600"]);
+    assert!(!output.status.success(), "up refuses the configuration");
+    let check_logs = stack.compose_ok(&["logs", "--no-color", "gateway-config-check"]);
+    assert!(check_logs.contains(setting), "{check_logs}");
+    let states = stack.compose_ok(&["ps", "--all", "--format", "{{.Service}} {{.State}}"]);
+    assert!(
+        states
+            .lines()
+            .filter(|line| line.starts_with("agentgateway "))
+            .all(|line| line == "agentgateway created"),
+        "agentgateway never ran: {states}"
+    );
+    stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
+
+    // The example configuration: every service becomes healthy (or, for the one-shot services,
+    // finishes successfully).
+    stack.gateway_config = None;
+    stack.compose_ok(&["up", "--build", "--wait", "--wait-timeout", "600"]);
+    let gateway = stack.published("agentgateway", "3000");
+    let keycloak = stack.published("keycloak", "8080");
+
+    // alice: team ml-platform, researcher. dave: team support, no role.
+    let alice = token(&keycloak, "alice").await;
+    let dave = token(&keycloak, "dave").await;
+
+    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
+    let (status, body) = post(&gateway, "/v1/chat/completions", &alice, chat).await;
+    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
+
+    let embed = json!({"model": "general-embed", "input": "Hi"});
+    let (status, body) = post(&gateway, "/v1/embeddings", &alice, embed).await;
+    assert_eq!(status, StatusCode::OK, "alice embeds: {body}");
+
+    let infer = json!({"inputs": [{
+        "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
+    }]});
+    let path = "/v2/models/fraud-detector/infer";
+    let (status, body) = post(&gateway, path, &alice, infer.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "alice runs the KServe model: {body}"
+    );
+    // The KServe server received a token exchanged for its own group, not alice's token.
+    let answer: Value = serde_json::from_str(&body).expect("a JSON answer");
+    assert_eq!(answer["parameters"]["token_aud"], "kserve-fraud-primary");
+
+    // The example Cedar rules allow the KServe model to researchers only.
+    let (status, body) = post(&gateway, path, &dave, infer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "dave is refused: {body}");
+
+    // Cost reports go from agentgateway through the collector to the companion service, which
+    // charges alice's chat and embedding requests.
+    let mut charged = String::new();
+    for _ in 0..60 {
+        charged = stack.compose_ok(&[
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "--no-psqlrc",
+            "--tuples-only",
+            "--no-align",
+            "--username",
+            "companion",
+            "--dbname",
+            "companion",
+            "--command",
+            "SELECT count(*) FROM charges",
+        ]);
+        if charged.trim().parse::<u32>().is_ok_and(|count| count >= 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        charged.trim(),
+        "2",
+        "the chat and the embedding request are charged"
+    );
+
+    // `down -v` removes every container, network, and volume of the project.
+    stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
+    for kind in ["ps", "network", "volume"] {
+        assert_eq!(stack.leftovers(kind), "", "no {kind} left");
+    }
+}
