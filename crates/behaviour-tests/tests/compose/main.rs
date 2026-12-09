@@ -9,9 +9,14 @@
 //! cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
 //! ```
 //!
+//! These are the project's end-to-end tests: real sign-ins at Keycloak, real requests through
+//! agentgateway, and checks of what the callers receive, what reaches the model servers, and what
+//! the companion service writes to the audit log and the spend ledger.
+//!
 //! Each test uses its own Compose project name, publishes its ports on free ports of 127.0.0.1
 //! (so a stack a person is running is left alone), and removes its containers, networks, and
-//! volumes when it ends, also when it fails.
+//! volumes when it ends, also when it fails. A failing test prints the last lines of every
+//! service's log first.
 
 use std::path::PathBuf;
 use std::process::Output;
@@ -113,6 +118,15 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 9] = [
     ),
 ];
 
+/// The one test-only setting of the end-to-end scenario: the example price of the chat model,
+/// and the price that replaces it. The mock model server reports 11 input and 7 output tokens
+/// for every chat, so at the replacement price one chat costs $1.100007, more than the example's
+/// one-dollar team budget, and a single charged chat uses the budget up.
+const EXAMPLE_CHAT_PRICE: &str =
+    "general-chat:\n              rates: {input: \"0.15\", output: \"0.60\"}";
+const TEST_CHAT_PRICE: &str =
+    "general-chat:\n              rates: {input: \"100000\", output: \"1\"}";
+
 /// The example agentgateway configuration with one edit.
 fn edited_example(from: &str, to: &str, occurrence: usize) -> String {
     let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
@@ -205,6 +219,26 @@ impl Stack {
         self.compose_ok(&["port", service, port]).trim().to_owned()
     }
 
+    /// Runs one SQL query in the companion service's database, inside the Postgres container,
+    /// and returns its rows, one per line, with columns separated by `|`.
+    fn sql(&self, query: &str) -> String {
+        self.compose_ok(&[
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "--no-psqlrc",
+            "--tuples-only",
+            "--no-align",
+            "--username",
+            "companion",
+            "--dbname",
+            "companion",
+            "--command",
+            query,
+        ])
+    }
+
     /// The services' logs, for a failing test's output.
     fn logs(&self) -> String {
         let output = self.compose(&["logs", "--no-color", "--tail", "200"]);
@@ -258,6 +292,13 @@ fn client() -> reqwest::Client {
         .timeout(Duration::from_secs(30))
         .build()
         .expect("client")
+}
+
+/// The `sub` claim of an access token. The signature is not checked: this reads a token the test
+/// itself just received from Keycloak, to compare with what the audit log recorded.
+fn subject(token: &str) -> String {
+    let claims: Value = jsonwebtoken::dangerous::insecure_decode_claims(token).expect("a JWT");
+    claims["sub"].as_str().expect("a subject").to_owned()
 }
 
 /// Signs in a demo user at Keycloak with the demo client and returns the access token.
@@ -356,7 +397,10 @@ fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
 
 /// The whole stack from a clean state, with the example environment file as the only setting:
 /// it starts healthy; a forbidden setting keeps agentgateway from starting at all; the first
-/// slice works end to end through the gateway; and `docker compose down -v` leaves nothing.
+/// slice works end to end through the gateway (a signed-in caller reaches one chat model and one
+/// KServe model, a Cedar rule allows one caller and refuses another, the one-dollar budget
+/// refuses a request once a charge has used it up, and every request leaves its audit records);
+/// and `docker compose down -v` leaves nothing.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
@@ -405,9 +449,13 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     );
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
 
-    // The example configuration: every service becomes healthy (or, for the one-shot services,
-    // finishes successfully).
-    stack.gateway_config = None;
+    // The example configuration, with the chat model's test-only price: every service becomes
+    // healthy (or, for the one-shot services, finishes successfully).
+    stack.gateway_config = Some(write_config(
+        &stack.project,
+        "priced",
+        &edited_example(EXAMPLE_CHAT_PRICE, TEST_CHAT_PRICE, 0),
+    ));
     stack.compose_ok(&up);
 
     // The model servers are on a network of their own with agentgateway: they cannot reach the
@@ -432,14 +480,13 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let gateway = stack.published("agentgateway", "3000");
     let keycloak = stack.published("keycloak", "8080");
 
-    // alice: team ml-platform, researcher. dave: team support, no role.
+    // alice: team ml-platform (which has the one-dollar budget), researcher. dave: team support,
+    // no role.
     let alice = token(&keycloak, "alice").await;
     let dave = token(&keycloak, "dave").await;
 
-    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
-    let (status, body) = post(&gateway, "/v1/chat/completions", &alice, chat).await;
-    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
-
+    // alice embeds and runs the KServe model before she chats, because her chat uses up her
+    // team's budget.
     let embed = json!({"model": "general-embed", "input": "Hi"});
     let (status, body) = post(&gateway, "/v1/embeddings", &alice, embed).await;
     assert_eq!(status, StatusCode::OK, "alice embeds: {body}");
@@ -458,46 +505,128 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let answer: Value = serde_json::from_str(&body).expect("a JSON answer");
     assert_eq!(answer["parameters"]["token_aud"], "kserve-fraud-primary");
 
-    // The example Cedar rules allow the KServe model to researchers only.
+    // The example Cedar rules allow the KServe model to researchers only: the gateway check
+    // refuses dave before any server is tried (the audit log below has no server check for him).
     let (status, body) = post(&gateway, path, &dave, infer).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "dave is refused: {body}");
+    let refusal: Value = serde_json::from_str(&body).expect("a JSON refusal");
+    assert_eq!(refusal["error"]["type"], "forbidden", "{body}");
+
+    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
+    let (status, body) = post(&gateway, "/v1/chat/completions", &alice, chat.clone()).await;
+    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
 
     // Cost reports go from agentgateway through the collector to the companion service, which
-    // charges alice's chat and embedding requests.
+    // charges alice's embedding (a positive cost: a pricing mistake that charged nothing would
+    // fail here) and her chat (more than the whole budget).
+    let query = "SELECT count(*), \
+                        count(*) FILTER (WHERE cost_nanos > 0), \
+                        count(*) FILTER (WHERE cost_nanos > 1000000000) \
+                 FROM charges";
     let mut charged = String::new();
     for _ in 0..60 {
-        charged = stack.compose_ok(&[
-            "exec",
-            "-T",
-            "postgres",
-            "psql",
-            "--no-psqlrc",
-            "--tuples-only",
-            "--no-align",
-            "--username",
-            "companion",
-            "--dbname",
-            "companion",
-            "--command",
-            "SELECT count(*), count(*) FILTER (WHERE cost_nanos > 0) FROM charges",
-        ]);
-        if charged
-            .trim()
-            .split('|')
-            .next()
-            .and_then(|count| count.parse::<u32>().ok())
-            .is_some_and(|count| count >= 2)
-        {
+        charged = stack.sql(query);
+        if charged.trim() == "2|2|1" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // Two charges, both above zero: a pricing mistake that charged nothing would fail here.
     assert_eq!(
         charged.trim(),
-        "2|2",
-        "the chat and the embedding request are charged a positive cost"
+        "2|2|1",
+        "the embedding and the chat are charged, the chat above one dollar"
     );
+
+    // The charge used up the team's one-dollar budget, so the server check refuses alice's next
+    // chat with 429 before the model server is reached.
+    let (status, body) = post(&gateway, "/v1/chat/completions", &alice, chat).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "alice's budget is used up: {body}"
+    );
+    let refusal: Value = serde_json::from_str(&body).expect("a JSON refusal");
+    assert_eq!(refusal["error"]["type"], "budget_exceeded", "{body}");
+
+    // Every request sent left its audit records, in order: a gateway check for each of the five
+    // requests, and a server check for each request the gateway check allowed. The refusals are
+    // there too: dave's at the gateway check (403), and alice's last chat at the server check
+    // (429). Each request's records share one request id, and no two requests share one.
+    let issuer = "http://keycloak:8080/realms/agw-plus#";
+    let records = stack.sql(
+        "SELECT request_id, point, coalesce(server_label, '-'), user_id, coalesce(team_id, '-'), \
+                coalesce(model, '-'), allowed, status, coalesce(policy_reason, '-') \
+         FROM audit_log ORDER BY id",
+    );
+    let records: Vec<Vec<&str>> = records
+        .lines()
+        .map(|line| line.split('|').collect())
+        .collect();
+    let summary: Vec<String> = records
+        .iter()
+        .map(|record| {
+            assert_eq!(record.len(), 9, "one audit record: {record:?}");
+            assert!(
+                record[3].starts_with(issuer),
+                "the user is the Keycloak issuer and subject: {record:?}"
+            );
+            [&record[1..3], &record[4..]].concat().join(" ")
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            "gateway - ml-platform general-embed t 200 permitted",
+            "server general-primary ml-platform general-embed t 200 permitted",
+            "gateway - ml-platform fraud-detector t 200 permitted",
+            "server kserve-fraud-primary ml-platform fraud-detector t 200 permitted",
+            "gateway - support fraud-detector f 403 no_permitting_policy",
+            "gateway - ml-platform general-chat t 200 permitted",
+            "server general-primary ml-platform general-chat t 200 permitted",
+            "gateway - ml-platform general-chat t 200 permitted",
+            "server general-primary ml-platform general-chat f 429 permitted",
+        ],
+        "the audit log: {records:?}"
+    );
+    // The records of each request, by position in the list above.
+    let requests: [&[usize]; 5] = [&[0, 1], &[2, 3], &[4], &[5, 6], &[7, 8]];
+    let mut ids = Vec::new();
+    for request in requests {
+        let id = records[request[0]][0];
+        assert!(!id.is_empty(), "every record has a request id: {records:?}");
+        assert!(
+            request.iter().all(|&index| records[index][0] == id),
+            "a request's records share its id: {records:?}"
+        );
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 5, "each request has its own id: {records:?}");
+    // Every record names the caller whose token sent the request: the issuer and the token's
+    // subject.
+    let alice_user = format!("{issuer}{}", subject(&alice));
+    let dave_user = format!("{issuer}{}", subject(&dave));
+    assert_ne!(alice_user, dave_user);
+    for (index, record) in records.iter().enumerate() {
+        let user = if index == 4 { &dave_user } else { &alice_user };
+        assert_eq!(record[3], user, "record {index}: {records:?}");
+    }
+
+    // Each charge is for the request it priced: the embedding (record 0) at a positive cost
+    // below the budget, and the first chat (record 5) above it.
+    let mut charges: Vec<String> = stack
+        .sql("SELECT request_id, cost_nanos > 1000000000 FROM charges")
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect();
+    charges.sort_unstable();
+    let mut expected = vec![
+        format!("{}|f", records[0][0]),
+        format!("{}|t", records[5][0]),
+    ];
+    expected.sort_unstable();
+    assert_eq!(charges, expected, "the charges, by request id");
 
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);

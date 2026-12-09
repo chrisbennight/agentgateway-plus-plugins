@@ -42,6 +42,25 @@ cargo test -p behaviour-tests --locked
 
 See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for what each test covers.
 
+### End-to-end tests
+
+The end-to-end tests build and start the whole Docker Compose stack in
+[`compose.yaml`](compose.yaml), sign in at Keycloak as the demo users, send real requests through
+agentgateway, and check what the callers receive, what reaches the model servers, and what the
+companion service writes to the audit log and the spend ledger. CI runs them on every push and
+pull request. Run them locally from the repository root with one command:
+
+```sh
+cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+```
+
+They need Docker with Compose, take several minutes (most of it building the images on the first
+run), and use `.env.example` as their only setting, so no `.env` file is needed. Each run uses
+its own Compose project and free ports on 127.0.0.1, so a stack you are running is left alone. A
+failing test prints the last lines of every service's log, and every run removes its containers,
+networks, and volumes when it ends, whether it passed or failed. If a run is interrupted, list
+what it left with `docker compose ls --all --filter name=agw-plus-test-`.
+
 ## Submit a change
 
 1. Create a branch from `main`.

@@ -326,14 +326,15 @@ They live here because they need Docker. Run them alone with
 
 [`tests/compose/`](tests/compose/) runs the stack in [`compose.yaml`](../../compose.yaml) with
 Docker Compose, from the repository root and with [`.env.example`](../../.env.example) as the only
-setting. Each test uses its own Compose project and free ports on 127.0.0.1, and runs `docker
-compose down -v` when it ends.
+setting. These are the project's end-to-end tests. Each test uses its own Compose project and
+free ports on 127.0.0.1, prints the last lines of every service's log if it fails, and runs
+`docker compose down -v` when it ends.
 
 | Behaviour | Test |
 |---|---|
 | `compose.yaml` runs the agentgateway image pinned in `deploy/agentgateway.image`. | `compose_runs_the_pinned_agentgateway_image` |
 | The stack's configuration check passes the example configuration and refuses each forbidden setting (a failure mode that allows requests at the gateway or a server check, a decision cache, no gateway check, a gateway check sent somewhere other than the companion service, a model server without a server check, no `jwtAuth`, the admin interface on every interface, an MCP backend), naming the setting. | `the_configuration_check_refuses_each_forbidden_setting_by_name` |
-| From a clean state, after building and pulling every image: with a forbidden setting `docker compose up` fails, the configuration check exits with code 1 naming the setting, and agentgateway's container never runs; with the example configuration the stack becomes healthy, a model server cannot reach the companion service, alice (a Keycloak demo user) gets 200 for a chat, an embedding, and a KServe request (which reaches the KServe server with an exchanged token), dave gets 403 for the KServe model, the chat and embedding are charged through the collector, and `docker compose down -v` leaves no container, network, or volume. | `the_stack_starts_healthy_serves_the_first_slice_and_is_removed` |
+| From a clean state, after building and pulling every image: with a forbidden setting `docker compose up` fails, the configuration check exits with code 1 naming the setting, and agentgateway's container never runs. With the example configuration, its chat model priced so that one chat costs more than a dollar (the only test-only setting), the stack becomes healthy and a model server cannot reach the companion service. Then the first slice's end-to-end scenario: alice (a Keycloak demo user in the ml-platform team, which has the one-dollar budget) gets 200 for an embedding and a KServe request (which reaches the KServe server with an exchanged token); dave gets 403 (`forbidden`) for the KServe model from the Cedar rule; alice gets 200 for a chat; the embedding and the chat are charged through the collector, the chat above one dollar; alice's next chat gets 429 (`budget_exceeded`); and the audit log holds, in order, a gateway check record for each of the five requests and a server check record for each one the gateway check allowed, with the caller, team, model, decision, status, and Cedar reason, one request id per request. Finally `docker compose down -v` leaves no container, network, or volume. | `the_stack_starts_healthy_serves_the_first_slice_and_is_removed` |
 
 The two tests that start containers build every image of the stack, so they are ignored in a
 normal run and have their own CI job:

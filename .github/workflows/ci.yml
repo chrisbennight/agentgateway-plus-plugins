@@ -123,7 +123,7 @@ jobs:
           done
 
   compose:
-    name: Compose stack starts healthy and serves the first slice
+    name: End-to-end tests against the Compose stack
     runs-on: ubuntu-24.04
     # Building every image of the stack from scratch takes most of this.
     timeout-minutes: 60
@@ -156,10 +156,25 @@ jobs:
             --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
       # Starts from a clean state with .env.example as the only setting, checks that the
-      # configuration check refuses each forbidden setting, starts the stack, sends the first
-      # slice's requests, and removes everything with `docker compose down -v`. compose.yaml must
-      # name the image verified above (a test in this run checks that).
+      # configuration check refuses each forbidden setting, starts the stack, runs the first
+      # slice's end-to-end scenario, and removes everything with `docker compose down -v`. A
+      # failing test prints every service's log before removing its stack. compose.yaml must name
+      # the image verified above (a test in this run checks that).
       - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+        # Ends the tests well before the job's limit, so the step below still runs.
+        timeout-minutes: 45
+      # A test removes its stack itself, also when it fails, but not when the run is cancelled or
+      # times out. Print the logs of any stack left behind and remove it.
+      - name: Remove any stack a cancelled run left behind
+        if: always()
+        run: |
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-test-); do
+            # Failing to read the logs must not stop the stack being removed.
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              down --volumes --remove-orphans
+          done
 
   dependencies:
     name: Licences, advisories, and sources
