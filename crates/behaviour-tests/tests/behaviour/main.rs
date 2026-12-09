@@ -11,6 +11,7 @@ mod cost_reports;
 mod embeddings;
 mod ext_authz_failure;
 mod kserve;
+mod model_groups;
 mod report_support;
 mod routing;
 mod support;

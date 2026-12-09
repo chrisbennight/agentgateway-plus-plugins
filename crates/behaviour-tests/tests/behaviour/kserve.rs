@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::support::{config_with_routes, send};
 
 /// The inference path every test calls.
-const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
+pub(crate) const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
 
 /// How many requests after the first may still fail before failover must have applied.
 const LATER_REQUEST_LIMIT: usize = 5;
@@ -58,14 +58,14 @@ fn retry_policy() -> Value {
 
 /// A JSON inference request written with unusual spacing and key order, so any re-encoding by
 /// the gateway would change its bytes.
-const JSON_BODY: &[u8] = br#"{ "parameters" : {"z":1,"a":2},
+pub(crate) const JSON_BODY: &[u8] = br#"{ "parameters" : {"z":1,"a":2},
   "inputs":[ {"name":"input-0","shape":[3],"datatype":"FP32","data":[1.5, 2.0,  -0.25]} ],
   "id" : "json-request" }"#;
 
 /// A request using KServe's binary tensor extension: a JSON header whose length is given in the
 /// `Inference-Header-Content-Length` header, followed by raw tensor bytes. Returns the header
 /// length and the whole body.
-fn binary_body() -> (usize, Vec<u8>) {
+pub(crate) fn binary_body() -> (usize, Vec<u8>) {
     let header = br#"{"id":"binary-request","inputs":[{"name":"input-0","shape":[4],"datatype":"FP32","parameters":{"binary_data_size":16}}]}"#;
     let mut body = header.to_vec();
     // Four little-endian 32-bit floats, including bytes that are not valid UTF-8 or JSON.
@@ -88,7 +88,7 @@ fn assert_unchanged(request: &RecordedRequest, body: &[u8], what: &str) {
 }
 
 /// Checks that the reply came from a KServe server.
-fn assert_inference_reply(status: StatusCode, body: &str, what: &str) {
+pub(crate) fn assert_inference_reply(status: StatusCode, body: &str, what: &str) {
     assert_eq!(status, StatusCode::OK, "{what}; body: {body}");
     let reply: Value = serde_json::from_str(body).expect("reply is JSON");
     assert_eq!(
@@ -129,10 +129,13 @@ async fn check_failover_keeps_the_request_unchanged(request: InferenceRequest) {
     let (status, body) = send(call.body(request.body.clone())).await;
     assert_inference_reply(status, &body, what);
 
+    // The first retry still goes to the server that just failed; the second goes to the next
+    // group.
     let primary_attempts = primary.requests();
-    assert!(
-        !primary_attempts.is_empty(),
-        "{what}: the failing primary group was never tried"
+    assert_eq!(
+        primary_attempts.len(),
+        2,
+        "{what}: the failing primary group should be tried twice before failover"
     );
     let fallback_attempts = fallback.requests();
     assert_eq!(

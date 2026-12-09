@@ -66,9 +66,10 @@ the other items, such as token exchange and custom prices.
 
 | Need | How |
 |---|---|
-| Token type check | A rule in agentgateway's configuration reads the token header and accepts `at+jwt` and `application/at+jwt` (tested with both values). The check is set per identity provider, because some providers do not set the token type. |
+| Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen. An API key is charged to the team named in its metadata; a key without a team is refused. |
-| API keys | Each key is written in agentgateway's configuration file under the route-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
+| API keys | Each key is written in agentgateway's configuration file under the listener-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
+| Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `permissive` mode, then `apiKey` in `optional` mode, both reading the `Authorization` header. The route check refuses with 401 any request without a verified access token or a known API key (see [How a request flows](#how-a-request-flows)). |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
@@ -76,17 +77,42 @@ the other items, such as token exchange and custom prices.
 | Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
-| Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes (tested). |
+| Policy-filtered model list | The companion service will serve `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested). |
 
 ## How a request flows
 
-1. agentgateway validates the access token or API key.
+1. agentgateway validates the access token or API key at the listener, before choosing a route.
+   `jwtAuth` runs in `permissive` mode: a valid token is accepted and removed from the request,
+   and anything else is left for `apiKey`, which runs in `optional` mode: a known key is accepted
+   and removed, and a credential that is neither a valid token nor a known key is refused with
+   401 before any check (tested with expired and malformed tokens, tokens signed by an untrusted
+   key, from another issuer, or for another audience, and an unknown key), so unverified claims
+   never reach the check. A request with no credential passes both, so step 2 must refuse
+   it. Neither can refuse a missing credential itself: with `jwtAuth` in `optional` mode every API
+   key was refused as an invalid token, because both read the same header (checked by hand), and
+   `strict` additionally refuses requests without a token, so API keys could not be used at all.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
-   write the audit record. It allows the request with a new request id in the header
-   `x-agw-plus-request-id`, replacing any value the caller sent.
-3. agentgateway selects a model server. Before each attempt, including retries and fallbacks, the
-   server check calls the companion service again to get the Cedar decision for that server,
-   check that every budget that applies has money left, and write the audit record.
+   write the audit record. agentgateway sends it the verified token's claims and type, or the API
+   key's metadata, through `protocol.grpc.metadata`. The companion service refuses with 401 a
+   request with neither, a token whose type its issuer is not configured to accept, or an API key
+   without a team (tested), so no request
+   reaches a policy check, a budget, or a model without sign-in. The route check is attached to
+   the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
+   requested model, read from the request body (or, for KServe, from the path). The
+   companion service allows the request with two headers, replacing any value the caller sent: a
+   new request id in `x-agw-plus-request-id`, and `x-agw-plus-model-group` naming the model's
+   server group. It refuses a model that belongs to no group. A request that names no model is
+   allowed only on the model list paths and KServe's server-level paths, with those headers
+   removed, and refused elsewhere
+   (tested; see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
+3. The route matching that header sends the request to its server group: an `ai` backend that
+   lists the group's servers in priority order. agentgateway selects a server. Before each
+   attempt, including retries and fallbacks, the server check calls the companion service again
+   with the server's label, the model, the request id, and the same identity metadata as the
+   route check to get the Cedar decision for that
+   server, check that every budget that applies has money left, and write the audit record
+   (tested). See
+   [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server. A failed exchange refuses the request. API-key callers have no token to exchange, so
    their requests to such servers are refused.
@@ -108,8 +134,9 @@ the other items, such as token exchange and custom prices.
   their team and organization. Each budget resets on its own schedule. A charge counts in the
   period in which the request started, even if the response arrives after that period ends.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
-  used up. Nothing is reserved in advance, so requests need no output limit and the request body is
-  not read. Budgets are therefore approximate: a caller can go over by the cost of their requests
+  used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
+  does not depend on the request's content (the gateway check reads only the model name, to choose
+  a server group). Budgets are therefore approximate: a caller can go over by the cost of their requests
   not yet charged when the budget ran out, meaning requests still running or finished requests
   whose cost report is still in the collector's queue. agentgateway sends reports about once a
   second, so this is roughly the cost of the caller's concurrent requests plus about a second of
@@ -169,8 +196,10 @@ the other items, such as token exchange and custom prices.
 - **Keys in agentgateway's database get no check before each server attempt** (tested). Keys stored
   in Postgres work only with the `apiKey` policy of the `llm` section, which has no backend-level
   check, and its models cannot use a backend that has one. So API keys are written in the
-  configuration file under the route-level `apiKey` policy, where both checks see their metadata
-  (tested). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
+  configuration file under an `apiKey` policy in the routes form, where both checks see their
+  metadata when both send `{'apiKey': apiKey}` in `protocol.grpc.metadata` (tested at the route
+  level, and at the listener level together with `jwtAuth`, where the server check sees the key's
+  team on every attempt). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
   agentgateway also expands `${VAR}` references from its environment in the configuration file
   (documented, not yet tested).
 - **A dollar sign followed by a name or digit is expanded as an environment variable anywhere in
@@ -186,24 +215,120 @@ the other items, such as token exchange and custom prices.
   `crates/behaviour-tests/README.md`).
 - **A plain route with multiple backends does not fail over** to a second backend (tested). KServe
   server groups are configured as AI providers that pass requests through unchanged, which enables
-  failover and preserves the path and body byte for byte (tested). According to agentgateway's
-  documentation, the first request to a failing server still returns its error and failover applies
-  from the next request. Without a retry policy, the first request got the error, and failover
-  applied within a few requests in testing (usually the very next one, but not always). With a
-  route `retry` policy for 5xx answers, the first request fails over within the same request and
-  succeeds (tested), so KServe routes retry 5xx answers.
+  failover and preserves the path and body byte for byte (tested). The failover rule for an `ai`
+  backend with several priority groups: after an attempt fails, the server is out of rotation for
+  later requests and for the second and later retries of the same request, but the first retry
+  still goes to it. A retry backoff made no difference. So:
+  - With no retry policy, the caller gets the error, and later requests go to the next group
+    (tested; the test allows a few requests for this because the very next one failed once in a
+    full-suite run).
+  - With `attempts: 1`, the retry goes to the same failing server and the caller gets its error;
+    the next request goes to the next group (8 of 8 runs by hand).
+  - With `attempts: 2`, the failing server is tried twice and the second retry goes to the next
+    group, so the request succeeds (tested for KServe and chat).
+
+  KServe routes and model group routes therefore retry 5xx answers (500, 502, 503, 504) with
+  `attempts: 2`.
 - **Every provider in an `ai` backend has the same backend name**, so the backend-level check
   cannot tell servers apart by itself. Each provider gets its own `extAuthz` policy with a fixed
   server label in `protocol.grpc.context` (sent as `context_extensions`), and the requested model is
   sent through `protocol.grpc.metadata` from `llm.requestModel` (tested).
 - **Token exchange reads the caller's token with `jwt.rawToken.unredacted()`.** The plain
   `jwt.rawToken` is redacted, and with it agentgateway refuses the request with a 400 (tested).
+- **The `llm` section cannot check each server attempt.** It chooses servers by the model in the
+  request body, but its models accept no backend-level `extAuthz`. The general `routes` form
+  accepts `extAuthz` on each server of an `ai` backend, but routes match only on the path,
+  headers, query, and method. The design joins the two with a header set by the route check
+  (see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
-  configured to allow requests on failure, and the admin port has no authentication. This
-  deployment uses strict mode, rejects requests on failure, and binds the admin port to localhost.
+  configured to allow requests on failure, and the admin port has no authentication. Because
+  tokens and API keys share the `Authorization` header, sign-in cannot use strict mode: it runs
+  `jwtAuth` in `permissive` and `apiKey` in `optional` mode at the listener, and the companion
+  service's listener-level route check is what refuses requests without a verified identity. So
+  that check is mandatory, must reject requests on failure (with the default failure mode, a slow
+  or unreachable service gets every request refused with 403, signed in or not; tested), and must
+  never be configured with a failure mode that allows them; the configuration check must require it rather than strict
+  mode. The admin port is bound to localhost.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first.
+
+## Sending each model to its own server group
+
+All model requests use one address. agentgateway runs listener-level (gateway-phase) policies
+before it chooses a route, in this order: `jwtAuth`, `apiKey`, `extAuthz`, then `authorization`, and route matching sees the
+headers an allowing `extAuthz` answer sets. The configuration uses that:
+
+- The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
+  `protocol.grpc.metadata` set to `{'model': json(request.body).model}`, so the companion service
+  receives the requested model without receiving the body. Three more metadata entries carry the
+  identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
+  key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
+  has no type. Each server's backend-level check sends the same three entries, so Cedar policies
+  and budgets apply to the caller on every attempt (tested for a token and an API key, including
+  retries).
+- KServe names the model in the path, not the body, and binary tensor bodies have no model
+  field. Under `/v2/`, the companion service reads the model only from the check request's path,
+  for `/v2/models/{name}` and everything under it (`/ready`, `/infer`, `/versions/{version}/...`),
+  never from the body, so it sees the same model as the server check; any other `/v2/` path names
+  no model (tested).
+  KServe groups are routes matching the group header under `/v2/`, whose servers pass requests
+  through unchanged; their server check gets the model from
+  `request.path.split('/')[3]` (tested with JSON and binary bodies).
+- Each server group is a route matching `x-agw-plus-model-group` with that group's name. Its
+  backend is an `ai` backend whose `groups` list the servers in priority order. Each server has a
+  backend-level `extAuthz` with `protocol.grpc.context: {server: <label>}` and
+  `protocol.grpc.metadata` set to `{'model': llm.requestModel}`.
+- The route carries the retry policy, `attempts: 2` for 500, 502, 503, and 504, so a failing
+  server is tried twice and the request then fails over to the next priority group (tested; see
+  the rule under [agentgateway behaviours](#agentgateway-behaviours-the-design-must-account-for)).
+- The route sets `policies.ai.routes` for each API path it serves, for example
+  `/v1/embeddings: embeddings`; without it, an `ai` backend on a route parses every request as a
+  chat completion (tested for embeddings).
+- The request id from the route check reaches every attempt's server check and the request's
+  log record after a failover (tested), so the record that carries the request's cost can be
+  linked to the audit records of all its attempts. The cost field itself was tested on a
+  single-attempt request; #11 tests charging after a failover end to end.
+
+The companion service owns the mapping from model to server group. The group header must only
+ever come from the route check, because the group routes match any path under `/v1/` or `/v2/`:
+
+- A request that names a model in a group is allowed with the group header, replacing any value
+  the caller sent.
+- A request that names a model in no group is refused, whatever header it carries (tested).
+- A request that names no model is allowed only on a fixed list of exact paths: `/v1/models` and
+  `/models`, and KServe's server-level `/v2`, `/v2/health/live`, and `/v2/health/ready`. Their
+  exact-path routes go to the companion service. The check removes any group and request id
+  header the caller sent (`headers_to_remove` in the allowing answer), so only those routes can
+  match (tested). Any other request that names no model is refused (tested, with a forged group
+  header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
+  without a model).
+- When a server check refuses an attempt, that server receives nothing and the caller gets the
+  check's answer (tested with a refused failover attempt).
+
+**Cost.** The route check was already planned, so the design adds no call. Measured on a laptop
+VM over 2,000 sequential requests against instant fakes, with the server check in every case:
+the median request took 1.3 to 1.7 ms with no route check, 1.7 to 2.5 ms with a route-level
+check, and 1.8 to 2.1 ms with the listener-level check; the slowest 1% took 1.9 to 5.3 ms, 2.7 to
+10 ms, and 3.2 to 5.6 ms. Another benchmark was running on the same machine, so the slowest 1% is
+noisy. Moving the check to the listener costs nothing measurable.
+
+**Limits.**
+
+- The gateway holds the body before choosing a route only up to
+  `frontendPolicies.http.maxBufferSize`, 2 MiB by default. A larger body leaves the model unknown
+  to the route check, which refuses it (tested). Set the limit to the largest request body the
+  deployment accepts, for example one with images. How KServe requests above this limit behave is
+  tested with the KServe outcome (#13).
+- Routes are chosen per request by header, so the model list served by the `llm` section is not
+  available; the companion service will serve `/v1/models` instead.
+
+**Other mechanisms checked.** Sending each request through the gateway twice, or giving each
+server group its own path, was not needed. A top-level `policies` entry targeting the backend
+agentgateway generates for an `llm` model (`llm:model:<id>`) does run an `extAuthz` check before
+that model's server is called, but it depends on an internal name, and the check is silently
+skipped when the model is reached through `llm.virtualModels`, which is how the `llm` section
+fails over (both checked by hand). Route matches accept no CEL expression.
 
 ## Open-source and paid features
 
@@ -226,6 +351,15 @@ Both services will be written in Rust.
   compiled language without a garbage collector.
 
 ## Speed
+
+Measured on a laptop VM against an instant fake model server: agentgateway adds about 0.06 ms per
+request and handled about 59,000 requests per second on 2 CPUs. Each authorization call to the
+companion service added about 1.1 ms; the route and server checks together, including all companion
+work, added about 2.5 ms. Running the route check before route selection, to choose each model's
+server group, costs nothing measurable over a route-level check (see
+[Sending each model to its own server group](#sending-each-model-to-its-own-server-group)), which
+also gives the slowest 1% of requests in that measurement. Under load, the
+companion service rather than the gateway limits throughput.
 
 Measured on a shared laptop against an instant fake model server, with two gateways and the
 [ledger prototype](ledger-prototype.md) doing both checks (6 budgets read from Postgres and an
