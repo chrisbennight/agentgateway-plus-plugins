@@ -3,6 +3,7 @@
 //! behaviour tests. See the crate README for how to run them.
 
 mod audit;
+mod charging;
 mod gateway;
 mod ledger;
 mod migrations;

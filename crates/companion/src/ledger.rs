@@ -1,9 +1,11 @@
-//! The spend ledger in Postgres: reading the budgets that apply to a caller, and the budget stage
-//! of the check pipeline.
+//! The spend ledger in Postgres: reading the budgets that apply to a caller, the budget stage of
+//! the check pipeline, and charging the cost of finished requests.
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 
 use deadpool_postgres::Pool;
+use tokio_postgres::types::ToSql;
 
 use crate::Error;
 use crate::check::identity::Caller;
@@ -132,6 +134,22 @@ impl BudgetDefinition {
     }
 }
 
+/// The budget read: every budget of a user (`$1`), team (`$2`), and organization (`$3`), each
+/// with its latest usage row starting no later than `$4` (seconds since the epoch).
+pub const BUDGET_READ: &str =
+    "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
+        floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
+        floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos
+ FROM budgets b
+ LEFT JOIN LATERAL (
+     SELECT period_start, spent_nanos FROM budget_usage
+     WHERE budget_id = b.id AND period_start <= to_timestamp($4)
+     ORDER BY period_start DESC LIMIT 1
+ ) u ON true
+ WHERE (b.owner_kind = 'user' AND b.owner_id = $1)
+    OR (b.owner_kind = 'team' AND b.owner_id = $2)
+    OR (b.owner_kind = 'org' AND b.owner_id = $3)";
+
 /// Reads every budget of the owners, with what has been spent in the period that contains `now`
 /// (seconds since the epoch). One query.
 ///
@@ -149,22 +167,7 @@ pub async fn budgets_for(
     now: i64,
 ) -> Result<Vec<BudgetState>, Error> {
     let client = pool.get().await?;
-    let statement = client
-        .prepare_cached(
-            "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
-                    floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
-                    floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos
-             FROM budgets b
-             LEFT JOIN LATERAL (
-                 SELECT period_start, spent_nanos FROM budget_usage
-                 WHERE budget_id = b.id AND period_start <= to_timestamp($4)
-                 ORDER BY period_start DESC LIMIT 1
-             ) u ON true
-             WHERE (b.owner_kind = 'user' AND b.owner_id = $1)
-                OR (b.owner_kind = 'team' AND b.owner_id = $2)
-                OR (b.owner_kind = 'org' AND b.owner_id = $3)",
-        )
-        .await?;
+    let statement = client.prepare_cached(BUDGET_READ).await?;
     let rows = client
         .query(
             &statement,
@@ -254,6 +257,223 @@ pub fn used_up(budget: &BudgetState, now: i64) -> Refusal {
     refusal
 }
 
+/// A cost report for one request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub request_id: String,
+    pub cost_nanos: i64,
+}
+
+/// What happened to a batch of cost reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChargeOutcome {
+    /// Reports charged now.
+    pub charged: u64,
+    /// Reports for requests already charged, by an earlier batch or earlier in this one.
+    pub duplicates: u64,
+    /// Reports whose request id has no gateway allow in the audit log, or whose allow names
+    /// nobody to charge. They are charged to no one and counted for an alert.
+    pub unmatched: u64,
+}
+
+/// A charge for one request that was new in this batch, with whom it is charged to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NewCharge {
+    cost_nanos: i64,
+    started_at: i64,
+    owners: Owners,
+}
+
+/// Charges a batch of cost reports in one transaction.
+///
+/// Each request is charged once: its row in `charges` is inserted only if absent, and only
+/// requests inserted now add to the budgets. Each new charge adds its cost to every budget of its
+/// user, team, and organization, in the period in which the request started (the time of its
+/// gateway allow in the audit log). If the transaction fails, nothing is charged and the whole
+/// batch can be sent again.
+///
+/// Nothing in one report can make the whole batch fail: costs are capped per request when they
+/// are parsed, running totals stop at the largest count rather than overflowing, a budget the
+/// code cannot read is skipped (its owner's checks are refused on the same budget), and a report
+/// whose request cannot be charged to anyone is counted as unmatched.
+///
+/// Two questions are left to the budget work: whether a charge should go to the budgets that
+/// applied when the request was checked rather than those that exist when the report arrives,
+/// and whether a charge should require a server allow and not only a gateway allow. This function
+/// is where either rule would be applied.
+pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Error> {
+    let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let insert = transaction
+        .prepare_cached(
+            "WITH input AS (
+                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
+             ),
+             matched AS (
+                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id, a.org_id
+                 FROM input i
+                 JOIN audit_log a
+                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+             ),
+             inserted AS (
+                 INSERT INTO charges (request_id, cost_nanos, started_at)
+                 SELECT request_id, cost_nanos, recorded_at FROM matched
+                 -- Overlapping batches insert in the same order, so they cannot deadlock.
+                 ORDER BY request_id
+                 ON CONFLICT (request_id) DO NOTHING
+                 RETURNING request_id
+             )
+             SELECT m.cost_nanos, floor(extract(epoch FROM m.recorded_at))::bigint,
+                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL
+             FROM matched m LEFT JOIN inserted ins USING (request_id)",
+        )
+        .await?;
+    let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
+    let mut new_charges = Vec::new();
+    let mut duplicates = within_batch_duplicates;
+    let mut without_owner = 0_u64;
+    for row in &rows {
+        if !row.try_get::<_, bool>(5)? {
+            duplicates += 1;
+            continue;
+        }
+        let owners = Owners {
+            user: row.try_get(2)?,
+            team: row.try_get(3)?,
+            org: row.try_get(4)?,
+        };
+        if owners.each().next().is_none() {
+            // Checks never allow a request without an identity, so this is a fault in the audit
+            // log. The request is recorded as charged, so it is not retried forever, but it adds
+            // to no budget; it is counted as unmatched for the alert.
+            without_owner += 1;
+            continue;
+        }
+        new_charges.push(NewCharge {
+            cost_nanos: row.try_get(0)?,
+            started_at: row.try_get(1)?,
+            owners,
+        });
+    }
+    let outcome = ChargeOutcome {
+        charged: new_charges.len() as u64,
+        duplicates,
+        unmatched: (request_ids.len() - rows.len()) as u64 + without_owner,
+    };
+    if new_charges.is_empty() {
+        transaction.commit().await?;
+        return Ok(outcome);
+    }
+
+    let mut owner_kinds = Vec::new();
+    let mut owner_ids = Vec::new();
+    for charge in &new_charges {
+        for (kind, id) in charge.owners.each() {
+            owner_kinds.push(kind.stored());
+            owner_ids.push(id);
+        }
+    }
+    let budgets_statement = transaction
+        .prepare_cached(
+            "SELECT id, owner_kind, owner_id, period_kind, period_seconds,
+                    floor(extract(epoch FROM period_anchor))::bigint, limit_nanos
+             FROM budgets
+             WHERE (owner_kind, owner_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+        )
+        .await?;
+    let budget_rows = transaction
+        .query(&budgets_statement, &[&owner_kinds, &owner_ids])
+        .await?;
+    let mut budgets = Vec::with_capacity(budget_rows.len());
+    for row in &budget_rows {
+        match BudgetDefinition::from_row(row) {
+            Ok(definition) => budgets.push(definition),
+            // A budget the code cannot read is not charged, so it cannot hold up the charges of
+            // everyone else in the batch. Its owner's checks fail on the same budget and refuse,
+            // so the owner cannot spend while it is broken.
+            Err(error) => tracing::error!(%error, "skipping a budget that cannot be read"),
+        }
+    }
+
+    let additions = usage_additions(&budgets, &new_charges);
+    let mut budget_ids = Vec::with_capacity(additions.len());
+    let mut period_starts = Vec::with_capacity(additions.len());
+    let mut amounts = Vec::with_capacity(additions.len());
+    for ((id, start), amount) in additions {
+        budget_ids.push(id);
+        period_starts.push(start);
+        amounts.push(amount);
+    }
+    // Rows are added to in key order, so two batches touching the same budgets lock their rows in
+    // the same order and cannot deadlock.
+    let upsert = transaction
+        .prepare_cached(
+            "INSERT INTO budget_usage (budget_id, period_start, spent_nanos)
+             SELECT id, to_timestamp(start), amount
+             FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS t(id, start, amount)
+             ON CONFLICT (budget_id, period_start)
+             -- A total stops at the largest bigint instead of failing the batch; a budget there
+             -- is used up either way.
+             DO UPDATE SET spent_nanos = LEAST(
+                 budget_usage.spent_nanos::numeric + excluded.spent_nanos,
+                 9223372036854775807
+             )::bigint",
+        )
+        .await?;
+    let parameters: [&(dyn ToSql + Sync); 3] = [&budget_ids, &period_starts, &amounts];
+    transaction.execute(&upsert, &parameters).await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+/// The distinct request ids of a batch, sorted, with their costs, and how many reports repeated
+/// an id already in the batch. The first report of an id wins; a repeat is a duplicate delivery of
+/// the same report. Sorting makes overlapping batches lock their `charges` rows in the same order.
+fn distinct_reports(reports: &[Report]) -> (Vec<String>, Vec<i64>, u64) {
+    let mut first: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut duplicates = 0;
+    for report in reports {
+        if first.contains_key(report.request_id.as_str()) {
+            duplicates += 1;
+        } else {
+            first.insert(&report.request_id, report.cost_nanos);
+        }
+    }
+    let ids = first.keys().map(|id| (*id).to_owned()).collect();
+    let costs = first.into_values().collect();
+    (ids, costs, duplicates)
+}
+
+/// How much to add to each (budget, period start) row: each charge counts toward every budget
+/// that applies to its owners, in the period in which its request started. Sorted by key.
+fn usage_additions(
+    budgets: &[BudgetDefinition],
+    charges: &[NewCharge],
+) -> BTreeMap<(i64, i64), i64> {
+    let mut by_owner: HashMap<(OwnerKind, &str), Vec<&BudgetDefinition>> = HashMap::new();
+    for budget in budgets {
+        by_owner
+            .entry((budget.owner_kind, budget.owner_id.as_str()))
+            .or_default()
+            .push(budget);
+    }
+    let mut additions = BTreeMap::new();
+    for charge in charges {
+        for owner in charge.owners.each() {
+            for budget in by_owner.get(&owner).into_iter().flatten() {
+                let total = additions
+                    .entry((budget.id, budget.period.start(charge.started_at)))
+                    .or_insert(0_i64);
+                // Stops at the largest count rather than wrapping around to a negative total; a
+                // budget there is used up either way.
+                *total = total.checked_add(charge.cost_nanos).unwrap_or(i64::MAX);
+            }
+        }
+    }
+    additions
+}
+
 /// Seconds since the epoch, rounded down.
 pub fn epoch_seconds(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
@@ -333,6 +553,106 @@ mod tests {
             owners.each().collect::<Vec<_>>(),
             vec![(OwnerKind::Team, "blue"), (OwnerKind::Org, "acme")]
         );
+    }
+
+    fn owners(user: Option<&str>, team: &str, org: &str) -> Owners {
+        Owners {
+            user: user.map(str::to_owned),
+            team: Some(team.to_owned()),
+            org: Some(org.to_owned()),
+        }
+    }
+
+    fn budget(id: i64, owner_kind: OwnerKind, owner_id: &str, period: Period) -> BudgetDefinition {
+        BudgetDefinition {
+            id,
+            owner_kind,
+            owner_id: owner_id.to_owned(),
+            period,
+            limit_nanos: 1_000,
+        }
+    }
+
+    fn report(id: &str, cost: i64) -> Report {
+        Report {
+            request_id: id.to_owned(),
+            cost_nanos: cost,
+        }
+    }
+
+    #[test]
+    fn a_repeated_report_in_one_batch_is_counted_once_and_ids_are_sorted() {
+        let (ids, costs, duplicates) = distinct_reports(&[
+            report("c", 3),
+            report("a", 5),
+            report("b", 7),
+            report("a", 5),
+            report("a", 9),
+        ]);
+        assert_eq!(ids, vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+        assert_eq!(costs, vec![5, 7, 3]);
+        assert_eq!(duplicates, 2);
+    }
+
+    #[test]
+    fn running_additions_stop_at_the_largest_count_instead_of_wrapping() {
+        let budgets = [budget(1, OwnerKind::User, "alice", Period::Hour)];
+        let huge = NewCharge {
+            cost_nanos: i64::MAX - 10,
+            started_at: 0,
+            owners: owners(Some("alice"), "blue", "acme"),
+        };
+        let small = NewCharge {
+            cost_nanos: 100,
+            ..huge.clone()
+        };
+        let additions = usage_additions(&budgets, &[huge, small]);
+        assert_eq!(additions, BTreeMap::from([((1, 0), i64::MAX)]));
+    }
+
+    #[test]
+    fn each_charge_counts_toward_every_budget_of_its_owners_in_its_starting_period() {
+        let hour = 1_765_148_400; // The top of an hour.
+        let budgets = [
+            budget(1, OwnerKind::User, "alice", Period::Hour),
+            budget(2, OwnerKind::User, "alice", Period::Week),
+            budget(3, OwnerKind::Team, "blue", Period::Hour),
+            budget(4, OwnerKind::Org, "acme", Period::Month),
+            budget(5, OwnerKind::User, "bob", Period::Hour),
+            // A team named like a user is not charged for that user.
+            budget(6, OwnerKind::Team, "alice", Period::Hour),
+        ];
+        let charges = [
+            NewCharge {
+                cost_nanos: 100,
+                started_at: hour + 10,
+                owners: owners(Some("alice"), "blue", "acme"),
+            },
+            // An API key: a team and an organization, no user.
+            NewCharge {
+                cost_nanos: 30,
+                started_at: hour + 20,
+                owners: owners(None, "blue", "acme"),
+            },
+            // Started in the previous hour; it counts there even though it is charged now.
+            NewCharge {
+                cost_nanos: 1,
+                started_at: hour - 1,
+                owners: owners(Some("alice"), "blue", "acme"),
+            },
+        ];
+        let additions = usage_additions(&budgets, &charges);
+        let week = Period::Week.start(hour);
+        let month = Period::Month.start(hour);
+        let expected = BTreeMap::from([
+            ((1, hour), 100),
+            ((1, hour - 3_600), 1),
+            ((2, week), 101),
+            ((3, hour), 130),
+            ((3, hour - 3_600), 1),
+            ((4, month), 131),
+        ]);
+        assert_eq!(additions, expected);
     }
 
     #[test]

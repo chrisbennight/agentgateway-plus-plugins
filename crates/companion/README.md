@@ -5,6 +5,8 @@ The service agentgateway calls before each request and before each server attemp
 
 - a gRPC `ext_authz` service for the gateway check and the server check, running one request
   pipeline that the outcomes plug into (see [The check pipeline](#the-check-pipeline));
+- a receiver for agentgateway's cost reports, which charges each request once (see
+  [Cost reports](#cost-reports));
 - its Postgres schema and migrations, applied at startup;
 - health, readiness, and Prometheus metrics over HTTP, and the HTTP routes later work fills in;
 - a container image.
@@ -125,6 +127,36 @@ Each server of a group's `ai` backend has the same policy with `context: {server
 [`crates/behaviour-tests/tests/companion/gateway.rs`](../behaviour-tests/tests/companion/gateway.rs)
 and, with every group and path rule, in the behaviour tests' `model_groups`.
 
+## Cost reports
+
+The receiver is an OpenTelemetry (OTLP) log receiver over gRPC ([`src/charging.rs`](src/charging.rs))
+for agentgateway's access log records, which reach it through an OpenTelemetry Collector with a
+disk-backed queue and unlimited retries (agentgateway itself does not resend a failed export).
+Each record carries the request's cost (`agw.ai.usage.cost.total`, as text such as `"0.025"`) and
+the request id (`agw_plus.request_id`, copied by the access log from `x-agw-plus-request-id`):
+
+```yaml
+frontendPolicies:
+  accessLog:
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+    otlp:
+      host: otel-collector:4317   # which forwards to the companion service's cost_reports port
+```
+
+- A whole export is charged in one transaction, and the receiver answers only after it commits.
+  If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
+  a code the collector treats as permanent. Exports compressed with gzip, the collector's default,
+  are accepted.
+- Each request is charged once, keyed by its request id, however often its report arrives. The
+  charge is added to every budget of the user, team, and organization recorded with the request's
+  gateway allow, in the period in which the request started; charges are inserted in request id
+  order and running totals updated in key order, so overlapping exports cannot deadlock.
+- One record cannot fail an export: a request id the gateway check could not have handed out, or
+  a cost that is not a plain decimal or is above $10,000, is refused and counted; running totals
+  stop at the largest 64-bit count; a report whose request id has no gateway allow is counted as
+  unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+
 ## Database migrations
 
 Migrations are numbered SQL files in [`src/migrations/`](src/migrations/), built into the
@@ -147,6 +179,25 @@ dependency beyond the database client the service already uses.
 | `GET /metrics` | Prometheus metrics. |
 | `/v1/models`, `/models`, `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until the model list, budget reading, and admin interface are built. |
 
+## Metrics
+
+`GET /metrics` serves, in the Prometheus text format (labels carry only fixed words, never a
+request value):
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `companion_checks_total` | `point` (`gateway`, `server`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered. `failed` means a stage failed or the audit record could not be written, and the request was refused with 503. |
+| `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
+| `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
+| `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |
+| `companion_audit_insert_statements_total` | | Insert statements for audit batches, including those that split a refused batch. |
+| `companion_audit_batch_duration_seconds` | | Time to write one audit batch. |
+| `companion_cost_report_records_total` | `outcome` (`charged`, `duplicate`, `unmatched`, `without_id`, `without_cost`, `rejected`) | Cost report records received. |
+| `companion_cost_report_exports_failed_total` | | Exports answered with `UNAVAILABLE`. |
+| `companion_ready` | | 1 once migrations are applied. |
+
+Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, and failed exports.
+
 ## Container image
 
 ```sh
@@ -167,6 +218,74 @@ key's metadata, a model name, or Postgres's error detail, which can quote a row'
 
 ## Tests
 
-Unit tests need no database: `cargo test -p companion`. Tests against a real Postgres are in
+Unit tests need no database: `cargo test -p companion`. Tests against a real Postgres and the
+pinned agentgateway image are in
 [`crates/behaviour-tests/tests/companion/`](../behaviour-tests/tests/companion/), because they
-need Docker: `cargo test -p behaviour-tests --test companion`.
+need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tests'
+[README](../behaviour-tests/README.md#companion-service-tests) lists what each one shows.
+
+## Speed
+
+**Target.** The gateway check and the server check together add at most 10 ms at the median and
+50 ms for the slowest 1% of requests at 64 concurrent requests; the service handles at least
+5,000 requests per second across two gateway instances on comparable hardware; and it causes no
+refusals in steady state.
+
+**Result: not met on the machine available.** Measured on 2026-12-09 with
+[`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`): Postgres, the
+service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
+on one private network, with the gateway configuration in [`bench/gateway/`](bench/gateway/).
+The load generator and fake model are the ledger prototype's `ledger-bench` tool, used unchanged:
+1,000 users in 50 teams in 5 organizations, so each server check reads 6 budgets; every check
+writes its audit record before answering, and every request is charged from its cost report.
+Each row is 30 seconds after 5 seconds of warm-up. "Added" is the latency with the service
+minus the gateways alone (`baseline.yaml`: the same sign-in and route, without checks or cost
+reports) at the same concurrency.
+
+| Concurrent requests | Gateways alone | | | With the service | | | Added | |
+|---|---|---|---|---|---|---|---|---|
+| | requests/s | median | slowest 1% | requests/s | median | slowest 1% | median | slowest 1% |
+| 1 | 1,355 | 0.22 ms | 6.2 ms | 517 | 1.6 ms | 6.4 ms | 1.4 ms | 0.2 ms |
+| 16 | 9,977 | 0.87 ms | 9.3 ms | 1,642 | 7.9 ms | 41 ms | 7.0 ms | 32 ms |
+| 64 | 23,666 | 2.2 ms | 10 ms | 2,526 | 21.7 ms | 68 ms | 19.5 ms | 58 ms |
+
+- **No refusals:** every one of the 207,679 measured and warm-up requests was allowed at both
+  checks and answered 200, and no stage failed. 206,856 had been charged when the counters were
+  read; the rest of the cost reports were still on their way.
+- **Not CPU-bound:** at 64 concurrent requests the service used about 0.26 CPU cores, Postgres
+  0.38, and each gateway 0.3. Each check waits for its audit batch to be flushed to disk, and on
+  this machine at that time an audit batch took about 5 ms at the median (a few hundred
+  microseconds when the prototype was measured).
+- **The machine was much busier than during the prototype's measurement:** an Apple M6 laptop
+  with 12 cores (Docker in a Colima virtual machine with 8 CPUs), shared with other jobs, with a
+  load average of 13 to 21 against 5 to 10 then; one disk flush took 0.16 to 1.7 ms. The gateways
+  alone handled 23,666 requests per second against 54,160 then. Run again right afterwards on the
+  same machine, the prototype handled 4,158 requests per second at 64 concurrent requests (7,251
+  in its own measurement) with a 13.5 ms median and 50 ms for the slowest 1%, and refused 67
+  requests by the gateway's timeout. A short repeat of the service's run minutes later gave 805
+  requests per second with a 27 ms median. The numbers above therefore say more about this
+  machine at that moment than about the service; the comparison with the prototype, which met
+  the speed now set as the target on a quieter machine, is the more reliable signal.
+- The service is slower than the prototype under the same conditions (2,526 against 4,158
+  requests per second). Known differences: the gateway check runs at the listener and buffers
+  the body to read the model, each check carries three more metadata entries (decoding the token
+  header twice), and audit records are larger. The target must be confirmed on a quiet machine
+  with storage whose flush time stays low before the service carries production traffic.
+
+## Not built yet
+
+These belong to later work; the places they plug in are in place:
+
+- **Cedar policies**: a `PolicyStage` that asks the Cedar policy service over AuthZEN replaces
+  `AllowSignedIn`.
+- **User and team records, and blocking callers**: the identity stage (`SignInRule`).
+- **Budget rules**: whether a charge goes to the budgets recorded when the request was checked
+  rather than those that exist when its report arrives, and whether a charge needs a server
+  allow and not only a gateway allow, are decided in `ledger::charge`. KServe calls carry no cost
+  in their reports and are not charged yet.
+- **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
+  id only in its audit record (the refusal does not carry it), and a check the gateway timed out
+  is recorded with the service's decision, not what the caller received.
+- **The model list, budget reading, and admin interface**: their HTTP routes answer 501.
+- **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
+  added.

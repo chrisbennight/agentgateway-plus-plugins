@@ -371,9 +371,15 @@ audit record written and committed before each answer) and charging every reques
   alone handled about 54,000 requests per second.
 
 The slowest answers wait for Postgres to flush its log to disk, so the companion service batches
-its database writes (group commit) and needs storage with low, steady flush times. No speed
-target was set before the measurement, so these numbers are observations rather than a pass;
-#20 records the target the companion service must meet.
+its database writes (group commit) and needs storage with low, steady flush times.
+
+**Target.** The gateway check and the server check together add at most 10 ms at the median and
+50 ms for the slowest 1% of requests at 64 concurrent requests, with at least 5,000 requests per
+second across two gateway instances and no refusals caused by the companion service in steady
+state. The companion service's first measurement, on the same laptop while it was much busier,
+did not meet it (2,526 requests per second, 19.5 ms added at the median and 58 ms for the slowest
+1%, no refusals); the prototype, measured again at that time, also fell short. See
+[the companion service's README](../crates/companion/README.md#speed).
 
 ## Order of work
 

@@ -2,12 +2,14 @@
 //! check points, and a request is refused whenever any step of its pipeline fails.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
 use behaviour_tests::model_server::ModelServer;
+use behaviour_tests::wait::poll_until;
+use companion::charging::{REQUEST_ID_ATTRIBUTE, Receiver};
 use companion::check::identity::Caller;
 use companion::check::input::{
     CHECK_CONTEXT, CheckInput, GATEWAY_CHECK, KEY_ENTRY, MODEL_ENTRY, Point, SERVER_CONTEXT,
@@ -170,18 +172,40 @@ impl Setup {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("address").port();
-        let server = Server::builder()
+        let reports_listener = tokio::net::TcpListener::bind(("0.0.0.0", 0))
+            .await
+            .expect("bind");
+        let reports_port = reports_listener.local_addr().expect("address").port();
+        let receiver = Receiver {
+            pool: pool.clone(),
+            metrics: metrics.clone(),
+        };
+        let checks = Server::builder()
             .add_service(CheckService::new(Arc::new(pipeline), metrics).into_server())
             .serve_with_incoming(TcpIncoming::from(listener));
+        let reports = Server::builder()
+            .add_service(receiver.into_server())
+            .serve_with_incoming(TcpIncoming::from(reports_listener));
         let companion = tokio::spawn(async move {
             // The test fails on its own if the service stops answering.
-            let _ = server.await;
+            let _ = tokio::join!(checks, reports);
         });
         let host = address_from_gateway(port);
 
         let model_server = ModelServer::start().await.expect("model server");
         let issuer = TokenIssuer::start().await.expect("issuer");
         let gateway = Gateway::start(json!({
+            // The model server reports 11 input and 7 output tokens, so each request costs
+            // 11 x 1 + 7 x 2 = 25 dollars per million: 25,000 nano-dollars.
+            "config": {"modelCatalog": [{"inline": {"providers": {"custom": {"models": {
+                MODEL: {"rates": {"input": "1", "output": "2"}},
+            }}}}}]},
+            // Cost reports go straight to the service here; a deployment sends them through an
+            // OpenTelemetry Collector with a disk-backed queue.
+            "frontendPolicies": {"accessLog": {
+                "add": {REQUEST_ID_ATTRIBUTE: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
+                "otlp": {"host": address_from_gateway(reports_port), "protocol": "grpc"},
+            }},
             "gateways": {"default": {
                 "port": LISTENER_PORT,
                 "jwtAuth": {
@@ -314,9 +338,10 @@ struct AuditRow {
 
 /// agentgateway calls the companion service at the gateway and before the server attempt: a
 /// signed-in request reaches its group's server with the group header and a new request id, and
-/// both checks are recorded under that id with the caller, model, and group. A request without
-/// sign-in, or for a model in no group, is refused and recorded, and reaches no server. A
-/// used-up budget refuses the server attempt with 429.
+/// both checks are recorded under that id with the caller, model, and group. The request's cost
+/// report reaches the service and is charged under the same id. A request without sign-in, or
+/// for a model in no group, is refused and recorded, and reaches no server. A used-up budget
+/// refuses the server attempt with 429.
 #[tokio::test(flavor = "multi_thread")]
 async fn agentgateway_calls_the_companion_at_both_check_points() {
     let setup = Setup::start().await;
@@ -362,6 +387,27 @@ async fn agentgateway_calls_the_companion_at_both_check_points() {
             expected("gateway", None),
             expected("server", Some(SERVER_LABEL))
         ]
+    );
+    let charged = poll_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let pool = setup.pool.clone();
+        let request_id = request_id.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_opt(
+                    "SELECT cost_nanos FROM charges WHERE request_id = $1",
+                    &[&request_id],
+                )
+                .await
+                .ok()??;
+            Some(row.get::<_, i64>(0))
+        }
+    })
+    .await;
+    assert_eq!(
+        charged,
+        Some(25_000),
+        "the request's cost report is charged under its id"
     );
 
     // No sign-in: refused at the gateway with 401, recorded, and no server is called.

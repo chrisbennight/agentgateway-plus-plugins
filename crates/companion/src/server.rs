@@ -13,6 +13,7 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::Error;
 use crate::audit::AuditLog;
+use crate::charging::Receiver;
 use crate::check::identity::SignInRule;
 use crate::check::pipeline::Pipeline;
 use crate::check::policy::AllowSignedIn;
@@ -30,6 +31,7 @@ pub type ServicePipeline = Pipeline<SignInRule, AllowSignedIn, LedgerBudgets, Au
 pub struct Started {
     pub http: SocketAddr,
     pub checks: SocketAddr,
+    pub cost_reports: SocketAddr,
     /// Resolves when the service stops: `Ok` after a requested shutdown, an error if startup or
     /// a server failed.
     pub finished: JoinHandle<Result<(), Error>>,
@@ -77,10 +79,13 @@ pub async fn start(
     let readiness = Arc::new(Readiness::new(pool.clone()));
     let http_listener = TcpListener::bind(config.listen.http).await?;
     let checks_listener = TcpListener::bind(config.listen.checks).await?;
+    let cost_reports_listener = TcpListener::bind(config.listen.cost_reports).await?;
     let http = http_listener.local_addr()?;
     let checks = checks_listener.local_addr()?;
+    let cost_reports = cost_reports_listener.local_addr()?;
     tracing::info!(address = %http, "HTTP server listening");
     tracing::info!(address = %checks, "check service listening");
+    tracing::info!(address = %cost_reports, "cost report receiver listening");
 
     let (stop_sender, stop) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -124,6 +129,18 @@ pub async fn start(
                     stopped(stop.clone()),
                 ),
         );
+        let receiver = Receiver {
+            pool: pool.clone(),
+            metrics: metrics.clone(),
+        };
+        let cost_reports_task = tokio::spawn(
+            Server::builder()
+                .add_service(receiver.into_server())
+                .serve_with_incoming_shutdown(
+                    TcpIncoming::from(cost_reports_listener),
+                    stopped(stop.clone()),
+                ),
+        );
         readiness.mark_migrated();
         metrics.ready.set(1);
         tracing::info!("ready");
@@ -133,6 +150,7 @@ pub async fn start(
         let outcome: Result<(), Error> = tokio::select! {
             result = http_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
             result = checks_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
+            result = cost_reports_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
         };
         if !*stop.borrow() {
             return Err(format!("a server stopped unexpectedly: {outcome:?}").into());
@@ -144,6 +162,7 @@ pub async fn start(
     Ok(Started {
         http,
         checks,
+        cost_reports,
         finished,
     })
 }

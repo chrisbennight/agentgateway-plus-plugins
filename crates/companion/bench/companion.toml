@@ -1,0 +1,20 @@
+# Settings of the companion service for the load measurement.
+[listen]
+checks = "0.0.0.0:9000"
+cost_reports = "0.0.0.0:4317"
+http = "0.0.0.0:9100"
+
+[database]
+# No password: the database is reachable only on the measurement's private network.
+url = "postgres://companion@postgres:5432/companion"
+pool_size = 48
+audit_writers = 4
+
+[model_groups]
+bench = ["bench-model"]
+
+[policy]
+kind = "allow-signed-in"
+
+[log]
+level = "warn"

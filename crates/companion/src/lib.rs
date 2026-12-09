@@ -4,7 +4,8 @@
 //!
 //! - [`check`]: the checks agentgateway calls, and the pipeline they run.
 //! - [`audit`]: the audit log, written with group commit.
-//! - [`ledger`]: budgets in Postgres.
+//! - [`charging`]: the cost report receiver.
+//! - [`ledger`]: budgets and charges in Postgres.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
 //! - [`http`]: health, readiness, metrics, and the routes later work fills in.
@@ -13,6 +14,7 @@
 //! - [`server`]: starts everything.
 
 pub mod audit;
+pub mod charging;
 pub mod check;
 pub mod config;
 pub mod db;

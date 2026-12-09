@@ -359,7 +359,9 @@ which is right. Charging also accepts a request whose route check allowed it eve
 check ever did; #11 decides whether a charge needs a backend allow. A failed audit batch is retried
 one record at a time, serially, which is slow for a large batch; and the audit writer treats every
 error Postgres reports for a batch as a problem with the batch's data, so it retries record by
-record even when the cause is, for example, a full disk. #20 revisits both.
+record even when the cause is, for example, a full disk. #20 revisits both. (The companion
+service now refuses a whole batch at once for such causes and finds a bad record by splitting
+the batch; see [its README](../crates/companion/README.md#the-audit-writer).)
 
 ## Changes after the measurements
 

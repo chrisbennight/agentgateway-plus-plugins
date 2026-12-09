@@ -487,6 +487,7 @@ dependencies = [
  "deadpool-postgres",
  "envoy-types",
  "getrandom",
+ "opentelemetry-proto",
  "prometheus-client",
  "serde",
  "serde_json",

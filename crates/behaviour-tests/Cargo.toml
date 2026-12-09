@@ -27,7 +27,7 @@ rsa = { version = "0.10.0", features = ["encoding"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7.19"
-tonic = { version = "0.14.9", default-features = false, features = ["channel", "router", "server", "transport"] }
+tonic = { version = "0.14.9", default-features = false, features = ["channel", "router", "server", "transport", "gzip"] }
 
 [dev-dependencies]
 # SHA-256, to write test API keys in the hashed form agentgateway accepts. Already in the lockfile

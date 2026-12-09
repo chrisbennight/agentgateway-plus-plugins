@@ -107,3 +107,46 @@ async fn the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead() 
         vec![2]
     );
 }
+
+/// On a filled ledger, the budget read looks up each owner's budgets and each budget's latest
+/// usage row by index, rather than scanning the tables, so its cost does not grow with the
+/// ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_budget_read_uses_indexes_on_a_filled_ledger() {
+    let database = Database::migrated().await;
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             SELECT 'user', 'user-' || i, period, 1000
+             FROM generate_series(1, 20000) AS i
+             CROSS JOIN (VALUES ('hour'), ('week')) AS p (period);
+             INSERT INTO budget_usage (budget_id, period_start, spent_nanos)
+             SELECT id, to_timestamp({HOUR} - hours * 3600), 1
+             FROM budgets CROSS JOIN generate_series(0, 9) AS hours;
+             ANALYZE budgets; ANALYZE budget_usage;"
+        ))
+        .await;
+    let client = database.pool.get().await.expect("connection");
+    let plan: Vec<String> = client
+        .query(
+            &format!("EXPLAIN {}", companion::ledger::BUDGET_READ),
+            &[
+                &Some("user-7"),
+                &Some("blue"),
+                &None::<&str>,
+                &(HOUR as f64),
+            ],
+        )
+        .await
+        .expect("plan")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(
+        !plan.contains("Seq Scan"),
+        "the budget read scans a table:\n{plan}"
+    );
+    assert!(plan.contains("budgets_by_owner"), "{plan}");
+    assert!(plan.contains("budget_usage_pkey"), "{plan}");
+}

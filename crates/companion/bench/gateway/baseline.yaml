@@ -1,0 +1,39 @@
+# agentgateway configuration for the baseline of the companion service's load measurement: the
+# same sign-in, route, and model server, without the checks and without cost reports, so the
+# difference to companion.yaml is what the companion service adds.
+
+config:
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  logging:
+    level: warn
+
+gateways:
+  default:
+    port: 3000
+    jwtAuth:
+      mode: permissive
+      issuer: ledger-bench
+      audiences: [ledger-bench-gateway]
+      jwks:
+        file: /keys/jwks.json
+
+routes:
+  - name: bench
+    matches:
+      - path:
+          pathPrefix: /v1/
+    policies:
+      ai:
+        routes:
+          /v1/chat/completions: completions
+    backends:
+      - ai:
+          groups:
+            - providers:
+                - name: bench-server
+                  provider:
+                    custom:
+                      formats:
+                        - type: completions
+                  hostOverride: model:8080
