@@ -230,8 +230,9 @@ the other items, such as token exchange and custom prices.
   tokens and API keys share the `Authorization` header, sign-in cannot use strict mode: it runs
   `jwtAuth` in `permissive` and `apiKey` in `optional` mode at the listener, and the companion
   service's listener-level route check is what refuses requests without a verified identity. So
-  that check is mandatory, must reject requests on failure, and must never be configured with a
-  failure mode that allows them; the configuration check must require it rather than strict
+  that check is mandatory, must reject requests on failure (with the default failure mode, a slow
+  or unreachable service gets every request refused with 403, signed in or not; tested), and must
+  never be configured with a failure mode that allows them; the configuration check must require it rather than strict
   mode. The admin port is bound to localhost.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
@@ -250,8 +251,10 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   when there is no verified token, and `{'apiKey': apiKey}`, where `apiKey` is null without a
   verified key.
 - KServe names the model in the path, not the body, and binary tensor bodies have no model
-  field. The companion service reads the model from the check request's path for
-  `/v2/models/{name}` and everything under it (`/ready`, `/infer`, `/versions/{version}/...`).
+  field. Under `/v2/`, the companion service reads the model only from the check request's path,
+  for `/v2/models/{name}` and everything under it (`/ready`, `/infer`, `/versions/{version}/...`),
+  never from the body, so it sees the same model as the server check; any other `/v2/` path names
+  no model (tested).
   KServe groups are routes matching the group header under `/v2/`, whose servers pass requests
   through unchanged; their server check gets the model from
   `request.path.split('/')[3]` (tested with JSON and binary bodies).

@@ -181,10 +181,14 @@ fn has_verified_identity(check: &CheckRequest) -> bool {
     checked_metadata(check, KEY_ENTRY).is_some_and(|key| key["apiKey"]["team"].is_string())
 }
 
-/// The model a request names: from the path for KServe, otherwise from the body.
+/// The model a request names. Under `/v2/` (KServe) it comes only from the path
+/// `/v2/models/{name}/...`, never from the body, so the gateway check and the server check, which
+/// reads the same path segment, always see the same model; any other KServe path names no model.
+/// Elsewhere it comes from the body.
 fn requested_model(check: &CheckRequest) -> Option<String> {
-    if let Some(rest) = checked_path(check).and_then(|path| path.strip_prefix(KSERVE_MODEL_PREFIX))
-    {
+    let path = checked_path(check).unwrap_or_default();
+    if path == "/v2" || path.starts_with("/v2/") {
+        let rest = path.strip_prefix(KSERVE_MODEL_PREFIX)?;
         let name = rest.split(['/', '?']).next().unwrap_or_default();
         return (!name.is_empty()).then(|| name.to_owned());
     }
@@ -200,8 +204,14 @@ fn checked_model(check: &CheckRequest) -> Option<String> {
 /// An `extAuthz` policy calling `authz` with the deployment's timeout, the static `context`, and
 /// the requested model computed by the CEL expression `model`.
 fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
+    check_policy_at(&authz.address_from_gateway(), context, model)
+}
+
+/// Like [`check_policy`], calling the authorization service at `host` (`host:port`), with the
+/// default failure mode, which refuses the request when the service fails.
+fn check_policy_at(host: &str, context: Value, model: &str) -> Value {
     json!({
-        "host": authz.address_from_gateway(),
+        "host": host,
         "protocol": {"grpc": {
             "context": context,
             "metadata": {METADATA_ENTRY: format!("{{'model': {model}}}")},
@@ -212,9 +222,9 @@ fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
 
 /// The gateway-level `extAuthz` policy: it sends the model from the body and the verified
 /// identity, if any, in the check's metadata.
-fn gateway_check_policy(authz: &ExtAuthzServer) -> Value {
-    let mut policy = check_policy(
-        authz,
+fn gateway_check_policy(host: &str) -> Value {
+    let mut policy = check_policy_at(
+        host,
         json!({"check": "gateway"}),
         "json(request.body).model",
     );
@@ -341,10 +351,21 @@ impl Setup {
     }
 
     /// Starts the gateway with `frontend_policies` added to its `frontendPolicies` section.
-    async fn start_with(mut frontend_policies: Value) -> Self {
+    async fn start_with(frontend_policies: Value) -> Self {
+        Self::start_with_gateway_check(frontend_policies, None).await
+    }
+
+    /// Starts the gateway with `frontend_policies` added to its `frontendPolicies` section. The
+    /// gateway check calls `gateway_check_host` when given, instead of `gateway_checks`.
+    async fn start_with_gateway_check(
+        mut frontend_policies: Value,
+        gateway_check_host: Option<String>,
+    ) -> Self {
         let gateway_checks = ExtAuthzServer::start_answering(gateway_check)
             .await
             .expect("start gateway check service");
+        let gateway_check_host =
+            gateway_check_host.unwrap_or_else(|| gateway_checks.address_from_gateway());
         let server_checks = ExtAuthzServer::start()
             .await
             .expect("start server check service");
@@ -392,7 +413,7 @@ impl Setup {
                     }],
                 },
                 // Runs before a route is chosen, so the header it sets can choose the route.
-                "extAuthz": gateway_check_policy(&gateway_checks),
+                "extAuthz": gateway_check_policy(&gateway_check_host),
             }},
             "routes": [
                 {
@@ -986,25 +1007,41 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
     let setup = Setup::start().await;
     let (header_length, binary) = binary_body();
 
-    let json_request = setup
-        .post(INFER_PATH)
-        .header("content-type", "application/json")
-        .body(JSON_BODY.to_vec());
-    let binary_request = setup
-        .post(INFER_PATH)
-        .header("content-type", "application/octet-stream")
-        .header("inference-header-content-length", header_length.to_string())
-        .body(binary.clone());
-    for (what, request) in [("JSON body", json_request), ("binary body", binary_request)] {
-        let (status, body) = send(request).await;
-        assert_inference_reply(status, &body, what);
+    let json_headers = vec![("content-type", "application/json".to_owned())];
+    let binary_headers = vec![
+        ("content-type", "application/octet-stream".to_owned()),
+        ("inference-header-content-length", header_length.to_string()),
+    ];
+    let cases = [
+        ("JSON body", JSON_BODY.to_vec(), json_headers),
+        ("binary body", binary.clone(), binary_headers),
+    ];
+    for (what, body, headers) in &cases {
+        let mut request = setup.post(INFER_PATH).body(body.clone());
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let (status, reply) = send(request).await;
+        assert_inference_reply(status, &reply, what);
     }
+    // Each request was one attempt; it reached the server with its body and describing headers
+    // exactly as sent, each header once.
     let received = setup.k_only.requests();
-    assert_eq!(received.len(), 2);
-    assert!(
-        received[0].body.as_ref() == JSON_BODY && received[1].body == binary,
-        "the bodies did not reach the server unchanged"
-    );
+    assert_eq!(received.len(), cases.len());
+    for ((what, body, headers), request) in cases.iter().zip(&received) {
+        assert_eq!(request.path, INFER_PATH, "{what}");
+        assert!(
+            request.body.as_ref() == body.as_slice(),
+            "{what}: the body did not reach the server unchanged"
+        );
+        for (name, value) in headers {
+            let values: Vec<_> = request.headers.get_all(*name).iter().collect();
+            assert!(
+                values.len() == 1 && values[0].as_bytes() == value.as_bytes(),
+                "{what}: header {name} should arrive once as {value:?}: {values:?}"
+            );
+        }
+    }
     assert_eq!(
         setup.server_checks(),
         vec![pair(K_ONLY, MODEL_K), pair(K_ONLY, MODEL_K)]
@@ -1019,6 +1056,27 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
     assert_eq!(body, UNKNOWN_MODEL_BODY);
+
+    // Under `/v2/` the model comes only from `/v2/models/{name}`: a body naming a grouped model
+    // does not count on any other KServe path, even with a forged group header.
+    for (path, model, group) in [
+        ("/v2/infer", MODEL_K, GROUP_K),
+        (
+            "/v2/repository/models/fraud-detector/load",
+            MODEL_K,
+            GROUP_K,
+        ),
+        ("/v2/chat/completions", MODEL_A, GROUP_A),
+    ] {
+        let request = setup
+            .post(path)
+            .header(GROUP_HEADER, group)
+            .json(&json!({"model": model, "inputs": []}));
+        let (status, body) = send(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}; body: {body}");
+        assert_eq!(body, NO_MODEL_BODY, "{path}");
+    }
+
     assert_eq!(setup.k_only.requests().len(), 2);
     assert_eq!(setup.server_checks.check_count(), 2);
     assert_eq!(setup.server_requests(), [0, 0, 0, 0]);
@@ -1055,5 +1113,74 @@ async fn a_refused_server_check_keeps_the_request_from_that_server() {
         setup.server_requests(),
         [2, 0, 0, 0],
         "the fallback server was called although its check refused the attempt"
+    );
+}
+
+/// The gateway check is the identity gate, so when the service behind it is slow or unreachable
+/// the request must be refused (403) with the deployment's 300 ms timeout and the default failure
+/// mode, whether or not the caller signed in, and nothing after it runs: no server check, no
+/// server, no companion route.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_check_refuses_when_its_service_is_slow_or_unreachable() {
+    /// Longer than agentgateway's built-in 2 second default, so a quick refusal shows the 300 ms
+    /// setting applied.
+    const SLOW_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
+    /// The 300 ms timeout plus headroom, well under the built-in default.
+    const REFUSAL_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    let slow = ExtAuthzServer::start_with(Decision::Allow, SLOW_ANSWER)
+        .await
+        .expect("start slow check service");
+    let (slow_setup, unreachable_setup) = tokio::join!(
+        Setup::start_with_gateway_check(json!({}), Some(slow.address_from_gateway())),
+        Setup::start_with_gateway_check(
+            json!({}),
+            Some(behaviour_tests::UNREACHABLE_FROM_GATEWAY.to_owned())
+        ),
+    );
+
+    for (what, setup) in [("slow", &slow_setup), ("unreachable", &unreachable_setup)] {
+        let requests = [
+            ("with a valid token", setup.post("/v1/chat/completions")),
+            (
+                "without credentials",
+                setup.anonymous(reqwest::Method::POST, "/v1/chat/completions"),
+            ),
+        ];
+        for (who, request) in requests {
+            let started = std::time::Instant::now();
+            let (status, body) = setup.chat_as(request, MODEL_B).await;
+            let elapsed = started.elapsed();
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{what} service, {who}; body: {body}"
+            );
+            assert!(
+                elapsed < REFUSAL_DEADLINE,
+                "{what} service, {who}: refused after {elapsed:?}, so the timeout did not apply"
+            );
+        }
+        // The model-list path is refused too: no request gets past a failed gateway check.
+        let (status, body) = send(setup.get("/v1/models")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{what} service; body: {body}"
+        );
+
+        assert_eq!(setup.server_requests(), [0, 0, 0, 0], "{what} service");
+        assert_eq!(setup.k_only.requests().len(), 0, "{what} service");
+        assert_eq!(setup.model_list.request_count(), 0, "{what} service");
+        assert_eq!(setup.server_checks.check_count(), 0, "{what} service");
+        assert_eq!(
+            setup.gateway_checks.check_count(),
+            0,
+            "{what} service: the configured check service was not the one called"
+        );
+    }
+    assert!(
+        slow.check_count() >= 3,
+        "the slow service was not called, so the refusals have another cause"
     );
 }
