@@ -591,6 +591,7 @@ async fn overspend(options: &Options) -> Result<()> {
         .collect();
 
     let mut results = Vec::new();
+    let mut failed_runs = 0;
     for run in 0..runs {
         avoid_hour_boundary().await;
         let subject = format!("overspend-{}-{run}", unix_seconds(SystemTime::now()));
@@ -671,8 +672,9 @@ async fn overspend(options: &Options) -> Result<()> {
             .query(
                 "SELECT request_id, allowed,
                         (extract(epoch FROM budgets_read_from) * 1e6)::bigint,
-                        (extract(epoch FROM budgets_read_until) * 1e6)::bigint
-                 FROM audit_log WHERE user_id = $1 AND stage = 'backend'",
+                        (extract(epoch FROM budgets_read_until) * 1e6)::bigint,
+                        stage = 'backend'
+                 FROM audit_log WHERE user_id = $1",
                 &[&user],
             )
             .await?;
@@ -683,6 +685,7 @@ async fn overspend(options: &Options) -> Result<()> {
                 allowed: row.get(1),
                 read_from: row.get(2),
                 read_until: row.get(3),
+                backend: row.get(4),
             })
             .collect();
         let spent: i64 = database
@@ -708,11 +711,17 @@ async fn overspend(options: &Options) -> Result<()> {
             "charged": charged,
             "analysis": analysis.to_json(),
         });
+        if !analysis.holds() {
+            failed_runs += 1;
+        }
         println!("{}", serde_json::to_string(&result)?);
         results.push(result);
     }
     let report = json!({"label": label, "concurrency": concurrency, "runs": results});
     write_result(options, &label, &report)?;
+    if failed_runs > 0 {
+        return Err(format!("{failed_runs} of {runs} runs failed the overspend bound").into());
+    }
     Ok(())
 }
 
@@ -727,11 +736,14 @@ struct ChargeRow {
 }
 
 /// One backend check decision for the user under test.
+/// One check decision (either stage) for the user under test.
 struct Decision {
     request_id: String,
     allowed: bool,
     read_from: Option<i64>,
     read_until: Option<i64>,
+    /// A backend check, which admits a request to the model; route checks only refuse early.
+    backend: bool,
 }
 
 /// How an allow relates to the commit of the charge that took spending past the limit.
@@ -763,8 +775,9 @@ fn classify(
 
 /// The overspend of one run compared with the design's bound.
 ///
-/// - Overspend is the final spending of the user's hourly budget (read from the running totals)
-///   minus its limit.
+/// - Overspend is the final spending of the user's hourly budget, read from its running totals,
+///   minus its limit. Whether the limit was reached is judged from the same running totals.
+///   (The charges are a separate source: they find the crossing batch.)
 /// - The crossing batch is the first charge batch, in commit order, after which the charges of
 ///   this user reach the limit. Its commit happened between `commit_after` and `committed_by`.
 /// - The bound is the eventual cost of the requests whose backend check allowed them before that
@@ -772,14 +785,17 @@ fn classify(
 ///   by an earlier batch: requests still running or whose report had not arrived.
 /// - An allow whose budget read began after the commit was done is a violation, and so is a
 ///   charge for a request with no backend allow. Either makes the run fail.
-/// - The run also fails if it cannot be judged: the limit was never reached, the crossing
-///   commit's end time is missing, or an answered request has no charge (or no request id) when
-///   settling ends.
+/// - The run also fails if it cannot be judged: the limit was never reached, overspend is
+///   negative, the charges never cross the limit, the crossing commit's end time is missing, no
+///   check refused the user after the crossing commit, or an answered request has no charge (or
+///   no request id) when settling ends.
 #[derive(Debug, Default, PartialEq)]
 struct Analysis {
     limit_nanos: i64,
     spent_nanos: i64,
     reached_limit: bool,
+    crossing_found: bool,
+    refusals_after_crossing: u64,
     spent_before_crossing_nanos: i64,
     bound_nanos: i64,
     bound_requests: u64,
@@ -806,6 +822,9 @@ impl Analysis {
 
     fn holds(&self) -> bool {
         self.reached_limit
+            && self.overspend_nanos() >= 0
+            && self.crossing_found
+            && self.refusals_after_crossing > 0
             && self.commit_end_known
             && self.answered_without_charge == 0
             && self.answered_without_request_id == 0
@@ -819,6 +838,8 @@ impl Analysis {
             "limit": format_dollars(self.limit_nanos),
             "spent": format_dollars(self.spent_nanos),
             "reached_limit": self.reached_limit,
+            "crossing_found_in_charges": self.crossing_found,
+            "refusals_after_crossing": self.refusals_after_crossing,
             "overspend": format_dollars(self.overspend_nanos()),
             "overspend_requests": self.overspend_nanos() as f64 / COST_PER_REQUEST_NANOS as f64,
             "bound": format_dollars(self.bound_nanos),
@@ -855,6 +876,7 @@ fn analyse(
     let mut analysis = Analysis {
         limit_nanos,
         spent_nanos,
+        reached_limit: spent_nanos >= limit_nanos,
         ..Analysis::default()
     };
     // Batches in commit order. Batches charging the same user update the same running-total row,
@@ -904,7 +926,10 @@ fn analyse(
 
     // The earliest-reading allow of each request admitted it.
     let mut admitted: HashMap<&str, &Decision> = HashMap::new();
-    for decision in decisions.iter().filter(|decision| decision.allowed) {
+    for decision in decisions
+        .iter()
+        .filter(|decision| decision.allowed && decision.backend)
+    {
         let entry = admitted.entry(&decision.request_id).or_insert(decision);
         if decision.read_until < entry.read_until {
             *entry = decision;
@@ -927,8 +952,19 @@ fn analyse(
     let Some((commit_after, committed_by)) = crossing else {
         return analysis;
     };
-    analysis.reached_limit = true;
+    analysis.crossing_found = true;
     analysis.commit_end_known = committed_by.is_some();
+    // A refusal's snapshot was taken after the crossing commit, which itself came after
+    // `commit_after`, so its read ended after that.
+    analysis.refusals_after_crossing = decisions
+        .iter()
+        .filter(|decision| !decision.allowed)
+        .filter(|decision| {
+            decision
+                .read_until
+                .is_some_and(|until| until > commit_after)
+        })
+        .count() as u64;
     analysis.commit_window_ms = committed_by.map(|done| (done - commit_after) as f64 / 1e3);
     for (id, decision) in &admitted {
         let (Some(read_from), Some(read_until)) = (decision.read_from, decision.read_until) else {
@@ -1251,6 +1287,18 @@ mod tests {
             allowed: true,
             read_from: Some(read_from),
             read_until: Some(read_until),
+            backend: true,
+        }
+    }
+
+    /// A route-check refusal that read the budgets after the crossing commit (at 200 to 205).
+    fn refusal_after_crossing() -> Decision {
+        Decision {
+            request_id: "z".to_owned(),
+            allowed: false,
+            read_from: Some(210),
+            read_until: Some(211),
+            backend: false,
         }
     }
 
@@ -1267,12 +1315,7 @@ mod tests {
 
     #[test]
     fn requests_admitted_before_the_crossing_commit_make_up_the_bound() {
-        let decisions = [
-            allow("a", 10, 11),
-            allow("b", 20, 21),
-            allow("c", 150, 151),
-            allow("d", 190, 199),
-        ];
+        let decisions = holding_decisions();
         let analysis = analyse(
             2 * COST_PER_REQUEST_NANOS,
             4 * COST_PER_REQUEST_NANOS,
@@ -1340,13 +1383,49 @@ mod tests {
         assert_eq!(classify(900, 901, 200, None), Admission::Overlapping);
     }
 
-    fn holding_decisions() -> [Decision; 4] {
+    fn holding_decisions() -> [Decision; 5] {
         [
             allow("a", 10, 11),
             allow("b", 20, 21),
             allow("c", 150, 151),
             allow("d", 190, 199),
+            refusal_after_crossing(),
         ]
+    }
+
+    #[test]
+    fn a_run_whose_running_total_stays_below_the_limit_fails_even_if_charges_cross() {
+        // The charges add up to four requests, but the running total shows only one.
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            COST_PER_REQUEST_NANOS,
+            &charges(),
+            &holding_decisions(),
+            &HashMap::new(),
+        );
+        assert!(analysis.crossing_found);
+        assert!(!analysis.reached_limit);
+        assert!(analysis.overspend_nanos() < 0);
+        assert!(!analysis.holds());
+    }
+
+    #[test]
+    fn a_run_with_no_refusal_after_the_crossing_fails() {
+        let decisions = [
+            allow("a", 10, 11),
+            allow("b", 20, 21),
+            allow("c", 150, 151),
+            allow("d", 190, 199),
+        ];
+        let analysis = analyse(
+            2 * COST_PER_REQUEST_NANOS,
+            4 * COST_PER_REQUEST_NANOS,
+            &charges(),
+            &decisions,
+            &HashMap::new(),
+        );
+        assert_eq!(analysis.refusals_after_crossing, 0);
+        assert!(!analysis.holds());
     }
 
     #[test]

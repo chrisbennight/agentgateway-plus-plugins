@@ -64,7 +64,11 @@ its README says which parts carry over to the companion service.
   the request first, the record still shows the service's decision. What the caller received,
   including a refusal by the gateway's timeout, is in agentgateway's access log, linked to the
   audit records by `x-agw-plus-request-id`. Whether the companion service also needs one
-  reconciled outcome per request is for the audit log issue (#10) to decide.
+  reconciled outcome per request is for the audit log issue (#10) to decide. One case cannot be
+  joined by id at all: if the gateway times out a *route* check whose allow is still being
+  committed, the gateway never receives the request id, so that request's access log line has no
+  id to match the durable allow record. #10 also decides whether that needs handling, for
+  example by creating the id earlier.
 - **Charging.** An OpenTelemetry (OTLP) log receiver takes agentgateway's access log records,
   reads `agw.ai.usage.cost.total` and `agw_plus.request_id`, and charges a whole export in one
   transaction: insert each request into `charges` unless it is already there, then add the new
@@ -181,7 +185,8 @@ containers:
 - The **crossing batch** is the first batch, in commit order, after which the user's charges reach
   the limit.
 - **Overspend** is the final spending of the user's hourly budget, read from the running totals,
-  minus the limit.
+  minus the limit. Whether the limit was reached is judged from the same running totals; the
+  charges, a separate source, locate the crossing batch.
 - The **bound** is the eventual cost of every request whose backend check allowed it before the
   crossing commit and that no earlier batch had charged: requests still running or whose report had
   not arrived.
@@ -190,10 +195,18 @@ containers:
   it saw the charge; any such allow is a failure, counted with no margin), or **overlapping** (the
   read overlapped the commit, so it may have read the snapshot before it; these count toward the
   bound and are reported separately).
-- A run passes only if the limit was reached, the crossing commit's end time is known, every
-  answered request carries a request id and has a charge when settling ends, there is no allow
-  after the commit and no charge without a backend allow, and overspend is at most the bound.
-  Unit tests in `ledger-bench` show each of these failing.
+- A run passes only if the running total reached the limit (overspend is not negative), the
+  charges also cross it, the crossing commit's end time is known, at least one check refused the
+  user from a budget read that ended after the crossing commit began, every answered request
+  carries a request id and has a charge when settling ends, there is no allow after the commit
+  and no charge without a backend allow, and overspend is at most the bound. Unit tests in
+  `ledger-bench` show each of these failing. A failed run makes `ledger-bench overspend` exit
+  with an error, which stops `run.sh`.
+- The conditions that the running total reached the limit and that a check refused the user
+  after the crossing were added after the runs below. They hold for those runs without measuring
+  them again: every run's running total ended above the limit, and every run ended with all 50 workers
+  refused with 429 by a budget check, which can only happen on a read taken after the crossing
+  commit.
 - Charge batch times are recorded only for these runs (`RECORD_CHARGE_TIMES=true`).
 
 In every instant-model run the first charge batch already crossed the limit, so nothing was
@@ -308,6 +321,11 @@ These follow from the results; none changes the design.
 5. Describe the expected overspend in user documentation as the cost of a caller's requests in
    flight plus about one second of their requests; add a per-user concurrency limit later only if
    that is too much.
+
+Two known gaps in the carry-over code are left for later issues. Charging adds to the budgets that
+exist when the report arrives, not the ones that applied when the request was checked; #11
+decides which is right. A failed audit batch is retried one record at a time, serially, which is
+slow for a large batch; #20 revisits that.
 
 ## Changes after the measurements
 
