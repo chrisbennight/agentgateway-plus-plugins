@@ -284,6 +284,30 @@ struct NewCharge {
     owners: Owners,
 }
 
+/// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
+/// gateway allow, insert a `charges` row for those not yet charged, and return every matched
+/// request with whom it is charged to and whether it was charged now.
+pub const CHARGE_INSERT: &str = "WITH input AS (
+                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
+             ),
+             matched AS (
+                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id, a.org_id
+                 FROM input i
+                 JOIN audit_log a
+                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+             ),
+             inserted AS (
+                 INSERT INTO charges (request_id, cost_nanos, started_at)
+                 SELECT request_id, cost_nanos, recorded_at FROM matched
+                 -- Overlapping batches insert in the same order, so they cannot deadlock.
+                 ORDER BY request_id
+                 ON CONFLICT (request_id) DO NOTHING
+                 RETURNING request_id
+             )
+             SELECT m.cost_nanos, floor(extract(epoch FROM m.recorded_at))::bigint,
+                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL
+             FROM matched m LEFT JOIN inserted ins USING (request_id)";
+
 /// Charges a batch of cost reports in one transaction.
 ///
 /// Each request is charged once: its row in `charges` is inserted only if absent, and only
@@ -305,30 +329,7 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
     let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    let insert = transaction
-        .prepare_cached(
-            "WITH input AS (
-                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
-             ),
-             matched AS (
-                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id, a.org_id
-                 FROM input i
-                 JOIN audit_log a
-                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
-             ),
-             inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at)
-                 SELECT request_id, cost_nanos, recorded_at FROM matched
-                 -- Overlapping batches insert in the same order, so they cannot deadlock.
-                 ORDER BY request_id
-                 ON CONFLICT (request_id) DO NOTHING
-                 RETURNING request_id
-             )
-             SELECT m.cost_nanos, floor(extract(epoch FROM m.recorded_at))::bigint,
-                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL
-             FROM matched m LEFT JOIN inserted ins USING (request_id)",
-        )
-        .await?;
+    let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
     let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
     let mut new_charges = Vec::new();
     let mut duplicates = within_batch_duplicates;

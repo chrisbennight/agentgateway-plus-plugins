@@ -2,8 +2,8 @@
 //!
 //! Every check goes through the same steps, in this order:
 //!
-//! 1. **Request id.** The gateway check hands out a new random id; the server check requires the
-//!    id the gateway check handed out.
+//! 1. **Request id.** The gateway check hands out a new random id; the server check requires a
+//!    well-formed request id, which only the gateway check can set.
 //! 2. **Identity** ([`IdentityStage`]): who is calling. A request without a verified access token
 //!    or API key is refused with 401.
 //! 3. **Model routing**: the gateway check maps the requested model to its server group, or

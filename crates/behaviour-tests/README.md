@@ -296,6 +296,7 @@ They live here because they need Docker. Run them alone with
 | A migration changed after it was applied, a database migrated by a newer version, or a failing migration stops startup, and a failed migration leaves nothing behind. | `migrations::a_changed_migration_a_newer_database_or_a_failing_migration_is_refused` |
 | The service migrates at startup and reports ready, twice on the same database. | `migrations::the_service_migrates_at_startup_and_reports_ready_each_time` |
 | agentgateway calls the service at the gateway check and before the server attempt: a signed-in request reaches its group's server with the group header and a new request id, both checks are recorded under that id, the request's cost report is charged under the same id, a request without sign-in or for a model in no group is refused and recorded, and a used-up budget refuses the attempt with 429. | `gateway::agentgateway_calls_the_companion_at_both_check_points` |
+| Against the service itself, forged `x-agw-plus-model-group` and `x-agw-plus-request-id` headers are replaced on a model request (the server receives exactly one of each, the service's) and removed on `/v1/models` (its exact-path route receives neither, and no group server is reached); an API key with a team reaches its model and is charged to its team's budget. | `gateway::forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged_to_their_team` |
 | Breaking any pipeline step (identity, policy, budget, audit record) at the gateway check or the server check gets the request refused with 503 before it reaches a server. | `gateway::a_request_is_refused_when_any_pipeline_step_fails` |
 | One bad record in a batch of 2,000 audit records refuses only that record, found by splitting the batch, with at most 23 statements; prints how long good records waited. | `audit::one_bad_record_in_a_large_batch_is_found_by_splitting` |
 | A failure of a whole audit batch (no permission, Postgres unreachable) refuses every record with one statement and no splitting. | `audit::a_failure_of_the_whole_batch_refuses_every_record_without_splitting` |
@@ -303,6 +304,7 @@ They live here because they need Docker. Run them alone with
 | The running service accepts a gzip-compressed export on its cost report port, charges it before answering, and counts it in its metrics; when charging fails it answers `UNAVAILABLE`. | `charging::the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails` |
 | The budget read sees every budget of the user and team, only the current period's spending, and ignores a row for a later period written by a clock running ahead. | `ledger::the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead` |
 | On a filled ledger (40,000 budgets, 400,000 usage rows), the budget read uses the owner and usage indexes rather than scanning a table. | `ledger::the_budget_read_uses_indexes_on_a_filled_ledger` |
+| On a filled ledger (100,000 requests), the charge finds each request's gateway allow through the partial index on gateway allows rather than scanning the audit log. | `ledger::the_charge_finds_gateway_allows_by_index_on_a_filled_ledger` |
 
 ## The fakes
 

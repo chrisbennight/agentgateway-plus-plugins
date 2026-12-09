@@ -150,3 +150,45 @@ async fn the_budget_read_uses_indexes_on_a_filled_ledger() {
     assert!(plan.contains("budgets_by_owner"), "{plan}");
     assert!(plan.contains("budget_usage_pkey"), "{plan}");
 }
+
+/// On a filled ledger, the charge finds each reported request's gateway allow through the
+/// partial index on gateway allows, rather than scanning the audit log, so its cost does not
+/// grow with the audit log.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_charge_finds_gateway_allows_by_index_on_a_filled_ledger() {
+    let database = Database::migrated().await;
+    database
+        .execute(&format!(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, user_id, team_id,
+                                    allowed, status, reason)
+             SELECT to_timestamp({HOUR}), lpad(to_hex(i), 32, '0'), point,
+                    CASE WHEN point = 'server' THEN 'a-primary' END, 'user-' || (i % 1000),
+                    'blue', true, 200, 'allowed'
+             FROM generate_series(1, 100000) AS i
+             CROSS JOIN (VALUES ('gateway'), ('server')) AS p (point);
+             INSERT INTO charges (request_id, cost_nanos, started_at)
+             SELECT lpad(to_hex(i), 32, '0'), 1, to_timestamp({HOUR})
+             FROM generate_series(1, 50000) AS i;
+             ANALYZE audit_log; ANALYZE charges;"
+        ))
+        .await;
+    let ids: Vec<String> = (60_000..60_200).map(|i: u32| format!("{i:032x}")).collect();
+    let costs: Vec<i64> = vec![1; ids.len()];
+    let client = database.pool.get().await.expect("connection");
+    let plan: Vec<String> = client
+        .query(
+            &format!("EXPLAIN {}", companion::ledger::CHARGE_INSERT),
+            &[&ids, &costs],
+        )
+        .await
+        .expect("plan")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(
+        !plan.contains("Seq Scan"),
+        "the charge scans a table:\n{plan}"
+    );
+    assert!(plan.contains("audit_log_gateway_allow"), "{plan}");
+}

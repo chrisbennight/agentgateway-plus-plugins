@@ -272,6 +272,10 @@ reports) at the same concurrency.
   header twice), and audit records are larger. The target must be confirmed on a quiet machine
   with storage whose flush time stays low before the service carries production traffic.
 
+**Follow-up.** Remeasure on a quiet machine with fast storage, and investigate the gap of about
+40% to the prototype under identical conditions: the gateway check reading the body at the
+listener, the larger check metadata, and the larger audit records.
+
 ## Not built yet
 
 These belong to later work; the places they plug in are in place:

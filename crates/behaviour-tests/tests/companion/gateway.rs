@@ -39,6 +39,21 @@ const MODEL: &str = "model-a";
 const GROUP: &str = "group-a";
 const SERVER_LABEL: &str = "a-primary";
 
+/// An API key the gateway accepts, written in its configuration only as its hash, and the team
+/// it is charged to.
+const API_KEY: &str = "companion-tests-api-key";
+const API_KEY_TEAM: &str = "green";
+
+/// The form agentgateway accepts for a key written as its hash: `sha256:<hex>`.
+fn sha256_reference(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
 /// A stage of the pipeline, and a check point, at which the test makes the companion fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -141,6 +156,8 @@ struct Setup {
     pool: Pool,
     breaker: Breaker,
     model_server: ModelServer,
+    /// Stands in for the service's model list, behind an exact-path route.
+    model_list: ModelServer,
     issuer: TokenIssuer,
     gateway: Gateway,
     companion: tokio::task::JoinHandle<()>,
@@ -193,6 +210,7 @@ impl Setup {
         let host = address_from_gateway(port);
 
         let model_server = ModelServer::start().await.expect("model server");
+        let model_list = ModelServer::start().await.expect("model list server");
         let issuer = TokenIssuer::start().await.expect("issuer");
         let gateway = Gateway::start(json!({
             // The model server reports 11 input and 7 output tokens, so each request costs
@@ -214,7 +232,10 @@ impl Setup {
                     "audiences": [DEFAULT_AUDIENCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},
                 },
-                "apiKey": {"mode": "optional", "keys": []},
+                "apiKey": {"mode": "optional", "keys": [{
+                    "keyHash": sha256_reference(API_KEY),
+                    "metadata": {"team": API_KEY_TEAM},
+                }]},
                 "extAuthz": check_policy(
                     &host,
                     json!({CHECK_CONTEXT: GATEWAY_CHECK}),
@@ -222,6 +243,10 @@ impl Setup {
                 ),
             }},
             "routes": [{
+                "name": "model-list",
+                "matches": [{"path": {"exact": "/v1/models"}}],
+                "backends": [{"host": model_list.address_from_gateway()}],
+            }, {
                 "name": GROUP,
                 "matches": [{
                     "path": {"pathPrefix": "/v1/"},
@@ -247,6 +272,7 @@ impl Setup {
             pool,
             breaker,
             model_server,
+            model_list,
             issuer,
             gateway,
             companion,
@@ -515,5 +541,124 @@ async fn a_request_is_refused_when_any_pipeline_step_fails() {
             "gateway the budget stage failed",
             "server the budget stage failed",
         ]
+    );
+}
+
+/// Values of `name` a recorded request carried.
+fn header_values(request: &behaviour_tests::recording::RecordedRequest, name: &str) -> Vec<String> {
+    request
+        .headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect()
+}
+
+/// Against the service itself: a caller cannot choose the group or the request id. On a model
+/// request, forged headers are replaced, so the server receives exactly one of each, the
+/// service's; on a path that needs no model they are removed, so only the exact-path route can
+/// match and it receives neither. An API key with a team reaches its model, and its cost is
+/// charged to its team's budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged_to_their_team() {
+    let setup = Setup::start().await;
+    let token = setup.token("alice");
+    const FORGED_ID: &str = "ffffffffffffffffffffffffffffffff";
+
+    let response = setup
+        .gateway
+        .client()
+        .post(setup.gateway.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header(MODEL_GROUP_HEADER, "group-forged")
+        .header(REQUEST_ID_HEADER, FORGED_ID)
+        .json(&json!({"model": MODEL, "messages": [{"role": "user", "content": "Hi"}]}))
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let forwarded = setup.model_server.requests();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(
+        header_values(&forwarded[0], MODEL_GROUP_HEADER),
+        vec![GROUP]
+    );
+    let ids = header_values(&forwarded[0], REQUEST_ID_HEADER);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_ne!(ids[0], FORGED_ID);
+    let gateway_ids: Vec<Option<String>> = setup
+        .audit()
+        .await
+        .into_iter()
+        .map(|record| record.request_id)
+        .collect();
+    assert_eq!(
+        gateway_ids,
+        vec![Some(ids[0].clone()), Some(ids[0].clone())]
+    );
+
+    let response = setup
+        .gateway
+        .client()
+        .get(setup.gateway.url("/v1/models"))
+        .bearer_auth(&token)
+        .header(MODEL_GROUP_HEADER, GROUP)
+        .header(REQUEST_ID_HEADER, FORGED_ID)
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = setup.model_list.requests();
+    assert_eq!(listed.len(), 1, "the model list route answered");
+    assert!(header_values(&listed[0], MODEL_GROUP_HEADER).is_empty());
+    assert!(header_values(&listed[0], REQUEST_ID_HEADER).is_empty());
+    assert_eq!(
+        setup.model_server.request_count(),
+        1,
+        "no group server was reached"
+    );
+
+    // An API key: charged to its team, which has a budget.
+    setup
+        .database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             VALUES ('team', '{API_KEY_TEAM}', 'day', 1000000000)"
+        ))
+        .await;
+    let (status, body) = setup.chat(MODEL, Some(API_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(setup.model_server.request_count(), 2);
+    let records = setup.audit().await;
+    let key_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.team.as_deref() == Some(API_KEY_TEAM))
+        .collect();
+    assert_eq!(key_records.len(), 2, "both checks of the key's request");
+    assert!(
+        key_records
+            .iter()
+            .all(|record| record.allowed && record.user.is_none())
+    );
+    let spent = poll_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let pool = setup.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_opt(
+                    "SELECT u.spent_nanos FROM budget_usage u JOIN budgets b ON b.id = u.budget_id
+                     WHERE b.owner_kind = 'team' AND b.owner_id = $1",
+                    &[&API_KEY_TEAM],
+                )
+                .await
+                .ok()??;
+            Some(row.get::<_, i64>(0))
+        }
+    })
+    .await;
+    assert_eq!(
+        spent,
+        Some(25_000),
+        "the key's request is charged to its team"
     );
 }
