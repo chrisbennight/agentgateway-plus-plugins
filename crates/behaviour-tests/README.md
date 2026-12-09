@@ -194,8 +194,10 @@ its 503. The failure takes that server out of rotation, and the next request nor
 next group. agentgateway takes the server out of rotation in background tasks, though, so a
 request sent straight after the failure can still reach it (this happened once in a run of the
 whole suite), and the test allows a few more requests before failover. With a `retry` policy that
-retries 5xx answers, the first request is retried (once more on the failing group, then on the next
-group) and succeeds. KServe routes should therefore retry 5xx answers.
+retries 5xx answers, the first request is retried, once or twice more on the failing group and then
+on the next group, and succeeds once the failing server is out of rotation. On a heavily loaded
+gateway every attempt can be chosen before that, and the caller then gets the error (see
+`docs/design.md`). KServe routes should therefore retry 5xx answers.
 
 ### Token exchange from the caller's token
 
