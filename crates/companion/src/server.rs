@@ -1,0 +1,279 @@
+//! Starts the service: connects to Postgres, applies migrations, and serves until shut down.
+
+use std::future::{Future, IntoFuture};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool_postgres::Pool;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+
+use crate::Error;
+use crate::audit::AuditLog;
+use crate::charging::Receiver;
+use crate::check::identity::SignInRule;
+use crate::check::pipeline::Pipeline;
+use crate::check::policy::AllowSignedIn;
+use crate::check::routing::ModelRouting;
+use crate::check::service::CheckService;
+use crate::config::{Config, Policy};
+use crate::http::{HttpState, Readiness};
+use crate::ledger::LedgerBudgets;
+use crate::metrics::Metrics;
+
+/// The pipeline the service runs, with the stages built so far.
+pub type ServicePipeline = Pipeline<SignInRule, AllowSignedIn, LedgerBudgets, AuditLog>;
+
+/// A started service: where it listens, and the task that finishes when it stops.
+pub struct Started {
+    pub http: SocketAddr,
+    pub checks: SocketAddr,
+    pub cost_reports: SocketAddr,
+    /// Resolves when the service stops: `Ok` after a requested shutdown, an error if startup or
+    /// a server failed.
+    pub finished: JoinHandle<Result<(), Error>>,
+}
+
+/// Runs the service with `config` until `shutdown` resolves or a server fails.
+pub async fn run(
+    config: Config,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Error> {
+    start(config, shutdown).await?.finished.await?
+}
+
+/// The service's pipeline: the sign-in rule, the configured model routing and policy, budgets
+/// from the ledger, and the audit log. Starts the audit log's writers.
+pub fn pipeline(
+    config: &Config,
+    pool: &Pool,
+    metrics: &Arc<Metrics>,
+) -> Result<ServicePipeline, Error> {
+    let policy = match config.policy {
+        Policy::AllowSignedIn => AllowSignedIn,
+    };
+    Ok(Pipeline {
+        identity: SignInRule::new(&config.sign_in),
+        routing: ModelRouting::new(config.model_routes()?),
+        policy,
+        budget: LedgerBudgets { pool: pool.clone() },
+        audit: AuditLog::start(
+            crate::audit::writer_pool(
+                config.database_connection()?,
+                config.database.audit_writers,
+            )?,
+            config.database.audit_writers,
+            metrics.clone(),
+        ),
+    })
+}
+
+/// Binds every listener, then starts the service in the background.
+///
+/// The HTTP server starts first, so health checks answer (and readiness says why it is not ready)
+/// while the service waits for Postgres and applies migrations. The check listener is bound at
+/// once but answers only after migrations: until then the gateway's check timeout refuses
+/// requests.
+pub async fn start(
+    config: Config,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<Started, Error> {
+    let metrics = Arc::new(Metrics::default());
+    let pool = crate::db::pool(config.database_connection()?, config.database.pool_size)?;
+    let readiness = Arc::new(Readiness::new(pool.clone()));
+    let http_listener = TcpListener::bind(config.listen.http).await?;
+    let checks_listener = TcpListener::bind(config.listen.checks).await?;
+    let cost_reports_listener = TcpListener::bind(config.listen.cost_reports).await?;
+    let http = http_listener.local_addr()?;
+    let checks = checks_listener.local_addr()?;
+    let cost_reports = cost_reports_listener.local_addr()?;
+    tracing::info!(address = %http, "HTTP server listening");
+    tracing::info!(address = %checks, "check service listening");
+    tracing::info!(address = %cost_reports, "cost report receiver listening");
+
+    let (stop_sender, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop_sender.send(true);
+    });
+    let http_task = tokio::spawn(
+        axum::serve(
+            http_listener,
+            crate::http::router(HttpState {
+                metrics: metrics.clone(),
+                readiness: readiness.clone(),
+            }),
+        )
+        .with_graceful_shutdown(stopped(stop.clone()))
+        .into_future(),
+    );
+
+    let finished = tokio::spawn(async move {
+        // Startup can wait a long time, for Postgres or for another instance's migration, so a
+        // stop requested meanwhile ends it at once.
+        let reachable = until_stopped(
+            &stop,
+            crate::db::wait_until_reachable(
+                &pool,
+                Duration::from_secs(config.database.startup_wait_seconds),
+            ),
+        )
+        .await;
+        match reachable {
+            None => {
+                stopped_during_startup(&pool, "waiting for Postgres");
+                return Ok(());
+            }
+            Some(result) => result?,
+        }
+        let applied = {
+            let mut client = pool.get().await?;
+            let cancel = client.cancel_token();
+            match until_stopped(
+                &stop,
+                crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => {
+                    // The migration may be waiting for another instance's lock inside Postgres;
+                    // cancel it there, so its transaction ends and holds nothing.
+                    if let Err(error) = cancel.cancel_query(tokio_postgres::NoTls).await {
+                        tracing::warn!(
+                            error = %crate::db::describe(&error),
+                            "could not cancel the migration in progress"
+                        );
+                    }
+                    drop(client);
+                    stopped_during_startup(&pool, "applying migrations");
+                    return Ok(());
+                }
+            }
+        };
+        tracing::info!(
+            applied = ?applied.applied,
+            already_applied = ?applied.already_applied,
+            "database migrations are up to date"
+        );
+
+        let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
+        readiness.watch_audit(pipeline.audit.health());
+        let checks_task = tokio::spawn(
+            Server::builder()
+                .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
+                .serve_with_incoming_shutdown(
+                    TcpIncoming::from(checks_listener).with_nodelay(Some(true)),
+                    stopped(stop.clone()),
+                ),
+        );
+        let receiver = Receiver {
+            pool: pool.clone(),
+            metrics: metrics.clone(),
+        };
+        let cost_reports_task = tokio::spawn(
+            Server::builder()
+                .add_service(receiver.into_server())
+                .serve_with_incoming_shutdown(
+                    TcpIncoming::from(cost_reports_listener),
+                    stopped(stop.clone()),
+                ),
+        );
+        readiness.mark_migrated();
+        metrics.ready.set(1);
+        tracing::info!("ready");
+
+        // Every server runs until a stop is requested; one that ends early is a failure, and
+        // stops the service so a supervisor can restart it.
+        let mut http = Box::pin(served(http_task));
+        let mut checks = Box::pin(served(checks_task));
+        let mut cost_reports = Box::pin(served(cost_reports_task));
+        // Polled in this order, so once a stop is requested it is seen before any server that
+        // has finished because of it.
+        tokio::select! {
+            biased;
+            () = stopped(stop.clone()) => {}
+            result = &mut http => return Err(ended_early("HTTP", result)),
+            result = &mut checks => return Err(ended_early("check", result)),
+            result = &mut cost_reports => return Err(ended_early("cost report", result)),
+        }
+        // Each server has stopped accepting connections and finishes the calls in progress:
+        // checks waiting for their audit record, and cost report exports waiting for their
+        // charge to commit. Wait for all of them, within a limit.
+        tracing::info!("stopping: finishing the calls in progress");
+        match tokio::time::timeout(DRAIN_LIMIT, async {
+            tokio::join!(http, checks, cost_reports)
+        })
+        .await
+        {
+            Ok((http, checks, cost_reports)) => {
+                http?;
+                checks?;
+                cost_reports?;
+            }
+            Err(_) => {
+                return Err(format!(
+                    "calls in progress did not finish within {DRAIN_LIMIT:?} of the stop"
+                )
+                .into());
+            }
+        }
+        tracing::info!("stopped");
+        Ok(())
+    });
+    Ok(Started {
+        http,
+        checks,
+        cost_reports,
+        finished,
+    })
+}
+
+/// How long a stop waits for the calls in progress to finish. Checks take at most the gateway's
+/// 300 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
+/// platforms commonly allow before killing a process.
+const DRAIN_LIMIT: Duration = Duration::from_secs(20);
+
+/// A server task's outcome as one result.
+async fn served<E>(task: JoinHandle<Result<(), E>>) -> Result<(), Error>
+where
+    E: Into<Error>,
+{
+    task.await?.map_err(Into::into)
+}
+
+/// The error for a server that ended before a stop was requested.
+fn ended_early(server: &str, result: Result<(), Error>) -> Error {
+    match result {
+        Ok(()) => format!("the {server} server stopped unexpectedly").into(),
+        Err(error) => format!("the {server} server failed: {error}").into(),
+    }
+}
+
+/// Runs `work` until it finishes, or until a stop is requested, whichever comes first; `None`
+/// means the stop came first and `work` was abandoned.
+async fn until_stopped<T>(
+    stop: &tokio::sync::watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stopped(stop.clone()) => None,
+        result = work => Some(result),
+    }
+}
+
+/// Logs a stop that came during startup and closes the database connections.
+fn stopped_during_startup(pool: &Pool, step: &str) {
+    pool.close();
+    tracing::info!(step, "stopped during startup, before taking any checks");
+}
+
+/// Resolves once a stop has been requested.
+async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>) {
+    // An error means the sender is gone, which also means stop.
+    let _ = stop.wait_for(|stop| *stop).await;
+}

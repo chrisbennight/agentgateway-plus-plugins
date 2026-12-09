@@ -1,0 +1,296 @@
+//! Prometheus metrics, served at `GET /metrics`.
+//!
+//! Labels carry only fixed words (the check point, the outcome, the stage), never a caller, a
+//! model, or any other value taken from a request, so the number of series stays fixed and no
+//! request value reaches the metrics.
+
+use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder};
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::registry::Registry;
+
+/// Which check: before a route is chosen, or before a server attempt.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Point {
+    Gateway,
+    Server,
+}
+
+/// How a check ended.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// Allowed.
+    Allowed,
+    /// Refused by a decision: no sign-in, an unknown model, a policy, or a used-up budget.
+    Refused,
+    /// Refused because something failed: a stage returned an error, or the audit record could not
+    /// be written.
+    Failed,
+}
+
+/// The pipeline stages, for counting their failures.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Stage {
+    /// Reading the check request itself, before any stage.
+    Request,
+    Identity,
+    Policy,
+    Budget,
+    Audit,
+}
+
+/// What happened to a cost report record.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum ReportOutcome {
+    Charged,
+    /// Already charged, by an earlier export or earlier in the same one.
+    Duplicate,
+    /// Its request id matches no gateway allow, so it cannot be charged to anyone.
+    Unmatched,
+    /// No request id: a request refused before the gateway check handed one out.
+    WithoutId,
+    /// A request id but no cost: an unpriced model, or a request that failed before an answer.
+    WithoutCost,
+    /// A request id that the gateway check could not have handed out, or a cost that is not a
+    /// plain decimal or is above the per-request ceiling.
+    Rejected,
+}
+
+/// Writes label values in lowercase snake case, as Prometheus labels usually are.
+macro_rules! label_values {
+    ($($kind:ty { $($variant:ident => $text:literal),+ $(,)? })+) => {$(
+        impl $kind {
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+        impl EncodeLabelValue for $kind {
+            fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+                EncodeLabelValue::encode(&self.name(), encoder)
+            }
+        }
+    )+};
+}
+
+label_values! {
+    Point { Gateway => "gateway", Server => "server" }
+    CheckOutcome { Allowed => "allowed", Refused => "refused", Failed => "failed" }
+    Stage {
+        Request => "request",
+        Identity => "identity",
+        Policy => "policy",
+        Budget => "budget",
+        Audit => "audit",
+    }
+    ReportOutcome {
+        Charged => "charged",
+        Duplicate => "duplicate",
+        Unmatched => "unmatched",
+        WithoutId => "without_id",
+        WithoutCost => "without_cost",
+        Rejected => "rejected",
+    }
+    AuditOutcome { Written => "written", Failed => "failed" }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct CheckLabels {
+    pub point: Point,
+    pub outcome: CheckOutcome,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct PointLabels {
+    pub point: Point,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct StageLabels {
+    pub stage: Stage,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ReportLabels {
+    pub outcome: ReportOutcome,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AuditLabels {
+    pub outcome: AuditOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Written,
+    Failed,
+}
+
+/// Every metric the service exports.
+pub struct Metrics {
+    registry: Registry,
+    pub checks: Family<CheckLabels, Counter>,
+    pub check_seconds: Family<PointLabels, Histogram>,
+    pub stage_errors: Family<StageLabels, Counter>,
+    pub audit_records: Family<AuditLabels, Counter>,
+    pub audit_statements: Counter,
+    pub audit_batch_seconds: Histogram,
+    pub cost_records: Family<ReportLabels, Counter>,
+    pub cost_exports_failed: Counter,
+    pub ready: Gauge,
+}
+
+/// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
+/// gateway's 300 ms check timeout and beyond.
+const DURATION_BUCKETS: [f64; 14] = [
+    0.000_5, 0.001, 0.002, 0.003, 0.005, 0.007_5, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+];
+
+fn duration_histogram() -> Histogram {
+    Histogram::new(DURATION_BUCKETS)
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        let mut registry = Registry::with_prefix("companion");
+        let checks = Family::<CheckLabels, Counter>::default();
+        registry.register(
+            "checks",
+            "Checks answered, by check point and outcome",
+            checks.clone(),
+        );
+        let check_seconds =
+            Family::<PointLabels, Histogram>::new_with_constructor(duration_histogram as fn() -> _);
+        registry.register(
+            "check_duration_seconds",
+            "Time from receiving a check to answering it",
+            check_seconds.clone(),
+        );
+        let stage_errors = Family::<StageLabels, Counter>::default();
+        registry.register(
+            "stage_errors",
+            "Checks refused because a pipeline stage failed, by stage",
+            stage_errors.clone(),
+        );
+        let audit_records = Family::<AuditLabels, Counter>::default();
+        registry.register(
+            "audit_records",
+            "Audit records written or refused by Postgres",
+            audit_records.clone(),
+        );
+        let audit_statements = Counter::default();
+        registry.register(
+            "audit_insert_statements",
+            "Insert statements sent for audit batches, including those that split a refused batch",
+            audit_statements.clone(),
+        );
+        let audit_batch_seconds = duration_histogram();
+        registry.register(
+            "audit_batch_duration_seconds",
+            "Time to write one audit batch, including any splitting",
+            audit_batch_seconds.clone(),
+        );
+        let cost_records = Family::<ReportLabels, Counter>::default();
+        registry.register(
+            "cost_report_records",
+            "Cost report records received, by what happened to them",
+            cost_records.clone(),
+        );
+        let cost_exports_failed = Counter::default();
+        registry.register(
+            "cost_report_exports_failed",
+            "Cost report exports answered with UNAVAILABLE so the sender retries them",
+            cost_exports_failed.clone(),
+        );
+        let ready = Gauge::default();
+        registry.register(
+            "ready",
+            "1 once migrations are applied and the service takes checks",
+            ready.clone(),
+        );
+        Self {
+            registry,
+            checks,
+            check_seconds,
+            stage_errors,
+            audit_records,
+            audit_statements,
+            audit_batch_seconds,
+            cost_records,
+            cost_exports_failed,
+            ready,
+        }
+    }
+}
+
+impl Metrics {
+    /// The metrics in the Prometheus text format.
+    pub fn encode(&self) -> Result<String, std::fmt::Error> {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &self.registry)?;
+        Ok(text)
+    }
+
+    pub fn count_check(&self, point: Point, outcome: CheckOutcome, seconds: f64) {
+        self.checks
+            .get_or_create(&CheckLabels { point, outcome })
+            .inc();
+        self.check_seconds
+            .get_or_create(&PointLabels { point })
+            .observe(seconds);
+    }
+
+    pub fn count_stage_error(&self, stage: Stage) {
+        self.stage_errors
+            .get_or_create(&StageLabels { stage })
+            .inc();
+    }
+
+    pub fn count_reports(&self, outcome: ReportOutcome, count: u64) {
+        if count > 0 {
+            self.cost_records
+                .get_or_create(&ReportLabels { outcome })
+                .inc_by(count);
+        }
+    }
+
+    pub fn count_audit(&self, outcome: AuditOutcome, count: u64) {
+        if count > 0 {
+            self.audit_records
+                .get_or_create(&AuditLabels { outcome })
+                .inc_by(count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_are_written_in_the_text_format_with_fixed_labels() {
+        let metrics = Metrics::default();
+        metrics.count_check(Point::Server, CheckOutcome::Refused, 0.002);
+        metrics.count_stage_error(Stage::Budget);
+        metrics.count_reports(ReportOutcome::Charged, 3);
+        let text = metrics.encode().expect("encodes");
+        assert!(
+            text.contains("companion_checks_total{point=\"server\",outcome=\"refused\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("companion_stage_errors_total{stage=\"budget\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("companion_cost_report_records_total{outcome=\"charged\"} 3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("companion_check_duration_seconds_bucket"),
+            "{text}"
+        );
+        assert!(text.contains("companion_ready 0"), "{text}");
+    }
+}

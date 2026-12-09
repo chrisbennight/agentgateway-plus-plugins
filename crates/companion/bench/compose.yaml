@@ -1,0 +1,84 @@
+# The load measurement for the companion service: Postgres, the companion service, a fake model
+# server, two agentgateway instances, and the load generator. Everything runs on one private
+# Docker network, so the numbers do not include the host's port forwarding.
+#
+# The fake model server and the load generator are the ledger prototype's measurement tool
+# (`ledger-bench`), used unchanged.
+#
+# Use run.sh rather than calling this directly; it sets the variables below.
+#   AGW_IMAGE       the agentgateway image, read from deploy/agentgateway.image
+#   GATEWAY_CONFIG  baseline or companion (a file in gateway/)
+#   WORK_DIR        host directory holding keys/ and results/
+#   BENCH_USER      uid:gid the load generator runs as: the owner of WORK_DIR
+name: companion-bench
+
+x-bench-image: &bench-image
+  image: ledger-prototype-bench:local
+  build:
+    context: ../../..
+    dockerfile: crates/ledger-prototype/bench/Dockerfile
+
+x-gateway: &gateway
+  image: ${AGW_IMAGE:?set AGW_IMAGE to the agentgateway image}
+  command: ["--file", "/etc/agentgateway/config.yaml"]
+  volumes:
+    - ./gateway/${GATEWAY_CONFIG:-companion}.yaml:/etc/agentgateway/config.yaml:ro
+    - ${WORK_DIR:?set WORK_DIR}/keys:/keys:ro
+  depends_on:
+    model:
+      condition: service_started
+    companion:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    environment:
+      # No password: the database is reachable only on this private network and holds only
+      # measurement data.
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_USER: companion
+      POSTGRES_DB: companion
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "companion", "--dbname", "companion"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  companion:
+    image: companion:bench
+    # Longer than the service's 20-second wait for calls in progress when it is stopped.
+    stop_grace_period: 25s
+    build:
+      context: ../../..
+      dockerfile: crates/companion/Dockerfile
+    volumes:
+      - ./companion.toml:/etc/companion/companion.toml:ro
+    # Healthy once migrations are applied and Postgres answers (the image's own health check,
+    # checked more often here).
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/companion", "--ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 120
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  model:
+    <<: *bench-image
+    command: ["ledger-bench", "model", "--listen", "0.0.0.0:8080"]
+
+  gw1: *gateway
+  gw2: *gateway
+
+  # The load generator; started with `docker compose run`.
+  bench:
+    <<: *bench-image
+    profiles: ["tools"]
+    entrypoint: ["ledger-bench"]
+    # The host user, so the tool can write keys and results into directories the host user owns.
+    user: "${BENCH_USER:?set BENCH_USER to uid:gid}"
+    volumes:
+      - ${WORK_DIR:?set WORK_DIR}/keys:/keys
+      - ${WORK_DIR:?set WORK_DIR}/results:/results

@@ -284,6 +284,35 @@ machine, so the harness writes the new file through Docker (`docker cp` into a h
 that mounts the same directory). The file in the mounted directory changes exactly as it would if
 edited on the host.
 
+## Companion service tests
+
+[`tests/companion/`](tests/companion/) tests the companion service (`crates/companion`) against a
+real Postgres, started from the same pinned image, and runs the service inside the test process.
+They live here because they need Docker. Run them alone with
+`cargo test -p behaviour-tests --locked --test companion`.
+
+| Behaviour | Test |
+|---|---|
+| Migrations apply once, even when repeated or run by four instances at the same time on a database whose default isolation level is repeatable read. | `migrations::migrations_apply_once_even_when_repeated_or_run_at_the_same_time` |
+| A migration changed after it was applied, a database migrated by a newer version, or a failing migration stops startup, and a failed migration leaves nothing behind. | `migrations::a_changed_migration_a_newer_database_or_a_failing_migration_is_refused` |
+| The service migrates at startup and reports ready, twice on the same database. | `migrations::the_service_migrates_at_startup_and_reports_ready_each_time` |
+| Every connection the service opens commits durably (`synchronous_commit = on`), even for a role whose default is `off`, and keeps the other options its URL sets (`search_path`). | `migrations::the_services_connections_always_commit_durably` |
+| A stop during startup ends it within 3 seconds, while waiting for Postgres or for another instance's migration lock; the waiting migration is cancelled inside Postgres and leaves nothing behind. | `migrations::a_stop_during_startup_ends_it_promptly` |
+| agentgateway calls the service at the gateway check and before the server attempt: a signed-in request reaches its group's server with the group header and a new request id, both checks are recorded under that id, the request's cost report is charged under the same id, a request without sign-in or for a model in no group is refused and recorded, and a used-up budget refuses the attempt with 429. | `gateway::agentgateway_calls_the_companion_at_both_check_points` |
+| With the example identity provider's claim names (`team`, `organization`), the caller's organization is recorded with both checks, and a used-up organization budget refuses the server attempt with 429. | `gateway::the_example_realms_claims_name_the_organization_and_its_budgets_apply` |
+| A token whose team claim holds several values is charged to the first of them. | `gateway::a_team_claim_with_several_values_is_charged_to_the_first` |
+| A cost report export in progress when the service is told to stop is still charged and acknowledged, and the service finishes stopping only afterwards. | `charging::an_export_in_progress_when_the_service_stops_is_still_charged_and_acknowledged` |
+| Against the service itself, forged `x-agw-plus-model-group` and `x-agw-plus-request-id` headers are replaced on a model request (the server receives exactly one of each, the service's) and removed on `/v1/models` (its exact-path route receives neither, and no group server is reached); an API key with a team reaches its model and is charged to its team's budget. | `gateway::forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged_to_their_team` |
+| Breaking any pipeline step (identity, policy, budget, audit record) at the gateway check or the server check gets the request refused with 503 before it reaches a server. | `gateway::a_request_is_refused_when_any_pipeline_step_fails` |
+| One bad record in a batch of 2,000 audit records refuses only that record, found by splitting the batch, with at most 23 statements; prints how long good records waited. | `audit::one_bad_record_in_a_large_batch_is_found_by_splitting` |
+| A failure of a whole audit batch (no permission, Postgres unreachable) refuses every record with one statement and no splitting. | `audit::a_failure_of_the_whole_batch_refuses_every_record_without_splitting` |
+| A batch of cost reports is charged once, to every budget of the request's user, team, and organization, in the period in which the request started; repeats charge nothing; reports without a gateway allow are unmatched; a running total stops at the largest count; overlapping batches in different orders do not deadlock. | `charging::charging_is_idempotent_and_counts_in_the_period_the_request_started` |
+| The running service accepts a gzip-compressed export on its cost report port, charges it before answering, and counts it in its metrics; when charging fails it answers `UNAVAILABLE`. | `charging::the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails` |
+| With a lock held on the audit log, a check is refused with 503 within the writers' 3-second statement limit, readiness reports not ready, and both recover once the lock is released. | `audit::a_stuck_audit_log_refuses_checks_within_the_deadline_and_reports_not_ready` |
+| The budget read sees every budget of the user and team, only the current period's spending, and ignores a row for a later period written by a clock running ahead. | `ledger::the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead` |
+| On a filled ledger (40,000 budgets, 400,000 usage rows), the budget read uses the owner and usage indexes rather than scanning a table. | `ledger::the_budget_read_uses_indexes_on_a_filled_ledger` |
+| On a filled ledger (100,000 requests), the charge finds each request's gateway allow through the partial index on gateway allows rather than scanning the audit log. | `ledger::the_charge_finds_gateway_allows_by_index_on_a_filled_ledger` |
+
 ## The fakes
 
 The library in [`src/`](src/) holds fakes that later tests can reuse:
@@ -309,7 +338,8 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
   It also publishes the metrics port and the admin port (the admin API is reachable only when the
   configuration sets `config.adminAddr: 0.0.0.0:15000`).
 - `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
-  agentgateway's database, and removes it when dropped.
+  agentgateway's or the companion service's database, and removes it when dropped. It can also
+  publish the database on a loopback port of the test machine.
 - `metrics`: fetches the gateway's Prometheus metrics and picks out samples.
 - `gateway::Gateway`: starts the pinned agentgateway image with a given configuration (as JSON,
   or as a file's text with extra files such as secrets), waits until it is ready, can rewrite its

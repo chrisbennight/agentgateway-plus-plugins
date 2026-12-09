@@ -1,0 +1,101 @@
+# agentgateway configuration for the companion service's load measurement: sign-in at the
+# listener, the gateway check there, one server group with a server check before each attempt,
+# a custom price, and cost reports sent straight to the companion service.
+# (agentgateway expands a dollar sign followed by a name or digit as an environment variable
+# anywhere in this file, even in comments.)
+
+config:
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  logging:
+    level: warn
+  standardAttributes:
+    user: "jwt.iss + '#' + jwt.sub"
+  # The fake model reports 500 input and 250 output tokens; at 1 and 2 US dollars per million
+  # tokens each request costs a tenth of a cent.
+  modelCatalog:
+    - inline:
+        providers:
+          custom:
+            models:
+              bench-model:
+                rates:
+                  input: "1"
+                  output: "2"
+
+frontendPolicies:
+  accessLog:
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+    otlp:
+      host: companion:4317
+
+gateways:
+  default:
+    port: 3000
+    jwtAuth:
+      mode: permissive
+      issuer: ledger-bench
+      audiences: [ledger-bench-gateway]
+      jwks:
+        file: /keys/jwks.json
+    apiKey:
+      mode: optional
+      keys: []
+    extAuthz:
+      host: companion:9000
+      policies:
+        http:
+          requestTimeout: 300ms
+      protocol:
+        grpc:
+          context:
+            check: gateway
+          metadata:
+            agw-plus: "{'model': json(request.body).model}"
+            agw-plus-token: "{'claims': jwt}"
+            agw-plus-token-type: >-
+              {'typ': unvalidatedJwtPayload("x." +
+              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
+            agw-plus-key: "{'apiKey': apiKey}"
+
+routes:
+  - name: bench
+    matches:
+      - path:
+          pathPrefix: /v1/
+        headers:
+          - name: x-agw-plus-model-group
+            value:
+              exact: bench
+    policies:
+      ai:
+        routes:
+          /v1/chat/completions: completions
+    backends:
+      - ai:
+          groups:
+            - providers:
+                - name: bench-server
+                  provider:
+                    custom:
+                      formats:
+                        - type: completions
+                  hostOverride: model:8080
+                  policies:
+                    extAuthz:
+                      host: companion:9000
+                      policies:
+                        http:
+                          requestTimeout: 300ms
+                      protocol:
+                        grpc:
+                          context:
+                            server: bench-server
+                          metadata:
+                            agw-plus: "{'model': llm.requestModel}"
+                            agw-plus-token: "{'claims': jwt}"
+                            agw-plus-token-type: >-
+                              {'typ': unvalidatedJwtPayload("x." +
+                              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
+                            agw-plus-key: "{'apiKey': apiKey}"

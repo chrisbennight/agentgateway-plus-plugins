@@ -8,7 +8,7 @@
 # Placeholder host names:
 #   keycloak:8080             the identity provider (examples/keycloak)
 #   companion:9000            the companion service's authorization checks (gRPC ext_authz)
-#   companion:8080            the companion service's HTTP API (model list, KServe server paths)
+#   companion:9100            the companion service's HTTP API (model list, KServe server paths)
 #   mock-model-*:8000         mock OpenAI-compatible model servers (examples/mock-model-server)
 #   kserve-fraud-*:8080       KServe model servers (examples/kserve-model)
 #   otel-collector:4317       an OpenTelemetry collector that forwards cost reports
@@ -164,7 +164,7 @@ routes:
   - path: {exact: /v2/health/live}
   - path: {exact: /v2/health/ready}
   backends:
-  - host: companion:8080
+  - host: companion:9100
 
 # The "general" server group: the general chat and embedding models, with a fallback group.
 # Every model group route matches the group header that only the gateway check sets.
