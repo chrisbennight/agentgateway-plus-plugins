@@ -37,8 +37,10 @@
 name: agw-plus
 
 # The configuration agentgateway loads, mounted identically into the check and the gateway, so
-# the check always reads the very file the gateway will run. AGW_PLUS_GATEWAY_CONFIG points at
-# another file to try one.
+# the check reads the file the gateway starts with. The check runs once, before agentgateway
+# starts; agentgateway reloads edits to this file while it runs, and those edits are not checked,
+# nor does `docker compose restart` run the check. To change the file, stop the stack first.
+# AGW_PLUS_GATEWAY_CONFIG points at another file to try one.
 x-gateway-config: &gateway-config
   type: bind
   source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}

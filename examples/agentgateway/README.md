@@ -97,7 +97,8 @@ reads this file without the network or the secret file, and refuses settings tha
 checks: a missing gateway or server check, a failure mode other than `deny`, a decision cache, no
 `jwtAuth`, an admin address that is not loopback, and MCP or A2A settings. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
-fails. Run it by hand with
+fails. It runs only at startup: agentgateway reloads edits to this file while it runs, without the
+check, so stop the stack before editing it. Run it by hand with
 `cargo run -p gateway-config-check -- examples/agentgateway/config.yaml`.
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in

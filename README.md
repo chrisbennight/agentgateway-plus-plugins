@@ -32,7 +32,7 @@ Envoy's standard external authorization protocol, so no fork of agentgateway is 
 
 ## Status
 
-Design stage; no code has been written yet. The plan is tracked in
+Early development: the first working slice runs with Docker Compose (see below). The plan is tracked in
 [issue #1](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/1), and
 [docs/design.md](docs/design.md) covers the design, what agentgateway already provides, what this
 project builds, and the agentgateway behaviours the design relies on.
@@ -63,8 +63,11 @@ curl -s http://127.0.0.1:3000/v1/chat/completions -H "authorization: Bearer $tok
 
 Before agentgateway starts, a configuration check
 ([`crates/gateway-config-check`](crates/gateway-config-check/src/lib.rs)) refuses a configuration
-that would weaken the checks, naming the setting, and agentgateway then does not start. Stop the
-stack and remove all its data with `docker compose down -v`.
+that would weaken the checks, naming the setting, and agentgateway then does not start. The check
+runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
+runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
+file, then start it again with `docker compose up --wait`. Stop the stack and remove all its data
+with `docker compose down -v`.
 
 ## Planned order of work
 

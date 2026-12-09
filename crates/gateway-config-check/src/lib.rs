@@ -319,8 +319,16 @@ fn check_routes(
     };
     for (index, route) in routes.iter().enumerate() {
         let route_path = format!("{base}[{index}]");
-        let Yaml::Array(backends) = &route["backends"] else {
-            continue;
+        let backends = match &route["backends"] {
+            Yaml::BadValue | Yaml::Null => continue,
+            Yaml::Array(backends) => backends,
+            _ => {
+                problems.push(problem(
+                    &format!("{route_path}.backends"),
+                    "must be a list of backends".to_owned(),
+                ));
+                continue;
+            }
         };
         for (number, backend) in backends.iter().enumerate() {
             let backend_path = format!("{route_path}.backends[{number}]");
@@ -526,6 +534,12 @@ mod tests {
         let problems = check(broken);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(!problems[0].to_string().contains("FakeSecret123"));
+    }
+
+    #[test]
+    fn backends_that_are_not_a_list_are_refused() {
+        let text = "routes:\n- name: odd\n  backends: {ai: {}}\n";
+        assert!(settings(text).contains(&"routes[0].backends".to_owned()));
     }
 
     #[test]
