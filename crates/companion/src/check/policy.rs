@@ -36,6 +36,7 @@
 
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Error;
@@ -260,24 +261,31 @@ pub fn evaluation_request(
 
 /// Reads an evaluation answer's body (see [`CedarAuthzen`] for what counts).
 pub fn read_decision(body: &[u8]) -> Result<PolicyDecision, Error> {
-    let answer: Value =
-        serde_json::from_slice(body).map_err(|_| "the policy service's answer is not JSON")?;
-    let decision = answer
-        .get("decision")
-        .and_then(Value::as_bool)
-        .ok_or("the policy service's answer has no true or false decision")?;
-    let context = answer.get("context");
-    let policy_version = context
-        .and_then(|context| context.get("policy_version"))
-        .and_then(Value::as_str)
-        .filter(|version| storable(version))
-        .ok_or("the policy service's answer has no usable policy version")?;
-    let policy_reason = match context.and_then(|context| context.get("reason")) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(reason)) if storable(reason) => Some(reason.clone()),
-        Some(_) => return Err("the policy service's reason is not usable text".into()),
-    };
-    let verdict = if decision {
+    // Read into typed fields rather than a JSON value: a value keeps only the last of two
+    // members with the same name, so `{"decision": false, "decision": true}` could read as an
+    // allow. Derived fields refuse a repeated name as an error, which refuses the request.
+    // Derived fields would also read a JSON array by position, so first require the answer and
+    // its context to be JSON objects.
+    let shape: Value = serde_json::from_slice(body)
+        .map_err(|_| "the policy service's answer is not a clear decision")?;
+    if !matches!(&shape, Value::Object(top) if matches!(top.get("context"), Some(Value::Object(_))))
+    {
+        return Err("the policy service's answer is not a clear decision".into());
+    }
+    let answer: EvaluationAnswer = serde_json::from_slice(body)
+        .map_err(|_| "the policy service's answer is not a clear decision")?;
+    if !storable(&answer.context.policy_version) {
+        return Err("the policy service's answer has no usable policy version".into());
+    }
+    if answer
+        .context
+        .reason
+        .as_deref()
+        .is_some_and(|reason| !storable(reason))
+    {
+        return Err("the policy service's reason is not usable text".into());
+    }
+    let verdict = if answer.decision {
         Verdict::Allow
     } else {
         Verdict::Refuse(Refusal::new(
@@ -289,9 +297,22 @@ pub fn read_decision(body: &[u8]) -> Result<PolicyDecision, Error> {
     };
     Ok(PolicyDecision {
         verdict,
-        policy_version: Some(policy_version.to_owned()),
-        policy_reason,
+        policy_version: Some(answer.context.policy_version),
+        policy_reason: answer.context.reason,
     })
+}
+
+/// The parts of an AuthZEN evaluation answer this service reads. Other members are ignored.
+#[derive(Deserialize)]
+struct EvaluationAnswer {
+    decision: bool,
+    context: AnswerContext,
+}
+
+#[derive(Deserialize)]
+struct AnswerContext {
+    policy_version: String,
+    reason: Option<String>,
 }
 
 /// Short non-empty text Postgres can store.
@@ -444,6 +465,9 @@ mod tests {
         for unclear in [
             "not json",
             "[]",
+            // Positional arrays in place of the answer or its context.
+            r#"[true, {"policy_version": "v"}]"#,
+            r#"{"decision": true, "context": ["v", "r"]}"#,
             r#"{"context": {"policy_version": "v"}}"#,
             r#"{"decision": "true", "context": {"policy_version": "v"}}"#,
             r#"{"decision": 1, "context": {"policy_version": "v"}}"#,
@@ -453,15 +477,44 @@ mod tests {
             r#"{"decision": true, "context": {"policy_version": 7}}"#,
             r#"{"decision": true, "context": {"policy_version": "v", "reason": 7}}"#,
             long.as_str(),
+            // A repeated member is never resolved by taking one of them.
+            r#"{"decision": false, "decision": true, "context": {"policy_version": "v"}}"#,
+            r#"{"decision": true, "context": {"policy_version": "v", "policy_version": "w"}}"#,
+            r#"{"decision": true, "context": {"policy_version": "v"}, "context": {"policy_version": "v"}}"#,
+            r#"{"decision": true, "context": {"policy_version": "v", "reason": "a", "reason": "b"}}"#,
         ] {
             assert!(read_decision(unclear.as_bytes()).is_err(), "{unclear}");
         }
+    }
+
+    #[test]
+    fn a_large_but_valid_answer_from_many_matching_policies_is_read() {
+        // What the policy service sends when many policies permit: 32 listed ids (its limit),
+        // each as long as it allows (256 bytes), and a note that the list was cut.
+        let ids: Vec<String> = (0..32)
+            .map(|index| format!("permit-{index:03}-{}", "x".repeat(245)))
+            .collect();
+        let body = serde_json::to_vec(&json!({
+            "decision": true,
+            "context": {
+                "policy_version": "sha256:ab",
+                "reason": "permitted",
+                "policies": ids,
+                "policies_truncated": true,
+            },
+        }))
+        .expect("serializes");
+        assert!(body.len() < MAX_ANSWER_BYTES, "{}", body.len());
+        let decision = read_decision(&body).expect("clear");
+        assert_eq!(decision.verdict, Verdict::Allow);
     }
 
     /// How the fake policy service answers.
     #[derive(Clone)]
     enum Answer {
         Status(StatusCode, &'static str),
+        /// A redirect to a path on the same service that answers with an allow.
+        Redirect(StatusCode),
         Slow(Duration),
     }
 
@@ -486,6 +539,9 @@ mod tests {
                             .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                         match answer {
                             Answer::Status(status, body) => (status, body).into_response(),
+                            Answer::Redirect(status) => {
+                                (status, [("location", "/allow")], "").into_response()
+                            }
                             Answer::Slow(delay) => {
                                 tokio::time::sleep(delay).await;
                                 (StatusCode::OK, ALLOW).into_response()
@@ -493,6 +549,10 @@ mod tests {
                         }
                     },
                 ),
+            )
+            .route(
+                "/allow",
+                axum::routing::any(|| async { (StatusCode::OK, ALLOW) }),
             )
             .with_state((answer, bodies.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -576,7 +636,9 @@ mod tests {
         for answer in [
             Answer::Status(StatusCode::INTERNAL_SERVER_ERROR, ALLOW),
             Answer::Status(StatusCode::BAD_REQUEST, ALLOW),
-            Answer::Status(StatusCode::FOUND, ALLOW),
+            // Redirects are not followed, even to an allow.
+            Answer::Redirect(StatusCode::FOUND),
+            Answer::Redirect(StatusCode::TEMPORARY_REDIRECT),
             Answer::Status(StatusCode::OK, "{not json"),
             Answer::Status(StatusCode::OK, r#"{"context": {"policy_version": "v"}}"#),
             Answer::Status(StatusCode::OK, r#"{"decision": true}"#),

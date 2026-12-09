@@ -414,13 +414,9 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
     let alice_user = format!("{}#alice", slice.issuer.issuer());
     let version = slice.policy.version.clone();
 
-    // alice reaches the chat model and the KServe model.
-    let (status, body) = slice.chat(&alice).await;
-    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
-    let chat_id = slice.chat_server.requests()[0]
-        .header(REQUEST_ID_HEADER)
-        .expect("the chat server receives the request id")
-        .to_owned();
+    // alice reaches the KServe model and the chat model. The KServe request goes first: the
+    // chat is priced above her whole budget, and once its charge lands, further requests are
+    // refused.
     let (status, body) = slice.infer(&alice).await;
     assert_eq!(
         status,
@@ -428,6 +424,12 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
         "alice runs the KServe model: {body}"
     );
     assert_eq!(slice.kserve_server.requests().len(), 1);
+    let (status, body) = slice.chat(&alice).await;
+    assert_eq!(status, StatusCode::OK, "alice chats: {body}");
+    let chat_id = slice.chat_server.requests()[0]
+        .header(REQUEST_ID_HEADER)
+        .expect("the chat server receives the request id")
+        .to_owned();
 
     // dave may chat (everyone may use the general models), but not run the KServe model: the
     // gateway check refuses him, and no KServe server is reached.
@@ -474,10 +476,10 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
     assert_eq!(
         summary,
         vec![
-            allowed("gateway", None, &alice_user, CHAT_MODEL),
-            allowed("server", Some(CHAT_SERVER), &alice_user, CHAT_MODEL),
             allowed("gateway", None, &alice_user, KSERVE_MODEL),
             allowed("server", Some(KSERVE_SERVER), &alice_user, KSERVE_MODEL),
+            allowed("gateway", None, &alice_user, CHAT_MODEL),
+            allowed("server", Some(CHAT_SERVER), &alice_user, CHAT_MODEL),
             allowed("gateway", None, &dave_user, CHAT_MODEL),
             allowed("server", Some(CHAT_SERVER), &dave_user, CHAT_MODEL),
             (
@@ -492,7 +494,7 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
             ),
         ]
     );
-    assert_eq!(records[0].request_id.as_deref(), Some(chat_id.as_str()));
+    assert_eq!(records[2].request_id.as_deref(), Some(chat_id.as_str()));
     assert_eq!(records[6].reason, "the policy does not allow the request");
 
     // alice's chat request costs more than her team's one-dollar budget. Once it is charged,
@@ -553,12 +555,13 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
                 record.status,
                 record.reason.as_str(),
                 record.policy_version.clone(),
+                record.policy_reason.clone(),
             )
         })
         .collect();
     assert_eq!(
         down,
-        vec![("gateway", 503, "the policy stage failed", None); 3]
+        vec![("gateway", 503, "the policy stage failed", None, None); 3]
     );
 
     slice.stop_companion().await;
