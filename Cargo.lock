@@ -212,6 +212,7 @@ name = "behaviour-tests"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64ct",
  "cedar-pdp",
  "companion",
  "deadpool-postgres",
