@@ -96,7 +96,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs now | Completed by |
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
 | Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed with both headers removed, whatever model the body names; any other request naming no model gets 400. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
@@ -124,7 +124,8 @@ service's own stages to break each one.
 Requests that name no model (the model list and KServe's server-level paths) reach no model
 server and are allowed without asking. Only a 200 answer with a JSON `decision` of `true` or
 `false` and a `context.policy_version` counts: `true` allows and `false` refuses with 403. No
-answer within `timeout_ms`, a refused connection, any other status, or an unclear body is a
+answer within `timeout_ms`, a refused connection, any other status, or an unclear body (including
+one that repeats `decision`, `context`, or a field inside it) is a
 failure of the policy step, which refuses the request with 503. The service is called over plain
 HTTP, without a proxy or redirects. Each audit record stores the policy service's
 `policy_version` and `reason` (empty when it was not asked).

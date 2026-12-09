@@ -5,7 +5,7 @@
 //!
 //! - **A verified token.** It counts only if its type is one its issuer is configured to accept
 //!   (by default `at+jwt` and `application/at+jwt`, access tokens per RFC 9068), and it must name
-//!   its issuer and user. The caller is the user `issuer#<user claim>`, with the team,
+//!   its issuer, an http or https URL, and its user. The caller is the user `issuer#<user claim>`, with the team,
 //!   organization, and roles from their claims when present. A team or organization claim that
 //!   holds several values counts as its first. The claim names are settings
 //!   (`sign_in.claims`); by default `sub`, `team`, `organization`, and `roles`.
@@ -128,6 +128,12 @@ impl SignInRule {
             let (Some(issuer), Some(subject)) = (issuer, text(&token.claims, &claims.user)) else {
                 return refused("the token names no issuer or no user");
             };
+            // Issuers are URLs, also those not named in the settings. Refusing any other issuer
+            // keeps a token user's policy subject (`issuer#subject`) from ever taking the form
+            // reserved for API-key teams (`apikey:<team>`).
+            if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
+                return refused("the token's issuer is not an http or https URL");
+            }
             let user = format!("{issuer}#{subject}");
             return match (
                 storable(Some(&user)),
@@ -316,6 +322,22 @@ mod tests {
         // The legacy issuer does not accept the default types.
         let legacy = json!({"iss": "https://legacy", "sub": "bob"});
         assert_refused(rule().identify_now(&input(Some((legacy, Some("at+jwt"))), None)));
+    }
+
+    #[test]
+    fn a_token_whose_issuer_is_not_an_http_url_is_refused() {
+        for issuer in ["apikey:blue", "legacy", "ftp://issuer", "HTTPS-ish"] {
+            let claims = json!({"iss": issuer, "sub": "alice", "team": "blue"});
+            match rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)) {
+                Identified::Refused(refusal) => {
+                    assert_eq!(refusal.status, 401, "{issuer}");
+                    assert!(refusal.reason.contains("issuer"), "{issuer}");
+                }
+                Identified::Caller(caller) => panic!("{issuer} signed in as {caller:?}"),
+            }
+        }
+        let plain_http = json!({"iss": "http://keycloak:8080/realms/agw-plus", "sub": "alice"});
+        caller(rule().identify_now(&input(Some((plain_http, Some("at+jwt"))), None)));
     }
 
     #[test]

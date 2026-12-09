@@ -94,7 +94,8 @@ Every decision's `context` has:
 |---|---|
 | `policy_version` | The version of the loaded policies (see above). |
 | `reason` | `permitted`, `no_permitting_policy`, `forbidden`, `evaluation_error`, or `unmappable_request`. |
-| `policies` | When relevant, the ids of the policies that decided: the permits for `permitted`, the forbids for `forbidden`, the failing policies for `evaluation_error`. |
+| `policies` | When relevant, the ids of the policies that decided: the permits for `permitted`, the forbids for `forbidden`, the failing policies for `evaluation_error`. At most 32 ids, the first in sorted order, so a decision stays small however many policies matched. |
+| `policies_truncated` | `true` when more policies decided than `policies` lists; absent otherwise. |
 | `message` | A short fixed explanation, for `unmappable_request` and `evaluation_error`. It never repeats values from the request, so a decision stays small whatever the request contains. |
 
 ### Batches
