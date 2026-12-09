@@ -1231,12 +1231,17 @@ async fn signing_key_rotation_is_picked_up_without_a_restart() {
         .unwrap_or_else(|| panic!("the new key was not picked up within {KEY_REFRESH_TIMEOUT:?}"));
     assert_reply(status, &body, "a token signed with the new key");
 
-    // The same refresh dropped the retired key.
-    let (status, body) = setup.chat_as(post(&setup.token), MODEL_B).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "a token signed with the retired key; body: {body}"
+    // A refresh after the old key was retired drops it. Publishing the new key and retiring the
+    // old one are two steps, so a refresh between them can accept the new key while still holding
+    // the old one; the next refresh drops it.
+    let refused = poll_until(KEY_REFRESH_TIMEOUT, Duration::from_secs(1), || async {
+        let (status, _) = setup.chat_as(post(&setup.token), MODEL_B).await;
+        (status == StatusCode::UNAUTHORIZED).then_some(())
+    })
+    .await;
+    assert!(
+        refused.is_some(),
+        "a token signed with the retired key was still accepted after {KEY_REFRESH_TIMEOUT:?}"
     );
 }
 
