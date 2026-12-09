@@ -200,7 +200,7 @@ pub async fn start(
             result = &mut checks => checks_done = Some(result),
             result = &mut cost_reports => cost_reports_done = Some(result),
         }
-        if !*stop.borrow() {
+        if !stop_requested(&stop) {
             for (server, done) in [
                 ("HTTP", http_done),
                 ("check", checks_done),
@@ -300,6 +300,12 @@ async fn until_stopped<T>(
 fn stopped_during_startup(pool: &Pool, step: &str) {
     pool.close();
     tracing::info!(step, "stopped during startup, before taking any checks");
+}
+
+/// Whether a stop has been requested: the stop was sent, or its sender is gone, which
+/// [`stopped`] also treats as a stop.
+fn stop_requested(stop: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
 }
 
 /// Resolves once a stop has been requested.
