@@ -5,10 +5,12 @@
 //!
 //! - **A verified token.** It counts only if its type is one its issuer is configured to accept
 //!   (by default `at+jwt` and `application/at+jwt`, access tokens per RFC 9068), and it must name
-//!   its issuer and subject. The caller is the user `issuer#subject`, with the team and
-//!   organization from the `team` and `org` claims when they are text.
-//! - **A verified API key.** It counts only if its metadata names a non-empty team, because every
-//!   charge needs a team; the key's `org` metadata is used when it is text.
+//!   its issuer and user. The caller is the user `issuer#<user claim>`, with the team,
+//!   organization, and roles from their claims when present. The claim names are settings
+//!   (`sign_in.claims`); by default `sub`, `team`, `organization`, and `roles`.
+//! - **A verified API key.** It counts only if its metadata names a non-empty team (under the
+//!   team claim's name), because every charge needs a team; its organization and roles are read
+//!   under the same names as for tokens.
 //!
 //! Anything else is refused with 401. Identity values must be at most [`MAX_IDENTITY_BYTES`] long
 //! and contain no NUL character (which Postgres text cannot hold), so a value the audit log could
@@ -24,7 +26,7 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::check::input::CheckInput;
 use crate::check::pipeline::{Identified, IdentityStage, Refusal};
-use crate::config::{DEFAULT_TOKEN_TYPES, SignIn};
+use crate::config::{Claims, DEFAULT_TOKEN_TYPES, SignIn};
 
 /// The longest identity value accepted, in bytes. Real issuers, subjects, and team names are far
 /// shorter; the limit keeps audit records small.
@@ -55,7 +57,12 @@ pub struct Caller {
     pub user: Option<String>,
     pub team: Option<String>,
     pub org: Option<String>,
+    /// The role names the token or key carries, for policies.
+    pub roles: Vec<String>,
 }
+
+/// The most roles read from one caller; more refuses the check.
+const MAX_ROLES: usize = 64;
 
 /// The token types accepted from one issuer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +85,7 @@ impl Accepted {
 pub struct SignInRule {
     issuers: HashMap<String, Accepted>,
     default: Accepted,
+    claims: Claims,
 }
 
 impl SignInRule {
@@ -100,6 +108,7 @@ impl SignInRule {
                 token_types: DEFAULT_TOKEN_TYPES.map(str::to_owned).to_vec(),
                 untyped: false,
             },
+            claims: settings.claims.clone(),
         }
     }
 
@@ -114,34 +123,43 @@ impl SignInRule {
             if !accepted.accepts(token.token_type.as_deref()) {
                 return refused("the token's type is not accepted from its issuer");
             }
-            let (Some(issuer), Some(subject)) = (issuer, text(&token.claims, "sub")) else {
-                return refused("the token names no issuer or no subject");
+            let claims = &self.claims;
+            let (Some(issuer), Some(subject)) = (issuer, text(&token.claims, &claims.user)) else {
+                return refused("the token names no issuer or no user");
             };
             let user = format!("{issuer}#{subject}");
             return match (
                 storable(Some(&user)),
-                storable(text(&token.claims, "team")),
-                storable(text(&token.claims, "org")),
+                storable(text(&token.claims, &claims.team)),
+                storable(text(&token.claims, &claims.organization)),
+                roles(&token.claims, &claims.roles),
             ) {
-                (Ok(user), Ok(team), Ok(org)) => Identified::Caller(Caller {
+                (Ok(user), Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
                     kind: CallerKind::Token,
                     user,
                     team,
                     org,
+                    roles,
                 }),
                 _ => refused("an identity value in the token is too long or not storable text"),
             };
         }
         if let Some(key) = &check.api_key {
-            let Some(team) = text(key, "team") else {
+            let claims = &self.claims;
+            let Some(team) = text(key, &claims.team) else {
                 return refused("the API key names no team");
             };
-            return match (storable(Some(team)), storable(text(key, "org"))) {
-                (Ok(team), Ok(org)) => Identified::Caller(Caller {
+            return match (
+                storable(Some(team)),
+                storable(text(key, &claims.organization)),
+                roles(key, &claims.roles),
+            ) {
+                (Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
                     kind: CallerKind::ApiKey,
                     user: None,
                     team,
                     org,
+                    roles,
                 }),
                 _ => refused("an identity value of the API key is too long or not storable text"),
             };
@@ -166,6 +184,22 @@ fn text<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
+}
+
+/// The text entries of the list `name` of `object` (anything else in it is ignored), if each can
+/// be stored and there are at most [`MAX_ROLES`].
+fn roles(object: &Map<String, Value>, name: &str) -> Result<Vec<String>, ()> {
+    let Some(Value::Array(items)) = object.get(name) else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+    if names.len() > MAX_ROLES {
+        return Err(());
+    }
+    names
+        .into_iter()
+        .map(|role| storable(Some(role)).map(Option::unwrap_or_default))
+        .collect()
 }
 
 /// The value, owned, if it can be stored: at most [`MAX_IDENTITY_BYTES`] and without NUL.
@@ -206,6 +240,7 @@ mod tests {
 
     fn rule() -> SignInRule {
         SignInRule::new(&SignIn {
+            claims: Claims::default(),
             issuers: vec![Issuer {
                 issuer: "https://legacy".to_owned(),
                 token_types: vec!["JWT".to_owned()],
@@ -236,7 +271,8 @@ mod tests {
     }
 
     fn alice() -> Value {
-        json!({"iss": "https://issuer", "sub": "alice", "team": "blue", "org": "acme"})
+        json!({"iss": "https://issuer", "sub": "alice", "team": "blue", "organization": "acme",
+               "roles": ["analyst", 7]})
     }
 
     #[test]
@@ -251,6 +287,7 @@ mod tests {
                     user: Some("https://issuer#alice".to_owned()),
                     team: Some("blue".to_owned()),
                     org: Some("acme".to_owned()),
+                    roles: vec!["analyst".to_owned()],
                 }
             );
         }
@@ -321,11 +358,41 @@ mod tests {
                 user: None,
                 team: Some("blue".to_owned()),
                 org: None,
+                roles: Vec::new(),
             }
         );
         assert_refused(rule().identify_now(&input(None, Some(json!({"name": "no team"})))));
         assert_refused(rule().identify_now(&input(None, Some(json!({"team": ""})))));
         assert_refused(rule().identify_now(&input(None, Some(json!({"team": "a\u{0}b"})))));
+    }
+
+    #[test]
+    fn claim_names_come_from_the_settings() {
+        let rule = SignInRule::new(&SignIn {
+            issuers: Vec::new(),
+            claims: Claims {
+                user: "preferred_username".to_owned(),
+                organization: "org".to_owned(),
+                ..Claims::default()
+            },
+        });
+        let claims = json!({"iss": "https://issuer", "sub": "x", "preferred_username": "alice",
+                            "org": "acme", "organization": "ignored"});
+        let found = caller(rule.identify_now(&input(Some((claims, Some("at+jwt"))), None)));
+        assert_eq!(found.user.as_deref(), Some("https://issuer#alice"));
+        assert_eq!(found.org.as_deref(), Some("acme"));
+        let key =
+            caller(rule.identify_now(&input(None, Some(json!({"team": "blue", "org": "acme"})))));
+        assert_eq!(key.org.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn too_many_or_unstorable_roles_are_refused() {
+        let many: Vec<String> = (0..=MAX_ROLES).map(|i| format!("r{i}")).collect();
+        let claims = json!({"iss": "https://issuer", "sub": "alice", "roles": many});
+        assert_refused(rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)));
+        let claims = json!({"iss": "https://issuer", "sub": "alice", "roles": ["a\u{0}b"]});
+        assert_refused(rule().identify_now(&input(Some((claims, Some("at+jwt"))), None)));
     }
 
     #[test]

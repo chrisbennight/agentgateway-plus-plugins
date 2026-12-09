@@ -130,6 +130,51 @@ ensure_keys() {
   fi
 }
 
+# Saves the companion service's metrics to $results/$1.
+save_metrics() {
+  compose exec -T postgres wget -q -O - http://companion:9100/metrics > "$results/$1"
+}
+
+# Prints, for each check point, how many checks the service answered between two saved metrics
+# files and their median and slowest 1% time, read from the check duration histogram. Within a
+# bucket the time is interpolated linearly, so the figures are only as fine as the buckets.
+check_times() {
+  awk '
+    /^companion_check_duration_seconds_bucket/ {
+      match($0, /le="[^"]*"/); le = substr($0, RSTART + 4, RLENGTH - 5)
+      match($0, /point="[^"]*"/); point = substr($0, RSTART + 7, RLENGTH - 8)
+      key = point SUBSEP le
+      if (FILENAME == ARGV[1]) { before[key] = $NF } else { after[key] = $NF; points[point] = 1; les[le] = 1 }
+    }
+    END {
+      n = 0
+      for (le in les) if (le != "+Inf") bounds[++n] = le + 0
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (bounds[j] < bounds[i]) { t = bounds[i]; bounds[i] = bounds[j]; bounds[j] = t }
+      for (point in points) {
+        total = after[point SUBSEP "+Inf"] - before[point SUBSEP "+Inf"]
+        printf "%s check: %d checks", point, total
+        split("0.5 0.99", quantiles, " ")
+        for (q = 1; q <= 2; q++) {
+          target = quantiles[q] * total; previous = 0; lower = 0; value = "over " bounds[n] * 1000 " ms"
+          for (i = 1; i <= n; i++) {
+            le = bounds[i]
+            for (name in les) if (name + 0 == le && name != "+Inf") key = point SUBSEP name
+            count = after[key] - before[key]
+            if (count >= target) {
+              width = count - previous
+              fraction = width > 0 ? (target - previous) / width : 0
+              value = sprintf("%.2f ms", (lower + fraction * (le - lower)) * 1000)
+              break
+            }
+            previous = count; lower = le
+          }
+          printf ", %s %s", (q == 1 ? "median" : "99th percentile"), value
+        }
+        printf "\n"
+      }
+    }' "$1" "$2"
+}
+
 build() {
   compose build companion model
 }
@@ -143,6 +188,10 @@ throughput() {
     for concurrency in 1 16 64; do
       label="throughput-$config-c$concurrency"
       record_machine "$label"
+      if [ "$config" = companion ]; then
+        # Saved after the load's own 5-second warm-up, so the times cover the measured period.
+        ( sleep 5 && save_metrics "$label.metrics-before.txt" ) &
+      fi
       bench load --label "$label" --concurrency "$concurrency" --duration-secs 30 --warmup-secs 5 &
       local load_pid=$!
       # CPU use of each container in the middle of the measured period.
@@ -150,6 +199,12 @@ throughput() {
       docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' \
         | grep companion-bench > "$results/$label.cpu.txt" || true
       wait "$load_pid"
+      if [ "$config" = companion ]; then
+        wait
+        save_metrics "$label.metrics-after.txt"
+        check_times "$results/$label.metrics-before.txt" "$results/$label.metrics-after.txt" \
+          | tee "$results/$label.check-times.txt"
+      fi
     done
     if [ "$config" = companion ]; then
       # What the companion service decided and counted, to show any refusals it caused.

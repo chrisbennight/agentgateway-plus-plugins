@@ -6,8 +6,8 @@
 //! - A request that names a model in a group is allowed with the group header, replacing any
 //!   value the caller sent.
 //! - A request that names a model in no group is refused, whatever header it carries.
-//! - A request that names no model is allowed only on [`PATHS_WITHOUT_A_MODEL`], with the group
-//!   and request id headers removed, so only those paths' exact routes can match. Any other
+//! - A request to one of [`PATHS_WITHOUT_A_MODEL`] is allowed, whatever model its body names,
+//!   with the group and request id headers removed, so only those paths' exact routes can match. Any other
 //!   request that names no model is refused.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
@@ -62,6 +62,11 @@ impl ModelRouting {
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
         let path = check.path.as_str();
+        // These paths are decided by the path alone, before any model the body names: they
+        // never reach a server group, so whatever the body says, the routing headers go.
+        if PATHS_WITHOUT_A_MODEL.contains(&path) {
+            return Route::WithoutModel;
+        }
         let model = if path == "/v2" || path.starts_with("/v2/") {
             kserve_model(path)
         } else {
@@ -69,7 +74,6 @@ impl ModelRouting {
         };
         match model {
             Some(model) => self.group_of(model),
-            None if PATHS_WITHOUT_A_MODEL.contains(&path) => Route::WithoutModel,
             None => Route::Refuse(Refusal::new(
                 400,
                 "model_required",
@@ -191,6 +195,19 @@ mod tests {
             "/v2/models",
         ] {
             assert_eq!(status(gateway(path, None)), 400, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_paths_without_a_model_ignore_any_model_the_body_names() {
+        for path in PATHS_WITHOUT_A_MODEL {
+            for model in [Some("model-a"), Some("unknown-model"), Some(""), None] {
+                assert_eq!(
+                    gateway(path, model),
+                    Route::WithoutModel,
+                    "{path} {model:?}"
+                );
+            }
         }
     }
 

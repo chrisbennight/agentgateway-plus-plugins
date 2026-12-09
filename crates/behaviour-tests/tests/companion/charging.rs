@@ -287,3 +287,97 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert_eq!(receiver.metrics.cost_exports_failed.get(), 1);
 }
+
+/// A stop lets an export already in progress finish: while its charge waits on a lock, the
+/// service is told to stop, and the export still gets its acknowledgement and is charged before
+/// the service finishes stopping.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_acknowledged() {
+    let database = Database::migrated().await;
+    database
+        .execute(&gateway_decision(1, HOUR, Some("alice"), true))
+        .await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(config(&database.url), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    let base = format!("http://127.0.0.1:{}", started.http.port());
+    let client = http_client();
+    let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let request = client.get(format!("{base}/readyz"));
+        async move {
+            request
+                .send()
+                .await
+                .ok()?
+                .status()
+                .is_success()
+                .then_some(())
+        }
+    })
+    .await;
+    assert!(ready.is_some(), "the service never became ready");
+
+    // Hold a lock that the charge must wait for.
+    let mut blocker = database.pool.get().await.expect("connection");
+    let lock = blocker.transaction().await.expect("transaction");
+    lock.batch_execute("LOCK TABLE charges IN EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+
+    let address = format!("http://127.0.0.1:{}", started.cost_reports.port());
+    let export_task = tokio::spawn(async move {
+        let mut logs = LogsServiceClient::connect(address).await.expect("connect");
+        logs.export(export(vec![record(Some(&id(1)), Some("0.5"))]))
+            .await
+            .map(|_| ())
+    });
+    // Wait until the charge is waiting on the lock, so the export is truly in progress.
+    let waiting = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let pool = database.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO charges%'",
+                    &[],
+                )
+                .await
+                .ok()?;
+            (row.get::<_, i64>(0) > 0).then_some(())
+        }
+    })
+    .await;
+    assert!(waiting.is_some(), "the export never reached the charge");
+
+    stop.send(()).expect("running");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !started.finished.is_finished(),
+        "the service stopped with an export in progress"
+    );
+    lock.rollback().await.expect("release the lock");
+
+    export_task
+        .await
+        .expect("task")
+        .expect("the export in progress is acknowledged");
+    started
+        .finished
+        .await
+        .expect("task")
+        .expect("stopped cleanly after the export");
+    let charged: i64 = database
+        .pool
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM charges", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(charged, 1);
+}

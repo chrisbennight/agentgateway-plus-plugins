@@ -49,11 +49,29 @@ group-k = ["fraud-detector"]
 [policy]
 kind = "allow-signed-in"
 
+[sign_in.claims]              # optional; the defaults match examples/keycloak
+user = "sub"                  # the caller is issuer#<this claim>
+team = "team"                 # also read from an API key's metadata
+organization = "organization" # also read from an API key's metadata
+roles = "roles"               # a list; also read from an API key's metadata
+
+[[sign_in.issuers]]           # optional: an issuer whose tokens have other types
+issuer = "https://legacy.example"
+token_types = ["JWT"]
+accept_untyped = false
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
 
-Unknown settings are refused, so a misspelt setting cannot silently fall back to a default.
+Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. Errors name the file, the line and column or the setting,
+and the rule broken, but never repeat the file's text or a configured value.
+
+## Stopping
+
+On SIGTERM or Ctrl-C the service stops accepting connections on all three ports, lets the calls
+in progress finish (checks waiting for their audit record, cost report exports waiting for their
+charge), and then exits. If they have not finished within 20 seconds it exits with an error.
 
 ## The check pipeline
 
@@ -65,8 +83,8 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs now | Completed by |
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept, or a verified API key with a team; otherwise 401. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
-| Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404; a request naming no model is allowed only on `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready`, with both headers removed, and gets 400 elsewhere. The server check requires a model in a group. | |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
+| Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed with both headers removed, whatever model the body names; any other request naming no model gets 400. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `AllowSignedIn`, chosen explicitly in the settings. | the Cedar policy check |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned. | the audit log and its reconciliation |
@@ -231,16 +249,17 @@ need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tes
 5,000 requests per second across two gateway instances on comparable hardware; and it causes no
 refusals in steady state.
 
-**Result: not met on the machine available.** Measured on 2026-12-09 with
-[`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`): Postgres, the
-service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
+**Result: not shown reliably on the machine available.** Two runs on the same shared laptop
+within an hour gave opposite answers (see below). Both used
+[`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`) on 2026-12-09:
+Postgres, the service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
 on one private network, with the gateway configuration in [`bench/gateway/`](bench/gateway/).
 The load generator and fake model are the ledger prototype's `ledger-bench` tool, used unchanged:
 1,000 users in 50 teams in 5 organizations, so each server check reads 6 budgets; every check
 writes its audit record before answering, and every request is charged from its cost report.
 Each row is 30 seconds after 5 seconds of warm-up. "Added" is the latency with the service
 minus the gateways alone (`baseline.yaml`: the same sign-in and route, without checks or cost
-reports) at the same concurrency.
+reports) at the same concurrency. The first run:
 
 | Concurrent requests | Gateways alone | | | With the service | | | Added | |
 |---|---|---|---|---|---|---|---|---|
@@ -271,6 +290,28 @@ reports) at the same concurrency.
   the body to read the model, each check carries three more metadata entries (decoding the token
   header twice), and audit records are larger. The target must be confirmed on a quiet machine
   with storage whose flush time stays low before the service carries production traffic.
+
+**Time each check takes.** A second run of the service alone (`run.sh throughput companion`),
+about half an hour after the first, saved the service's own check duration histogram before
+and after each measured period and read each check's median and 99th percentile from it
+(interpolated within the histogram's buckets, so they are only as fine as the buckets: 0.5, 1,
+2, 3, 5, 7.5, 10, 15, 25, 50 ms, ...). These are the times inside the service, from receiving a
+check to answering it, without the gateway's own work:
+
+| Concurrent requests | Requests/s (end to end) | Median / slowest 1% (end to end) | Gateway check: median / 99th percentile | Server check: median / 99th percentile |
+|---|---|---|---|---|
+| 1 | 531 | 1.7 ms / 5.3 ms | 0.37 ms / 2.4 ms | 0.69 ms / 2.9 ms |
+| 16 | 1,387 | 8.0 ms / 43 ms | 2.1 ms / 24 ms | 2.6 ms / 24 ms |
+| 64 | 5,533 | 8.9 ms / 43 ms | 2.2 ms / 23 ms | 2.8 ms / 24 ms |
+
+The laptop's load average was 17 to 26, and one disk flush took 0.2 to 0.29 ms. Every one of the
+287,147 requests was allowed at both checks. In this run, at 64 concurrent requests, the service
+handled more than 5,000 requests per second, and against the gateways-alone baseline of the
+first run (2.2 ms median, 10 ms slowest 1%) it added about 6.7 ms at the median and 33 ms for the
+slowest 1%, within the target; the two checks' own times (about 5 ms together at the median)
+account for most of that. The first run, on the same machine, missed the target by a factor of
+two, so neither run settles it. The 16-request row, with fewer requests per second than the
+64-request row, shows how much the machine's load changed from minute to minute.
 
 **Follow-up.** Remeasure on a quiet machine with fast storage, and investigate the gap of about
 40% to the prototype under identical conditions: the gateway check reading the body at the

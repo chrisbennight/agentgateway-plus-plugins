@@ -119,6 +119,55 @@ pub struct SignIn {
     /// which token types count as access tokens.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
+    /// Which token claims (and API key metadata fields) name the caller's user, team,
+    /// organization, and roles.
+    #[serde(default)]
+    pub claims: Claims,
+}
+
+/// The names of the claims the identity comes from. The defaults match the example identity
+/// provider (`examples/keycloak`). The same names are read from an API key's metadata, except the
+/// user, which a key does not have.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Claims {
+    /// The user within the issuer; the caller is `issuer#<this claim>`.
+    #[serde(default = "default_user_claim")]
+    pub user: String,
+    #[serde(default = "default_team_claim")]
+    pub team: String,
+    #[serde(default = "default_organization_claim")]
+    pub organization: String,
+    /// A list of role names.
+    #[serde(default = "default_roles_claim")]
+    pub roles: String,
+}
+
+fn default_user_claim() -> String {
+    "sub".to_owned()
+}
+
+fn default_team_claim() -> String {
+    "team".to_owned()
+}
+
+fn default_organization_claim() -> String {
+    "organization".to_owned()
+}
+
+fn default_roles_claim() -> String {
+    "roles".to_owned()
+}
+
+impl Default for Claims {
+    fn default() -> Self {
+        Self {
+            user: default_user_claim(),
+            team: default_team_claim(),
+            organization: default_organization_claim(),
+            roles: default_roles_claim(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -178,7 +227,7 @@ impl Config {
 
     /// Parses and checks settings written in TOML.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text)?;
+        let config: Self = toml::from_str(text).map_err(|error| describe_toml(text, &error))?;
         config.check()?;
         Ok(config)
     }
@@ -202,14 +251,25 @@ impl Config {
             );
         }
         self.model_routes()?;
-        for issuer in &self.sign_in.issuers {
+        let claims = &self.sign_in.claims;
+        if [
+            &claims.user,
+            &claims.team,
+            &claims.organization,
+            &claims.roles,
+        ]
+        .iter()
+        .any(|name| name.is_empty())
+        {
+            return Err("sign_in.claims: a claim name is empty".into());
+        }
+        for (index, issuer) in self.sign_in.issuers.iter().enumerate() {
             if issuer.issuer.is_empty() {
-                return Err("sign_in.issuers: an issuer is empty".into());
+                return Err(format!("sign_in.issuers[{index}]: the issuer is empty").into());
             }
             if issuer.token_types.is_empty() && !issuer.accept_untyped {
                 return Err(format!(
-                    "sign_in.issuers: {:?} accepts no token at all",
-                    issuer.issuer
+                    "sign_in.issuers[{index}]: the issuer accepts no token at all"
                 )
                 .into());
             }
@@ -256,7 +316,7 @@ impl Config {
         for (group, models) in &self.model_groups {
             if !is_plain_name(group) {
                 return Err(format!(
-                    "model_groups: group {group:?} must be 1 to {MAX_NAME_BYTES} printable ASCII \
+                    "model_groups: a group name must be 1 to {MAX_NAME_BYTES} printable ASCII \
                      characters without spaces"
                 )
                 .into());
@@ -264,21 +324,74 @@ impl Config {
             for model in models {
                 if model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0') {
                     return Err(format!(
-                        "model_groups.{group}: model names must be 1 to {MAX_NAME_BYTES} bytes \
-                         without NUL characters"
+                        "model_groups: model names must be 1 to {MAX_NAME_BYTES} bytes without \
+                         NUL characters"
                     )
                     .into());
                 }
-                if let Some(other) = routes.insert(model.clone(), group.clone()) {
-                    return Err(format!(
-                        "model_groups: model {model:?} is in both {other:?} and {group:?}"
-                    )
-                    .into());
+                if routes.insert(model.clone(), group.clone()).is_some() {
+                    return Err("model_groups: a model is listed in two groups, or twice".into());
                 }
             }
         }
         Ok(routes)
     }
+}
+
+/// A description of a settings file error that names where it is and what rule it breaks, but
+/// never repeats the file's text or a value from it: the line could hold a secret pasted by
+/// mistake, and serde's messages quote the value they reject.
+fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
+    let place = match error.span() {
+        Some(span) => {
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |part| part.chars().count())
+                + 1;
+            format!("line {line}, column {column}")
+        }
+        None => "the file".to_owned(),
+    };
+    format!("{place}: {}", redact_values(error.message())).into()
+}
+
+/// `message` with every value it quotes replaced by `…`: text in double quotes, and the
+/// backquoted number or character after the kinds of value serde names. Backquoted setting
+/// names, which serde also writes, are kept.
+fn redact_values(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let next_string = rest.find('"');
+        let next_value = ["integer `", "floating point `", "character `", "boolean `"]
+            .iter()
+            .filter_map(|kind| rest.find(kind).map(|at| (at + kind.len() - 1, *kind)))
+            .min_by_key(|(at, _)| *at)
+            .map(|(at, _)| at);
+        let (start, close) = match (next_string, next_value) {
+            (Some(string), Some(value)) if value < string => (value, '`'),
+            (Some(string), _) => (string, '"'),
+            (None, Some(value)) => (value, '`'),
+            (None, None) => break,
+        };
+        redacted.push_str(&rest[..=start]);
+        redacted.push('…');
+        match rest[start + 1..].find(close) {
+            Some(end) => {
+                redacted.push(close);
+                rest = &rest[start + 1 + end + 1..];
+            }
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 fn is_plain_name(name: &str) -> bool {
@@ -318,6 +431,18 @@ mod tests {
         assert_eq!(routes["model-b"], "group-a");
         assert_eq!(routes["fraud-detector"], "group-k");
         assert!(config.sign_in.issuers.is_empty());
+        assert_eq!(config.sign_in.claims.organization, "organization");
+        assert_eq!(config.sign_in.claims.user, "sub");
+    }
+
+    #[test]
+    fn claim_names_can_be_changed() {
+        let text = format!("{MINIMAL}\n[sign_in.claims]\norganization = \"org\"\n");
+        let config = Config::parse(&text).expect("valid");
+        assert_eq!(config.sign_in.claims.organization, "org");
+        assert_eq!(config.sign_in.claims.team, "team");
+        let empty = format!("{MINIMAL}\n[sign_in.claims]\nteam = \"\"\n");
+        assert!(Config::parse(&empty).is_err());
     }
 
     #[test]
@@ -339,6 +464,64 @@ mod tests {
         let broken = MINIMAL.replace("postgres://companion@db:5432/companion", "nonsense:x:y@");
         let error = Config::parse(&broken).expect_err("refused").to_string();
         assert!(!error.contains("nonsense"), "{error}");
+    }
+
+    #[test]
+    fn errors_name_the_place_and_rule_but_never_the_text_or_values() {
+        for (broken, place) in [
+            // An unterminated string on a line holding something secret-looking.
+            (
+                MINIMAL.replace(
+                    "url = \"postgres://companion@db:5432/companion\"",
+                    "url = \"postgres://companion:FakeSecret123@db",
+                ),
+                "line 3",
+            ),
+            // A value of the wrong kind.
+            (
+                MINIMAL.replace(
+                    "url = \"postgres://companion@db:5432/companion\"",
+                    "url = \"postgres://companion@db/companion\"\npool_size = \"FakeSecret123\"",
+                ),
+                "line 4",
+            ),
+            (
+                MINIMAL.replace(
+                    "url = \"postgres://companion@db:5432/companion\"",
+                    "url = \"postgres://companion@db/companion\"\npool_size = -98765",
+                ),
+                "line 4",
+            ),
+        ] {
+            let error = Config::parse(&broken).expect_err("refused").to_string();
+            assert!(!error.contains("FakeSecret123"), "{error}");
+            assert!(!error.contains("98765"), "{error}");
+            assert!(!error.contains("postgres://"), "{error}");
+            assert!(error.contains(place), "{error}");
+        }
+        let twice = MINIMAL.replace("[\"fraud-detector\"]", "[\"fraud-detector\", \"model-a\"]");
+        let error = Config::parse(&twice).expect_err("refused").to_string();
+        assert!(
+            !error.contains("model-a") && !error.contains("group-"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn redaction_keeps_setting_names_and_hides_values() {
+        assert_eq!(
+            redact_values("invalid type: string \"secret\", expected usize"),
+            "invalid type: string \"…\", expected usize"
+        );
+        assert_eq!(
+            redact_values("invalid value: integer `-5`, expected usize"),
+            "invalid value: integer `…`, expected usize"
+        );
+        assert_eq!(
+            redact_values("unknown field `levle`, expected `level`"),
+            "unknown field `levle`, expected `level`"
+        );
+        assert_eq!(redact_values("cut \"off"), "cut \"…");
     }
 
     #[test]

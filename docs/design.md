@@ -384,10 +384,12 @@ its database writes (group commit) and needs storage with low, steady flush time
 **Target.** The gateway check and the server check together add at most 10 ms at the median and
 50 ms for the slowest 1% of requests at 64 concurrent requests, with at least 5,000 requests per
 second across two gateway instances and no refusals caused by the companion service in steady
-state. The companion service's first measurement, on the same laptop while it was much busier,
-did not meet it (2,526 requests per second, 19.5 ms added at the median and 58 ms for the slowest
-1%, no refusals); the prototype, measured again at that time, also fell short. See
-[the companion service's README](../crates/companion/README.md#speed).
+state. Two measurements of the companion service on the same shared, busy laptop within an hour did
+not agree: the first missed the target (2,526 requests per second, 19.5 ms added at the median
+and 58 ms for the slowest 1%), and the second met it (5,533 requests per second, about 6.7 ms and
+33 ms added, with each check taking 2 to 3 ms at the median and about 24 ms for the slowest 1%
+inside the service). Neither caused a refusal. The target still needs confirming on a quiet
+machine; see [the companion service's README](../crates/companion/README.md#speed).
 
 ## Order of work
 

@@ -454,6 +454,7 @@ mod tests {
                     user: Some("https://issuer#alice".to_owned()),
                     team: Some("blue".to_owned()),
                     org: None,
+                    roles: Vec::new(),
                 }),
                 Verdict::Refuse(refusal) => Identified::Refused(refusal),
             })

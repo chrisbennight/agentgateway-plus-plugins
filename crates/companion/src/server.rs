@@ -147,15 +147,39 @@ pub async fn start(
 
         // Every server runs until a stop is requested; one that ends early is a failure, and
         // stops the service so a supervisor can restart it.
-        let outcome: Result<(), Error> = tokio::select! {
-            result = http_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
-            result = checks_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
-            result = cost_reports_task => result.map_err(Error::from).and_then(|served| served.map_err(Error::from)),
-        };
-        if !*stop.borrow() {
-            return Err(format!("a server stopped unexpectedly: {outcome:?}").into());
+        let mut http = Box::pin(served(http_task));
+        let mut checks = Box::pin(served(checks_task));
+        let mut cost_reports = Box::pin(served(cost_reports_task));
+        // Polled in this order, so once a stop is requested it is seen before any server that
+        // has finished because of it.
+        tokio::select! {
+            biased;
+            () = stopped(stop.clone()) => {}
+            result = &mut http => return Err(ended_early("HTTP", result)),
+            result = &mut checks => return Err(ended_early("check", result)),
+            result = &mut cost_reports => return Err(ended_early("cost report", result)),
         }
-        outcome?;
+        // Each server has stopped accepting connections and finishes the calls in progress:
+        // checks waiting for their audit record, and cost report exports waiting for their
+        // charge to commit. Wait for all of them, within a limit.
+        tracing::info!("stopping: finishing the calls in progress");
+        match tokio::time::timeout(DRAIN_LIMIT, async {
+            tokio::join!(http, checks, cost_reports)
+        })
+        .await
+        {
+            Ok((http, checks, cost_reports)) => {
+                http?;
+                checks?;
+                cost_reports?;
+            }
+            Err(_) => {
+                return Err(format!(
+                    "calls in progress did not finish within {DRAIN_LIMIT:?} of the stop"
+                )
+                .into());
+            }
+        }
         tracing::info!("stopped");
         Ok(())
     });
@@ -165,6 +189,27 @@ pub async fn start(
         cost_reports,
         finished,
     })
+}
+
+/// How long a stop waits for the calls in progress to finish. Checks take at most the gateway's
+/// 300 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
+/// platforms commonly allow before killing a process.
+const DRAIN_LIMIT: Duration = Duration::from_secs(20);
+
+/// A server task's outcome as one result.
+async fn served<E>(task: JoinHandle<Result<(), E>>) -> Result<(), Error>
+where
+    E: Into<Error>,
+{
+    task.await?.map_err(Into::into)
+}
+
+/// The error for a server that ended before a stop was requested.
+fn ended_early(server: &str, result: Result<(), Error>) -> Error {
+    match result {
+        Ok(()) => format!("the {server} server stopped unexpectedly").into(),
+        Err(error) => format!("the {server} server failed: {error}").into(),
+    }
 }
 
 /// Resolves once a stop has been requested.

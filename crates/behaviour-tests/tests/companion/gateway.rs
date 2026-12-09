@@ -279,10 +279,13 @@ impl Setup {
         }
     }
 
-    /// A valid access token for `subject` in team `blue`.
+    /// A valid access token for `subject` in team `blue` of organization `acme`, with the claim
+    /// names the example identity provider (`examples/keycloak`) uses.
     fn token(&self, subject: &str) -> String {
         let mut claims = self.issuer.standard_claims(subject);
         claims["team"] = json!("blue");
+        claims["organization"] = json!("acme");
+        claims["roles"] = json!(["analyst"]);
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token")
@@ -661,4 +664,36 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
         Some(25_000),
         "the key's request is charged to its team"
     );
+}
+
+/// With the example identity provider's claim names, the caller's organization is recorded with
+/// both checks, and the organization's budgets apply: a used-up organization budget refuses the
+/// server attempt with 429.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_example_realms_claims_name_the_organization_and_its_budgets_apply() {
+    let setup = Setup::start().await;
+    let token = setup.token("alice");
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let client = setup.pool.get().await.expect("connection");
+    let orgs: Vec<Option<String>> = client
+        .query("SELECT org_id FROM audit_log ORDER BY id", &[])
+        .await
+        .expect("audit")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(orgs, vec![Some("acme".to_owned()), Some("acme".to_owned())]);
+
+    setup
+        .database
+        .execute(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             VALUES ('org', 'acme', 'month', 0)",
+        )
+        .await;
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["budget"]["owner"], "organization");
+    assert_eq!(setup.model_server.request_count(), 1);
 }
