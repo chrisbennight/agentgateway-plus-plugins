@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
+use behaviour_tests::issuer::mint_with_public_key_as_secret;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use yaml_rust2::YamlLoader;
@@ -776,15 +777,17 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
 /// Sign-in through the running stack. Every request below without a valid access token or a known
 /// API key is refused with 401, on the chat path and on the KServe path alike, and none reaches a
-/// model server (the audit log has no server check for any of them). Keycloak signs some of the bad tokens itself: one for another audience (from a
-/// token exchange) and one that is not an access token (from a client added for the test, which
-/// leaves Keycloak's token type at `JWT`); the latter passes agentgateway's token checks and is
-/// refused by the companion service. Tokens Keycloak cannot be made to sign (expired, not yet
-/// valid, from another issuer, or signed with a shared secret) are signed by the test with its
-/// own key and name Keycloak's key, so agentgateway checks them against it and refuses them; the
-/// behaviour tests show that each of these is refused for its own reason. A known API key is
-/// accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model with
-/// 403, and its checks are recorded under its team.
+/// model server (the audit log has no server check for any of them). Keycloak signs some of the
+/// bad tokens itself: one for another audience (from a token exchange) and one that is not an
+/// access token (from a client added for the test, which leaves Keycloak's token type at `JWT`);
+/// the latter passes agentgateway's token checks and is refused by the companion service's token
+/// type check. A token signed with HS256 using Keycloak's published public key as the shared
+/// secret (the algorithm-confusion attack) names Keycloak's key and is refused. Tokens Keycloak
+/// cannot be made to sign (expired, not yet valid, or from another issuer) are signed by the test
+/// with its own key and name Keycloak's key, so agentgateway checks them against it and refuses
+/// them; the behaviour tests show that each of these is refused for its own reason. A known API
+/// key is accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model
+/// with 403, and its checks are recorded under its team.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
@@ -808,29 +811,25 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
             .expect("the key in DER form")
             .as_bytes(),
     );
-    let signed = |algorithm: Algorithm, claims: &Value, key: &EncodingKey| {
-        let mut header = Header::new(algorithm);
-        header.typ = Some("at+jwt".to_owned());
-        header.kid = Some(keycloak_key.clone());
-        jsonwebtoken::encode(&header, claims, key).expect("a signed token")
-    };
     let with = |changes: Value| {
         let mut changed = claims.clone();
         for (name, value) in changes.as_object().expect("claim changes") {
             changed[name] = value.clone();
         }
-        signed(Algorithm::RS256, &changed, &own_key)
+        let mut header = Header::new(Algorithm::RS256);
+        header.typ = Some("at+jwt".to_owned());
+        header.kid = Some(keycloak_key.clone());
+        jsonwebtoken::encode(&header, &changed, &own_key).expect("a signed token")
     };
     let now = now();
     let other_key = with(json!({}));
     let expired = with(json!({"iat": now - 3900, "exp": now - 3600}));
     let not_yet_valid = with(json!({"nbf": now + 300, "exp": now + 900}));
     let other_issuer = with(json!({"iss": "http://keycloak:8080/realms/another-realm"}));
-    let shared_secret = signed(
-        Algorithm::HS256,
-        &claims,
-        &EncodingKey::from_secret(b"a secret shared with nobody").expect("a shared secret key"),
-    );
+    // HS256 with Keycloak's published signing key as the shared secret.
+    let published = keycloak_public_key(keycloak, &keycloak_key).await;
+    let public_key_as_secret = mint_with_public_key_as_secret(&published, "at+jwt", &claims)
+        .expect("a token signed with the public key as a shared secret");
 
     // Signed by Keycloak, for another audience.
     let other_audience = exchanged_token(keycloak, &alice, "kserve-fraud-primary").await;
@@ -865,7 +864,10 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         ("no credential", None),
         ("a token that is not an access token", Some(&untyped)),
         ("a token signed by another key", Some(&other_key)),
-        ("a token signed with a shared secret", Some(&shared_secret)),
+        (
+            "a token signed with the public key as a shared secret",
+            Some(&public_key_as_secret),
+        ),
         ("an expired token", Some(&expired)),
         ("a token that is not yet valid", Some(&not_yet_valid)),
         ("a token from another issuer", Some(&other_issuer)),
@@ -940,6 +942,23 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         records, expected,
         "the audit log after the sign-in requests"
     );
+}
+
+/// The public key Keycloak publishes under `kid` in the demo realm's key set.
+async fn keycloak_public_key(keycloak: &str, kid: &str) -> jsonwebtoken::jwk::Jwk {
+    let keys: jsonwebtoken::jwk::JwkSet = client()
+        .get(format!(
+            "http://{keycloak}/realms/agw-plus/protocol/openid-connect/certs"
+        ))
+        .send()
+        .await
+        .expect("Keycloak answers")
+        .json()
+        .await
+        .expect("a key set");
+    keys.find(kid)
+        .cloned()
+        .unwrap_or_else(|| panic!("Keycloak publishes the key {kid}"))
 }
 
 /// The `aud` claim as a list: Keycloak writes a single audience as a string.

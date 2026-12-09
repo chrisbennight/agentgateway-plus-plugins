@@ -27,7 +27,9 @@ use behaviour_tests::ext_authz::{
     Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::issuer::{
+    ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret,
+};
 use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, REPLY_TEXT};
 use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
@@ -1019,18 +1021,14 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         .issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &not_yet_valid)
         .expect("mint token that is not yet valid");
-    // Signed with a shared secret (HS256) instead of a key pair, naming the issuer's current key,
-    // so a gateway that let the token choose its algorithm would check it against that key.
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    header.typ = Some(ACCESS_TOKEN_TYPE.to_owned());
-    header.kid = Some(setup.issuer.current_kid());
-    let shared_secret = jsonwebtoken::encode(
-        &header,
+    // The algorithm-confusion attack: HS256 with the issuer's published public key as the shared
+    // secret, naming that key (see `mint_with_public_key_as_secret`).
+    let public_key_as_secret = mint_with_public_key_as_secret(
+        &setup.issuer.current_public_key(),
+        ACCESS_TOKEN_TYPE,
         &setup.issuer.standard_claims("alice"),
-        &jsonwebtoken::EncodingKey::from_secret(b"a secret shared with nobody")
-            .expect("a shared secret key"),
     )
-    .expect("mint token signed with a shared secret");
+    .expect("mint token signed with the public key as a shared secret");
     let id_token = setup
         .issuer
         .mint(Some("JWT"), &setup.issuer.standard_claims("alice"))
@@ -1087,8 +1085,8 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
         ),
         ("a malformed token", Some("aaa.bbb.ccc"), true),
         (
-            "a token signed with a shared secret",
-            Some(shared_secret.as_str()),
+            "a token signed with the public key as a shared secret",
+            Some(public_key_as_secret.as_str()),
             true,
         ),
         // Permissive `jwtAuth` does not verify these, so `apiKey` tries them as keys and refuses

@@ -89,9 +89,9 @@ the other items, such as token exchange and custom prices.
    and anything else is left for `apiKey`, which runs in `optional` mode: a known key is accepted
    and removed, and a credential that is neither a valid token nor a known key is refused with
    401 before any check (tested with expired, not yet valid, and malformed tokens, tokens signed
-   by an untrusted key or with a shared secret instead of a key pair, from another issuer, or for
-   another audience, and an unknown key), so unverified claims
-   never reach the check. A request with no credential passes both, so step 2 must refuse
+   by an untrusted key or with HS256 using the issuer's public key as the shared secret, from
+   another issuer, or for another audience, and an unknown key), so unverified claims never
+   reach the check. A request with no credential passes both, so step 2 must refuse
    it. Neither can refuse a missing credential itself: with `jwtAuth` in `optional` mode every API
    key was refused as an invalid token, because both read the same header (checked by hand), and
    `strict` additionally refuses requests without a token, so API keys could not be used at all.

@@ -18,7 +18,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
+use base64ct::{Base64UrlUnpadded, Encoding};
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use serde_json::{Value, json};
@@ -170,6 +171,17 @@ impl TokenIssuer {
         self.lock().current.clone()
     }
 
+    /// The published public key that signs new tokens.
+    pub fn current_public_key(&self) -> Jwk {
+        let state = self.lock();
+        state
+            .published
+            .iter()
+            .find(|key| key.kid == state.current)
+            .map(|key| key.public.clone())
+            .expect("the current signing key is published")
+    }
+
     /// Generates a new key, publishes it next to the existing ones, and signs new tokens with it.
     /// Returns the new key's `kid`.
     pub fn rotate(&self) -> Result<String> {
@@ -217,6 +229,34 @@ impl TokenIssuer {
     fn lock(&self) -> std::sync::MutexGuard<'_, KeyState> {
         lock_keys(&self.keys)
     }
+}
+
+/// Mints an HS256 token whose shared secret is the RSA public key `jwk` written as a PEM
+/// document (`-----BEGIN PUBLIC KEY-----`), naming that key in `kid`.
+///
+/// This is the classic algorithm-confusion attack on token verifiers: the public key is
+/// published, and a verifier that lets the token's `alg` header choose the algorithm, and passes
+/// its configured key to HMAC as plain bytes, takes the PEM text as the shared secret and accepts
+/// the token. A verifier that only allows key-pair algorithms for an RSA key refuses it.
+pub fn mint_with_public_key_as_secret(jwk: &Jwk, typ: &str, claims: &Value) -> Result<String> {
+    use rsa::pkcs8::{EncodePublicKey, LineEnding};
+    let AlgorithmParameters::RSA(rsa_key) = &jwk.algorithm else {
+        return Err("the published key is not an RSA key".into());
+    };
+    let number = |text: &str| -> Result<rsa::BoxedUint> {
+        let bytes = Base64UrlUnpadded::decode_vec(text).map_err(|error| error.to_string())?;
+        Ok(rsa::BoxedUint::from_be_slice_vartime(&bytes))
+    };
+    let public = rsa::PublicKey::new(number(&rsa_key.n)?, number(&rsa_key.e)?)?;
+    let pem = public.to_public_key_pem(LineEnding::LF)?;
+    let mut header = Header::new(Algorithm::HS256);
+    header.typ = Some(typ.to_owned());
+    header.kid = jwk.common.key_id.clone();
+    Ok(jsonwebtoken::encode(
+        &header,
+        claims,
+        &EncodingKey::from_secret(pem.as_bytes())?,
+    )?)
 }
 
 fn issuer_for_port(port: u16) -> String {
@@ -416,6 +456,34 @@ mod tests {
             .filter_map(|key| key.common.key_id.clone())
             .collect();
         assert_eq!(kids, vec!["key-2".to_owned()]);
+    }
+
+    /// The shared secret is exactly the PEM document of the published key, so the token is the
+    /// real attack and not just a token signed with an unrelated secret.
+    #[test]
+    fn the_public_key_is_the_shared_secret_in_pem_form() {
+        use rsa::pkcs8::{EncodePublicKey, LineEnding};
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, KEY_BITS).expect("key");
+        let der = private.to_pkcs1_der().expect("DER");
+        let encoding = EncodingKey::from_rsa_der(der.as_bytes());
+        let mut public = Jwk::from_encoding_key(&encoding, Algorithm::RS256).expect("JWK");
+        public.common.key_id = Some("key-1".to_owned());
+        let claims = standard_claims("http://issuer.invalid", DEFAULT_AUDIENCE, "alice");
+        let token =
+            mint_with_public_key_as_secret(&public, ACCESS_TOKEN_TYPE, &claims).expect("mint");
+
+        let header = jsonwebtoken::decode_header(&token).expect("header");
+        assert_eq!(header.alg, Algorithm::HS256);
+        assert_eq!(header.kid.as_deref(), Some("key-1"));
+        let pem = rsa::PublicKey::from(&private)
+            .to_public_key_pem(LineEnding::LF)
+            .expect("PEM");
+        assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_audience(&[DEFAULT_AUDIENCE]);
+        validation.set_issuer(&["http://issuer.invalid"]);
+        let secret = DecodingKey::from_secret(pem.as_bytes()).expect("secret key");
+        assert!(jsonwebtoken::decode::<Value>(&token, &secret, &validation).is_ok());
     }
 
     #[tokio::test]
