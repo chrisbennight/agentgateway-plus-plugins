@@ -133,6 +133,10 @@ async fn one_bad_record_in_a_large_batch_is_found_by_splitting() {
             !error.contains("allowed"),
             "the error must not quote the record: {error}"
         );
+        assert!(
+            !error.contains("byte sequence") && !error.contains("0x00"),
+            "the error must not pass on Postgres's message: {error}"
+        );
         assert_eq!(
             audit_rows(&database).await - before_rows,
             (MAX_BATCH - 1) as i64,

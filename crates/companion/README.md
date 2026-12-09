@@ -74,6 +74,10 @@ broken). It never repeats the file's text, the parser's message, or a configured
 On SIGTERM or Ctrl-C the service stops accepting connections on all three ports, lets the calls
 in progress finish (checks waiting for their audit record, cost report exports waiting for their
 charge), and then exits. If they have not finished within 20 seconds it exits with an error. A
+deployment must give the container more than 20 seconds between the stop signal and killing it
+(Docker's default is 10 seconds; set `stop_grace_period: 25s` in Compose, as
+[`bench/compose.yaml`](bench/compose.yaml) does, or a longer termination grace period
+elsewhere). A
 stop that comes while startup is still waiting, for Postgres or for another instance's
 migration, ends it at once: a migration waiting for the lock is cancelled inside Postgres, and
 the service exits without taking any checks.
@@ -117,6 +121,10 @@ durable. When Postgres refuses a batch:
   local Postgres, a clean batch took 18 ms and, with one bad record, good records waited 39 ms at
   the median and 45 ms at the longest
   (`audit::one_bad_record_in_a_large_batch_is_found_by_splitting`).
+
+Every connection the service opens sets `synchronous_commit = on` when it connects, which
+overrides the database's and the role's defaults, so an answered check's audit record and an
+acknowledged export's charge are on disk.
 
 ### Configuring agentgateway
 
@@ -236,7 +244,8 @@ private network: the service has no authentication of its own on these ports.
 ## Logs
 
 Logs go to standard error. They carry the request id the service handed out, the check point,
-the failing stage, and SQLSTATE codes with Postgres's message, but never a token, a claim, an API
+the failing stage, and SQLSTATE codes with a fixed category, but never Postgres's own message
+(which can quote the bytes it refused), a token, a claim, an API
 key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
 
 ## Tests

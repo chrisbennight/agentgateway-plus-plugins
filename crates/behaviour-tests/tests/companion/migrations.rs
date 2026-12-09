@@ -268,3 +268,41 @@ async fn a_stop_during_startup_ends_it_promptly() {
         .get(0);
     assert_eq!(tables, 0, "a cancelled migration leaves nothing behind");
 }
+
+/// The service's connections commit durably even when the role's default says otherwise: a
+/// role set to `synchronous_commit = off` still gets `on` in every session the service opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_services_connections_always_commit_durably() {
+    let database = Database::empty().await;
+    database
+        .execute("CREATE ROLE hasty LOGIN; ALTER ROLE hasty SET synchronous_commit = off;")
+        .await;
+    // Without the service's setting, the role's default applies.
+    let url = database
+        .url
+        .replacen("postgres://agentgateway@", "postgres://hasty@", 1);
+    let (plain, connection) =
+        deadpool_postgres::tokio_postgres::connect(&url, deadpool_postgres::tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+    let connection = tokio::spawn(connection);
+    let default: String = plain
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .expect("show")
+        .get(0);
+    assert_eq!(default, "off");
+    drop(plain);
+    let _ = connection.await;
+
+    let pool = database.pool_as("hasty");
+    for _ in 0..3 {
+        let client = pool.get().await.expect("connection");
+        let setting: String = client
+            .query_one("SHOW synchronous_commit", &[])
+            .await
+            .expect("show")
+            .get(0);
+        assert_eq!(setting, "on");
+    }
+}

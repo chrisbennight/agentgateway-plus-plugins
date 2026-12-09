@@ -21,6 +21,10 @@ pub fn pool(config: tokio_postgres::Config, size: usize) -> Result<Pool, Error> 
     let mut config = config;
     config.connect_timeout(CONNECT_TIMEOUT);
     config.application_name("agentgateway-plus-companion");
+    // Every commit waits until it is on disk, whatever the database's or the role's default:
+    // the audit record must be durable before a check is answered, and a charge before its
+    // export is acknowledged. Settings sent when connecting override those defaults.
+    config.options("-c synchronous_commit=on");
     let manager = Manager::from_config(
         config,
         NoTls,
@@ -60,16 +64,37 @@ pub async fn wait_until_reachable(pool: &Pool, limit: Duration) -> Result<(), Er
     }
 }
 
-/// A description of a database error that is safe to log: the SQLSTATE code and Postgres's
-/// message, but never the error's detail or hint, which can quote the values of a row.
+/// A description of a database error that is safe to log: the SQLSTATE code and a fixed category
+/// for its class. Postgres's own message, detail, and hint are never included, because they can
+/// quote the values of a row or the bytes Postgres refused.
 pub fn describe(error: &tokio_postgres::Error) -> String {
     match error.as_db_error() {
-        Some(db_error) => format!(
-            "Postgres error {} ({})",
-            db_error.code().code(),
-            db_error.message()
-        ),
+        Some(db_error) => {
+            let code = db_error.code().code();
+            format!("Postgres error {code} ({})", category(code))
+        }
         None => error.to_string(),
+    }
+}
+
+/// A fixed description of a SQLSTATE code's class.
+fn category(code: &str) -> &'static str {
+    if code == "42501" {
+        return "permission denied";
+    }
+    match code.get(..2).unwrap_or_default() {
+        "08" => "connection problem",
+        "22" => "data the database cannot store",
+        "23" => "constraint violation",
+        "25" | "40" => "transaction conflict or state",
+        "28" => "authentication failed",
+        "42" => "statement or schema problem",
+        "53" => "insufficient resources",
+        "54" => "limit exceeded",
+        "55" => "object not in the needed state",
+        "57" => "server shutting down or query cancelled",
+        "58" | "XX" => "server error",
+        _ => "other database error",
     }
 }
 
@@ -141,6 +166,15 @@ mod tests {
         ] {
             assert!(!is_data_state(&state), "{state:?}");
         }
+    }
+
+    #[test]
+    fn categories_are_fixed_words_by_class() {
+        assert_eq!(category("22021"), "data the database cannot store");
+        assert_eq!(category("42501"), "permission denied");
+        assert_eq!(category("42P01"), "statement or schema problem");
+        assert_eq!(category("53100"), "insufficient resources");
+        assert_eq!(category("ZZ999"), "other database error");
     }
 
     #[test]
