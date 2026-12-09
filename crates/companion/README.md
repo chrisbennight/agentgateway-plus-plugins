@@ -59,6 +59,12 @@ team = "team"                 # also read from an API key's metadata; of several
 organization = "organization" # also read from an API key's metadata
 roles = "roles"               # a list; also read from an API key's metadata
 
+[[sign_in.admin_claims]]      # optional; none by default: claim values that grant admin rights
+issuer = "https://issuer.example"
+claim = "roles"
+value = "gateway-admin"
+role = "admin"                # "admin" may make changes, "viewer" may only read
+
 [[sign_in.issuers]]           # optional: an issuer whose tokens have other types
 issuer = "https://legacy.example"
 token_types = ["JWT"]
@@ -96,7 +102,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs now | Completed by |
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. | user and team records, blocking |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
 | Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed with both headers removed, whatever model the body names; any other request naming no model gets 400. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
@@ -108,6 +114,49 @@ recorded. If any step fails (returns an error), the request is refused with 503 
 503, so nothing is allowed without a durable record. Each stage is a trait with one method, so
 later work replaces one implementation without touching the others; the tests wrap the
 service's own stages to break each one.
+
+### Users, teams, and organizations
+
+[`src/callers.rs`](src/callers.rs) keeps a record of every user (`issuer#subject`), team, and
+organization a signed-in caller has named, in the `users`, `teams`, and `organizations` tables.
+At each gateway check of a signed-in caller, one statement, using the connection pool the checks
+already use:
+
+- creates the user, team, and organization records that do not exist yet (an API key has a team
+  and maybe an organization, but no user). Each insert skips an id that already exists (`ON
+  CONFLICT DO NOTHING`), and an insert that collides with one not yet committed waits for it and
+  then skips, so many first requests at the same time create each record exactly once;
+- copies each default budget of the record's kind from `default_budgets` into `budgets` for each
+  record it created, so every new record gets the defaults exactly once. Defaults changed later
+  apply only to records created afterwards; there are no default budgets until rows are added to
+  `default_budgets`;
+- reads whether the user or the team is blocked. A blocked caller is refused with 403 and an
+  error of type `blocked`, and the audit record names them. Nothing is cached, so a block (setting
+  `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
+  API keys. The server checks of a request already allowed do not read the records again.
+
+Creating records never changes or removes an existing one. Which team and organization a user's
+spending counts toward still comes from their token on every request (and is recorded in the audit
+log), so the tables hold no membership. Organizations cannot be blocked. Existing records are read
+without locks, so callers of one team do not wait for each other; a gateway check of a caller
+already seen costs one round trip to Postgres that writes nothing. This expects the database's
+default isolation level, read committed: under a stricter one, a first request that collides
+with another's record not yet committed is refused with 503 instead of waiting.
+
+**Admin rights from claims.** `sign_in.admin_claims` lists the token claim values that grant a
+role in the admin interface: `admin` (may make changes) or `viewer` (may only read). Each entry
+names the issuer, the claim, and the value; a claim matches when it is that text or a list
+containing it. The list is empty by default, so no claim grants anything unless named, and an API
+key never does. `AdminAccess` in [`src/check/identity.rs`](src/check/identity.rs) applies it, for
+the admin interface to use.
+
+```toml
+[[sign_in.admin_claims]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+claim = "roles"
+value = "gateway-admin"
+role = "admin"                # or "viewer"
+```
 
 ### The policy check
 
@@ -386,7 +435,9 @@ exactly this behind agentgateway.
 
 These belong to later work; the places they plug in are in place:
 
-- **User and team records, and blocking callers**: the identity stage (`SignInRule`).
+- **Managing users, teams, and default budgets**: blocking and unblocking, and setting the
+  default budgets, are done in the database until the admin interface is built; the
+  configuration file does not set default budgets yet.
 - **Budget rules**: whether a charge goes to the budgets recorded when the request was checked
   rather than those that exist when its report arrives, and whether a charge needs a server
   allow and not only a gateway allow, are decided in `ledger::charge`. KServe calls carry no cost

@@ -768,6 +768,44 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &keycloak, &api_key).await;
 
+    // Callers are recorded when first seen, and a blocked caller is refused on the next request:
+    // dave chatted earlier, so he has a user record; once it is blocked, his next chat is refused
+    // with 403, and once unblocked he is allowed again. The statements name no value from
+    // outside: dave is the one token user whose KServe request the policy refused, and the test
+    // checks that is him by the subject of his token.
+    let dave_user = format!("http://keycloak:8080/realms/agw-plus#{}", subject(&dave));
+    let dave_record = "SELECT user_id FROM audit_log WHERE point = 'gateway' AND status = 403 \
+                       AND model = 'fraud-detector' AND user_id LIKE 'http%'";
+    let blocked = stack.sql(&format!(
+        "WITH changed AS (UPDATE users SET blocked = true WHERE id IN ({dave_record}) AND NOT blocked \
+         RETURNING id) SELECT id FROM changed"
+    ));
+    assert_eq!(blocked.trim(), dave_user, "dave's user record is blocked");
+    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
+    let (status, body) = post(&gateway, "/v1/chat/completions", &dave, chat.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a blocked user is refused: {body}"
+    );
+    let refusal: Value = serde_json::from_str(&body).expect("a JSON refusal");
+    assert_eq!(refusal["error"]["type"], "blocked", "{body}");
+    let unblocked = stack.sql(&format!(
+        "WITH changed AS (UPDATE users SET blocked = false WHERE id IN ({dave_record}) \
+         RETURNING id) SELECT id FROM changed"
+    ));
+    assert_eq!(
+        unblocked.trim(),
+        dave_user,
+        "dave's user record is unblocked"
+    );
+    let (status, body) = post(&gateway, "/v1/chat/completions", &dave, chat).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an unblocked user is allowed again: {body}"
+    );
+
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {

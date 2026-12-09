@@ -742,3 +742,49 @@ async fn a_team_claim_with_several_values_is_charged_to_the_first() {
     .await;
     assert_eq!(charged, Some(vec![("ml-platform".to_owned(), 25_000)]));
 }
+
+/// Behind agentgateway: a signed-in caller's first request creates their user, team, and
+/// organization records; once the user is blocked their next request is refused with 403 at the
+/// gateway check, recorded under their name, and reaches no server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_request_creates_the_callers_records_and_a_blocked_user_is_refused() {
+    let setup = Setup::start().await;
+    let token = setup.token("alice");
+    let user = format!("{}#alice", setup.issuer.issuer());
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let client = setup.pool.get().await.expect("connection");
+    let records: Vec<(String, String, String)> = client
+        .query(
+            "SELECT u.id, t.id, o.id FROM users u, teams t, organizations o",
+            &[],
+        )
+        .await
+        .expect("records")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        records,
+        vec![(user.clone(), "blue".to_owned(), "acme".to_owned())]
+    );
+
+    client
+        .execute("UPDATE users SET blocked = true WHERE id = $1", &[&user])
+        .await
+        .expect("block");
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["type"], "blocked");
+    assert_eq!(setup.model_server.request_count(), 1);
+    let last = setup.audit().await.pop().expect("records");
+    assert_eq!(
+        (
+            last.point.as_str(),
+            last.user.as_deref(),
+            last.status,
+            last.reason.as_str()
+        ),
+        ("gateway", Some(user.as_str()), 403, "the user is blocked")
+    );
+}

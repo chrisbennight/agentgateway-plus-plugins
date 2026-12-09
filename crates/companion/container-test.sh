@@ -67,10 +67,20 @@ docker start "$name" > /dev/null
 wait_until_healthy
 echo "the companion container is healthy"
 
+# Every migration in the source tree, as the service logs them: "1, 2, 3". The image must hold
+# all of them, so a stale image built from older sources fails here.
+migrations="$(find "$root/crates/companion/src/migrations" -name '*.sql' -exec basename {} \; \
+  | sed -E -n 's/^0*([0-9]+)_.*\.sql$/\1/p' | sort -n | paste -sd, - | sed 's/,/, /g')"
+if ! docker logs "$name" 2>&1 | grep -qF "applied=[$migrations] already_applied=[]"; then
+  echo "the first start should apply every migration: $migrations" >&2
+  docker logs "$name" >&2
+  exit 1
+fi
+
 docker restart "$name" > /dev/null
 wait_until_healthy
-if ! docker logs "$name" 2>&1 | grep -q 'already_applied=\[1, 2\]'; then
-  echo "after a restart the migrations should already be applied" >&2
+if ! docker logs "$name" 2>&1 | grep -qF "applied=[] already_applied=[$migrations]"; then
+  echo "after a restart every migration should already be applied: $migrations" >&2
   docker logs "$name" >&2
   exit 1
 fi

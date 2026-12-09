@@ -10,10 +10,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The caches are shared by every Rust image in this repository; `locked` makes builds that
 # run at the same time (as `docker compose build` does) take turns instead of unpacking the
-# same crate at once.
+# same crate at once. Cargo decides what to rebuild by file times, and the build cache may hold
+# a newer build from another checkout, so the sources are touched first: this project's crates
+# are always rebuilt from the copied sources, and only third-party crates come from the cache.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p companion \
+    find crates -type f -exec touch {} + \
+    && cargo build --release --locked -p companion \
     && cp target/release/companion /companion
 
 # Minimal runtime: C runtime libraries only, no shell, running as an unprivileged user.

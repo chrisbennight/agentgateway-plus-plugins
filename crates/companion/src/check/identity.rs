@@ -17,8 +17,12 @@
 //! and contain no NUL character (which Postgres text cannot hold), so a value the audit log could
 //! not store refuses only its own check rather than failing the audit batch it would join.
 //!
-//! Creating user and team records and blocking callers come later; [`SignInRule`] is where they
-//! plug in.
+//! [`crate::callers::CallerRecords`] wraps this rule to create the caller's user, team, and
+//! organization records when first seen and to refuse blocked callers.
+//!
+//! [`AdminAccess`] decides which role in the admin interface a verified token grants: only a
+//! claim value listed in `sign_in.admin_claims` for the token's issuer grants one, so by default
+//! no token does, and an API key never does.
 
 use std::collections::HashMap;
 
@@ -27,7 +31,7 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::check::input::CheckInput;
 use crate::check::pipeline::{Identified, IdentityStage, Refusal};
-use crate::config::{Claims, DEFAULT_TOKEN_TYPES, SignIn};
+use crate::config::{AdminClaim, AdminRole, Claims, DEFAULT_TOKEN_TYPES, SignIn};
 
 /// The longest identity value accepted, in bytes. Real issuers, subjects, and team names are far
 /// shorter; the limit keeps audit records small.
@@ -183,6 +187,39 @@ impl IdentityStage for SignInRule {
     }
 }
 
+/// Which role in the admin interface a verified token grants, from `sign_in.admin_claims`.
+#[derive(Clone, Debug, Default)]
+pub struct AdminAccess {
+    allowed: Vec<AdminClaim>,
+}
+
+impl AdminAccess {
+    pub fn new(settings: &SignIn) -> Self {
+        Self {
+            allowed: settings.admin_claims.clone(),
+        }
+    }
+
+    /// The highest role any listed claim value grants to a token with these verified `claims`:
+    /// the entry's issuer must equal the token's `iss`, and its claim must hold the entry's value
+    /// as its text or as one entry of its list. `None` when no entry matches.
+    pub fn role_of(&self, claims: &Map<String, Value>) -> Option<AdminRole> {
+        let issuer = text(claims, "iss")?;
+        self.allowed
+            .iter()
+            .filter(|entry| entry.issuer == issuer)
+            .filter(|entry| match claims.get(&entry.claim) {
+                Some(Value::String(value)) => *value == entry.value,
+                Some(Value::Array(values)) => values
+                    .iter()
+                    .any(|value| value.as_str() == Some(entry.value.as_str())),
+                _ => false,
+            })
+            .map(|entry| entry.role)
+            .max()
+    }
+}
+
 fn refused(reason: &str) -> Identified {
     Identified::Refused(Refusal::sign_in(reason))
 }
@@ -288,13 +325,16 @@ mod tests {
                 token_types: vec!["JWT".to_owned()],
                 accept_untyped: true,
             }],
+            admin_claims: Vec::new(),
         })
     }
 
     fn caller(identified: Identified) -> Caller {
         match identified {
             Identified::Caller(caller) => caller,
-            Identified::Refused(refusal) => panic!("refused: {}", refusal.reason),
+            Identified::Refused(refusal) | Identified::Blocked { refusal, .. } => {
+                panic!("refused: {}", refusal.reason)
+            }
         }
     }
 
@@ -308,7 +348,7 @@ mod tests {
                         .contains(&("www-authenticate".to_owned(), "Bearer".to_owned()))
                 );
             }
-            Identified::Caller(caller) => panic!("allowed {caller:?}"),
+            other => panic!("not refused for sign-in: {other:?}"),
         }
     }
 
@@ -358,7 +398,7 @@ mod tests {
                     assert_eq!(refusal.status, 401, "{issuer}");
                     assert!(refusal.reason.contains("issuer"), "{issuer}");
                 }
-                Identified::Caller(caller) => panic!("{issuer} signed in as {caller:?}"),
+                other => panic!("{issuer} was not refused for sign-in: {other:?}"),
             }
         }
         let plain_http = json!({"iss": "http://keycloak:8080/realms/agw-plus", "sub": "alice"});
@@ -433,6 +473,7 @@ mod tests {
                 organization: "org".to_owned(),
                 ..Claims::default()
             },
+            admin_claims: Vec::new(),
         });
         let claims = json!({"iss": "https://issuer", "sub": "x", "preferred_username": "alice",
                             "org": "acme", "organization": "ignored"});
@@ -485,6 +526,68 @@ mod tests {
         let key = caller(rule().identify_now(&input(None, Some(json!({"team": ["blue", "red"]})))));
         assert_eq!(key.team.as_deref(), Some("blue"));
         assert_refused(rule().identify_now(&input(None, Some(json!({"team": []})))));
+    }
+
+    fn admin_access() -> AdminAccess {
+        let entry = |issuer: &str, claim: &str, value: &str, role| AdminClaim {
+            issuer: issuer.to_owned(),
+            claim: claim.to_owned(),
+            value: value.to_owned(),
+            role,
+        };
+        AdminAccess::new(&SignIn {
+            admin_claims: vec![
+                entry("https://issuer", "roles", "gateway-admin", AdminRole::Admin),
+                entry("https://issuer", "groups", "auditors", AdminRole::Viewer),
+                entry("https://other", "roles", "everything", AdminRole::Admin),
+            ],
+            ..SignIn::default()
+        })
+    }
+
+    #[test]
+    fn only_a_listed_claim_value_from_its_issuer_grants_an_admin_role() {
+        let role = |claims: Value| match claims {
+            Value::Object(claims) => admin_access().role_of(&claims),
+            _ => panic!("an object"),
+        };
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "roles": ["analyst", "gateway-admin"]})),
+            Some(AdminRole::Admin)
+        );
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "roles": "gateway-admin"})),
+            Some(AdminRole::Admin)
+        );
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "groups": ["auditors"]})),
+            Some(AdminRole::Viewer)
+        );
+        // Both: the higher role.
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "groups": "auditors",
+                        "roles": ["gateway-admin"]})),
+            Some(AdminRole::Admin)
+        );
+        for none in [
+            // Another issuer's value, or the value under another claim.
+            json!({"iss": "https://other", "roles": ["gateway-admin"]}),
+            json!({"iss": "https://issuer", "groups": ["gateway-admin"]}),
+            json!({"iss": "https://issuer", "roles": ["everything"]}),
+            // No issuer, a near miss, or a value that is not text.
+            json!({"roles": ["gateway-admin"]}),
+            json!({"iss": "https://issuer", "roles": ["Gateway-Admin", "gateway-admin "]}),
+            json!({"iss": "https://issuer", "roles": [{"gateway-admin": true}]}),
+            json!({"iss": "https://issuer", "roles": {"gateway-admin": "gateway-admin"}}),
+        ] {
+            assert_eq!(role(none.clone()), None, "{none}");
+        }
+        // With nothing listed, which is the default, no token has any role.
+        let claims = json!({"iss": "https://issuer", "roles": ["gateway-admin"]});
+        let Value::Object(claims) = claims else {
+            panic!("an object")
+        };
+        assert_eq!(AdminAccess::default().role_of(&claims), None);
     }
 
     #[test]

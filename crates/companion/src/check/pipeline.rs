@@ -5,7 +5,7 @@
 //! 1. **Request id.** The gateway check hands out a new random id; the server check requires a
 //!    well-formed request id, which only the gateway check can set.
 //! 2. **Identity** ([`IdentityStage`]): who is calling. A request without a verified access token
-//!    or API key is refused with 401.
+//!    or API key is refused with 401; at the gateway check, a blocked user or team with 403.
 //! 3. **Model routing**: the gateway check maps the requested model to its server group, or
 //!    allows a request without a model only on the paths that serve model lists and KServe's
 //!    server-level answers. The server check requires a model that belongs to a group.
@@ -91,7 +91,13 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Identified {
     Caller(Caller),
+    /// No caller could be identified.
     Refused(Refusal),
+    /// A caller who may not make requests, such as a blocked user; the audit record names them.
+    Blocked {
+        caller: Caller,
+        refusal: Refusal,
+    },
 }
 
 /// What a request is for: which check, the model, and its server group.
@@ -332,19 +338,23 @@ where
             },
         }
 
-        let caller = match self
+        let (caller, blocked) = match self
             .identity
             .identify(input)
             .await
             .map_err(failure(Stage::Identity))?
         {
-            Identified::Caller(caller) => caller,
+            Identified::Caller(caller) => (caller, None),
             Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
+            Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
         record.caller_kind = Some(caller.kind.name());
         record.user.clone_from(&caller.user);
         record.team.clone_from(&caller.team);
         record.org.clone_from(&caller.org);
+        if let Some(refusal) = blocked {
+            return Ok(Answer::Refuse(refusal));
+        }
 
         let route = match &input.point {
             Point::Gateway => self.routing.route_gateway_check(input),
@@ -450,6 +460,8 @@ mod tests {
         Allow,
         Refuse,
         Fail,
+        /// For the identity stage: a caller who is identified but blocked.
+        Block,
     }
 
     #[derive(Clone)]
@@ -471,20 +483,29 @@ mod tests {
                     self.name,
                 ))),
                 Behaviour::Fail => Err(format!("{} broke", self.name).into()),
+                Behaviour::Block => unreachable!("only the identity stage blocks"),
             }
         }
     }
 
     impl IdentityStage for Fake {
         async fn identify(&self, _check: &CheckInput) -> Result<Identified, Error> {
+            let alice = Caller {
+                kind: CallerKind::Token,
+                user: Some("https://issuer#alice".to_owned()),
+                team: Some("blue".to_owned()),
+                org: None,
+                roles: Vec::new(),
+            };
+            if let Behaviour::Block = self.behaviour {
+                self.log.ran(self.name);
+                return Ok(Identified::Blocked {
+                    caller: alice,
+                    refusal: Refusal::new(403, "blocked", "Blocked.", "the user is blocked"),
+                });
+            }
             Ok(match self.verdict()? {
-                Verdict::Allow => Identified::Caller(Caller {
-                    kind: CallerKind::Token,
-                    user: Some("https://issuer#alice".to_owned()),
-                    team: Some("blue".to_owned()),
-                    org: None,
-                    roles: Vec::new(),
-                }),
+                Verdict::Allow => Identified::Caller(alice),
                 Verdict::Refuse(refusal) => Identified::Refused(refusal),
             })
         }
@@ -716,6 +737,27 @@ mod tests {
                 "the record that failed was an allow"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_caller_is_refused_and_recorded_by_name() {
+        let log = Log::default();
+        let outcome = pipeline(&log, &[("identity", Behaviour::Block)])
+            .check(
+                &gateway_check("/v1/chat/completions", Some("model-a")),
+                now(),
+            )
+            .await;
+        assert_eq!(refusal(&outcome).status, 403);
+        assert_eq!(outcome.outcome, CheckOutcome::Refused);
+        assert_eq!(log.stages(), ["identity", "audit"]);
+        let record = &log.records()[0];
+        assert!(!record.allowed);
+        assert_eq!(record.status, 403);
+        assert_eq!(record.reason, "the user is blocked");
+        assert_eq!(record.caller_kind, Some("token"));
+        assert_eq!(record.user.as_deref(), Some("https://issuer#alice"));
+        assert_eq!(record.team.as_deref(), Some("blue"));
     }
 
     #[tokio::test]
