@@ -12,10 +12,14 @@ use behaviour_tests::issuer::{
 };
 use behaviour_tests::kserve::{KServeServer, OUTPUT_VALUE};
 use behaviour_tests::recording::RecordedRequest;
+use behaviour_tests::wait::Gate;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::support::{config_with_routes, send};
+use crate::support::{
+    config_with_routes, config_with_routes_and_admin, open_once_out_of_rotation, send,
+    with_long_eviction,
+};
 
 /// The inference path every test calls.
 pub(crate) const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
@@ -109,13 +113,18 @@ struct InferenceRequest {
 /// received the path, the body, and the describing headers byte for byte. Each format gets its
 /// own gateway, so an earlier request cannot have marked the primary unhealthy and let this one
 /// skip it.
+///
+/// The primary's answers after its first are held until the gateway has taken it out of rotation
+/// (see `open_once_out_of_rotation`), so the request's last retry is always chosen after that.
 async fn check_failover_keeps_the_request_unchanged(request: InferenceRequest) {
     let what = request.what;
     let primary = KServeServer::start().await.expect("start primary server");
     let fallback = KServeServer::start().await.expect("start fallback server");
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
-    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
-        kserve_provider("primary", &primary, json!({})),
+    let out_of_rotation = Gate::default();
+    primary.hold_after_first(out_of_rotation.clone());
+    let gateway = Gateway::start(config_with_routes_and_admin(json!([kserve_route(
+        with_long_eviction(kserve_provider("primary", &primary, json!({}))),
         kserve_provider("fallback", &fallback, json!({})),
         retry_policy(),
     )])))
@@ -126,16 +135,20 @@ async fn check_failover_keeps_the_request_unchanged(request: InferenceRequest) {
     for (name, value) in &request.headers {
         call = call.header(*name, value);
     }
-    let (status, body) = send(call.body(request.body.clone())).await;
+    let ((status, body), ()) = tokio::join!(
+        send(call.body(request.body.clone())),
+        open_once_out_of_rotation(&gateway, "primary", &out_of_rotation),
+    );
     assert_inference_reply(status, &body, what);
 
-    // The first retry still goes to the server that just failed; the second goes to the next
-    // group.
+    // The first attempt goes to the primary. The first retry goes to it as well unless the
+    // gateway has already taken it out of rotation; the next attempt goes to the fallback group.
     let primary_attempts = primary.requests();
-    assert_eq!(
-        primary_attempts.len(),
-        2,
-        "{what}: the failing primary group should be tried twice before failover"
+    assert!(
+        (1..=2).contains(&primary_attempts.len()),
+        "{what}: the failing primary group should be tried once or twice before failover, \
+         not {} times",
+        primary_attempts.len()
     );
     let fallback_attempts = fallback.requests();
     assert_eq!(
@@ -192,10 +205,11 @@ async fn kserve_groups_fail_over_and_pass_requests_through_unchanged() {
 /// agentgateway's documentation says the first request to a failing server returns its error
 /// and failover applies from the next request. agentgateway 1.8.1 does that: the first request
 /// is sent only to the failing primary group and the caller gets its 503, on every run, so the
-/// test asserts it. The failure marks the primary unhealthy, and in 24 further runs, with 24
-/// gateways running at once, the very next request always went to the fallback group. In one
-/// run of the whole suite the second request did not succeed (the cause was not captured), so
-/// the test allows a few more requests before failover instead of asserting the very next one.
+/// test asserts it. The failure takes the primary out of rotation, and in 24 further runs, with
+/// 24 gateways running at once, the very next request always went to the fallback group. The
+/// gateway does that in background tasks, though, so a request sent straight after the failure
+/// can still reach the primary (this happened once in a run of the whole suite), and the test
+/// allows a few more requests before failover instead of asserting the very next one.
 /// With retries configured, the first request also succeeds (see
 /// `kserve_groups_fail_over_and_pass_requests_through_unchanged`), so the deployment configures
 /// retries on KServe routes.
@@ -288,13 +302,21 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
     let primary = KServeServer::start().await.expect("start primary server");
     let fallback = KServeServer::start().await.expect("start fallback server");
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    // So the request fails over within itself however loaded the machine is; see
+    // `open_once_out_of_rotation`.
+    let out_of_rotation = Gate::default();
+    primary.hold_after_first(out_of_rotation.clone());
 
     let token_exchange =
         |audience: &str| token_exchange_policy(&issuer, CALLER_TOKEN_EXPRESSION, audience);
     let mut policies = retry_policy();
     policies["jwtAuth"] = strict_jwt_auth(&issuer);
-    let gateway = Gateway::start(config_with_routes(json!([kserve_route(
-        kserve_provider("primary", &primary, token_exchange(PRIMARY_AUDIENCE)),
+    let gateway = Gateway::start(config_with_routes_and_admin(json!([kserve_route(
+        with_long_eviction(kserve_provider(
+            "primary",
+            &primary,
+            token_exchange(PRIMARY_AUDIENCE),
+        )),
         kserve_provider("fallback", &fallback, token_exchange(FALLBACK_AUDIENCE)),
         policies,
     )])))
@@ -308,7 +330,10 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
         .bearer_auth(&caller_token)
         .header("content-type", "application/json")
         .body(JSON_BODY);
-    let (status, body) = send(request).await;
+    let ((status, body), ()) = tokio::join!(
+        send(request),
+        open_once_out_of_rotation(&gateway, "primary", &out_of_rotation),
+    );
     assert_inference_reply(status, &body, "exchanged token");
 
     // Every exchange is a token exchange of the caller's own token for one audience.
