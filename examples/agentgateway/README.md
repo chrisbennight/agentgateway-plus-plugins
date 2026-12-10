@@ -36,8 +36,12 @@ server group"), and every setting the project relies on is explained by a commen
   single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`;
   the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
-  the path for KServe), and the same three identity entries. Each KServe group exchanges the
-  caller's token for one addressed to it (`jwt.rawToken.unredacted()`, one audience per group).
+  the path for KServe), and the same three identity entries. The `premium` group and each KServe
+  group exchange the caller's token for one addressed to that group (`jwt.rawToken.unredacted()`,
+  one audience per group); the `general` group gets no token. Those two routes also carry a
+  `transformations` policy that turns a failed exchange into a JSON error saying whether the
+  identity provider refused it or could not be reached. See [Configure token exchange with
+  Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
   model in every accepted body; access log export over OpenTelemetry with `agw_plus.request_id`;
   `config.standardAttributes.user`; custom prices in `config.modelCatalog`, keyed by provider and
@@ -53,8 +57,10 @@ The model groups match the example Cedar policies in [`examples/cedar`](../cedar
   commands for making an API key are therefore here rather than in the file.
 - **Keycloak must be up first.** agentgateway fetches the signing keys when it starts and exits
   if it cannot.
-- **API keys and KServe.** API-key callers have no token to exchange, so the companion service
-  refuses their KServe requests.
+- **API keys and token exchange.** API-key callers have no token to exchange, so they cannot use
+  a group with token exchange: the example Cedar rules refuse them the KServe model (403), and an
+  API key whose team may use the premium model gets 400 `invalid request` from agentgateway when
+  it tries the exchange.
 
 ## Making an API key entry
 

@@ -20,6 +20,15 @@ behaviour tests use the same replies.
 | `GET /healthz` | `{"status":"ok"}` |
 | anything else | A plain JSON success naming the path. |
 
+## Token claims in the log
+
+So that token exchange can be checked end to end, the server logs one line per request with the
+path, the model, whether a bearer token came with it, and the token's `iss`, `aud`, `sub`, and
+`azp` claims; never the token itself or any other claim. For example, a premium chat through the
+example gateway logs `aud="premium"` and `azp="agw-plus-gateway"`. The token is decoded WITHOUT
+checking its signature, issuer, audience, or expiry: it is only reported, never trusted. A real
+model server that relies on the caller's identity must verify the token first.
+
 ## Run it
 
 ```sh

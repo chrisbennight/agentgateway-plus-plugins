@@ -8,14 +8,20 @@
 //!
 //! The behaviour tests use [`reply`] inside their own recording fake; the `mock-model-server`
 //! binary serves [`router`] for the examples.
+//!
+//! So that token exchange can be checked end to end, [`router`] logs some claims of the bearer
+//! token each request arrives with ([`REPORTED_CLAIMS`]), never the token itself. The token is
+//! decoded WITHOUT checking its signature, issuer, audience, or expiry: it is only reported, never
+//! trusted. A real model server that relies on the caller's identity must verify the token first.
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use base64ct::{Base64UrlUnpadded, Encoding};
 use serde_json::{Value, json};
 
 /// Input tokens reported in every reply.
@@ -80,9 +86,79 @@ async fn serve(
     State(listed_models): State<std::sync::Arc<Vec<String>>>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let claims = unverified_claims(headers.get(header::AUTHORIZATION));
+    let reported = |name: &str| {
+        claims
+            .as_ref()
+            .map_or_else(String::new, |c| claim_text(c, name))
+    };
+    let model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    // `?` writes each value quoted and escaped, so text a caller put in a token cannot forge
+    // extra log lines.
+    tracing::info!(
+        path = ?uri.path(),
+        model = ?model,
+        token_present = claims.is_some(),
+        iss = ?reported("iss"),
+        aud = ?reported("aud"),
+        sub = ?reported("sub"),
+        azp = ?reported("azp"),
+        "request"
+    );
     reply(&method, uri.path(), &body, &listed_models)
+}
+
+/// The token claims logged for each request. Anything else in the token, such as the user's team
+/// or roles, is left out of the logs.
+pub const REPORTED_CLAIMS: [&str; 4] = ["iss", "aud", "sub", "azp"];
+
+/// The payload of a bearer JWT in `authorization`, decoded without any verification, or `None`
+/// if there is none. A header that is not a bearer token, or a token whose payload is not
+/// base64url-encoded JSON, gives `None`: the server only reports tokens, so a malformed one is
+/// reported as absent.
+fn unverified_claims(
+    authorization: Option<&HeaderValue>,
+) -> Option<serde_json::Map<String, Value>> {
+    let value = authorization?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let (Some(_), Some(payload), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let decoded = Base64UrlUnpadded::decode_vec(payload.trim_end_matches('=')).ok()?;
+    match serde_json::from_slice(&decoded).ok()? {
+        Value::Object(claims) => Some(claims),
+        _ => None,
+    }
+}
+
+/// One claim as text: an audience list becomes its entries separated by spaces, and a missing
+/// claim is empty.
+fn claim_text(claims: &serde_json::Map<String, Value>, name: &str) -> String {
+    match claims.get(name) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(other) => other.to_string(),
+    }
 }
 
 fn usage() -> Value {
@@ -308,6 +384,31 @@ mod tests {
         let reply: Value = serde_json::from_str(&body).expect("JSON");
         assert_eq!(reply["usage"]["prompt_tokens"], INPUT_TOKENS);
         assert!(reply["data"][0]["embedding"].is_array());
+    }
+
+    #[test]
+    fn bearer_token_claims_are_read_without_verification() {
+        let payload = Base64UrlUnpadded::encode_string(
+            br#"{"iss":"https://issuer","aud":["premium","other"],"sub":"alice","team":"t"}"#,
+        );
+        let header = |value: &str| HeaderValue::from_str(value).expect("header value");
+        let claims =
+            unverified_claims(Some(&header(&format!("Bearer x.{payload}.sig")))).expect("claims");
+        assert_eq!(claim_text(&claims, "aud"), "premium other");
+        assert_eq!(claim_text(&claims, "sub"), "alice");
+        assert_eq!(claim_text(&claims, "azp"), "");
+        for absent in [
+            "Basic dXNlcjpwYXNz".to_owned(),
+            "Bearer not-a-jwt".to_owned(),
+            "Bearer a.b.c.d".to_owned(),
+            format!("Bearer x.{}.sig", Base64UrlUnpadded::encode_string(b"[1]")),
+        ] {
+            assert!(
+                unverified_claims(Some(&header(&absent))).is_none(),
+                "{absent}"
+            );
+        }
+        assert!(unverified_claims(None).is_none());
     }
 
     #[tokio::test]

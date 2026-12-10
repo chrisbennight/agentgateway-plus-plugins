@@ -26,7 +26,7 @@
 # and no published port: `gateway-private` joins agentgateway to the companion service, the
 # collector, and Keycloak; `model-private` joins agentgateway to the model servers only, so a
 # model server cannot reach the companion service's unauthenticated check and cost-report ports
-# (the example KServe server does not verify tokens, so it needs no path to Keycloak either);
+# (the example model servers do not verify tokens, so they need no path to Keycloak either);
 # `companion-private` joins the companion service to Postgres and the Cedar policy service,
 # which nothing else can reach.
 #

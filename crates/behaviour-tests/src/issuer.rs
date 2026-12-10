@@ -5,7 +5,8 @@
 //! and retired so tests can check how the gateway follows key rotation.
 //!
 //! It also answers OAuth token exchange requests (RFC 8693) at [`TOKEN_PATH`]: each request is
-//! recorded, and the reply is a new access token whose audience is the one requested.
+//! recorded, and the reply is a new access token whose audience is the one requested, unless the
+//! test has told the issuer to refuse every exchange.
 //!
 //! The signing keys are generated fresh in memory for each issuer and never written anywhere.
 
@@ -96,13 +97,17 @@ impl std::fmt::Debug for TokenExchangeRequest {
     }
 }
 
+/// A status and OAuth `error` value the token endpoint answers every exchange with.
+type Refusal = Arc<Mutex<Option<(StatusCode, String)>>>;
+
 /// What the token endpoint needs to answer: the signing keys, the issuer identifier to put in
-/// issued tokens, and the list of requests received.
+/// issued tokens, the list of requests received, and the refusal a test asked for, if any.
 #[derive(Clone)]
 struct EndpointState {
     keys: Arc<Mutex<KeyState>>,
     issuer: String,
     exchanges: Recorder<TokenExchangeRequest>,
+    refusal: Refusal,
 }
 
 /// A running fake token issuer. It stops when dropped.
@@ -110,6 +115,7 @@ pub struct TokenIssuer {
     port: u16,
     keys: Arc<Mutex<KeyState>>,
     exchanges: Recorder<TokenExchangeRequest>,
+    refusal: Refusal,
     _task: AbortOnDrop,
 }
 
@@ -122,11 +128,13 @@ impl TokenIssuer {
             keys: keys.clone(),
             issuer: issuer_for_port(port),
             exchanges: Recorder::default(),
+            refusal: Refusal::default(),
         };
         let issuer = Self {
             port,
             keys: keys.clone(),
             exchanges: state.exchanges.clone(),
+            refusal: state.refusal.clone(),
             _task: AbortOnDrop(tokio::spawn(async move {
                 let app = Router::new()
                     .route(JWKS_PATH, get(serve_key_set))
@@ -154,6 +162,15 @@ impl TokenIssuer {
     /// Every token exchange request received so far, oldest first.
     pub fn exchanges(&self) -> Vec<TokenExchangeRequest> {
         self.exchanges.all()
+    }
+
+    /// Makes the token endpoint answer every later exchange with `status` and the OAuth error
+    /// `error`, as an identity provider does when it refuses the exchange (a 400 status) or the
+    /// gateway's own client credentials (401), or when it is failing (a 5xx status). The requests
+    /// are still recorded.
+    pub fn refuse_exchanges(&self, status: StatusCode, error: &str) {
+        *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((status, error.to_owned()));
     }
 
     /// The URL from which the gateway container fetches the key set.
@@ -326,6 +343,8 @@ async fn serve_key_set(State(endpoint): State<EndpointState>) -> impl IntoRespon
 ///
 /// The subject token is not verified. The tests check what the gateway sends and which token
 /// reaches each server, not the issuer's own checks.
+///
+/// After [`TokenIssuer::refuse_exchanges`], every request gets the refusal the test chose.
 async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> Response {
     let mut request = TokenExchangeRequest::default();
     let mut repeated = false;
@@ -358,6 +377,20 @@ async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> R
     if let Some(error) = refusal {
         endpoint.exchanges.push(request);
         return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+    }
+    let chosen = endpoint
+        .refusal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some((status, error)) = chosen {
+        endpoint.exchanges.push(request);
+        let description = "The fake issuer was told to refuse every exchange.";
+        return (
+            status,
+            Json(json!({"error": error, "error_description": description})),
+        )
+            .into_response();
     }
     let audience = request.audiences[0].clone();
     let claims = standard_claims(&endpoint.issuer, &audience, "exchanged-subject");
@@ -543,6 +576,34 @@ mod tests {
         assert!(
             recorded[1].issued_token.is_none(),
             "a refused request has an issued token"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_exchange_answers_with_the_refusal_a_test_chose() {
+        let issuer = TokenIssuer::start().await.expect("start issuer");
+        issuer.refuse_exchanges(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", TOKEN_EXCHANGE_GRANT)
+            .append_pair("subject_token", "caller-token")
+            .append_pair("subject_token_type", ACCESS_TOKEN_TYPE_URN)
+            .append_pair("audience", "server-a")
+            .finish();
+        let reply = crate::gateway::http_client()
+            .post(format!("http://127.0.0.1:{}{TOKEN_PATH}", issuer.port()))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .expect("exchange");
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let reply: Value = reply.json().await.expect("reply is JSON");
+        assert_eq!(reply["error"], "temporarily_unavailable");
+        let recorded = issuer.exchanges();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].issued_token.is_none(),
+            "a refusal issued a token"
         );
     }
 
