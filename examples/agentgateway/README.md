@@ -115,8 +115,13 @@ that is not loopback, and MCP or A2A settings. Given our price list (`--prices F
 refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
 entry that differs, so the prices agentgateway charges are the list's. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
-fails. It runs only at startup: agentgateway reloads edits to this file while it runs, without the
-check, so stop the stack before editing it. Run it by hand with
+fails. Given `--output FILE`, the check writes the bytes it read, unchanged, to `FILE` once every
+rule passes (to a temporary file first, then renamed into place, so a reader never sees part of
+it), and removes any earlier copy there before it starts checking, so a refused file leaves no
+copy at all. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
+instead of this file: an edit to this file made while the stack runs reaches agentgateway only
+once the check has run again and passed it, as described in the main
+[README](../../README.md#run-the-stack). Run it by hand with
 `cargo run -p gateway-config-check -- --prices examples/companion/prices.toml examples/agentgateway/config.yaml`.
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
