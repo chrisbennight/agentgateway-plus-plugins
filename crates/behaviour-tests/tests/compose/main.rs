@@ -19,6 +19,10 @@
 //! (so a stack a person is running is left alone), and removes its containers, networks, and
 //! volumes when it ends, also when it fails. A failing test prints the last lines of every
 //! service's log first.
+//!
+//! `AGW_PLUS_TEST_COMPOSE_FILE` names a Compose file every test reads right after `compose.yaml`.
+//! The release workflow sets it to `deploy/compose/published-images.yaml`, so the tests run the
+//! exact images it is about to publish instead of images built from this checkout.
 
 mod admin;
 mod budgets;
@@ -59,6 +63,10 @@ const CLEARED_VARIABLES: [&str; 10] = [
     "COMPOSE_ENV_FILES",
     "COMPOSE_PATH_SEPARATOR",
 ];
+
+/// The variable naming a Compose file every test reads after `compose.yaml`, if set (see the top
+/// of this file).
+const TEST_COMPOSE_FILE: &str = "AGW_PLUS_TEST_COMPOSE_FILE";
 
 /// The forbidden settings the configuration check must refuse, each made by one edit of the
 /// example agentgateway configuration: (description, text replaced, replacement, occurrence of
@@ -268,6 +276,9 @@ impl Stack {
             .current_dir(&root)
             .args(["compose", "--project-name", &self.project])
             .args(["--file", "compose.yaml"]);
+        if let Some(file) = std::env::var_os(TEST_COMPOSE_FILE) {
+            command.arg("--file").arg(file);
+        }
         if let Some(file) = &self.override_file {
             command.arg("--file").arg(file);
         }
