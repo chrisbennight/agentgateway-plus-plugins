@@ -1,0 +1,165 @@
+//! Keeps each gateway container off the internet.
+//!
+//! Every upstream a test configures is a fake in the test process, which the gateway reaches at
+//! [`HOST_FROM_GATEWAY`](crate::HOST_FROM_GATEWAY). Nothing else should be reachable, so an
+//! agentgateway upgrade that starts making connections of its own (for example to fetch a price
+//! list or report usage) makes a test fail instead of passing unnoticed.
+//!
+//! Each gateway runs inside a network that a small holder container owns (the Kubernetes `pause`
+//! image, pinned in `deploy/test-network-holder.image`). Before the gateway starts, a one-off
+//! container from `deploy/test-firewall.image` loads firewall rules into that network. The rules
+//! let connections out only to the gateway's own loopback interface and to the Docker host, and
+//! answer every other attempt with a refusal, so a blocked connection fails at once rather than
+//! hanging. Connections the test opens to the gateway's published ports are still answered.
+//!
+//! The Docker host's address differs between setups (the default bridge's gateway on Linux, an
+//! address of the virtual machine on Colima or Docker Desktop), so it is read from the holder's
+//! `/etc/hosts`, where Docker writes the address it maps `host.docker.internal` to.
+
+use std::net::IpAddr;
+
+use crate::HOST_FROM_GATEWAY;
+
+/// The image that owns each gateway's network: it does nothing but stay running.
+pub fn holder_image() -> &'static str {
+    include_str!("../../../deploy/test-network-holder.image").trim()
+}
+
+/// The image whose `iptables` tools load the firewall rules.
+pub fn firewall_image() -> &'static str {
+    include_str!("../../../deploy/test-firewall.image").trim()
+}
+
+/// The addresses `/etc/hosts` gives for the Docker host, in the order they appear.
+pub fn host_addresses(hosts_file: &str) -> Vec<IpAddr> {
+    hosts_file
+        .lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or_default();
+            let mut fields = line.split_whitespace();
+            let address: IpAddr = fields.next()?.parse().ok()?;
+            fields
+                .any(|name| name == HOST_FROM_GATEWAY)
+                .then_some(address)
+        })
+        .collect()
+}
+
+/// Which `iptables` tool, and so which address family, a set of rules is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    /// The tool that loads a rules file for this family. The `nft` variants are used directly:
+    /// every supported Docker setup has a kernel with nftables, and naming the variant avoids the
+    /// image's wrapper guessing from rules that a fresh network does not have yet.
+    pub fn restore_command(self) -> &'static str {
+        match self {
+            Family::V4 => "iptables-nft-restore",
+            Family::V6 => "ip6tables-nft-restore",
+        }
+    }
+
+    /// The file name the rules are written under in the gateway's staging directory.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Family::V4 => "firewall-v4.rules",
+            Family::V6 => "firewall-v6.rules",
+        }
+    }
+
+    fn holds(self, address: &IpAddr) -> bool {
+        matches!(
+            (self, address),
+            (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_))
+        )
+    }
+
+    fn host_prefix(self) -> u8 {
+        match self {
+            Family::V4 => 32,
+            Family::V6 => 128,
+        }
+    }
+
+    fn refusal(self) -> &'static str {
+        match self {
+            Family::V4 => "icmp-admin-prohibited",
+            Family::V6 => "icmp6-adm-prohibited",
+        }
+    }
+}
+
+/// Firewall rules, in `iptables-restore` form, that let the gateway's network send only to its
+/// loopback interface, as replies on connections made to it, and to `allowed` (the Docker host's
+/// addresses of this family). Everything else is refused: TCP with a reset, anything else (such
+/// as DNS over UDP) with an "administratively prohibited" message.
+pub fn rules(family: Family, allowed: &[IpAddr]) -> String {
+    let mut text = String::from(
+        "*filter\n\
+         :INPUT ACCEPT [0:0]\n\
+         :FORWARD DROP [0:0]\n\
+         :OUTPUT DROP [0:0]\n\
+         -A OUTPUT -o lo -j ACCEPT\n\
+         -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+    );
+    for address in allowed.iter().filter(|address| family.holds(address)) {
+        text.push_str(&format!(
+            "-A OUTPUT -d {address}/{} -j ACCEPT\n",
+            family.host_prefix()
+        ));
+    }
+    text.push_str(&format!(
+        "-A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n\
+         -A OUTPUT -j REJECT --reject-with {}\n\
+         COMMIT\n",
+        family.refusal()
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOSTS: &str = "127.0.0.1\tlocalhost\n\
+                         ::1\tlocalhost ip6-localhost ip6-loopback\n\
+                         # 10.0.0.1 host.docker.internal\n\
+                         192.168.5.2\thost.docker.internal\n\
+                         fd00::2 other host.docker.internal # the same host over IPv6\n\
+                         172.17.0.8\td9ef4953268f\n";
+
+    #[test]
+    fn reads_every_address_of_the_docker_host() {
+        assert_eq!(
+            host_addresses(HOSTS),
+            vec![
+                "192.168.5.2".parse::<IpAddr>().unwrap(),
+                "fd00::2".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_nothing_when_the_host_is_not_mapped() {
+        assert!(host_addresses("127.0.0.1 localhost\n").is_empty());
+    }
+
+    #[test]
+    fn rules_allow_only_loopback_replies_and_the_host_of_their_family() {
+        let allowed = host_addresses(HOSTS);
+        let v4 = rules(Family::V4, &allowed);
+        assert!(v4.contains(":OUTPUT DROP"));
+        assert!(v4.contains("-A OUTPUT -d 192.168.5.2/32 -j ACCEPT\n"));
+        assert!(!v4.contains("fd00::2"));
+        assert!(v4.ends_with("-A OUTPUT -j REJECT --reject-with icmp-admin-prohibited\nCOMMIT\n"));
+
+        let v6 = rules(Family::V6, &allowed);
+        assert!(v6.contains("-A OUTPUT -d fd00::2/128 -j ACCEPT\n"));
+        assert!(!v6.contains("192.168.5.2"));
+        assert!(v6.contains("--reject-with icmp6-adm-prohibited"));
+    }
+}

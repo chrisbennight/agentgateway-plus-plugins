@@ -64,6 +64,8 @@ jobs:
       # Pull before the tests start, so a slow download does not count against their timeouts.
       - run: docker pull "$(cat deploy/agentgateway.image)"
       - run: docker pull "$(cat deploy/postgres-test.image)"
+      - run: docker pull "$(cat deploy/test-network-holder.image)"
+      - run: docker pull "$(cat deploy/test-firewall.image)"
       - run: cargo test -p behaviour-tests --locked
 
   agentgateway-release-age:

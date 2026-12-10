@@ -2,7 +2,8 @@
 //!
 //! The tests in `tests/` start agentgateway from its release image with Docker and point it at
 //! fake servers that run inside the test process. Every upstream the gateway is configured to call
-//! is one of these fakes, so the tests need no internet access or accounts.
+//! is one of these fakes, so the tests need no internet access or accounts. A firewall keeps each
+//! gateway container from reaching anything else (see [`network`]).
 //!
 //! - [`gateway::Gateway`] runs one agentgateway container per test and removes it afterwards.
 //! - [`model_server::ModelServer`] is an OpenAI-compatible model server that reports token usage.
@@ -22,6 +23,7 @@ pub mod issuer;
 pub mod kserve;
 pub mod metrics;
 pub mod model_server;
+pub mod network;
 pub mod otlp;
 pub mod postgres;
 pub mod recording;

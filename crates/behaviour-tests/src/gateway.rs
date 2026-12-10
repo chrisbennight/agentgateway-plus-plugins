@@ -1,13 +1,15 @@
 //! Runs the pinned agentgateway release image in Docker for one test.
 //!
 //! Each [`Gateway`] is its own container with its own configuration directory and its own
-//! published ports, so tests can run in parallel. The container is always removed when the
+//! published ports, so tests can run in parallel. It runs in a network of its own from which it can
+//! reach only the test process (see [`crate::network`]). The container is always removed when the
 //! [`Gateway`] is dropped, including when a test panics; on a panic its logs are printed first so
 //! the failure can be diagnosed.
 //!
 //! Docker is driven through the `docker` command with argument lists, never through a shell.
 
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::network::{self, Family};
 use crate::wait::poll_until;
 use crate::{HOST_FROM_GATEWAY, Result};
 
@@ -82,6 +85,15 @@ enum Configuration {
     Text(String),
 }
 
+/// Where a gateway may open connections.
+enum Reach {
+    /// Only its own loopback interface, the test process, and these containers the test started
+    /// (such as a database): the setting for every test.
+    TestOnly(Vec<IpAddr>),
+    /// Anywhere, as without the harness. Only for the test that shows the firewall works.
+    Anywhere,
+}
+
 /// A running agentgateway container. It is removed when dropped.
 pub struct Gateway {
     name: String,
@@ -103,7 +115,30 @@ impl Gateway {
     /// `config.readinessAddr` so it can tell when the gateway is ready, and `config.statsAddr`
     /// (unless set) so tests can read metrics; HTTP listeners should use [`LISTENER_PORT`].
     pub async fn start(config: Value) -> Result<Self> {
-        Self::launch(Configuration::Json(config), &[]).await
+        Self::launch(
+            Configuration::Json(config),
+            &[],
+            Reach::TestOnly(Vec::new()),
+        )
+        .await
+    }
+
+    /// Like [`Gateway::start`], but the gateway may also connect to the containers at `servers`,
+    /// which the test started for it, such as [`crate::postgres::Postgres`].
+    pub async fn start_reaching(config: Value, servers: &[IpAddr]) -> Result<Self> {
+        Self::launch(
+            Configuration::Json(config),
+            &[],
+            Reach::TestOnly(servers.to_vec()),
+        )
+        .await
+    }
+
+    /// Like [`Gateway::start`], but the gateway may connect anywhere, as it could without this
+    /// harness. Only the test that shows the other gateways cannot reach other addresses uses it,
+    /// as its control.
+    pub async fn start_without_firewall(config: Value) -> Result<Self> {
+        Self::launch(Configuration::Json(config), &[], Reach::Anywhere).await
     }
 
     /// Starts a container that reads `config`, an agentgateway configuration file written out
@@ -114,10 +149,15 @@ impl Gateway {
     /// configuration directory, at a path relative to `/etc/agentgateway` inside the container,
     /// for settings that read files, such as secrets.
     pub async fn start_with_text(config: &str, files: &[(&str, &[u8])]) -> Result<Self> {
-        Self::launch(Configuration::Text(config.to_owned()), files).await
+        Self::launch(
+            Configuration::Text(config.to_owned()),
+            files,
+            Reach::TestOnly(Vec::new()),
+        )
+        .await
     }
 
-    async fn launch(config: Configuration, files: &[(&str, &[u8])]) -> Result<Self> {
+    async fn launch(config: Configuration, files: &[(&str, &[u8])], reach: Reach) -> Result<Self> {
         let name = unique_name();
         let root = work_root()?;
         let config_dir = root.join(&name);
@@ -162,18 +202,16 @@ impl Gateway {
         let readiness = format!("127.0.0.1::{READINESS_PORT}");
         let stats = format!("127.0.0.1::{STATS_PORT}");
         let admin = format!("127.0.0.1::{ADMIN_PORT}");
-        let config_file = format!("{CONFIG_DIR_IN_CONTAINER}/{CONFIG_FILE_NAME}");
-        let args: Vec<String> = [
+        // The holder owns the network, so the host name and the published ports are set on it.
+        let holder: Vec<String> = [
             "run",
             "--detach",
             "--name",
-            &gateway.name,
+            &gateway.holder_name(),
             "--label",
             CONTAINER_LABEL,
             "--add-host",
             &add_host,
-            "--volume",
-            &volume,
             "--publish",
             &listener,
             "--publish",
@@ -182,6 +220,29 @@ impl Gateway {
             &stats,
             "--publish",
             &admin,
+            network::holder_image(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        run_docker(holder).await?;
+        if let Reach::TestOnly(servers) = &reach {
+            gateway.load_firewall(servers).await?;
+        }
+
+        let config_file = format!("{CONFIG_DIR_IN_CONTAINER}/{CONFIG_FILE_NAME}");
+        let network = format!("container:{}", gateway.holder_name());
+        let args: Vec<String> = [
+            "run",
+            "--detach",
+            "--name",
+            &gateway.name,
+            "--label",
+            CONTAINER_LABEL,
+            "--network",
+            &network,
+            "--volume",
+            &volume,
             image(),
             "--file",
             &config_file,
@@ -211,10 +272,11 @@ impl Gateway {
         // Docker reports no ports for a container that has already exited, for example on a bad
         // configuration, so a failure here is reported with the gateway's own explanation.
         let ports = async {
-            gateway.listener_port = published_port(&gateway.name, LISTENER_PORT).await?;
-            gateway.stats_port = published_port(&gateway.name, STATS_PORT).await?;
-            gateway.admin_port = published_port(&gateway.name, ADMIN_PORT).await?;
-            published_port(&gateway.name, READINESS_PORT).await
+            let holder = gateway.holder_name();
+            gateway.listener_port = published_port(&holder, LISTENER_PORT).await?;
+            gateway.stats_port = published_port(&holder, STATS_PORT).await?;
+            gateway.admin_port = published_port(&holder, ADMIN_PORT).await?;
+            published_port(&holder, READINESS_PORT).await
         }
         .await;
         let readiness_port = match ports {
@@ -283,6 +345,23 @@ impl Gateway {
         &self.client
     }
 
+    /// The `host:port` address of the gateway's HTTP listener on Docker's default bridge network,
+    /// where containers other than the gateway's own can reach it.
+    pub async fn address_on_docker_network(&self) -> Result<String> {
+        let address = run_docker(vec![
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{with index .NetworkSettings.Networks \"bridge\"}}{{.IPAddress}}{{end}}".to_owned(),
+            self.holder_name(),
+        ])
+        .await?;
+        let address = address.trim();
+        if address.is_empty() {
+            return Err("the gateway has no address on the default bridge network".into());
+        }
+        Ok(format!("{address}:{LISTENER_PORT}"))
+    }
+
     /// The container's name, for running Docker commands by hand while debugging.
     pub fn container_name(&self) -> &str {
         &self.name
@@ -347,6 +426,58 @@ impl Gateway {
         format!("{}-writer", self.name)
     }
 
+    /// The container that owns the gateway's network.
+    fn holder_name(&self) -> String {
+        format!("{}-network", self.name)
+    }
+
+    /// Loads firewall rules into the holder's network so that it can send only to itself, to the
+    /// Docker host, and to `servers` (see [`crate::network`]). This runs before the gateway starts, so nothing
+    /// the gateway does at startup escapes it. A gateway is never started without the rules: any
+    /// failure here fails the test.
+    async fn load_firewall(&self, servers: &[IpAddr]) -> Result<()> {
+        let hosts = self.staging_dir.join("hosts");
+        run_docker(vec![
+            "cp".to_owned(),
+            format!("{}:/etc/hosts", self.holder_name()),
+            path_text(&hosts)?.to_owned(),
+        ])
+        .await?;
+        let mut allowed = network::host_addresses(&fs::read_to_string(&hosts)?);
+        if allowed.is_empty() {
+            return Err(format!(
+                "Docker did not give {HOST_FROM_GATEWAY} an address in the gateway's /etc/hosts"
+            )
+            .into());
+        }
+        allowed.extend_from_slice(servers);
+        for family in [Family::V4, Family::V6] {
+            let rules = write_file(
+                &self.staging_dir,
+                family.file_name(),
+                &network::rules(family, &allowed),
+            )?;
+            run_docker(vec![
+                "run".to_owned(),
+                "--rm".to_owned(),
+                "--label".to_owned(),
+                CONTAINER_LABEL.to_owned(),
+                "--network".to_owned(),
+                format!("container:{}", self.holder_name()),
+                "--cap-add".to_owned(),
+                "NET_ADMIN".to_owned(),
+                "--volume".to_owned(),
+                format!("{}:/rules:ro", path_text(&rules)?),
+                "--entrypoint".to_owned(),
+                family.restore_command().to_owned(),
+                network::firewall_image().to_owned(),
+                "/rules".to_owned(),
+            ])
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn wait_until_ready(&self, readiness_port: u16) -> Result<()> {
         let url = format!("http://127.0.0.1:{readiness_port}/healthz/ready");
         let client = &self.client;
@@ -403,6 +534,7 @@ impl Drop for Gateway {
                 "--volumes",
                 &self.name,
                 &self.writer_name(),
+                &self.holder_name(),
             ])
             .output();
         // A leftover directory is harmless: it lives under the build output directory.
