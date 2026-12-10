@@ -158,10 +158,10 @@ the other items, such as token exchange and custom prices.
   server check allowed reached no model and is not charged.
 - **Budgets come from the settings file at the first start, then from the admin interface.**
   The companion service's settings give the time zone, the default budgets of new users, teams,
-  and organizations, and initial budgets of named owners, written to Postgres the first time
-  they are listed (tested end to end). After that the database holds the budgets: admins change
-  them in [the admin interface](#paths-around-the-checks), and a later start neither overwrites a
-  change nor adds back a budget an admin removed. Budgets can be exported to a file and imported
+  and organizations, and initial budgets of named owners, written to Postgres at the first start
+  (tested end to end). After that the database holds the budgets: admins change them in
+  [the admin interface](#paths-around-the-checks), and later starts ignore the settings' budgets,
+  so they neither overwrite a change nor add back a budget an admin removed. Budgets can be exported to a file and imported
   again. Prices are not managed there; they stay a reviewed file.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check

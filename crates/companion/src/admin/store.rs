@@ -32,8 +32,13 @@ use crate::period::{Period, Zone};
 /// The most rows one list answer holds.
 pub const MAX_PAGE: i64 = 500;
 
-/// The most budgets and default budgets one import may hold.
-pub const MAX_IMPORT: usize = 10_000;
+/// The most budgets and default budgets one budget file may hold, exported or imported, so every
+/// export can be imported again.
+pub const MAX_FILE_ENTRIES: usize = 10_000;
+
+/// The largest budget file, in bytes, exported or imported: room for [`MAX_FILE_ENTRIES`] entries
+/// with long owner ids.
+pub const MAX_FILE_BYTES: usize = 16 << 20;
 
 /// The format name written in exported budget files.
 pub const EXPORT_FORMAT: &str = "agentgateway-plus budgets 1";
@@ -47,6 +52,8 @@ pub enum StoreError {
     Conflict(&'static str, Value),
     /// The request is not valid; the message names the rule, never a value.
     Invalid(String),
+    /// The answer would be larger than the API allows.
+    TooLarge(String),
     /// The database failed.
     Database(crate::Error),
 }
@@ -121,28 +128,9 @@ fn definition_json(
     }
     if let (Some(length), Some(anchor)) = (length, anchor) {
         value["length"] = format!("{length}s").into();
-        value["start"] = local_start(anchor, length, zone).into();
+        value["start"] = zone.show(anchor).into();
     }
     value
-}
-
-/// A custom period's start as local time in `zone`, such as `2026-01-01T09:00:00`, chosen so
-/// that reading it back gives the same periods: a local time the clocks repeat could be read as
-/// the other of its two moments, so a later start of the same periods is taken instead.
-pub fn local_start(anchor: i64, length: i64, zone: &Zone) -> String {
-    for step in 0..48 {
-        let start = anchor + step * length;
-        if let Some(text) = zone.local_text(start)
-            && zone
-                .local_to_epoch(&text)
-                .is_ok_and(|read| (read - anchor).rem_euclid(length) == 0)
-        {
-            return text;
-        }
-    }
-    // Every local time of 48 consecutive periods being ambiguous is impossible in practice; the
-    // plain local time still names the right periods in all but one hour of the year.
-    zone.local_text(anchor).unwrap_or_default()
 }
 
 /// A budget with its spending in the current period.
@@ -284,26 +272,15 @@ async fn record_change(
     Ok(())
 }
 
-/// A budget's stored definition, locked for the rest of the transaction.
-async fn locked_budget(
-    client: &Transaction<'_>,
-    id: i64,
-    zone: &Zone,
-) -> Result<Option<(Value, i64, i64)>> {
-    let row = client
-        .query_opt(
-            "SELECT id, owner_kind, owner_id, period_kind, period_seconds,
-                    floor(extract(epoch FROM period_anchor))::bigint, limit_nanos, version
-             FROM budgets WHERE id = $1 FOR UPDATE",
-            &[&id],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let definition = crate::ledger::BudgetDefinition::from_row(&row)?;
+/// The columns of a budget as [`budget_row`] reads them.
+const BUDGET_COLUMNS: &str = "id, owner_kind, owner_id, period_kind, period_seconds,
+    floor(extract(epoch FROM period_anchor))::bigint, limit_nanos, version";
+
+/// A budget row of [`BUDGET_COLUMNS`] as JSON, with its limit and version.
+fn budget_row(row: &tokio_postgres::Row, zone: &Zone) -> Result<(Value, i64, i64)> {
+    let definition = crate::ledger::BudgetDefinition::from_row(row)?;
     let version: i64 = row.try_get(7)?;
-    Ok(Some((
+    Ok((
         definition_json(
             definition.id,
             version,
@@ -315,58 +292,167 @@ async fn locked_budget(
         ),
         definition.limit_nanos,
         version,
-    )))
+    ))
 }
 
-/// Adds a budget for a named owner, creating the owner's record (without default budgets) if it
-/// does not exist yet. Refused with a conflict if the owner already has a budget with the same
-/// periods.
+/// How a budget row is locked for a change. A limit change takes a lock that does not conflict
+/// with charging (which takes `FOR KEY SHARE` on the budgets it adds to), so it never waits for
+/// cost reports; a removal waits for a charge in progress, and a charge waits for a removal in
+/// progress and then skips the removed budget.
+#[derive(Clone, Copy)]
+enum Lock {
+    Change,
+    Remove,
+}
+
+/// A budget's stored definition, locked for the rest of the transaction.
+async fn locked_budget(
+    client: &Transaction<'_>,
+    id: i64,
+    zone: &Zone,
+    lock: Lock,
+) -> Result<Option<(Value, i64, i64)>> {
+    let mode = match lock {
+        Lock::Change => "FOR NO KEY UPDATE",
+        Lock::Remove => "FOR UPDATE",
+    };
+    // The columns and lock mode are fixed text chosen here, never request input.
+    let row = client
+        .query_opt(
+            &format!("SELECT {BUDGET_COLUMNS} FROM budgets WHERE id = $1 {mode}"),
+            &[&id],
+        )
+        .await?;
+    row.map(|row| budget_row(&row, zone)).transpose()
+}
+
+/// Gives budget `id` the limit `limit` and returns it as written.
+async fn set_limit(client: &Transaction<'_>, id: i64, limit: i64, zone: &Zone) -> Result<Value> {
+    let row = client
+        .query_one(
+            &format!(
+                "UPDATE budgets SET limit_nanos = $2, version = version + 1 WHERE id = $1
+                 RETURNING {BUDGET_COLUMNS}"
+            ),
+            &[&id, &limit],
+        )
+        .await?;
+    Ok(budget_row(&row, zone)?.0)
+}
+
+/// The target kind of a change record for an owner of `kind`.
+fn owner_target(kind: OwnerKind) -> &'static str {
+    match kind {
+        OwnerKind::User => "user",
+        OwnerKind::Team => "team",
+        OwnerKind::Org => "organization",
+    }
+}
+
+/// Creates the record of an owner first named by an admin, as if first seen in a request: with
+/// the default budgets of its kind. Records the creation with the budgets given, and returns
+/// them, or `None` if the record existed.
+async fn create_owner_seen_first(
+    client: &Transaction<'_>,
+    admin: &str,
+    kind: OwnerKind,
+    owner: &str,
+    zone: &Zone,
+) -> Result<Option<Vec<(Value, Period, i64)>>> {
+    let Some(ids) = crate::callers::create_record(client, kind, owner).await? else {
+        return Ok(None);
+    };
+    let rows = client
+        .query(
+            &format!("SELECT {BUDGET_COLUMNS} FROM budgets WHERE id = ANY($1) ORDER BY id"),
+            &[&ids],
+        )
+        .await?;
+    let mut given = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let definition = crate::ledger::BudgetDefinition::from_row(row)?;
+        let (value, _, _) = budget_row(row, zone)?;
+        given.push((value, definition.period, definition.id));
+    }
+    let target = owner_target(kind);
+    record_change(
+        client,
+        admin,
+        &format!("{target}.create"),
+        (target, owner),
+        None,
+        Some(&json!({
+            "id": owner,
+            "default_budgets": given.iter().map(|(value, _, _)| value.clone()).collect::<Vec<_>>(),
+        })),
+    )
+    .await?;
+    Ok(Some(given))
+}
+
+/// Adds a budget for a named owner and returns it as written. An owner not seen yet is created
+/// as if first seen in a request, with the default budgets of its kind; if one of those has the
+/// same periods as the new budget, it is given the new budget's limit instead. Otherwise an owner
+/// that already has a budget with the same periods is refused with a conflict.
 pub async fn create_budget(
     pool: &Pool,
     zone: &Zone,
     admin: &str,
     entry: &BudgetEntry,
-) -> Result<i64> {
+) -> Result<Value> {
     let spec =
         parse_entry(entry, zone, true).map_err(|error| StoreError::Invalid(error.to_string()))?;
     let owner = spec.owner_id.clone().unwrap_or_default();
     let mut client = pool.get().await?;
     let transaction = budget_transaction(&mut client).await?;
-    create_owner(&transaction, spec.owner_kind, &owner).await?;
+    let given = create_owner_seen_first(&transaction, admin, spec.owner_kind, &owner, zone).await?;
     let row = transaction
         .query_opt(
             ADD_BUDGET_UNLESS_SAME_PERIODS,
             &budget_parameters(&spec, &owner).as_params(),
         )
         .await?;
-    let Some(row) = row else {
-        return Err(StoreError::Conflict(
-            "the owner already has a budget with the same periods; change that one instead",
-            Value::Null,
-        ));
+    let written = match row {
+        Some(row) => {
+            let (after, _, _) = budget_row(&row, zone)?;
+            record_change(
+                &transaction,
+                admin,
+                "budget.create",
+                ("budget", &after["id"].to_string()),
+                None,
+                Some(&after),
+            )
+            .await?;
+            after
+        }
+        None => {
+            let default = given
+                .iter()
+                .flatten()
+                .find(|(_, period, _)| period.same_periods(spec.period));
+            let Some((before, _, id)) = default else {
+                return Err(StoreError::Conflict(
+                    "the owner already has a budget with the same periods; change that one \
+                     instead",
+                    Value::Null,
+                ));
+            };
+            let after = set_limit(&transaction, *id, spec.limit_nanos, zone).await?;
+            record_change(
+                &transaction,
+                admin,
+                "budget.change",
+                ("budget", &id.to_string()),
+                Some(before),
+                Some(&after),
+            )
+            .await?;
+            after
+        }
     };
-    let id: i64 = row.try_get(0)?;
-    let version: i64 = row.try_get(1)?;
-    let after = definition_json(
-        id,
-        version,
-        spec.owner_kind,
-        Some(&owner),
-        spec.period,
-        spec.limit_nanos,
-        zone,
-    );
-    record_change(
-        &transaction,
-        admin,
-        "budget.create",
-        ("budget", &id.to_string()),
-        None,
-        Some(&after),
-    )
-    .await?;
     transaction.commit().await?;
-    Ok(id)
+    Ok(written)
 }
 
 /// A change of a budget's or default budget's limit, made only at the version the admin read.
@@ -386,18 +472,18 @@ fn parse_new_limit(text: &str) -> Result<i64> {
     })
 }
 
-/// Changes a budget's limit. Returns whether anything changed.
+/// Changes a budget's limit. Returns the budget as it is now, and whether anything changed.
 pub async fn change_budget(
     pool: &Pool,
     zone: &Zone,
     admin: &str,
     id: i64,
     change: &LimitChange,
-) -> Result<bool> {
+) -> Result<(Value, bool)> {
     let limit = parse_new_limit(&change.limit)?;
     let mut client = pool.get().await?;
     let transaction = budget_transaction(&mut client).await?;
-    let (before, old_limit, version) = locked_budget(&transaction, id, zone)
+    let (before, old_limit, version) = locked_budget(&transaction, id, zone, Lock::Change)
         .await?
         .ok_or(StoreError::NotFound("no budget has this id"))?;
     if version != change.version {
@@ -407,17 +493,9 @@ pub async fn change_budget(
         ));
     }
     if old_limit == limit {
-        return Ok(false);
+        return Ok((before, false));
     }
-    transaction
-        .execute(
-            "UPDATE budgets SET limit_nanos = $2, version = version + 1 WHERE id = $1",
-            &[&id, &limit],
-        )
-        .await?;
-    let (after, _, _) = locked_budget(&transaction, id, zone)
-        .await?
-        .ok_or(StoreError::NotFound("no budget has this id"))?;
+    let after = set_limit(&transaction, id, limit, zone).await?;
     record_change(
         &transaction,
         admin,
@@ -428,7 +506,7 @@ pub async fn change_budget(
     )
     .await?;
     transaction.commit().await?;
-    Ok(true)
+    Ok((after, true))
 }
 
 /// Removes a budget and its spending, at the version the admin read.
@@ -441,7 +519,7 @@ pub async fn remove_budget(
 ) -> Result<()> {
     let mut client = pool.get().await?;
     let transaction = budget_transaction(&mut client).await?;
-    let (before, _, current) = locked_budget(&transaction, id, zone)
+    let (before, _, current) = locked_budget(&transaction, id, zone, Lock::Remove)
         .await?
         .ok_or(StoreError::NotFound("no budget has this id"))?;
     if current != version {
@@ -480,7 +558,8 @@ const ADD_DEFAULT_UNLESS_SAME_PERIODS: &str = "INSERT INTO default_budgets (owne
                $3::bigint
            ) = 0)
      )
-     RETURNING id, version";
+     RETURNING id, version, owner_kind, period_kind, period_seconds,
+               floor(extract(epoch FROM period_anchor))::bigint, limit_nanos";
 
 /// Adds a default budget, received by every record of its kind created from then on.
 pub async fn create_default(
@@ -488,7 +567,7 @@ pub async fn create_default(
     zone: &Zone,
     admin: &str,
     entry: &BudgetEntry,
-) -> Result<i64> {
+) -> Result<Value> {
     let spec =
         parse_entry(entry, zone, false).map_err(|error| StoreError::Invalid(error.to_string()))?;
     let (length, anchor) = spec.period.custom_parts();
@@ -512,28 +591,18 @@ pub async fn create_default(
             Value::Null,
         ));
     };
-    let id: i64 = row.try_get(0)?;
-    let version: i64 = row.try_get(1)?;
-    let after = definition_json(
-        id,
-        version,
-        spec.owner_kind,
-        None,
-        spec.period,
-        spec.limit_nanos,
-        zone,
-    );
+    let (after, _) = default_from_row(&row, zone)?;
     record_change(
         &transaction,
         admin,
         "default_budget.create",
-        ("default_budget", &id.to_string()),
+        ("default_budget", &after["id"].to_string()),
         None,
         Some(&after),
     )
     .await?;
     transaction.commit().await?;
-    Ok(id)
+    Ok(after)
 }
 
 async fn locked_default(
@@ -557,15 +626,15 @@ async fn locked_default(
     Ok(Some((value, spec, version)))
 }
 
-/// Changes a default budget's limit. Budgets already given to records keep theirs. Returns
-/// whether anything changed.
+/// Changes a default budget's limit. Budgets already given to records keep theirs. Returns the
+/// default budget as it is now, and whether anything changed.
 pub async fn change_default(
     pool: &Pool,
     zone: &Zone,
     admin: &str,
     id: i64,
     change: &LimitChange,
-) -> Result<bool> {
+) -> Result<(Value, bool)> {
     let limit = parse_new_limit(&change.limit)?;
     let mut client = pool.get().await?;
     let transaction = budget_transaction(&mut client).await?;
@@ -579,17 +648,17 @@ pub async fn change_default(
         ));
     }
     if spec.limit_nanos == limit {
-        return Ok(false);
+        return Ok((before, false));
     }
-    transaction
-        .execute(
-            "UPDATE default_budgets SET limit_nanos = $2, version = version + 1 WHERE id = $1",
+    let row = transaction
+        .query_one(
+            "UPDATE default_budgets SET limit_nanos = $2, version = version + 1 WHERE id = $1
+             RETURNING id, version, owner_kind, period_kind, period_seconds,
+                       floor(extract(epoch FROM period_anchor))::bigint, limit_nanos",
             &[&id, &limit],
         )
         .await?;
-    let (after, _, _) = locked_default(&transaction, id, zone)
-        .await?
-        .ok_or(StoreError::NotFound("no default budget has this id"))?;
+    let (after, _) = default_from_row(&row, zone)?;
     record_change(
         &transaction,
         admin,
@@ -600,7 +669,7 @@ pub async fn change_default(
     )
     .await?;
     transaction.commit().await?;
-    Ok(true)
+    Ok((after, true))
 }
 
 /// Removes a default budget, at the version the admin read. Budgets already given to records
@@ -1057,8 +1126,9 @@ fn entry_json(spec: &BudgetSpec, zone: &Zone) -> Value {
         value["id"] = owner.as_str().into();
     }
     if let Period::Custom { length, anchor } = spec.period {
+        // With the offset, so the start names one moment even in an hour the clocks repeat.
         value["length"] = format!("{length}s").into();
-        value["start"] = local_start(anchor, length, zone).into();
+        value["start"] = zone.show(anchor).into();
     }
     value
 }
@@ -1073,6 +1143,17 @@ pub async fn export(pool: &Pool, zone: &Zone) -> Result<Value> {
         .read_only(true)
         .start()
         .await?;
+    // A file that could not be imported again is refused before anything is read.
+    let count: i64 = transaction
+        .query_one(
+            "SELECT (SELECT count(*) FROM default_budgets) + (SELECT count(*) FROM budgets)",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    if usize::try_from(count).unwrap_or(usize::MAX) > MAX_FILE_ENTRIES {
+        return Err(too_many());
+    }
     let defaults = transaction
         .query(
             "SELECT id, version, owner_kind, period_kind, period_seconds,
@@ -1109,12 +1190,25 @@ pub async fn export(pool: &Pool, zone: &Zone) -> Result<Value> {
             ))
         })
         .collect::<Result<_>>()?;
-    Ok(json!({
+    let file = json!({
         "format": EXPORT_FORMAT,
         "time_zone": zone.name(),
         "defaults": defaults,
         "budgets": budgets,
-    }))
+    });
+    if file.to_string().len() > MAX_FILE_BYTES {
+        return Err(too_many());
+    }
+    Ok(file)
+}
+
+/// The refusal of an export that could not be imported again.
+fn too_many() -> StoreError {
+    StoreError::TooLarge(format!(
+        "there are more budgets than one budget file may hold ({MAX_FILE_ENTRIES} entries, \
+         {MAX_FILE_BYTES} bytes), so an export could not be imported again; export by owner \
+         with GET /budgets instead"
+    ))
 }
 
 /// What an import changed.
@@ -1135,9 +1229,9 @@ pub fn check_file(file: &BudgetFile) -> Result<(Option<Vec<BudgetSpec>>, Vec<Bud
         )));
     }
     let count = file.budgets.len() + file.defaults.as_ref().map_or(0, Vec::len);
-    if count > MAX_IMPORT {
+    if count > MAX_FILE_ENTRIES {
         return Err(StoreError::Invalid(format!(
-            "a file may hold at most {MAX_IMPORT} budgets"
+            "a file may hold at most {MAX_FILE_ENTRIES} budgets"
         )));
     }
     let zone = Zone::named(&file.time_zone)
@@ -1221,28 +1315,16 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
         match existing {
             Some(row) => {
                 let id: i64 = row.try_get(0)?;
-                let (before, old_limit, _) =
-                    locked_budget(&transaction, id, zone)
-                        .await?
-                        .ok_or(StoreError::NotFound(
-                            "a budget disappeared during the import",
-                        ))?;
+                let (before, old_limit, _) = locked_budget(&transaction, id, zone, Lock::Change)
+                    .await?
+                    .ok_or(StoreError::NotFound(
+                        "a budget disappeared during the import",
+                    ))?;
                 if old_limit == spec.limit_nanos {
                     imported.budgets_unchanged += 1;
                     continue;
                 }
-                transaction
-                    .execute(
-                        "UPDATE budgets SET limit_nanos = $2, version = version + 1 WHERE id = $1",
-                        &[&id, &spec.limit_nanos],
-                    )
-                    .await?;
-                let (after, _, _) =
-                    locked_budget(&transaction, id, zone)
-                        .await?
-                        .ok_or(StoreError::NotFound(
-                            "a budget disappeared during the import",
-                        ))?;
+                let after = set_limit(&transaction, id, spec.limit_nanos, zone).await?;
                 record_change(
                     &transaction,
                     admin,
@@ -1262,22 +1344,12 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
                         &budget_parameters(spec, owner).as_params(),
                     )
                     .await?;
-                let id: i64 = row.try_get(0)?;
-                let version: i64 = row.try_get(1)?;
-                let after = definition_json(
-                    id,
-                    version,
-                    spec.owner_kind,
-                    Some(owner),
-                    spec.period,
-                    spec.limit_nanos,
-                    zone,
-                );
+                let (after, _, _) = budget_row(&row, zone)?;
                 record_change(
                     &transaction,
                     admin,
                     "budget.import",
-                    ("budget", &id.to_string()),
+                    ("budget", &after["id"].to_string()),
                     None,
                     Some(&after),
                 )

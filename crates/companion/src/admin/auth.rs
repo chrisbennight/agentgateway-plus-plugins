@@ -4,7 +4,8 @@
 //! access token itself, with the rules the gateway and the checks apply to callers:
 //!
 //! - **Signature.** The token's issuer must be listed in `admin.issuers`. Its signature must
-//!   verify with a key the issuer publishes in its key set (`jwks_url`), chosen by the token's
+//!   verify with a key the issuer publishes in its key set (`jwks_url`, over https unless the
+//!   issuer is marked `allow_insecure_http_for_demo`), chosen by the token's
 //!   `kid`, using only an algorithm that key is for: RSA keys with RS* or PS*, elliptic-curve keys
 //!   with the ES algorithm of their curve, and Ed25519 keys with EdDSA. Shared-secret (HMAC)
 //!   keys are never used, so a token signed with HMAC under a published public key is refused.
@@ -149,6 +150,14 @@ impl Verifier {
             .ok_or("the settings have no admin interface")?;
         let mut issuers = HashMap::new();
         for issuer in &admin.issuers {
+            if issuer.jwks_url()?.scheme() == "http" {
+                tracing::warn!(
+                    issuer = %issuer.issuer,
+                    "the admin interface fetches this issuer's signing keys over plain http \
+                     (allow_insecure_http_for_demo): anyone on the way could sign admin tokens; \
+                     use this for a local demo only"
+                );
+            }
             issuers.insert(
                 issuer.issuer.clone(),
                 Issuer {

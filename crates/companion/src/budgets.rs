@@ -1,26 +1,24 @@
 //! Budgets from the settings file: the time zone their periods follow, the default budgets of
 //! new users, teams, and organizations, and the initial budgets of named owners.
 //!
-//! The settings file gives the budgets of the first start; after that the database holds them,
-//! and the admin interface changes them. At startup, after migrations, [`apply`] writes them in
-//! one transaction:
+//! The settings file gives the budgets of the first start only; after that the database holds
+//! them, and the admin interface changes them. At startup, after migrations, [`apply`] writes them
+//! in one transaction, if no start has written them before:
 //!
 //! - **Defaults**, when the settings list them (even as an empty list), replace every row of
-//!   `default_budgets`, but only the first time any settings list them. A record created from
-//!   then on receives them (see `callers.rs`); records that already exist keep the budgets they
-//!   have. Later starts keep the stored defaults, whatever the settings say.
-//! - **Initial budgets** are added for their named owner the first time the settings name them,
-//!   and only if the owner has no budget with the same period yet (for a custom period: the same
-//!   length and the same boundaries, whichever of its starts is named). So starting again adds
-//!   nothing, a budget changed in the database is never overwritten, and one removed in the
-//!   admin interface is not added again. The owner's record is created too if it does not
-//!   exist, so an owner named here never receives the default budgets as well: its budgets are
-//!   exactly the ones listed (plus any added later).
+//!   `default_budgets`. A record created from then on receives them (see `callers.rs`).
+//! - **Initial budgets** are added for their named owner, unless the owner already has a budget
+//!   with the same period (for a custom period: the same length and the same boundaries,
+//!   whichever of its starts is named). The owner's record is created too if it does not exist,
+//!   so an owner named here never receives the default budgets as well: its budgets are exactly
+//!   the ones listed (plus any added later).
 //!
-//! Which items have been written is kept in `budget_settings_written`. Instances that start at
-//! the same time, and changes made in the admin interface, take turns through a Postgres
-//! advisory lock, so the defaults are replaced whole by one at a time and an initial budget is
-//! added once.
+//! Whether the settings' budgets have been written is one marker in `budget_settings_written`,
+//! set by the first start that writes them, whatever they list (even nothing). Every later start
+//! ignores the settings' budgets entirely, so they can never replace or add to what admins have
+//! changed without a record of it; when they differ from what is stored, the start logs that
+//! they are ignored. Instances that start at the same time, and changes made in the admin
+//! interface, take turns through a Postgres advisory lock, so exactly one start writes them.
 
 use crate::Error;
 use crate::config::{BudgetEntry, BudgetSettings};
@@ -125,9 +123,7 @@ pub fn parse_entry(entry: &BudgetEntry, zone: &Zone, named: bool) -> Result<Budg
     let period = match (entry.period.as_str(), &entry.length, &entry.start) {
         ("custom", Some(length), Some(start)) => Period::Custom {
             length: parse_length(length)?,
-            anchor: zone
-                .local_to_epoch(start)
-                .map_err(|_| "start must be a local date and time such as 2026-01-01T09:00:00")?,
+            anchor: parse_start(start, zone)?,
         },
         ("custom", _, _) => return Err("a custom period needs both length and start".into()),
         (kind @ ("hour" | "day" | "week" | "month"), None, None) => {
@@ -148,6 +144,23 @@ pub fn parse_entry(entry: &BudgetEntry, zone: &Zone, named: bool) -> Result<Budg
     })
 }
 
+/// A custom period's start: a date and time with its offset from UTC, such as
+/// `2026-11-01T01:30:00-05:00`, which names one moment; or a local date and time in `zone`, such
+/// as `2026-01-01T09:00:00`, where a time the clocks repeat is the earlier of its two moments.
+/// Exports write the offset, so a start in an hour the clocks repeat reads back exactly.
+fn parse_start(text: &str, zone: &Zone) -> Result<i64, Error> {
+    if let Ok(moment) = text.parse::<jiff::Timestamp>()
+        && moment.subsec_nanosecond() == 0
+    {
+        return Ok(moment.as_second());
+    }
+    zone.local_to_epoch(text).map_err(|_| {
+        "start must be a date and time such as 2026-01-01T09:00:00 (local time) or \
+         2026-01-01T09:00:00-05:00 (with its offset from UTC)"
+            .into()
+    })
+}
+
 /// A custom period's length, such as `6h`, `90m`, or `1h 30m`: whole seconds from one second to
 /// 366 days.
 fn parse_length(text: &str) -> Result<i64, Error> {
@@ -160,37 +173,22 @@ fn parse_length(text: &str) -> Result<i64, Error> {
     Ok(duration.as_secs())
 }
 
-/// A name for a budget's periods, the same for any two periods that divide time the same way
-/// (see [`Period::same_periods`]): the kind, and for a custom period its length and where its
-/// periods start within one length.
-pub fn period_key(period: Period) -> String {
-    match period {
-        Period::Custom { length, anchor } => {
-            format!("custom/{length}/{}", anchor.rem_euclid(length))
-        }
-        other => other.name().to_owned(),
-    }
-}
-
-/// The name under which an initial budget is recorded as written.
-fn initial_item(spec: &BudgetSpec, owner: &str) -> String {
-    format!(
-        "initial:{}:{}:{owner}",
-        spec.owner_kind.stored(),
-        period_key(spec.period)
-    )
-}
-
-/// What [`apply`] changed.
+/// What [`apply`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
+    /// Whether this start wrote the settings' budgets: the first start does, no other.
+    pub written: bool,
     /// How many default budgets are stored now, if the settings' defaults were written now.
     pub defaults: Option<usize>,
     /// How many initial budgets were added now.
     pub initial_added: usize,
+    /// For a later start: whether the settings' budgets differ from what is stored, and are
+    /// ignored.
+    pub ignored_differences: bool,
 }
 
-/// Writes the settings' default and initial budgets (see the module documentation).
+/// Writes the settings' default and initial budgets at the first start (see the module
+/// documentation).
 pub async fn apply(
     client: &mut tokio_postgres::Client,
     budgets: &Budgets,
@@ -205,21 +203,28 @@ pub async fn apply(
         .execute("SELECT pg_advisory_xact_lock($1)", &[&SETTINGS_LOCK])
         .await?;
     let mut applied = Applied::default();
-
-    if let Some(defaults) = &budgets.defaults
-        && first_time(&transaction, "defaults").await?
-    {
+    let first = transaction
+        .execute(
+            "INSERT INTO budget_settings_written (item) VALUES ('settings')
+             ON CONFLICT (item) DO NOTHING",
+            &[],
+        )
+        .await?
+        == 1;
+    if !first {
+        applied.ignored_differences = differs(&transaction, budgets).await?;
+        transaction.commit().await?;
+        return Ok(applied);
+    }
+    applied.written = true;
+    if let Some(defaults) = &budgets.defaults {
         replace_defaults(&transaction, defaults).await?;
         applied.defaults = Some(defaults.len());
     }
-
     for spec in &budgets.initial {
         let Some(owner) = &spec.owner_id else {
             continue;
         };
-        if !first_time(&transaction, &initial_item(spec, owner)).await? {
-            continue;
-        }
         create_owner(&transaction, spec.owner_kind, owner).await?;
         let added = transaction
             .execute(
@@ -233,18 +238,60 @@ pub async fn apply(
     Ok(applied)
 }
 
-/// Records `item` of the settings as written, and says whether this is the first time.
-async fn first_time(
+/// Whether the settings' budgets differ from what is stored: other defaults (when the settings
+/// list any), or an initial budget whose owner has no budget with the same periods and limit.
+async fn differs(
     transaction: &tokio_postgres::Transaction<'_>,
-    item: &str,
+    budgets: &Budgets,
 ) -> Result<bool, Error> {
-    let inserted = transaction
-        .execute(
-            "INSERT INTO budget_settings_written (item) VALUES ($1) ON CONFLICT (item) DO NOTHING",
-            &[&item],
-        )
-        .await?;
-    Ok(inserted == 1)
+    if let Some(defaults) = &budgets.defaults {
+        let rows = transaction
+            .query(
+                "SELECT owner_kind, period_kind, period_seconds,
+                        floor(extract(epoch FROM period_anchor))::bigint, limit_nanos
+                 FROM default_budgets ORDER BY id",
+                &[],
+            )
+            .await?;
+        if rows.len() != defaults.len() {
+            return Ok(true);
+        }
+        for (row, spec) in rows.iter().zip(defaults) {
+            let period = Period::from_parts(row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+            let same = OwnerKind::parse(row.try_get(0)?) == Some(spec.owner_kind)
+                && period.is_some_and(|period| period.same_periods(spec.period))
+                && row.try_get::<_, i64>(4)? == spec.limit_nanos;
+            if !same {
+                return Ok(true);
+            }
+        }
+    }
+    for spec in &budgets.initial {
+        let Some(owner) = &spec.owner_id else {
+            continue;
+        };
+        let parameters = budget_parameters(spec, owner);
+        let found = transaction
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM budgets
+                     WHERE owner_kind = $1::text AND owner_id = $2::text
+                       AND period_kind = $3::text
+                       AND period_seconds IS NOT DISTINCT FROM $4::bigint
+                       AND ($4::bigint IS NULL OR mod(
+                           floor(extract(epoch FROM period_anchor))::bigint - $5::bigint,
+                           $4::bigint
+                       ) = 0)
+                       AND limit_nanos = $6::bigint
+                 )",
+                &parameters.as_params(),
+            )
+            .await?;
+        if !found.try_get::<_, bool>(0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Creates the record of an owner if it does not exist yet, without default budgets.
@@ -264,7 +311,8 @@ pub async fn create_owner(
 
 /// Adds a budget of owner kind `$1`, owner `$2`, period kind `$3`, custom length `$4` and start
 /// `$5` (seconds since the epoch), and limit `$6`, unless the owner already has a budget with the
-/// same periods; returns the new budget's id and version, or no row.
+/// same periods; returns the new budget (its id, owner kind, owner, period kind, length, start,
+/// limit, and version), or no row.
 pub const ADD_BUDGET_UNLESS_SAME_PERIODS: &str = "INSERT INTO budgets (owner_kind, owner_id, period_kind, period_seconds, period_anchor, limit_nanos)
      SELECT $1::text, $2::text, $3::text, $4::bigint, to_timestamp($5::bigint), $6::bigint
      WHERE NOT EXISTS (
@@ -280,7 +328,8 @@ pub const ADD_BUDGET_UNLESS_SAME_PERIODS: &str = "INSERT INTO budgets (owner_kin
                $4::bigint
            ) = 0)
      )
-     RETURNING id, version";
+     RETURNING id, owner_kind, owner_id, period_kind, period_seconds,
+               floor(extract(epoch FROM period_anchor))::bigint, limit_nanos, version";
 
 /// The parameters of [`ADD_BUDGET_UNLESS_SAME_PERIODS`] for a budget of `owner`.
 pub struct BudgetParameters {
@@ -520,6 +569,40 @@ mod tests {
             .to_string();
         assert!(error.starts_with("budgets.time_zone"), "{error}");
         assert!(!error.contains("SecretValue9"), "{error}");
+    }
+
+    #[test]
+    fn a_start_with_its_offset_names_one_moment_in_a_repeated_hour() {
+        let zone = Zone::named("America/New_York").expect("zone");
+        let custom = |start: &str| BudgetEntry {
+            length: Some("2h".to_owned()),
+            start: Some(start.to_owned()),
+            ..entry("team", Some("blue"), "custom", "1")
+        };
+        let anchor = |start: &str| {
+            parse_entry(&custom(start), &zone, true)
+                .expect("valid")
+                .period
+                .custom_parts()
+                .1
+                .expect("an anchor")
+        };
+        // 01:30 on 2026-11-01 happens twice in New York: first at -04:00, then at -05:00.
+        let first = anchor("2026-11-01T01:30:00-04:00");
+        let second = anchor("2026-11-01T01:30:00-05:00");
+        assert_eq!(second - first, 3_600);
+        assert_eq!(
+            anchor("2026-11-01T01:30:00"),
+            first,
+            "a local time is the earlier"
+        );
+        assert_eq!(anchor("2026-11-01T06:30:00Z"), second);
+        // Shown with its offset, the second moment reads back as itself, so its periods are the
+        // same, not an hour apart.
+        let shown = zone.show(second);
+        assert_eq!(shown, "2026-11-01T01:30:00-05:00");
+        assert_eq!(anchor(&shown), second);
+        assert!(parse_entry(&custom("2026-11-01T01:30:00.5Z"), &zone, true).is_err());
     }
 
     #[test]

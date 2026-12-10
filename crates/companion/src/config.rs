@@ -73,19 +73,33 @@ fn default_admin_listen() -> SocketAddr {
 pub struct AdminIssuer {
     /// The issuer, exactly as in the token's `iss` claim.
     pub issuer: String,
-    /// Where the issuer publishes its signing keys (a JSON Web Key Set), over http or https.
+    /// Where the issuer publishes its signing keys (a JSON Web Key Set), over https.
     pub jwks_url: String,
     /// The audiences accepted: a token must name at least one of them in `aud`.
     pub audiences: Vec<String>,
+    /// Allows `jwks_url` to be plain http. For a local demo only: anyone who can change the keys
+    /// on the way could sign admin tokens of their own. Off by default, and warned about at
+    /// startup when on.
+    #[serde(default)]
+    pub allow_insecure_http_for_demo: bool,
 }
 
 impl AdminIssuer {
-    /// The key set's URL, checked: http or https, with a host, and without a user name, password,
-    /// or fragment.
+    /// The key set's URL, checked: https (or plain http when
+    /// `allow_insecure_http_for_demo` is set), with a host, and without a user name, password, or
+    /// fragment.
     pub fn jwks_url(&self) -> Result<reqwest::Url, Error> {
         // The parser's message can quote the URL, so it is not passed on.
         let url = reqwest::Url::parse(&self.jwks_url)
-            .map_err(|_| "jwks_url is not a valid http:// or https:// URL")?;
+            .map_err(|_| "jwks_url is not a valid https:// URL")?;
+        if url.scheme() == "http" && !self.allow_insecure_http_for_demo {
+            return Err(
+                "jwks_url must be an https:// URL: over plain http anyone on the way could swap \
+                 the signing keys and sign admin tokens; allow_insecure_http_for_demo = true \
+                 permits http for a local demo only"
+                    .into(),
+            );
+        }
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none_or(str::is_empty)
             || !url.username().is_empty()
@@ -93,8 +107,8 @@ impl AdminIssuer {
             || url.fragment().is_some()
         {
             return Err(
-                "jwks_url must be an http:// or https:// URL with a host, and without a user \
-                 name, password, or fragment"
+                "jwks_url must be an https:// URL with a host, and without a user name, \
+                 password, or fragment"
                     .into(),
             );
         }
@@ -231,7 +245,8 @@ pub struct BudgetEntry {
     /// For a custom period only: its length, such as `"6h"`, `"90m"`, or `"1h 30m"`.
     pub length: Option<String>,
     /// For a custom period only: when one of its periods starts, as a local time in
-    /// `time_zone` such as `"2026-01-01T09:00:00"`.
+    /// `time_zone` such as `"2026-01-01T09:00:00"`, or with its offset from UTC such as
+    /// `"2026-01-01T09:00:00-05:00"`.
     pub start: Option<String>,
 }
 
@@ -775,6 +790,15 @@ mod tests {
         };
         let valid = "issuer = \"https://issuer\"\njwks_url = \"https://issuer/keys\"\n\
                      audiences = [\"gateway\"]";
+        // Plain http only with the demo opt-in.
+        let http = valid.replace("https://issuer/keys", "http://issuer/keys");
+        let error = Config::parse(&admin(&http)).expect_err("http").to_string();
+        assert!(error.contains("allow_insecure_http_for_demo"), "{error}");
+        let demo = Config::parse(&admin(&format!(
+            "{http}\nallow_insecure_http_for_demo = true"
+        )))
+        .expect("http with the demo opt-in");
+        assert!(demo.admin.expect("admin").issuers[0].allow_insecure_http_for_demo);
         let config = Config::parse(&admin(valid)).expect("valid");
         let settings = config.admin.expect("admin settings");
         assert_eq!(settings.listen, "127.0.0.1:9200".parse().unwrap());

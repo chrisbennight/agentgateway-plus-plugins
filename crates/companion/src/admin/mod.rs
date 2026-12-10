@@ -80,8 +80,9 @@ pub const ROUTES: &[(&str, &str, AdminRole)] = &[
     ("POST", "/import", AdminRole::Admin),
 ];
 
-/// The largest request body accepted, in bytes: room for an import of many budgets.
-const MAX_BODY_BYTES: usize = 4 << 20;
+/// The largest request body accepted, in bytes: a budget file of the most entries an export
+/// writes (see [`store::MAX_FILE_BYTES`]).
+const MAX_BODY_BYTES: usize = store::MAX_FILE_BYTES;
 
 /// What the admin routes need.
 #[derive(Clone)]
@@ -144,6 +145,7 @@ pub fn router(state: AdminState) -> Router {
         .route(&path("/import"), post(import))
         // Runs before anything in the request is read, and only for the routes above.
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     Router::new()
         .route("/", get(page))
@@ -268,6 +270,9 @@ fn failed(failure: StoreError) -> Response {
             json_answer(StatusCode::CONFLICT, &body)
         }
         StoreError::Invalid(message) => error(StatusCode::BAD_REQUEST, "invalid", &message),
+        StoreError::TooLarge(message) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "too_large", &message)
+        }
         StoreError::Database(cause) => {
             let described = match cause.downcast_ref::<tokio_postgres::Error>() {
                 Some(database) => crate::db::describe(database),
@@ -564,12 +569,8 @@ async fn create_budget(
     bytes: Bytes,
 ) -> Response {
     let entry: BudgetEntry = answer!(body(&bytes));
-    let created = store::create_budget(&state.pool, &state.zone, &admin.id, &entry).await;
-    match created {
-        Ok(id) => match store::budget(&state.pool, &state.zone, now(), id).await {
-            Ok(value) => json_answer(StatusCode::CREATED, &value),
-            Err(error) => failed(error),
-        },
+    match store::create_budget(&state.pool, &state.zone, &admin.id, &entry).await {
+        Ok(written) => json_answer(StatusCode::CREATED, &written),
         Err(error) => failed(error),
     }
 }
@@ -583,13 +584,10 @@ async fn change_budget(
     let id = answer!(id_of(&id));
     let change: LimitChange = answer!(body(&bytes));
     match store::change_budget(&state.pool, &state.zone, &admin.id, id, &change).await {
-        Ok(changed) => match store::budget(&state.pool, &state.zone, now(), id).await {
-            Ok(mut value) => {
-                value["changed"] = changed.into();
-                ok(value)
-            }
-            Err(error) => failed(error),
-        },
+        Ok((mut written, changed)) => {
+            written["changed"] = changed.into();
+            ok(written)
+        }
         Err(error) => failed(error),
     }
 }
@@ -622,15 +620,6 @@ async fn list_defaults(State(state): State<AdminState>) -> Response {
     }
 }
 
-/// The default budget with `id`, as listed.
-async fn default_budget(state: &AdminState, id: i64) -> Result<Value, StoreError> {
-    store::default_budgets(&state.pool, &state.zone)
-        .await?
-        .into_iter()
-        .find(|item| item["id"] == id)
-        .ok_or(StoreError::NotFound("no default budget has this id"))
-}
-
 async fn create_default(
     State(state): State<AdminState>,
     axum::Extension(admin): axum::Extension<Admin>,
@@ -638,10 +627,7 @@ async fn create_default(
 ) -> Response {
     let entry: BudgetEntry = answer!(body(&bytes));
     match store::create_default(&state.pool, &state.zone, &admin.id, &entry).await {
-        Ok(id) => match default_budget(&state, id).await {
-            Ok(value) => json_answer(StatusCode::CREATED, &value),
-            Err(error) => failed(error),
-        },
+        Ok(written) => json_answer(StatusCode::CREATED, &written),
         Err(error) => failed(error),
     }
 }
@@ -655,13 +641,10 @@ async fn change_default(
     let id = answer!(id_of(&id));
     let change: LimitChange = answer!(body(&bytes));
     match store::change_default(&state.pool, &state.zone, &admin.id, id, &change).await {
-        Ok(changed) => match default_budget(&state, id).await {
-            Ok(mut value) => {
-                value["changed"] = changed.into();
-                ok(value)
-            }
-            Err(error) => failed(error),
-        },
+        Ok((mut written, changed)) => {
+            written["changed"] = changed.into();
+            ok(written)
+        }
         Err(error) => failed(error),
     }
 }

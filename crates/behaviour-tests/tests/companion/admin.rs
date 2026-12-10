@@ -37,11 +37,13 @@ fn admin_settings(issuer: &TokenIssuer) -> String {
         issuer = "{name}"
         jwks_url = "http://127.0.0.1:{port}/.well-known/jwks.json"
         audiences = ["{DEFAULT_AUDIENCE}"]
+        allow_insecure_http_for_demo = true
 
         [[admin.issuers]]
         issuer = "{UNREACHABLE_ISSUER}"
         jwks_url = "{UNREACHABLE_ISSUER}/keys"
         audiences = ["{DEFAULT_AUDIENCE}"]
+        allow_insecure_http_for_demo = true
 
         [[sign_in.admin_claims]]
         issuer = "{name}"
@@ -342,6 +344,15 @@ async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
         let content_type = headers["content-type"].to_str().expect("text");
         assert!(content_type.starts_with(kind), "{path}: {content_type}");
         let policy = headers["content-security-policy"].to_str().expect("text");
+        if path == "/ui/app.js" {
+            let (_, script, _) = admin.send("GET", path, None, None).await;
+            assert!(
+                script
+                    .as_str()
+                    .is_some_and(|text| text.contains("next_after")),
+                "the page follows the lists' next page"
+            );
+        }
         assert!(policy.contains("default-src 'none'"), "{policy}");
         assert!(policy.contains("script-src 'self'"), "{policy}");
     }
@@ -396,9 +407,12 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
         .await;
     assert_eq!(hourly["owner_id"], user);
     assert_eq!(hourly["limit"], "0.50");
-    assert_eq!(hourly["spent"], "0.00");
-    assert_eq!(hourly["remaining"], "0.50");
     assert_eq!(hourly["version"], 1);
+    assert_eq!(
+        hourly.get("spent"),
+        None,
+        "the budget as written, without spending"
+    );
     let weekly = admin
         .api(
             &ada,
@@ -656,6 +670,7 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
             format!("budget.change budget {hourly_id}"),
             format!("budget.create budget {weekly_id}"),
             format!("budget.create budget {hourly_id}"),
+            format!("user.create user {user}"),
         ]
     );
     let items = changes["items"].as_array().expect("changes");
@@ -668,6 +683,12 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
     assert_eq!(items[9]["before"], Value::Null, "a creation has no before");
     assert_eq!(items[3]["before"]["blocked"], false);
     assert_eq!(items[3]["after"]["blocked"], true);
+    // alice was first named by the budget, so her record was created as on her first request,
+    // with the default budgets there were then: none.
+    assert_eq!(
+        items[10]["after"],
+        json!({"id": user, "default_budgets": []})
+    );
     let filtered = admin
         .api(
             &ada,
@@ -809,6 +830,88 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
         json!([]),
         "nothing of it was imported"
     );
+
+    // A user first named by an admin's budget gets the default budgets, as on a first request
+    // (the default is a daily $3.00 now); a default with the same periods as the new budget takes
+    // its limit instead of being doubled.
+    let carol = "https://issuer#carol";
+    let created = admin
+        .api(
+            &ada,
+            "POST",
+            "/budgets",
+            Some(json!({"owner": "user", "id": carol, "period": "day", "limit": "7"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    assert_eq!(created["limit"], "7.00");
+    assert_eq!(created["version"], 2, "the default's copy, changed once");
+    assert_eq!(
+        checked_budgets(&admin.database, carol).await,
+        [("day".to_owned(), 7_000_000_000)]
+    );
+    let dan = "https://issuer#dan";
+    admin
+        .api(
+            &ada,
+            "POST",
+            "/budgets",
+            Some(json!({"owner": "user", "id": dan, "period": "hour", "limit": "1"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut dans = checked_budgets(&admin.database, dan).await;
+    dans.sort();
+    assert_eq!(
+        dans,
+        [
+            ("day".to_owned(), 3_000_000_000),
+            ("hour".to_owned(), 1_000_000_000)
+        ]
+    );
+    let created_records = admin
+        .api(
+            &ada,
+            "GET",
+            "/changes?target_kind=user",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let dan_created = &created_records["items"][0];
+    assert_eq!(dan_created["action"], "user.create");
+    assert_eq!(dan_created["target_id"], dan);
+    assert_eq!(dan_created["after"]["default_budgets"][0]["limit"], "3.00");
+
+    // A custom budget whose periods start in the hour New York's clocks repeat (01:30 on
+    // 2026-11-01, the second time, at -05:00) is exported with its offset and imported again
+    // without moving its boundaries or adding a second budget.
+    let night = json!({"format": "agentgateway-plus budgets 1", "time_zone": "America/New_York",
+                       "budgets": [{"owner": "team", "id": "night", "period": "custom",
+                                    "length": "2h", "start": "2026-11-01T01:30:00-05:00",
+                                    "limit": "1"}]});
+    let imported = admin
+        .api(&ada, "POST", "/import", Some(night.clone()), StatusCode::OK)
+        .await;
+    assert_eq!(imported["budgets_created"], 1);
+    let exported = admin
+        .api(&ada, "GET", "/export", None, StatusCode::OK)
+        .await;
+    let entry = exported["budgets"]
+        .as_array()
+        .expect("budgets")
+        .iter()
+        .find(|entry| entry["id"] == "night")
+        .expect("the night team's budget")
+        .clone();
+    assert_eq!(entry["start"], "2026-11-01T06:30:00Z", "{entry}");
+    for file in [night, exported] {
+        let again = admin
+            .api(&ada, "POST", "/import", Some(file), StatusCode::OK)
+            .await;
+        assert_eq!(again["budgets_created"], 0, "{again}");
+        assert_eq!(again["budgets_changed"], 0, "{again}");
+    }
 }
 
 /// A caller's recent requests show each request's decisions and its cost once charged, and the
@@ -908,4 +1011,52 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Export and import hold to one limit, so every export can be imported again: with more
+/// budgets than a file may hold, the export is refused with 422 (`too_large`), and so is an
+/// import of a file that large (400).
+#[tokio::test(flavor = "multi_thread")]
+async fn export_and_import_hold_to_one_limit() {
+    let admin = Admin::start().await;
+    let ada = admin.token("ada", &["gateway-admin"]);
+    let limit = companion::admin::store::MAX_FILE_ENTRIES;
+    admin
+        .database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             SELECT 'team', 'team-' || n, 'day', 1000000000 FROM generate_series(1, {limit}) n"
+        ))
+        .await;
+    let file = admin
+        .api(&ada, "GET", "/export", None, StatusCode::OK)
+        .await;
+    assert_eq!(file["budgets"].as_array().expect("budgets").len(), limit);
+    // The exported file imports again, changing nothing.
+    let imported = admin
+        .api(&ada, "POST", "/import", Some(file.clone()), StatusCode::OK)
+        .await;
+    assert_eq!(imported["budgets_unchanged"], limit);
+
+    admin
+        .database
+        .execute(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             VALUES ('team', 'one-more', 'day', 1000000000)",
+        )
+        .await;
+    let (status, answer, _) = admin
+        .send("GET", &format!("{API}/export"), Some(&ada), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["type"], "too_large");
+    let mut larger = file;
+    larger["budgets"]
+        .as_array_mut()
+        .expect("budgets")
+        .push(json!({"owner": "team", "id": "one-more", "period": "day", "limit": "1"}));
+    let (status, answer, _) = admin
+        .send("POST", &format!("{API}/import"), Some(&ada), Some(larger))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
 }

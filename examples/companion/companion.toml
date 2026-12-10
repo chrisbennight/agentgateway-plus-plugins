@@ -60,6 +60,10 @@ listen = "0.0.0.0:9200"
 issuer = "http://keycloak:8080/realms/agw-plus"
 jwks_url = "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs"
 audiences = ["agw-plus-gateway"]
+# DEMO ONLY: the example Keycloak serves plain http, so its keys are fetched over http, and the
+# service warns about it at startup. Anyone who could change the keys on the way could sign admin
+# tokens of their own. Use an https:// jwks_url and leave this out anywhere else.
+allow_insecure_http_for_demo = true
 
 # Only these claim values grant a role: erin (gateway-admin) may make changes, and frank
 # (gateway-viewer) may only read. Every other token is refused with 403.

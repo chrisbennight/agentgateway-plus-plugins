@@ -812,7 +812,7 @@
         ]
       },
       "post": {
-        "summary": "Add a budget for a named owner",
+        "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead",
         "x-required-role": "admin",
         "security": [
           {
@@ -821,7 +821,7 @@
         ],
         "responses": {
           "201": {
-            "description": "The budget added.",
+            "description": "The budget as written, without spending.",
             "content": {
               "application/json": {
                 "schema": {
@@ -916,7 +916,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The budget now; `changed` is false when the limit was already so.",
+            "description": "The budget as written (or as it is, when `changed` is false), without spending.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1051,7 +1051,7 @@
         ],
         "responses": {
           "201": {
-            "description": "The default budget added.",
+            "description": "The default budget as written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1110,7 +1110,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The default budget now.",
+            "description": "The default budget as written (or as it is, when `changed` is false).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1437,7 +1437,8 @@
                 "budget",
                 "default_budget",
                 "user",
-                "team"
+                "team",
+                "organization"
               ]
             }
           },
@@ -1473,7 +1474,7 @@
     },
     "/api/v1/export": {
       "get": {
-        "summary": "Every default budget and budget as a budget file",
+        "summary": "Every default budget and budget as a budget file; refused with 422 when there are more than one file may hold (10,000 entries or 16 MiB), so every export can be imported again",
         "x-required-role": "viewer",
         "security": [
           {
@@ -1502,13 +1503,23 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "description": "More budgets than one file may hold.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
     },
     "/api/v1/import": {
       "post": {
-        "summary": "Import a budget file: add or update each budget it names, and replace the defaults if it has them",
+        "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists",
         "x-required-role": "admin",
         "security": [
           {
@@ -1581,7 +1592,8 @@
                   "unavailable",
                   "not_found",
                   "conflict",
-                  "invalid"
+                  "invalid",
+                  "too_large"
                 ]
               },
               "message": {
@@ -1686,7 +1698,7 @@
           },
           "start": {
             "type": "string",
-            "description": "When one of a custom period's periods starts, as local time in the time zone, such as `\"2026-01-01T09:00:00\"`."
+            "description": "When one of a custom period's periods starts: with its offset from UTC, such as `\"2026-11-01T01:30:00-05:00\"` (exports write this form, which names one moment even in an hour the clocks repeat), or as a local time in the time zone, such as `\"2026-01-01T09:00:00\"`."
           }
         }
       },
@@ -1899,7 +1911,8 @@
           "action": {
             "type": "string",
             "examples": [
-              "budget.change"
+              "budget.change",
+              "user.create"
             ]
           },
           "target_kind": {
@@ -1907,7 +1920,8 @@
               "budget",
               "default_budget",
               "user",
-              "team"
+              "team",
+              "organization"
             ]
           },
           "target_id": {

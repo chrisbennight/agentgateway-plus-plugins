@@ -18,11 +18,12 @@ CREATE TABLE admin_changes (
     -- Who made the change: `issuer#subject` of the admin's verified access token.
     admin text NOT NULL,
     -- What was done, such as `budget.create`, `budget.change`, `budget.remove`, `user.block`,
-    -- `team.unblock`, `default_budget.create`, or `budgets.import`.
+    -- `team.unblock`, `user.create`, `default_budget.create`, or `budget.import`.
     action text NOT NULL,
-    -- What was changed: `budget`, `default_budget`, `user`, or `team`, and its id.
+    -- What was changed: `budget`, `default_budget`, `user`, `team`, or `organization`, and its
+    -- id.
     target_kind text NOT NULL
-        CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team')),
+        CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team', 'organization')),
     target_id text NOT NULL,
     -- The target as it was before the change and as it is after it; empty before a creation
     -- and after a removal.
@@ -39,19 +40,21 @@ CREATE TRIGGER admin_changes_no_truncate
     BEFORE TRUNCATE ON admin_changes
     FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change();
 
--- Which budgets of the settings file have been written. The file gives the budgets of the first
--- start; after that the database holds them, and the admin interface changes them. So each
--- default list and each initial budget is written at most once, and one removed in the admin
--- interface is not added again at the next start.
+-- Whether the settings file's budgets have been written. The file gives the budgets of the
+-- first start only; after that the database holds them, and the admin interface changes them.
+-- The first start that writes them adds the one row `settings`; later starts find it and ignore
+-- the file's budgets.
 CREATE TABLE budget_settings_written (
-    -- `defaults`, or `initial:<owner kind>:<period>:<owner id>` for an initial budget.
-    item text PRIMARY KEY,
+    item text PRIMARY KEY CHECK (item = 'settings'),
     written_at timestamptz NOT NULL DEFAULT now()
 );
--- A database used before this migration has already had its stored defaults written by the
--- settings at every start; the settings' defaults no longer replace them.
+-- A database used before this migration has had the settings' budgets written at every start
+-- (a used database has records or budgets); for it, that was the first start.
 INSERT INTO budget_settings_written (item)
-SELECT 'defaults' WHERE EXISTS (SELECT 1 FROM default_budgets);
+SELECT 'settings'
+WHERE EXISTS (SELECT 1 FROM budgets) OR EXISTS (SELECT 1 FROM default_budgets)
+   OR EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM teams)
+   OR EXISTS (SELECT 1 FROM organizations);
 
 -- Looking up decisions by request id, and a caller's requests, newest first. Only gateway
 -- checks are indexed by caller: each request has exactly one, and its id leads to the others.

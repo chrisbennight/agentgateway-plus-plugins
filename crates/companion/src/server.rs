@@ -214,12 +214,20 @@ pub async fn start(
                 }
             }
         };
-        tracing::info!(
-            time_zone = budgets.zone.name(),
-            default_budgets = ?written.defaults,
-            initial_budgets_added = written.initial_added,
-            "budget settings are in place"
-        );
+        if written.written {
+            tracing::info!(
+                time_zone = budgets.zone.name(),
+                default_budgets = ?written.defaults,
+                initial_budgets_added = written.initial_added,
+                "the settings' budgets are written; from now on the database holds them"
+            );
+        } else if written.ignored_differences {
+            tracing::warn!(
+                "the settings' budgets differ from the stored ones and are ignored: they apply \
+                 only at the first start; change budgets in the admin interface, or import a \
+                 budget file"
+            );
+        }
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
         readiness.watch_audit(pipeline.audit.health());

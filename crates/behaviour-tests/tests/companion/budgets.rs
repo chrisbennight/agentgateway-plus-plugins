@@ -1,8 +1,8 @@
-//! Budget settings against Postgres: the settings' defaults replace the stored ones at the first
-//! start that lists them and go to callers first seen afterwards; initial budgets are added once,
-//! even by instances starting at the same time, and their owners do not also receive the
-//! defaults. After that the database holds the budgets: later starts change nothing, and a
-//! budget removed is not added again.
+//! Budget settings against Postgres: the first start writes the settings' budgets, once, even
+//! when instances start at the same time: the defaults replace the stored ones and go to callers
+//! first seen afterwards, and initial budgets are added without their owners also receiving the
+//! defaults. After that the database holds the budgets: later starts change nothing, whatever the
+//! settings list, and say when the settings differ.
 
 use std::time::Duration;
 
@@ -152,12 +152,16 @@ async fn settings_budgets_are_written_once_and_defaults_go_to_new_callers() {
     ];
     assert_eq!(stored_budgets(&database).await, initial);
 
-    // A changed budget is never overwritten by a later start.
+    // A later start with the same settings writes nothing and finds nothing different.
+    let again = apply_on(&database.pool, &settings).await.expect("applied");
+    assert!(!again.written && !again.ignored_differences, "{again:?}");
+    // A changed budget is never overwritten by a later start, which says the settings differ.
     database
         .execute("UPDATE budgets SET limit_nanos = 7 WHERE owner_id = 'acme'")
         .await;
     let again = apply_on(&database.pool, &settings).await.expect("applied");
     assert_eq!(again.initial_added, 0);
+    assert!(again.ignored_differences);
     assert_eq!(
         stored_budgets(&database).await,
         ["org acme day - - 7", "team blue custom 20 1767205800 5000"]
@@ -201,6 +205,7 @@ async fn settings_budgets_are_written_once_and_defaults_go_to_new_callers() {
         .await
         .expect("applied");
     assert_eq!(again.defaults, None);
+    assert!(again.ignored_differences);
     assert_eq!(stored_defaults(&database).await.len(), 2);
 
     // An initial budget removed (as in the admin interface) is not added again by a later start.
@@ -225,33 +230,69 @@ fn budgets_text_without_defaults() -> String {
     format!("{}{}", &SETTINGS[..start], &SETTINGS[end..])
 }
 
-/// An initial custom budget whose configured start moves by a whole number of periods names the
-/// same periods, so a later start adds no second budget; a start that changes the boundaries
-/// does add one.
+/// Only the first start writes the settings' budgets, even one that lists none: a later start
+/// neither adds an initial budget nor replaces defaults (here, ones added in the admin interface
+/// after a first start that listed no defaults) with an empty list. It says the settings differ,
+/// except for a custom start moved by a whole number of periods, which names the same periods.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_custom_start_moved_by_whole_periods_adds_no_second_budget() {
+async fn only_the_first_start_writes_the_settings_budgets() {
     let database = Database::migrated().await;
-    let custom = |start: &str| {
-        budgets_of(&format!(
-            "[budgets]\n[[budgets.initial]]\nowner = \"team\"\nid = \"blue\"\n\
-             period = \"custom\"\nlength = \"6h\"\nstart = \"{start}\"\nlimit = \"1\"\n"
-        ))
-    };
-    let first = apply_on(&database.pool, &custom("2026-01-01T00:00:00"))
+    let first = apply_on(&database.pool, &budgets_of("[budgets]\n"))
         .await
         .expect("applied");
-    assert_eq!(first.initial_added, 1);
-    for (start, added) in [
-        ("2026-01-01T06:00:00", 0),
-        ("2025-12-30T18:00:00", 0),
-        ("2026-01-01T01:00:00", 1),
+    assert!(first.written);
+    assert_eq!(first.defaults, None);
+    // A default added later, as in the admin interface.
+    database
+        .execute(
+            "INSERT INTO default_budgets (owner_kind, period_kind, limit_nanos)
+             VALUES ('user', 'day', 5)",
+        )
+        .await;
+    let custom = |start: &str| {
+        format!(
+            "[[budgets.initial]]\nowner = \"team\"\nid = \"blue\"\n\
+             period = \"custom\"\nlength = \"6h\"\nstart = \"{start}\"\nlimit = \"1\"\n"
+        )
+    };
+    let later = apply_on(
+        &database.pool,
+        &budgets_of(&format!(
+            "[budgets]\ndefaults = []\n{}",
+            custom("2026-01-01T00:00:00")
+        )),
+    )
+    .await
+    .expect("applied");
+    assert!(!later.written);
+    assert_eq!((later.defaults, later.initial_added), (None, 0));
+    assert!(later.ignored_differences);
+    assert_eq!(stored_defaults(&database).await, ["user day 5"]);
+    assert!(stored_budgets(&database).await.is_empty());
+
+    // With the budget in place, a start moved by whole periods names the same periods; one that
+    // moves the boundaries differs.
+    database
+        .execute(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, period_seconds,
+                                  period_anchor, limit_nanos)
+             VALUES ('team', 'blue', 'custom', 21600, '2026-01-01T00:00:00Z', 1000000000)",
+        )
+        .await;
+    for (start, differs) in [
+        ("2026-01-01T06:00:00", false),
+        ("2025-12-30T18:00:00", false),
+        ("2026-01-01T01:00:00", true),
     ] {
-        let applied = apply_on(&database.pool, &custom(start))
-            .await
-            .expect("applied");
-        assert_eq!(applied.initial_added, added, "{start}");
+        let applied = apply_on(
+            &database.pool,
+            &budgets_of(&format!("[budgets]\n{}", custom(start))),
+        )
+        .await
+        .expect("applied");
+        assert_eq!(applied.ignored_differences, differs, "{start}");
+        assert_eq!(applied.initial_added, 0, "{start}");
     }
-    assert_eq!(stored_budgets(&database).await.len(), 2);
 }
 
 /// A stop requested while startup waits for another instance holding the budget settings' lock

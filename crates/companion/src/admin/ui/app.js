@@ -62,7 +62,8 @@ function button(label, action) {
 }
 
 // Fills a table with a header row and one row per item; `columns` are [heading, item => value].
-function fill(tableId, columns, items) {
+// With `more`, a function loading the next page, a "More" button below the rows adds its rows.
+function fill(tableId, columns, items, more) {
   const table = element(tableId);
   table.replaceChildren();
   const head = document.createElement("tr");
@@ -72,6 +73,15 @@ function fill(tableId, columns, items) {
     head.appendChild(th);
   }
   table.appendChild(head);
+  if (items.length === 0) {
+    const row = document.createElement("tr");
+    cell(row, "Nothing found.").colSpan = columns.length;
+    table.appendChild(row);
+  }
+  addRows(table, columns, items, more);
+}
+
+function addRows(table, columns, items, more) {
   for (const item of items) {
     const row = document.createElement("tr");
     for (const [, value] of columns) {
@@ -79,11 +89,28 @@ function fill(tableId, columns, items) {
     }
     table.appendChild(row);
   }
-  if (items.length === 0) {
+  if (more) {
     const row = document.createElement("tr");
-    cell(row, "Nothing found.").colSpan = columns.length;
+    cell(row, button("More", async () => {
+      const next = await more();
+      row.remove();
+      addRows(table, columns, next.items, next.more);
+    })).colSpan = columns.length;
     table.appendChild(row);
   }
+}
+
+// Loads one page of a list from `path` (which may already have a query) after the cursor
+// `after`, and returns its items and, if there are more, a function loading the next page.
+async function page(path, after) {
+  const separator = path.includes("?") ? "&" : "?";
+  const query = after === undefined ? "" : separator + "after=" + encodeURIComponent(after);
+  const answer = await call("GET", path + query);
+  const next = answer.next_after;
+  return {
+    items: answer.items,
+    more: next === null || next === undefined ? undefined : () => page(path, next),
+  };
 }
 
 const isAdmin = () => role === "admin";
@@ -102,13 +129,13 @@ async function listRecords() {
   const kind = element("records-kind").value;
   const search = element("records-search").value.trim();
   const query = search ? "?search=" + encodeURIComponent(search) : "";
-  const answer = await call("GET", "/" + kind + query);
+  const first = await page("/" + kind + query);
   const columns = [["Id", (item) => item.id], ["Created", (item) => item.created_at]];
   if (kind !== "organizations") {
     columns.push(["Blocked", (item) => (item.blocked ? "blocked" : "")]);
   }
   columns.push(["", (item) => recordActions(kind, item)]);
-  fill("records-table", columns, answer.items);
+  fill("records-table", columns, first.items, first.more);
 }
 
 function recordActions(kind, item) {
@@ -169,7 +196,7 @@ async function listBudgets() {
   if (owner) query.set("owner", owner);
   if (ownerId) query.set("owner_id", ownerId);
   const text = query.toString();
-  const answer = await call("GET", "/budgets" + (text ? "?" + text : ""));
+  const first = await page("/budgets" + (text ? "?" + text : ""));
   fill("budgets-table", [
     ["Owner", (item) => item.owner + " " + item.owner_id],
     ["Period", periodText],
@@ -178,7 +205,7 @@ async function listBudgets() {
     ["Remaining", (item) => item.remaining],
     ["Resets at", (item) => item.resets_at],
     ["", (item) => removeButton(item, "/budgets/" + item.id, listBudgets)],
-  ], answer.items);
+  ], first.items, first.more);
 }
 
 function newEntry(named) {

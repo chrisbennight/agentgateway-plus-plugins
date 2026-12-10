@@ -95,8 +95,9 @@ listen = "127.0.0.1:9200"     # optional; this machine only by default
 
 [[admin.issuers]]             # whose access tokens admins sign in with
 issuer = "https://issuer.example"
-jwks_url = "https://issuer.example/keys"   # its published signing keys, http or https
+jwks_url = "https://issuer.example/keys"   # its published signing keys; https only
 audiences = ["agw-plus-gateway"]           # a token must name one of these in aud
+# allow_insecure_http_for_demo = true      # DEMO ONLY: permits an http:// jwks_url (see below)
 
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
@@ -413,24 +414,25 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   with a `retry-after` header giving the seconds until then. `owner` is `user`, `team`, or
   `organization`; `period` is `hour`, `day`, `week`, `month`, or `custom` (with
   `period_seconds`).
-- **The settings file provides the budgets of the first start; after that the database holds
-  them** ([`src/budgets.rs`](src/budgets.rs)), and [the admin interface](#the-admin-interface)
-  changes them. At startup, in one transaction that instances starting together take turns at:
-  - `budgets.defaults`, the first time any settings list them (even empty), replace the stored
-    default budgets, which each user, team, or organization receives when first seen. Later
-    starts keep the stored defaults, whatever the settings say. Owners seen earlier keep the
+- **The settings file provides the budgets of the first start only; after that the database
+  holds them** ([`src/budgets.rs`](src/budgets.rs)), and [the admin interface](#the-admin-interface)
+  changes them. The first start, in one transaction that instances starting together take turns
+  at, writes:
+  - `budgets.defaults`, when listed (even empty), in place of the stored default budgets, which
+    each user, team, or organization receives when first seen. Owners seen earlier keep the
     budgets they have.
-  - `budgets.initial` adds each listed budget of a named owner the first time the settings name
-    it, and only if that owner has no budget with the same period yet. So starting again adds
-    nothing, a budget changed in the database is never overwritten, and one removed in the admin
-    interface is not added again. The owner's record is created too, so an owner named here does
-    not also receive the defaults: it has exactly the budgets listed for it (plus any added
-    later), never the defaults of its kind, even when its first request comes later.
+  - `budgets.initial`: each listed budget of a named owner, unless that owner already has a budget
+    with the same period. The owner's record is created too, so an owner named here does not also
+    receive the defaults: it has exactly the budgets listed for it (plus any added later), never
+    the defaults of its kind, even when its first request comes later.
 
-  Which items of the settings have been written is kept in `budget_settings_written`. A database
-  used before this rule existed already had its defaults written at every start, so its stored
-  defaults are kept. To load budgets from a file after the first start, import a budget file
-  through the admin interface.
+  The first start that writes the settings' budgets sets one marker in
+  `budget_settings_written`, whatever the settings list (even nothing). Every later start ignores
+  the settings' budgets entirely: it never replaces or adds to what admins have changed (which
+  the admin interface records), and when the settings differ from what is stored it logs a
+  warning that they are ignored. A database used before this rule existed already had the
+  settings written at every start, so it counts as written. To load budgets from a file after the
+  first start, import a budget file through the admin interface.
 
 ## Cost reports
 
@@ -520,8 +522,11 @@ role: **admin** may read and change, **viewer** may only read.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or a
   viewer on a changing endpoint (every `POST`, `PATCH`, and `DELETE`): 403. Both are decided
   before anything else in the request is read.
-- Signing keys are fetched over http or https (TLS with rustls, checking certificates against the
-  operating system's trusted ones), cached per issuer, fetched again after 15 minutes or when a
+- Signing keys are fetched over https (TLS with rustls, checking certificates against the
+  operating system's trusted ones). A `jwks_url` that is plain http is refused, because anyone
+  who could change the keys on the way could sign admin tokens of their own, unless the issuer
+  sets `allow_insecure_http_for_demo = true`: for a local demo only (the Compose stack's Keycloak
+  serves plain http), and warned about in the log at every start. Keys are cached per issuer, fetched again after 15 minutes or when a
   token names a key not yet seen (at most once a minute), without following redirects. When a
   fetch fails, the keys of the last successful fetch are used for up to an hour; past that, or
   with no keys yet, tokens are refused with 503, because the service cannot tell a valid one from
@@ -537,16 +542,16 @@ role: **admin** may read and change, **viewer** may only read.
 | `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | viewer | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
 | `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | admin | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
 | `GET /budgets` | viewer | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. |
-| `POST /budgets` | admin | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. The owner's record is created if needed, without default budgets. |
+| `POST /budgets` | admin | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
 | `GET /budgets/{id}` | viewer | One budget with its spending. |
-| `PATCH /budgets/{id}` | admin | Change the limit: `{"version": 1, "limit": "7.50"}`. |
+| `PATCH /budgets/{id}` | admin | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
 | `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
 | `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
 | `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
 | `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's and the last server check's decision, the outcome, and its cost once charged. |
 | `GET /decisions?request_id=` | viewer | Every audit log decision of one request; or, with `user` or `team` instead, the decisions of the caller's latest requests. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
-| `GET /export` | viewer | Every default budget and budget as a budget file. |
+| `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
 
 A budget or default budget answer includes its `version`, which counts its changes. A change or
@@ -560,6 +565,10 @@ after the change as JSON (empty before a creation and after a removal). A reques
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
 of a record younger than six months. `GET /changes` shows the records.
+
+**Removing a budget and charging.** Charging locks the budgets it adds to against removal
+until it commits. A removal in progress makes a charge wait and then skip the removed budget, so
+it never fails the other charges of its batch; a limit change does not make charging wait.
 
 **Changes apply at once.** Nothing the checks read is cached: the gateway check reads the
 blocked flags of the caller's user and team on every request, and the server check reads every
@@ -576,21 +585,28 @@ change applies from its next server check.
  "defaults": [{"owner": "user", "period": "hour", "limit": "0.50"}],
  "budgets": [{"owner": "team", "id": "ml-platform", "period": "day", "limit": "1.00"},
              {"owner": "team", "id": "blue", "period": "custom", "length": "21600s",
-              "start": "2026-01-01T06:00:00", "limit": "2.00"}]}
+              "start": "2026-01-01T06:00:00Z", "limit": "2.00"}]}
 ```
 
-Each entry is written as in the settings file; custom starts are local times in `time_zone`.
+Each entry is written as in the settings file. Custom starts are written with their offset from
+UTC, so a start in an hour the clocks repeat names one moment and reads back exactly; a start
+without an offset is read as local time in `time_zone` (the earlier moment of a repeated hour).
+One file holds at most 10,000 entries and 16 MiB, on export and on import alike, so every export
+can be imported again; with more budgets than that, the export is refused rather than written
+in a form that could not be restored. An import of 10,000 entries takes about a minute and holds
+up other budget changes meanwhile.
 `POST /import` takes such a file and, in one transaction: gives each named owner's budget the
 file's limit if the owner has a budget with the same periods, or adds it otherwise (budgets the
 file does not name are kept); and, if the file has `defaults`, replaces the stored defaults with
-them. Each change is recorded like the same change made by hand. A file with an error, or with
-two budgets of one owner and period, is refused whole.
+them. Owners not seen yet are created without default budgets, so the file restores exactly the
+budgets it lists. Each change is recorded like the same change made by hand. A file with an
+error, or with two budgets of one owner and period, is refused whole.
 
 **The web page.** `/` serves a page (static HTML, a script, and a style sheet built into the
 binary, loading nothing from elsewhere) that calls the API above with a token the admin pastes.
 It keeps the token in memory only, so reloading the page signs out. It lists and searches users,
 teams, and organizations and blocks or unblocks them; lists budgets with their spending and
-changes, removes, or adds them (also as defaults); shows a caller's requests, a request's audit
+changes, removes, or adds them (also as defaults), a page at a time with a "More" button; shows a caller's requests, a request's audit
 log decisions, and the record of changes; and exports and imports budget files. A viewer sees no
 buttons that change anything (and the API refuses them anyway). The page, its script and style,
 and the OpenAPI document hold no data and are served without a token. Every answer carries a

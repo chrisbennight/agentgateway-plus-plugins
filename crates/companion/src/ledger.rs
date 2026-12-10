@@ -501,11 +501,17 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
         return Ok(outcome);
     }
 
+    // The budgets are locked against removal until the charge commits, in id order so that
+    // batches cannot deadlock. A budget being removed is waited for and then skipped, so its
+    // removal can never make the usage rows below break their reference and fail the whole
+    // batch. Limit changes take a lock that does not conflict with this one.
     let budgets_statement = transaction
         .prepare_cached(
             "SELECT id, owner_kind, owner_id, period_kind, period_seconds,
                     floor(extract(epoch FROM period_anchor))::bigint, limit_nanos
-             FROM budgets WHERE id = ANY($1::bigint[])",
+             FROM budgets WHERE id = ANY($1::bigint[])
+             ORDER BY id
+             FOR KEY SHARE",
         )
         .await?;
     let budget_rows = transaction
