@@ -1524,7 +1524,20 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     );
 
     // alice may chat, but her team may not use the fallback: while the primary fails she gets
-    // no answer, and every attempt on the fallback is refused at its server check.
+    // no answer, and every attempt on the fallback is refused at its server check. The fallback
+    // server itself logs every request it receives, and receives none of hers.
+    let fallback_requests = |stack: &Stack| {
+        stack
+            .compose_ok(&["logs", "--no-color", "mock-model-fallback"])
+            .lines()
+            .filter(|line| line.contains("model=\"general-chat\""))
+            .count()
+    };
+    let fallback_before = fallback_requests(&stack);
+    assert!(
+        fallback_before > 0,
+        "the fallback server logs the requests it answers, such as carol's"
+    );
     let cutoff = last_audit_id(&stack);
     let mut statuses = Vec::new();
     for _ in 0..5 {
@@ -1551,6 +1564,11 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     assert!(
         statuses.contains(&StatusCode::FORBIDDEN),
         "alice is refused by the fallback's server check: {statuses:?}"
+    );
+    assert_eq!(
+        fallback_requests(&stack),
+        fallback_before,
+        "the fallback server received none of alice's requests"
     );
 
     // bob may not use the chat model at all: refused at the gateway check, no server tried.

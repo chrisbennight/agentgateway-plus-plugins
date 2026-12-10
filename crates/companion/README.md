@@ -431,7 +431,9 @@ was the same shared Apple M6 laptop (12 cores; Docker in a Colima virtual machin
 12 GB), with a host load average of 4.3 to 6.3 and a virtual machine load average of 3.7 to 12;
 one disk flush took 0.14 to 0.28 ms. Each row is 30 seconds after 5 seconds of warm-up. "Added"
 is the time the two checks add to a request: the latency with the checks minus the gateways
-alone (`baseline`) in the same run and at the same concurrency.
+alone (`baseline`) in the same run and at the same concurrency. The latencies are of answered
+requests (status 200) only; requests refused with 403, such as those in the first run below, are
+counted separately and are not in these percentiles.
 
 | Concurrent requests | Run | Gateways alone: median / slowest 1% | Both checks with Cedar: requests/s, median / slowest 1% | Added by both checks with Cedar: median / slowest 1% | Without Cedar (`companion`, first run): added median / slowest 1% |
 |---|---|---|---|---|---|

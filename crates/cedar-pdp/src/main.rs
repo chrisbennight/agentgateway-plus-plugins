@@ -219,13 +219,16 @@ async fn reload_on_hangup(
                 for warning in store.warnings() {
                     tracing::warn!("{warning}");
                 }
+                let (version, policies) = (store.version().to_owned(), store.policy_ids().count());
+                // Swapped before the log line, so a decision made after the line is read always
+                // uses the new policies.
+                state.replace_store(store);
                 tracing::info!(
-                    policy_version = store.version(),
+                    policy_version = version,
                     previous_policy_version = current.version(),
-                    policies = store.policy_ids().count(),
+                    policies,
                     "reloaded the Cedar schema and policies"
                 );
-                state.replace_store(store);
             }
             Ok(Err(error)) => {
                 tracing::error!(
