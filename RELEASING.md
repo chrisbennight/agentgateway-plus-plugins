@@ -119,12 +119,32 @@ Nothing becomes the release until every check has passed:
 
 ## When a release fails
 
-Do not move or reuse a tag. Fix the problem on `main` and release a new version (or a new
-pre-release, such as `v0.2.0-rc.2`). A failed run can leave untagged images in GHCR; they are
-neither signed nor tagged, and can be deleted from the package's settings.
+Do not move or reuse a tag. What to do depends on the job that failed, shown on the run's page
+under Actions, "Release". "Re-run failed jobs" re-runs only the failed jobs and those after them,
+and keeps the image digests the build job recorded; never use "Re-run all jobs", which would build
+new images with new digests.
 
-If only the last job, "Create the GitHub release", failed, re-run that job: everything before it
-has already succeeded.
+- **"Check the tag and verify agentgateway's signature", "Build the images and push them by
+  digest", "Scan the images for known vulnerabilities", or "End-to-end tests against the images
+  being released".** Nothing was published: at most, untagged and unsigned images sit in GHCR, and
+  nobody can find them by version. Fix the cause on `main` and release a new version (or a new
+  pre-release, such as `v0.2.0-rc.2`). The untagged images can be deleted from each package's
+  settings. Re-run failed jobs only when the cause was outside the code, such as a registry outage
+  or a flaky test, and the run is otherwise sound.
+- **"Sign, attest, and tag the images", before its "Tag the images" step.** The images may already
+  carry signatures and attestations, but have no version tags and no release; anyone verifying
+  them finds them signed for this tag, from a commit on `main`, which is true. Re-run failed jobs:
+  the job signs and attests the same digests again (a second, equally valid signature and
+  attestation; nothing is overwritten), verifies them, and tags them.
+- **"Sign, attest, and tag the images", in its "Tag the images" step.** Both images were verified
+  before any tag was set, but a registry sets one tag at a time, so some of the four version tags
+  may already point to the verified digests while others are missing. Re-run failed jobs: setting
+  a tag again to the same digest changes nothing, so the run completes the missing tags and checks
+  all four.
+- **"Create the GitHub release".** Both images are signed, attested, and tagged; only the GitHub
+  release with its notes and `images.json` is missing. Re-run failed jobs to create it.
+
+In every case the version tags, once set, point only to the digests the checks passed.
 
 ### A vulnerability blocks the release
 

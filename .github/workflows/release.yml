@@ -15,9 +15,11 @@ on:
 
 permissions: {}
 
-# One release at a time, and never cancel one half way through publishing.
+# Every tag gets its own run, and a run is never cancelled half way through publishing. Runs for
+# different tags may overlap safely: each builds, signs, and tags its own digests under its own
+# version tags, and creates its own GitHub release, so nothing they write is shared.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -358,23 +360,29 @@ jobs:
         run: |
           deploy/verify-release-image.sh "${COMPANION}@${COMPANION_DIGEST}" "$GITHUB_REF_NAME"
           deploy/verify-release-image.sh "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "$GITHUB_REF_NAME"
-      # Only now do the images become findable by version: the release version, and the release
-      # version with the agentgateway version it was tested against.
+      # Only now, with both images verified, do they become findable by version: the release
+      # version, and the release version with the agentgateway version it was tested against.
+      # A registry cannot set several tags at once, so a failure here can leave some tags set;
+      # setting a tag again to the same digest changes nothing, so re-running this job finishes
+      # the work (see "When a release fails" in RELEASING.md).
       - name: Tag the images
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           AGENTGATEWAY_VERSION: ${{ needs.prepare.outputs.agentgateway-version }}
         run: |
-          tag_image() {
-            repository="$1"
-            digest="$2"
+          for pair in "${COMPANION}@${COMPANION_DIGEST}" "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}"; do
+            repository="${pair%@*}"
             # Without --prefer-index=false, buildx would wrap the image in a new index, with a
             # digest that was neither tested nor signed.
             docker buildx imagetools create --prefer-index=false \
               --tag "${repository}:${VERSION}" \
               --tag "${repository}:${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}" \
-              "${repository}@${digest}"
-            # Refuse if a tag points anywhere but the tested and signed digest.
+              "$pair"
+          done
+          # Refuse if any tag points anywhere but the tested and signed digest.
+          for pair in "${COMPANION}@${COMPANION_DIGEST}" "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}"; do
+            repository="${pair%@*}"
+            digest="${pair##*@}"
             for tag in "$VERSION" "${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}"; do
               tagged="$(docker buildx imagetools inspect "${repository}:${tag}" --format '{{json .Manifest}}' | jq --raw-output .digest)"
               if [ "$tagged" != "$digest" ]; then
@@ -382,9 +390,7 @@ jobs:
                 exit 1
               fi
             done
-          }
-          tag_image "$COMPANION" "$COMPANION_DIGEST"
-          tag_image "$CEDAR_PDP" "$CEDAR_PDP_DIGEST"
+          done
 
   release:
     name: Create the GitHub release

@@ -3,7 +3,8 @@ name: Weekly scan of the latest release
 # New vulnerabilities are published every day, so the images of the latest release are scanned
 # again each week with the same rules as the release (deploy/scan-image.sh). When something
 # blocks, one issue lists the findings: it is opened if none is open, and updated, with a
-# comment, when the findings change. The job fails only when the scan itself cannot run.
+# comment, when the findings change. The job fails when an image could not be scanned, after
+# reporting the findings of any image that was.
 on:
   schedule:
     # Mondays at 06:17 UTC.
@@ -26,9 +27,11 @@ jobs:
       packages: read
       issues: write
     steps:
-      # The default branch, so the current list of exceptions applies.
+      # Always main, also when started by hand from another branch, so the reviewed list of
+      # exceptions and the reviewed scripts apply.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -57,21 +60,36 @@ jobs:
           # version tag could have been moved since; these digests cannot.
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern images.json --dir release
           prefix="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          # Every image is scanned, whatever happens to another, so the findings of one are
+          # reported even when the other cannot be scanned. The job fails afterwards if any scan
+          # could not run.
           blocked=0
+          not_scanned=""
           for service in companion cedar-pdp; do
             image="$(jq --raw-output --arg service "$service" '.images[$service] // empty' release/images.json)"
             case "$image" in
               "${prefix}/${service}@sha256:"*) ;;
-              *) echo "images.json of ${tag} names no ${service} image of this repository by digest" >&2; exit 1 ;;
+              *)
+                echo "images.json of ${tag} names no ${service} image of this repository by digest" >&2
+                not_scanned="${not_scanned} ${service}"
+                continue
+                ;;
             esac
-            docker pull --quiet "$image"
+            if ! docker pull --quiet "$image"; then
+              echo "could not pull ${image}" >&2
+              not_scanned="${not_scanned} ${service}"
+              continue
+            fi
             # 1 means blocking findings; anything else means the scan could not run.
             status=0
             deploy/scan-image.sh "$image" "scan/${service}" || status=$?
             case "$status" in
               0) ;;
               1) blocked=1 ;;
-              *) echo "the scan of ${image} could not run" >&2; exit 1 ;;
+              *)
+                echo "the scan of ${image} could not run" >&2
+                not_scanned="${not_scanned} ${service}"
+                ;;
             esac
           done
           {
@@ -89,10 +107,15 @@ jobs:
                 cat "scan/${service}/blocking.md"
               fi
             done
+            if [ -n "$not_scanned" ]; then
+              echo
+              echo "This scan could not check:${not_scanned}. The workflow run shows why."
+            fi
           } > findings.md
           {
             echo "tag=${tag}"
             echo "blocked=${blocked}"
+            echo "not-scanned=${not_scanned}"
           } >> "$GITHUB_OUTPUT"
       - name: Open or update the issue
         if: steps.scan.outputs.blocked == '1'
@@ -117,3 +140,10 @@ jobs:
           gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body-file findings.md
           gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
             --body "The findings for ${TAG} changed; the description now lists the current ones (scan: ${RUN_URL})."
+      - name: Fail if an image could not be scanned
+        if: steps.scan.outputs.not-scanned != ''
+        env:
+          NOT_SCANNED: ${{ steps.scan.outputs.not-scanned }}
+        run: |
+          echo "could not scan:${NOT_SCANNED}" >&2
+          exit 1
