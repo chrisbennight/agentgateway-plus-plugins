@@ -708,8 +708,8 @@ These belong to later work; the places they plug in are in place:
   is recorded with the service's decision, not what the caller received.
 - **KServe's server-level answers, budget reading, and the admin interface**: their HTTP routes
   answer 501.
-- **`GET /v1/models/{id}`** (one model's details) is not routed to this service, so it is still
-  answered by agentgateway's own list, unfiltered.
+- **`GET /v1/models/{id}`** (one model's details) is not served: the gateway check refuses it
+  with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Price versions**: audit records have a `price_version` column, empty until this service has
   a price list of its own.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is

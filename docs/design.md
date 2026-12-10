@@ -394,8 +394,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 **Covered by every check:**
 
 - **Chat completions, embeddings, and KServe inference.** Sign-in, then the gateway check
-  (Cedar), then the server check before every attempt (Cedar and budgets), and the call is
-  charged (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`).
+  (Cedar), then the server check before every attempt (Cedar and budgets)
+  (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`). Chat and
+  embedding calls are charged; KServe inference is not charged yet, because agentgateway reports
+  no cost for it and the price list that will price it is still to come (see the cost section
+  above), so KServe use alone cannot use up a dollar budget today.
 - **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
   to a chat completion for the example servers, and the call is charged
   (`compose::` stack test, through `paths_around_the_checks_are_closed`).
@@ -471,9 +474,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   costs; they carry no credential.
 - **The companion service's ports** (checks on 9000, cost reports on 4317, HTTP on 9100) have no
   sign-in of their own: a check request carries the identity agentgateway verified, and a cost
-  report charges budgets. Only agentgateway, the collector, and Keycloak share a network with
-  them, and the model servers cannot reach them (`compose::` stack test). Anything that can reach
-  them must be trusted like the gateway itself.
+  report charges budgets. In the Compose stack they listen on every interface of the companion's
+  container, and the containers sharing a network with it are agentgateway, the collector and
+  Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
+  the model servers cannot reach them (`compose::` stack test). Anything that can reach them
+  must be trusted like the gateway itself.
 - **Editing the configuration file of a running gateway.** agentgateway reloads edits without
   the configuration check, which runs only when the stack starts (see `compose.yaml`). Changing
   the file needs access to the host, and the stack should be stopped to change it.
