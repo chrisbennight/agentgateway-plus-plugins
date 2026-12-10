@@ -138,12 +138,31 @@ fn main() -> ExitCode {
         }
     };
     let state = Arc::new(AppState::new(store, metadata));
+    // SIGHUP is taken over before the service listens, so from the moment it can report healthy
+    // a hang-up reloads the policies; with the default handling it would stop the process.
     #[cfg(unix)]
-    runtime.spawn(reload_on_hangup(
-        schema.to_path_buf(),
-        policies.to_path_buf(),
-        Arc::clone(&state),
-    ));
+    {
+        let hangups = {
+            let _runtime = runtime.enter();
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        };
+        match hangups {
+            Ok(hangups) => {
+                runtime.spawn(reload_on_hangup(
+                    hangups,
+                    schema.to_path_buf(),
+                    policies.to_path_buf(),
+                    Arc::clone(&state),
+                ));
+            }
+            Err(error) => {
+                tracing::error!(
+                    "cannot listen for SIGHUP, so policies could not be reloaded: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match runtime.block_on(serve(args.listen, state)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -178,15 +197,12 @@ fn health_check(listen: SocketAddr) -> std::io::Result<bool> {
 /// and checked exactly as at startup, and replaces the one in use only if it passes; otherwise
 /// the service keeps answering with the set it had and logs why the new one was refused.
 #[cfg(unix)]
-async fn reload_on_hangup(schema: PathBuf, policies: PathBuf, state: Arc<AppState>) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut hangups = match signal(SignalKind::hangup()) {
-        Ok(hangups) => hangups,
-        Err(error) => {
-            tracing::error!("cannot listen for SIGHUP; policies will not be reloaded: {error}");
-            return;
-        }
-    };
+async fn reload_on_hangup(
+    mut hangups: tokio::signal::unix::Signal,
+    schema: PathBuf,
+    policies: PathBuf,
+    state: Arc<AppState>,
+) {
     while hangups.recv().await.is_some() {
         let (schema, policies) = (schema.clone(), policies.clone());
         let loaded =

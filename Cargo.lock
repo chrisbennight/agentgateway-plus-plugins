@@ -1818,6 +1818,7 @@ name = "mock-model-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64ct",
  "clap",
  "serde_json",
  "tokio",

@@ -1,5 +1,6 @@
-//! Runs the built binary to check that SIGHUP reloads the policies, and that a policy set that
-//! fails its checks is refused while the service keeps answering with the set it had.
+//! Runs the built binary to check that SIGHUP reloads the policies, also when it arrives as soon
+//! as the service listens, and that a policy set that fails its checks is refused while the
+//! service keeps answering with the set it had.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -51,7 +52,16 @@ impl Service {
             address,
             log,
         };
-        service.wait_for(|answer| answer.is_some(), "the service answers");
+        // Only until the port accepts connections, so a test can send SIGHUP as early as a
+        // caller could.
+        let started = Instant::now();
+        while TcpStream::connect_timeout(&service.address, Duration::from_millis(100)).is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "timed out waiting for the service to listen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         service
     }
 
@@ -141,6 +151,14 @@ fn sighup_reloads_the_policies_and_keeps_the_last_good_set_when_new_ones_fail() 
         std::fs::copy(fixtures().join("policies").join(name), dir.join(name)).expect("copy policy");
     }
     let mut service = Service::start(&dir, dir.with_extension("log"));
+    // A hang-up as soon as the service listens reloads the unchanged policies; it does not stop
+    // the service.
+    service.hang_up();
+    service.wait_for_log("reload requested; the schema and policies are unchanged");
+    assert!(
+        service.is_running(),
+        "an early hang-up does not stop the service"
+    );
     let first = service.version().expect("a version");
     assert_eq!(service.support_may_use_frontier_large(), Some(false));
 

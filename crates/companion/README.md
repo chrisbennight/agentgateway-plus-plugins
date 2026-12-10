@@ -469,9 +469,10 @@ core at 64 concurrent requests.
 
 [`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings
 file for the first working slice, matching the other examples: the `general` group with the chat
-model `general-chat` and the embedding model `general-embed`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
-groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); its other models are
-left out, so they get 404), the Cedar policy service at `cedar-pdp:8180` loaded with
+model `general-chat` and the embedding model `general-embed`, the `premium` group with the chat
+model `frontier-large`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
+groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); a model in none of them
+gets 404), the Cedar policy service at `cedar-pdp:8180` loaded with
 [`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. The one
 dollar budget is a database row, because budgets have no settings or admin interface yet:
 [`examples/companion/budget.sql`](../../examples/companion/budget.sql) gives the `ml-platform`

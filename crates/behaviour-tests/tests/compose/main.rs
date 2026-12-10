@@ -820,6 +820,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         "an unblocked user is allowed again: {body}"
     );
 
+    model_servers_receive_tokens_issued_for_them(&stack, &gateway, &keycloak).await;
+
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {
@@ -996,6 +998,98 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
     );
 }
 
+/// Token exchange through the running stack. The premium chat server and the KServe server each
+/// receive a token Keycloak issued for their own group, naming the caller as its subject, and not
+/// the caller's token: the audience is the group's, not the gateway's, and the authorized party
+/// is the gateway's client, not the demo client alice signed in with. The servers report the
+/// claims without verifying the token (the mock chat server in its log, the KServe server in its
+/// reply). The general group has no token exchange and receives no token at all, because sign-in
+/// at the gateway removes the caller's.
+async fn model_servers_receive_tokens_issued_for_them(
+    stack: &Stack,
+    gateway: &str,
+    keycloak: &str,
+) {
+    // alice's chat used up her team's budget earlier; a test-only raise lets her requests reach
+    // the servers again.
+    let raised = stack.sql(
+        "WITH changed AS (UPDATE budgets SET limit_nanos = limit_nanos + 1000000000000 \
+         WHERE owner_kind = 'team' AND owner_id = 'ml-platform' RETURNING owner_id) \
+         SELECT owner_id FROM changed",
+    );
+    assert_eq!(raised.trim(), "ml-platform", "the team budget is raised");
+
+    let alice = token(keycloak, "alice").await;
+    let caller: Value = jsonwebtoken::dangerous::insecure_decode_claims(&alice).expect("claims");
+    let caller_subject = caller["sub"].as_str().expect("a subject");
+    // The claims below tell an exchanged token from the caller's own.
+    assert_eq!(audiences(&caller), [GATEWAY_AUDIENCE]);
+    assert_eq!(caller["azp"], "agw-plus-demo-cli");
+
+    let chat = json!({"model": "frontier-large", "messages": [{"role": "user", "content": "Hi"}]});
+    let (status, body) = post(gateway, "/v1/chat/completions", &alice, chat).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "alice chats with the premium model: {body}"
+    );
+    // The mock server writes its log line before it answers; Docker may show it a moment later.
+    let mut logs = String::new();
+    for _ in 0..20 {
+        logs = stack.compose_ok(&["logs", "--no-color", "mock-model"]);
+        if logs.contains("model=\"frontier-large\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let premium: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("model=\"frontier-large\""))
+        .collect();
+    assert_eq!(premium.len(), 1, "one premium request: {logs}");
+    for claim in [
+        "token_present=true".to_owned(),
+        format!("iss={ISSUER:?}"),
+        "aud=\"premium\"".to_owned(),
+        format!("sub={caller_subject:?}"),
+        "azp=\"agw-plus-gateway\"".to_owned(),
+    ] {
+        assert!(
+            premium[0].contains(&claim),
+            "the premium server's token has {claim}: {}",
+            premium[0]
+        );
+    }
+    let general: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("model=\"general-"))
+        .collect();
+    assert!(!general.is_empty(), "the general group was used: {logs}");
+    assert!(
+        general
+            .iter()
+            .all(|line| line.contains("token_present=false")),
+        "the general group, without token exchange, receives no token: {logs}"
+    );
+
+    let infer = json!({"inputs": [{
+        "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
+    }]});
+    let (status, body) = post(gateway, "/v2/models/fraud-detector/infer", &alice, infer).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "alice runs the KServe model: {body}"
+    );
+    let answer: Value = serde_json::from_str(&body).expect("a JSON answer");
+    let reported = &answer["parameters"];
+    assert_eq!(reported["token_present"], true, "{body}");
+    assert_eq!(reported["token_iss"], ISSUER, "{body}");
+    assert_eq!(reported["token_aud"], "kserve-fraud-primary", "{body}");
+    assert_eq!(reported["token_sub"], caller_subject, "{body}");
+    assert_eq!(reported["token_azp"], "agw-plus-gateway", "{body}");
+}
+
 /// The public key Keycloak publishes under `kid` in the demo realm's key set.
 async fn keycloak_public_key(keycloak: &str, kid: &str) -> jsonwebtoken::jwk::Jwk {
     let keys: jsonwebtoken::jwk::JwkSet = client()
@@ -1101,6 +1195,62 @@ fn last_audit_id(stack: &Stack) -> i64 {
         .expect("a record id")
 }
 
+/// agentgateway's container: its id, when it was created and last started, how often Docker
+/// restarted it, and whether it is running. Any restart or new container changes it.
+fn gateway_container_state(stack: &Stack) -> String {
+    let id = stack.compose_ok(&["ps", "--quiet", "agentgateway"]);
+    let output = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.Id}} {{.Created}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Status}}",
+            id.trim(),
+        ])
+        .output()
+        .expect("docker runs");
+    assert!(
+        output.status.success(),
+        "docker inspect: {}",
+        shown(&output)
+    );
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert!(state.ends_with(" 0 running"), "agentgateway runs: {state}");
+    state
+}
+
+/// The companion service's log lines saying why the policy stage failed, one for each audit
+/// record written after record `cutoff`, found by the record's request id.
+async fn policy_failures(stack: &Stack, cutoff: i64) -> Vec<String> {
+    let ids: Vec<String> = audit_since(stack, cutoff)
+        .into_iter()
+        .map(|record| record[0].clone())
+        .collect();
+    let mut found = Vec::new();
+    for _ in 0..20 {
+        let logs = stack.compose_ok(&["logs", "--no-color", "companion"]);
+        found = ids
+            .iter()
+            .filter_map(|id| {
+                logs.lines()
+                    .find(|line| {
+                        line.contains("a check stage failed") && line.contains(id.as_str())
+                    })
+                    .map(str::to_owned)
+            })
+            .collect();
+        if found.len() == ids.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        found.len(),
+        ids.len(),
+        "a logged failure for each check: {found:?}"
+    );
+    found
+}
+
 /// The records of `records` without their request id and policy version, joined by spaces.
 fn summary(records: &[Vec<String>]) -> Vec<String> {
     records
@@ -1152,10 +1302,12 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
          \x20   environment:\n\
          \x20     MOCK_MODEL_SERVER_FAIL_FILE: /tmp/fail\n\
          \x20 cedar-pdp:\n\
+         \x20   environment:\n\
+         \x20     CEDAR_PDP_POLICIES: /etc/cedar-pdp/test-policies\n\
          \x20   volumes:\n\
          \x20     - type: bind\n\
          \x20       source: {policies}\n\
-         \x20       target: /etc/cedar-pdp/policies\n\
+         \x20       target: /etc/cedar-pdp/test-policies\n\
          \x20       read_only: true\n\
          \x20 unclear-policy-service:\n\
          \x20   image: {BUSYBOX}\n\
@@ -1174,7 +1326,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     let keycloak = stack.published("keycloak", "8080");
     let gateway_config = std::fs::read(repository().join("examples/agentgateway/config.yaml"))
         .expect("the example configuration");
-    let gateway_started = stack.compose_ok(&["ps", "--format", "{{.CreatedAt}}", "agentgateway"]);
+    let gateway_started = gateway_container_state(&stack);
     // alice and bob: team ml-platform; carol and dave: team support. alice and carol are
     // researchers.
     let alice = token(&keycloak, "alice").await;
@@ -1439,15 +1591,26 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
             "{what}: {records:?}"
         );
     };
+    // The companion service logs why each check failed, with the request id, so the test can
+    // tell an unclear answer from no answer.
+    const UNCLEAR: &str = "the policy service's answer is not a clear decision";
     stack.compose_ok(&["pause", "cedar-pdp"]);
     let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
     expect_refused(&stack, cutoff, "a slow policy service");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(!failure.contains(UNCLEAR), "no answer at all: {failure}");
+    }
     stack.compose_ok(&["unpause", "cedar-pdp"]);
 
     stack.compose_ok(&["stop", "cedar-pdp"]);
     let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
     expect_refused(&stack, cutoff, "a stopped policy service");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(!failure.contains(UNCLEAR), "no answer at all: {failure}");
+    }
 
+    // The stand-in that answers unclearly. Until it listens, checks fail as above, so the test
+    // waits until a check has been refused for its answer.
     stack.compose_ok(&[
         "--profile",
         "unclear-policy-service",
@@ -1456,8 +1619,26 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
         "--no-deps",
         "unclear-policy-service",
     ]);
+    let mut answered = false;
+    for _ in 0..40 {
+        let cutoff = last_audit_id(&stack);
+        post(&gateway, chat_path, &alice, chat.clone()).await;
+        if policy_failures(&stack, cutoff)
+            .await
+            .iter()
+            .all(|failure| failure.contains(UNCLEAR))
+        {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(answered, "the stand-in policy service answers");
     let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
     expect_refused(&stack, cutoff, "an unclear answer");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(failure.contains(UNCLEAR), "an unclear answer: {failure}");
+    }
 
     // agentgateway ran from start to end on the unchanged example configuration.
     assert_eq!(
@@ -1466,13 +1647,8 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
         gateway_config
     );
     assert_eq!(
-        stack.compose_ok(&[
-            "ps",
-            "--format",
-            "{{.CreatedAt}} {{.State}}",
-            "agentgateway"
-        ]),
-        format!("{} running\n", gateway_started.trim()),
+        gateway_container_state(&stack),
+        gateway_started,
         "agentgateway was not restarted or recreated"
     );
 

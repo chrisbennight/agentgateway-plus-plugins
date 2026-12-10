@@ -26,7 +26,7 @@
 # and no published port: `gateway-private` joins agentgateway to the companion service, the
 # collector, and Keycloak; `model-private` joins agentgateway to the model servers only, so a
 # model server cannot reach the companion service's unauthenticated check and cost-report ports
-# (the example KServe server does not verify tokens, so it needs no path to Keycloak either);
+# (the example model servers do not verify tokens, so they need no path to Keycloak either);
 # `companion-private` joins the companion service to Postgres and the Cedar policy service,
 # which nothing else can reach.
 #
@@ -89,8 +89,8 @@ services:
       timeout: 2s
       retries: 30
 
-  # After editing the policy files, `docker compose kill --signal SIGHUP cedar-pdp` puts them in
-  # use without a restart; a set that fails its checks is refused and the old one kept (see
+  # After editing the schema or policy files, `docker compose kill --signal SIGHUP cedar-pdp`
+  # puts them in use without a restart; a set that fails its checks is refused and the old one kept (see
   # crates/cedar-pdp/README.md).
   cedar-pdp:
     image: agw-plus-cedar-pdp:local
@@ -98,11 +98,14 @@ services:
     build:
       context: .
       dockerfile: crates/cedar-pdp/Dockerfile
+    # The whole examples/cedar directory is mounted, not single files: a file mounted on its own
+    # stays the old file in the container once an editor replaces it on the host.
     environment:
       CEDAR_PDP_URL: http://cedar-pdp:8180
+      CEDAR_PDP_SCHEMA: /etc/cedar-pdp/cedar/schema.cedarschema
+      CEDAR_PDP_POLICIES: /etc/cedar-pdp/cedar/policies
     volumes:
-      - ./examples/cedar/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro
-      - ./examples/cedar/policies:/etc/cedar-pdp/policies:ro
+      - ./examples/cedar:/etc/cedar-pdp/cedar:ro
     networks: [companion-private]
     healthcheck:
       test: ["CMD", "/usr/local/bin/cedar-pdp", "--health-check"]

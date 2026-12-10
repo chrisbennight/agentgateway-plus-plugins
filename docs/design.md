@@ -128,8 +128,13 @@ the other items, such as token exchange and custom prices.
    fallback server gets no answer from it when the primary fails (tested end to end). See
    [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
-   server. A failed exchange refuses the request. API-key callers have no token to exchange, so
-   their requests to such servers are refused.
+   server group, after the server check has allowed the attempt. A failed exchange refuses the
+   request with agentgateway's status, and a route-level `transformations` policy turns its terse
+   answer into a JSON error saying whether the identity provider refused the exchange (400,
+   `token_exchange_refused`) or could not be reached or failed (502 or 500,
+   `token_exchange_unavailable`), leaving every other answer unchanged (tested; see
+   [Configure token exchange with Keycloak](../examples/keycloak/README.md#configure-token-exchange-with-keycloak)).
+   API-key callers have no token to exchange, so their requests to such servers are refused.
 5. After the response, agentgateway reports the request; the access log copies the request id from
    the header. The companion service charges the cost to every budget that applies and links it to
    the audit records by that id. For chat and embeddings the cost

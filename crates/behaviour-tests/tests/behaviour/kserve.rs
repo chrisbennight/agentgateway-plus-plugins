@@ -7,9 +7,7 @@
 //! that need the caller's identity get a token exchanged for their own audience.
 
 use behaviour_tests::gateway::Gateway;
-use behaviour_tests::issuer::{
-    ACCESS_TOKEN_TYPE_URN, DEFAULT_AUDIENCE, TOKEN_EXCHANGE_GRANT, TOKEN_PATH, TokenIssuer,
-};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE_URN, TOKEN_EXCHANGE_GRANT, TokenIssuer};
 use behaviour_tests::kserve::{KServeServer, OUTPUT_VALUE};
 use behaviour_tests::recording::RecordedRequest;
 use behaviour_tests::wait::Gate;
@@ -19,6 +17,9 @@ use serde_json::{Value, json};
 use crate::support::{
     config_with_routes, config_with_routes_and_admin, open_once_out_of_rotation, send,
     with_long_eviction,
+};
+use crate::token_exchange::{
+    CALLER_TOKEN_EXPRESSION, assert_only_exchanged_tokens, strict_jwt_auth, token_exchange_policy,
 };
 
 /// The inference path every test calls.
@@ -267,31 +268,6 @@ async fn without_retries_the_first_request_to_a_failing_kserve_group_gets_its_er
     );
 }
 
-/// Reads the caller's token for token exchange. `jwt.rawToken` is redacted unless unwrapped with
-/// `unredacted()`.
-const CALLER_TOKEN_EXPRESSION: &str = "jwt.rawToken.unredacted()";
-
-/// A backend policy that exchanges the token read by `expression` at `issuer` for one with
-/// `audience`.
-fn token_exchange_policy(issuer: &TokenIssuer, expression: &str, audience: &str) -> Value {
-    json!({"backendAuth": {"oauthTokenExchange": {
-        "host": issuer.address_from_gateway(),
-        "path": TOKEN_PATH,
-        "subjectToken": {"source": {"expression": expression}},
-        "audiences": [audience],
-    }}})
-}
-
-/// A strict-mode `jwtAuth` policy that trusts `issuer`.
-fn strict_jwt_auth(issuer: &TokenIssuer) -> Value {
-    json!({
-        "mode": "strict",
-        "issuer": issuer.issuer(),
-        "audiences": [DEFAULT_AUDIENCE],
-        "jwks": {"url": issuer.jwks_url_from_gateway()},
-    })
-}
-
 /// Each KServe group exchanges the caller's access token (read from `jwt.rawToken`) for a token
 /// with that group's own audience, and the caller's token never reaches a KServe server.
 #[tokio::test(flavor = "multi_thread")]
@@ -357,39 +333,13 @@ async fn kserve_groups_exchange_the_caller_token_for_their_own_audience() {
         (&primary, PRIMARY_AUDIENCE, "primary"),
         (&fallback, FALLBACK_AUDIENCE, "fallback"),
     ] {
-        let requests = server.requests();
-        assert!(!requests.is_empty(), "the {name} group was never tried");
-        for request in &requests {
-            for value in request.headers.values() {
-                let value = String::from_utf8_lossy(value.as_bytes());
-                assert!(
-                    !value.contains(&caller_token),
-                    "the caller's token reached the {name} server"
-                );
-            }
-            let authorizations: Vec<_> = request.headers.get_all("authorization").iter().collect();
-            assert_eq!(
-                authorizations.len(),
-                1,
-                "the {name} server should receive exactly one authorization header"
-            );
-            let presented = authorizations[0]
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .unwrap_or_else(|| panic!("the {name} server received no bearer token"));
-            let exchange = exchanges
-                .iter()
-                .find(|exchange| exchange.issued_token.as_deref() == Some(presented))
-                .unwrap_or_else(|| {
-                    panic!("the {name} server received a token the issuer did not mint")
-                });
-            assert_eq!(
-                exchange.audiences,
-                vec![audience.to_owned()],
-                "the {name} server received a token for another audience"
-            );
-        }
+        assert_only_exchanged_tokens(
+            &server.requests(),
+            &exchanges,
+            &caller_token,
+            audience,
+            name,
+        );
     }
 }
 

@@ -67,8 +67,9 @@ that would weaken the checks, naming the setting, and agentgateway then does not
 runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
 runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
 file, then start it again with `docker compose up --wait`. Cedar policies, by contrast, change
-who may use which model without touching agentgateway: edit the files in
-[`examples/cedar/policies`](examples/cedar/README.md) and run
+who may use which model without touching agentgateway: edit the policy files or
+the schema in [`examples/cedar`](examples/cedar/README.md) (the stack mounts the whole
+directory, so a file an editor replaces is seen too) and run
 `docker compose kill --signal SIGHUP cedar-pdp`; a policy set that fails its checks is refused
 and the previous one kept. Stop the stack and remove all its data
 with `docker compose down -v`. Changes made in the Keycloak admin console are lost whenever the

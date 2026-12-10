@@ -178,6 +178,29 @@
       ]
     },
     {
+      "name": "premium-audience",
+      "description": "Lets the gateway exchange a caller's token for one addressed to the premium chat server group.",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "premium audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "premium",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "kserve-fraud-primary-audience",
       "description": "Lets the gateway exchange a caller's token for one addressed to the primary KServe server group.",
       "protocol": "openid-connect",
@@ -246,7 +269,7 @@
     {
       "clientId": "agw-plus-gateway",
       "name": "agentgateway (token exchange)",
-      "description": "The gateway itself. It exchanges callers' tokens for tokens addressed to each KServe server group.",
+      "description": "The gateway itself. It exchanges callers' tokens for tokens addressed to each server group that needs the caller's identity: the premium chat group and the KServe groups.",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
@@ -263,9 +286,24 @@
       },
       "defaultClientScopes": [
         "agw-plus-identity",
+        "premium-audience",
         "kserve-fraud-primary-audience",
         "kserve-fraud-fallback-audience"
       ],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "premium",
+      "name": "Premium chat server group (audience only)",
+      "description": "Exists only to be a token audience. No sign-in flow is enabled.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "defaultClientScopes": [],
       "optionalClientScopes": []
     },
     {
