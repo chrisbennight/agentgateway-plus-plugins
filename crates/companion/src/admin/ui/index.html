@@ -89,7 +89,12 @@
   <section>
     <h2>Audit log</h2>
     <div class="row">
-      <input id="decisions-request" placeholder="Request id">
+      <select id="decisions-by">
+        <option value="request_id">Request id</option>
+        <option value="user">User's latest requests</option>
+        <option value="team">Team's latest requests</option>
+      </select>
+      <input id="decisions-request" placeholder="Request id, user id, or team id">
       <button id="decisions-list" type="button">Look up</button>
     </div>
     <table id="decisions-table"></table>

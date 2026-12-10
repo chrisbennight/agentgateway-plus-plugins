@@ -67,6 +67,8 @@ struct KeyState {
     current: String,
     /// Counter used to give each key a distinct `kid`.
     generated: u32,
+    /// Whether the key set endpoint answers with an error instead of the keys.
+    failing: bool,
 }
 
 /// One token exchange request as the token endpoint received it.
@@ -220,6 +222,12 @@ impl TokenIssuer {
         Ok(kid)
     }
 
+    /// Makes the key set endpoint answer every request with 503 (`true`) instead of the keys, as
+    /// an identity provider does while it is failing, or answer normally again (`false`).
+    pub fn fail_key_set(&self, failing: bool) {
+        self.lock().failing = failing;
+    }
+
     /// Stops publishing the key with this `kid`. Tokens it signed can no longer be verified once
     /// the gateway refreshes its copy of the key set.
     pub fn retire(&self, kid: &str) {
@@ -318,8 +326,11 @@ fn lock_keys(keys: &Mutex<KeyState>) -> std::sync::MutexGuard<'_, KeyState> {
 /// after one second. agentgateway refreshes a key set when that time runs out, but never more
 /// often than once a minute (and every 15 minutes when the header is missing), so a gateway using
 /// this issuer sees a rotation within about a minute.
-async fn serve_key_set(State(endpoint): State<EndpointState>) -> impl IntoResponse {
+async fn serve_key_set(State(endpoint): State<EndpointState>) -> Response {
     let state = lock_keys(&endpoint.keys);
+    if state.failing {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let keys = JwkSet {
         keys: state
             .published
@@ -331,6 +342,7 @@ async fn serve_key_set(State(endpoint): State<EndpointState>) -> impl IntoRespon
         [(axum::http::header::CACHE_CONTROL, "max-age=1")],
         Json(keys),
     )
+        .into_response()
 }
 
 /// Answers an RFC 8693 token exchange: records the request and, if it is a well-formed token

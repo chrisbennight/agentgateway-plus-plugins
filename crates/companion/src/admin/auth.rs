@@ -20,10 +20,12 @@
 //!
 //! Key sets are cached per issuer. A key set is fetched again when it is older than
 //! [`REFRESH_AFTER`], or when a token names a key it does not hold, at most once per
-//! [`MIN_REFETCH`]. When a fetch fails, the keys of the last successful fetch are used for up to
-//! [`KEEP_STALE_FOR`] after it; past that, or with no keys at all, tokens are refused with 503,
-//! because the service cannot tell a valid token from an invalid one. A token naming a key the
-//! issuer does not publish is refused with 401.
+//! [`MIN_REFETCH`]. A key set the issuer answers with replaces the cached one, even when it holds
+//! no usable key, so a key the issuer withdraws stops being trusted at the next fetch. Only when a
+//! fetch fails (no answer, an HTTP error, or a body that is not a key set) are the keys of the last
+//! successful fetch used, for up to [`KEEP_STALE_FOR`] after it; past that, or with no successful
+//! fetch at all, tokens are refused with 503, because the service cannot tell a valid token from
+//! an invalid one. A token naming a key the issuer does not publish is refused with 401.
 //!
 //! Tokens are never logged or stored; only the admin's `issuer#user` is recorded with each
 //! change.
@@ -260,6 +262,12 @@ impl Verifier {
             cache.tried = Some(now);
             match self.fetch(issuer).await {
                 Ok(keys) => {
+                    if keys.is_empty() {
+                        tracing::warn!(
+                            issuer = %issuer.settings.issuer,
+                            "the issuer publishes no usable signing key; its tokens are refused"
+                        );
+                    }
                     cache.keys = keys;
                     cache.fetched = Some(Instant::now());
                 }
@@ -324,11 +332,9 @@ impl Verifier {
             .map_err(|_| "the key set request timed out")?
             .map_err(|_| "the key set could not be read, or is too large")?
             .to_bytes();
-        let keys = read_key_set(&body)?;
-        if keys.is_empty() {
-            return Err("the key set holds no usable signing key".into());
-        }
-        Ok(keys)
+        // A key set the issuer answered with is authoritative, even with no usable key: keys it
+        // has withdrawn must stop being trusted at once.
+        read_key_set(&body)
     }
 }
 

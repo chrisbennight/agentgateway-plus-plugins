@@ -294,19 +294,19 @@ async fn differs(
     Ok(false)
 }
 
-/// Creates the record of an owner if it does not exist yet, without default budgets.
+/// Creates the record of an owner if it does not exist yet, without default budgets; says
+/// whether it was created now.
 pub async fn create_owner(
     client: &tokio_postgres::Transaction<'_>,
     kind: OwnerKind,
     owner: &str,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let statement = match kind {
         OwnerKind::User => "INSERT INTO users (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
         OwnerKind::Team => "INSERT INTO teams (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
         OwnerKind::Org => "INSERT INTO organizations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
     };
-    client.execute(statement, &[&owner]).await?;
-    Ok(())
+    Ok(client.execute(statement, &[&owner]).await? == 1)
 }
 
 /// Adds a budget of owner kind `$1`, owner `$2`, period kind `$3`, custom length `$4` and start

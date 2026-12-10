@@ -158,6 +158,21 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         "nothing was changed"
     );
 
+    // Containers beside the companion service can reach the admin port, but without a token
+    // they are refused like anyone else (an accepted exception in docs/design.md).
+    let from_postgres = stack.compose_ok(&[
+        "exec",
+        "-T",
+        "postgres",
+        "sh",
+        "-c",
+        "wget -S -O /dev/null http://companion:9200/api/v1/me 2>&1; true",
+    ]);
+    assert!(
+        from_postgres.contains("401 Unauthorized"),
+        "a request from another container without a token is refused: {from_postgres}"
+    );
+
     // The admin interface is not reachable through the gateway.
     let response = client()
         .get(format!("http://{gateway}{API}/me"))

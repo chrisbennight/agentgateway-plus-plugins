@@ -1292,58 +1292,33 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
 
     for spec in &budgets {
         let owner = spec.owner_id.as_deref().unwrap_or_default();
-        let (length, anchor) = spec.period.custom_parts();
-        let existing = transaction
-            .query_opt(
-                "SELECT id FROM budgets
-                 WHERE owner_kind = $1::text AND owner_id = $2::text AND period_kind = $3::text
-                   AND period_seconds IS NOT DISTINCT FROM $4::bigint
-                   AND ($4::bigint IS NULL OR mod(
-                       floor(extract(epoch FROM period_anchor))::bigint - $5::bigint,
-                       $4::bigint
-                   ) = 0)
-                 ORDER BY id LIMIT 1",
-                &[
-                    &spec.owner_kind.stored() as &(dyn ToSql + Sync),
-                    &owner,
-                    &spec.period.name(),
-                    &length,
-                    &anchor,
-                ],
+        // The owner first: a first request of the same owner in progress is waited for, so its
+        // default budgets are seen below, and one that starts later finds the owner and adds
+        // none. An owner created here gets no default budgets, so the file restores exactly the
+        // budgets it lists.
+        if create_owner(&transaction, spec.owner_kind, owner).await? {
+            let target = owner_target(spec.owner_kind);
+            record_change(
+                &transaction,
+                admin,
+                &format!("{target}.create"),
+                (target, owner),
+                None,
+                Some(&json!({"id": owner, "default_budgets": []})),
             )
             .await?;
-        match existing {
+        }
+        if import_into_existing(&transaction, zone, admin, spec, owner, &mut imported).await? {
+            continue;
+        }
+        let row = transaction
+            .query_opt(
+                ADD_BUDGET_UNLESS_SAME_PERIODS,
+                &budget_parameters(spec, owner).as_params(),
+            )
+            .await?;
+        match row {
             Some(row) => {
-                let id: i64 = row.try_get(0)?;
-                let (before, old_limit, _) = locked_budget(&transaction, id, zone, Lock::Change)
-                    .await?
-                    .ok_or(StoreError::NotFound(
-                        "a budget disappeared during the import",
-                    ))?;
-                if old_limit == spec.limit_nanos {
-                    imported.budgets_unchanged += 1;
-                    continue;
-                }
-                let after = set_limit(&transaction, id, spec.limit_nanos, zone).await?;
-                record_change(
-                    &transaction,
-                    admin,
-                    "budget.import",
-                    ("budget", &id.to_string()),
-                    Some(&before),
-                    Some(&after),
-                )
-                .await?;
-                imported.budgets_changed += 1;
-            }
-            None => {
-                create_owner(&transaction, spec.owner_kind, owner).await?;
-                let row = transaction
-                    .query_one(
-                        ADD_BUDGET_UNLESS_SAME_PERIODS,
-                        &budget_parameters(spec, owner).as_params(),
-                    )
-                    .await?;
                 let (after, _, _) = budget_row(&row, zone)?;
                 record_change(
                     &transaction,
@@ -1356,10 +1331,78 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
                 .await?;
                 imported.budgets_created += 1;
             }
+            // A budget with the same periods appeared since the look above (committed by a
+            // request in between): it takes the file's limit instead.
+            None => {
+                if !import_into_existing(&transaction, zone, admin, spec, owner, &mut imported)
+                    .await?
+                {
+                    return Err(StoreError::Conflict(
+                        "a budget changed during the import; import the file again",
+                        Value::Null,
+                    ));
+                }
+            }
         }
     }
     transaction.commit().await?;
     Ok(imported)
+}
+
+/// Gives the owner's budget with the same periods as `spec` the file's limit, if there is one,
+/// recording the change; says whether there was one.
+async fn import_into_existing(
+    transaction: &Transaction<'_>,
+    zone: &Zone,
+    admin: &str,
+    spec: &BudgetSpec,
+    owner: &str,
+    imported: &mut Imported,
+) -> Result<bool> {
+    let (length, anchor) = spec.period.custom_parts();
+    let existing = transaction
+        .query_opt(
+            "SELECT id FROM budgets
+             WHERE owner_kind = $1::text AND owner_id = $2::text AND period_kind = $3::text
+               AND period_seconds IS NOT DISTINCT FROM $4::bigint
+               AND ($4::bigint IS NULL OR mod(
+                   floor(extract(epoch FROM period_anchor))::bigint - $5::bigint,
+                   $4::bigint
+               ) = 0)
+             ORDER BY id LIMIT 1",
+            &[
+                &spec.owner_kind.stored() as &(dyn ToSql + Sync),
+                &owner,
+                &spec.period.name(),
+                &length,
+                &anchor,
+            ],
+        )
+        .await?;
+    let Some(row) = existing else {
+        return Ok(false);
+    };
+    let id: i64 = row.try_get(0)?;
+    let Some((before, old_limit, _)) = locked_budget(transaction, id, zone, Lock::Change).await?
+    else {
+        return Ok(false);
+    };
+    if old_limit == spec.limit_nanos {
+        imported.budgets_unchanged += 1;
+        return Ok(true);
+    }
+    let after = set_limit(transaction, id, spec.limit_nanos, zone).await?;
+    record_change(
+        transaction,
+        admin,
+        "budget.import",
+        ("budget", &id.to_string()),
+        Some(&before),
+        Some(&after),
+    )
+    .await?;
+    imported.budgets_changed += 1;
+    Ok(true)
 }
 
 async fn default_budgets_in(client: &Transaction<'_>, zone: &Zone) -> Result<Vec<Value>> {

@@ -482,6 +482,15 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
   the model servers cannot reach them (`compose::` stack test). Anything that can reach them
   must be trusted like the gateway itself.
+- **The admin interface from the containers beside the companion service.** In the Compose
+  stack the admin port (9200) listens on every interface of the companion's container, so
+  agentgateway, the collector, Keycloak, Postgres, and the Cedar policy service can open
+  connections to it directly, not only through the port published on 127.0.0.1. Restricting
+  the listener to one network would need a fixed address on that network, which Compose can
+  only give with a fixed subnet that may collide with the host's own networks, so it is not
+  done. Every request still needs a verified token with an admin or viewer claim: a request
+  without one from another container gets 401 (`compose::admin` stack test). Keep the admin
+  port off networks shared with anything not trusted to try tokens against it.
 - **Editing the configuration file of a running gateway.** agentgateway reloads edits without
   the configuration check, which runs only when the stack starts (see `compose.yaml`). Changing
   the file needs access to the host, and the stack should be stopped to change it.

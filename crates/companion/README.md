@@ -481,6 +481,24 @@ turns; the transaction runs at read committed whatever the database's default, s
 that waited sees what the one before it recorded. Startup stops if an applied migration's text has changed, or if the database has a
 migration this version does not know (it was migrated by a newer version).
 
+**Upgrading to a version with new migrations: stop every instance first.** A migration can lock
+tables the running instances write to on every check. For example, migration 0006 adds indexes
+to `audit_log`, which blocks audit records until it commits. Instances of the old version still
+running would have their checks refused (503) for as long as the migration takes, which grows
+with the size of the audit log. An old instance started after the migration refuses to start,
+because the database then has a migration it does not know. So do not roll the upgrade one
+instance at a time:
+
+1. Stop every instance of the companion service. agentgateway refuses requests meanwhile, as it
+   does whenever the service is unavailable.
+2. Start one instance of the new version, and wait until `/readyz` answers 200; the migration
+   has then committed.
+3. Start the other instances.
+
+A version has new migrations when its `src/migrations/` holds a file numbered above the highest
+`version` in the database's `schema_migrations` table. An upgrade without new migrations can be
+rolled one instance at a time.
+
 Plain SQL files are used rather than a migration library because the service needs only a
 handful of migrations, Postgres runs schema changes inside transactions, and this needs no
 dependency beyond the database client the service already uses.
@@ -527,10 +545,12 @@ role: **admin** may read and change, **viewer** may only read.
   who could change the keys on the way could sign admin tokens of their own, unless the issuer
   sets `allow_insecure_http_for_demo = true`: for a local demo only (the Compose stack's Keycloak
   serves plain http), and warned about in the log at every start. Keys are cached per issuer, fetched again after 15 minutes or when a
-  token names a key not yet seen (at most once a minute), without following redirects. When a
-  fetch fails, the keys of the last successful fetch are used for up to an hour; past that, or
-  with no keys yet, tokens are refused with 503, because the service cannot tell a valid one from
-  an invalid one. Tokens are never logged or stored.
+  token names a key not yet seen (at most once a minute), without following redirects. A key set the issuer answers with replaces the cached
+  keys, even when it holds no usable key, so a key the issuer withdraws stops being trusted at
+  the next fetch. Only when a fetch fails (no answer, an HTTP error, or a body that is not a key
+  set) are the keys of the last successful fetch used, for up to an hour; past that, or with no
+  successful fetch yet, tokens are refused with 503, because the service cannot tell a valid one
+  from an invalid one. Tokens are never logged or stored.
 
 **What admins can do.** Every path below is under `/api/v1`.
 
@@ -599,15 +619,20 @@ up other budget changes meanwhile.
 file's limit if the owner has a budget with the same periods, or adds it otherwise (budgets the
 file does not name are kept); and, if the file has `defaults`, replaces the stored defaults with
 them. Owners not seen yet are created without default budgets, so the file restores exactly the
-budgets it lists. Each change is recorded like the same change made by hand. A file with an
+budgets it lists, and each creation is recorded (`user.create`, `team.create`, or
+`organization.create`). An owner whose first request is being recorded at the same time is
+waited for; a default budget that request gave it, with the same periods as the file's, takes
+the file's limit. Each change is recorded like the same change made by hand. A file with an
 error, or with two budgets of one owner and period, is refused whole.
 
 **The web page.** `/` serves a page (static HTML, a script, and a style sheet built into the
 binary, loading nothing from elsewhere) that calls the API above with a token the admin pastes.
 It keeps the token in memory only, so reloading the page signs out. It lists and searches users,
-teams, and organizations and blocks or unblocks them; lists budgets with their spending and
-changes, removes, or adds them (also as defaults), a page at a time with a "More" button; shows a caller's requests, a request's audit
-log decisions, and the record of changes; and exports and imports budget files. A viewer sees no
+teams, and organizations and blocks or unblocks them; lists budgets with their spending, the
+start of the current period, and when it resets, and changes, removes, or adds them (also as
+defaults), a page at a time with a "More" button; shows a caller's requests, the audit log
+decisions of a request or of a user's or team's latest requests, and the record of changes; and
+exports and imports budget files. A viewer sees no
 buttons that change anything (and the API refuses them anyway). The page, its script and style,
 and the OpenAPI document hold no data and are served without a token. Every answer carries a
 content security policy that allows only this address, so the page can load nothing else and

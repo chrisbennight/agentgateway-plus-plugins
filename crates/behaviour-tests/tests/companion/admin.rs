@@ -894,6 +894,21 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
         .api(&ada, "POST", "/import", Some(night.clone()), StatusCode::OK)
         .await;
     assert_eq!(imported["budgets_created"], 1);
+    // The import created the night team, and recorded that.
+    let team_changes = admin
+        .api(
+            &ada,
+            "GET",
+            "/changes?target_kind=team&target_id=night",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(team_changes["items"][0]["action"], "team.create");
+    assert_eq!(
+        team_changes["items"][0]["after"],
+        json!({"id": "night", "default_budgets": []})
+    );
     let exported = admin
         .api(&ada, "GET", "/export", None, StatusCode::OK)
         .await;
@@ -1059,4 +1074,130 @@ async fn export_and_import_hold_to_one_limit() {
         .send("POST", &format!("{API}/import"), Some(&ada), Some(larger))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+}
+
+/// Waits until the admin interface may fetch an issuer's key set again.
+async fn wait_for_refetch() {
+    tokio::time::sleep(companion::admin::auth::MIN_REFETCH + Duration::from_secs(1)).await;
+}
+
+/// A key set the issuer answers with replaces the cached keys even when it holds no key: once the
+/// issuer withdraws every key, a token signed by a withdrawn key is refused at the next fetch,
+/// rather than trusted for another hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_set_without_usable_keys_replaces_the_cached_keys() {
+    let admin = Admin::start().await;
+    let first = admin.token("ada", &["gateway-admin"]);
+    admin.api(&first, "GET", "/me", None, StatusCode::OK).await;
+    let first_key = admin.issuer.current_kid();
+    let second_key = admin.issuer.rotate().expect("rotated");
+    let second = admin.token("ada", &["gateway-admin"]);
+    admin.issuer.retire(&first_key);
+    admin.issuer.retire(&second_key);
+    wait_for_refetch().await;
+    // The second key is not cached yet, so this fetches the key set again: it is empty.
+    for (what, token) in [("the second key", &second), ("the first key", &first)] {
+        let (status, answer, _) = admin
+            .send("GET", &format!("{API}/me"), Some(token), None)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {answer}");
+    }
+}
+
+/// A key set that cannot be fetched keeps the keys of the last successful fetch in use: a token
+/// signed by a cached key is still accepted, and one naming a key never fetched is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_key_set_keeps_the_last_keys_in_use() {
+    let admin = Admin::start().await;
+    let first = admin.token("ada", &["gateway-admin"]);
+    admin.api(&first, "GET", "/me", None, StatusCode::OK).await;
+    admin.issuer.rotate().expect("rotated");
+    let second = admin.token("ada", &["gateway-admin"]);
+    admin.issuer.fail_key_set(true);
+    wait_for_refetch().await;
+    let (status, answer, _) = admin
+        .send("GET", &format!("{API}/me"), Some(&second), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+    admin.api(&first, "GET", "/me", None, StatusCode::OK).await;
+}
+
+/// An import naming a user whose first request is being recorded at the same time waits for it,
+/// and gives the default budget that request copied (with the same periods) the file's limit,
+/// instead of failing or adding a second budget with the same periods.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_racing_a_first_request_updates_the_copied_default() {
+    let admin = Admin::start().await;
+    let ada = admin.token("ada", &["gateway-admin"]);
+    admin
+        .api(
+            &ada,
+            "POST",
+            "/default-budgets",
+            Some(json!({"owner": "user", "period": "day", "limit": "2"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let erin = "https://issuer#erin";
+    // erin's first request, recorded but not yet committed: her record and the copy of the
+    // default budget exist only inside this transaction.
+    let mut first_request = admin.database.pool.get().await.expect("connection");
+    let recording = first_request.transaction().await.expect("transaction");
+    recording
+        .query_one(
+            companion::callers::RECORD_CALLER,
+            &[&Some(erin), &None::<&str>, &None::<&str>],
+        )
+        .await
+        .expect("recorded");
+
+    let file = json!({"format": "agentgateway-plus budgets 1", "time_zone": "UTC",
+                      "budgets": [{"owner": "user", "id": erin, "period": "day", "limit": "9"}]});
+    let base = admin.base.clone();
+    let import = tokio::spawn(async move {
+        let response = reqwest::Client::new()
+            .post(format!("{base}{API}/import"))
+            .bearer_auth(ada)
+            .json(&file)
+            .send()
+            .await
+            .expect("the admin interface answers");
+        let status = response.status();
+        (
+            status,
+            response.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    });
+    // The import waits for the first request's record.
+    let waiting = behaviour_tests::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            let pool = admin.database.pool.clone();
+            async move {
+                let client = pool.get().await.ok()?;
+                let row = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await
+                    .ok()?;
+                (row.get::<_, i64>(0) > 0).then_some(())
+            }
+        },
+    )
+    .await;
+    assert!(waiting.is_some(), "the import waits for the first request");
+    recording.commit().await.expect("the first request commits");
+
+    let (status, answer) = import.await.expect("task");
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["budgets_changed"], 1, "{answer}");
+    assert_eq!(answer["budgets_created"], 0, "{answer}");
+    assert_eq!(
+        checked_budgets(&admin.database, erin).await,
+        [("day".to_owned(), 9_000_000_000)],
+        "one daily budget, with the file's limit"
+    );
 }

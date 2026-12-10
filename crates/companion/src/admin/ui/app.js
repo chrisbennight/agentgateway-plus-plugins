@@ -203,6 +203,7 @@ async function listBudgets() {
     ["Limit", (item) => limitEditor(item, "/budgets/" + item.id, listBudgets)],
     ["Spent", (item) => item.spent],
     ["Remaining", (item) => item.remaining],
+    ["Period started", (item) => item.period_start],
     ["Resets at", (item) => item.resets_at],
     ["", (item) => removeButton(item, "/budgets/" + item.id, listBudgets)],
   ], first.items, first.more);
@@ -263,10 +264,12 @@ async function listRequests() {
 }
 
 async function listDecisions() {
+  const by = element("decisions-by").value;
   const id = element("decisions-request").value.trim();
-  const answer = await call("GET", "/decisions?request_id=" + encodeURIComponent(id));
+  const answer = await call("GET", "/decisions?" + by + "=" + encodeURIComponent(id));
   fill("decisions-table", [
     ["Recorded", (item) => item.recorded_at],
+    ["Request id", (item) => item.request_id],
     ["Check", (item) => item.point + (item.server ? " " + item.server : "")],
     ["Caller", (item) => item.user || item.team],
     ["Model", (item) => item.model],
