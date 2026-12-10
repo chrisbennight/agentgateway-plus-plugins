@@ -6,7 +6,9 @@ repository. Change every password and secret before using any part of it elsewhe
 
 It gives the examples an OAuth identity provider that needs no external account: demo users sign
 in with a password and get access tokens that agentgateway checks, and the gateway exchanges those
-tokens for tokens addressed to each KServe server group.
+tokens for tokens addressed to each server group that needs the caller's identity (the premium chat
+group and the KServe groups). [Configure token exchange with
+Keycloak](#configure-token-exchange-with-keycloak) explains how to set this up for your own groups.
 
 ## Files
 
@@ -81,25 +83,24 @@ Checked on 2026-12-08 against this image: alice's token had header
 |---|---|---|
 | `agw-plus-demo-cli` | public | **Demo only.** Lets the demo users get tokens with a user name and password (the password grant, which is deprecated and must not be enabled in production). Its tokens include `agw-plus-gateway` in `aud` through the client scope `agw-plus-gateway-audience`. |
 | `agw-plus-gateway` | confidential | agentgateway itself. Standard Token Exchange (RFC 8693) is enabled. Demo secret: `demo-gateway-secret-change-me`. |
-| `kserve-fraud-primary`, `kserve-fraud-fallback` | confidential, no flows | Exist only to be token audiences, one per KServe server group. |
+| `premium`, `kserve-fraud-primary`, `kserve-fraud-fallback` | confidential, no flows | Exist only to be token audiences, one per server group with token exchange. |
 
 ### Token exchange
 
 agentgateway exchanges the caller's token at the token endpoint, authenticating as
-`agw-plus-gateway`, with `audience=kserve-fraud-primary` (or `-fallback`). Keycloak's standard
-token exchange works like this:
-
-- The caller's token must already name the gateway client in `aud`. Here the demo client adds it
-  through a client scope; in production, every client whose tokens the gateway accepts needs the
-  same audience.
-- The audiences the new token can have come from the gateway client's own client scopes:
-  `kserve-fraud-primary-audience` and `kserve-fraud-fallback-audience`, one per model server group.
-  The `audience` parameter only narrows the token to one of them; asking for any other audience
-  fails with `Requested audience not available`.
+`agw-plus-gateway`, with `audience=premium`, `audience=kserve-fraud-primary`, or
+`audience=kserve-fraud-fallback`. The audiences come from the gateway client's client scopes
+`premium-audience`, `kserve-fraud-primary-audience`, and `kserve-fraud-fallback-audience`, one per
+server group. The next section explains each part.
 
 Checked on 2026-12-08: exchanging alice's token with `audience=kserve-fraud-primary` gave a token
 with `aud: kserve-fraud-primary`, `azp: agw-plus-gateway`, alice's `sub`, and `typ: at+jwt`;
-asking for `agw-plus-demo-cli` was refused.
+asking for `agw-plus-demo-cli` was refused. Checked on 2026-12-09: `audience=premium` gave a token
+with `aud: premium` and `azp: agw-plus-gateway`; asking for an audience the gateway client has no
+scope for was answered with 400 `invalid_request` ("Requested audience not available"), and a wrong
+client secret with 401 `unauthorized_client`. The end-to-end test in
+[`crates/behaviour-tests/tests/compose`](../../crates/behaviour-tests/README.md#compose-stack-tests)
+checks the same for the premium chat server and the KServe server through the gateway.
 
 ### Signing keys and rotation
 
@@ -110,3 +111,130 @@ keeps its default (checked on 2026-12-09). To rotate, add a second `rsa-generate
 (in the admin console: Realm settings, Keys, Providers): new tokens are signed with the new key
 while the old key stays published, so tokens already issued keep working. Once they have expired
 (5 minutes here) and the gateway has refreshed its key set, disable or delete the old provider.
+
+## Configure token exchange with Keycloak
+
+A model server group that needs to know who is calling should not receive the caller's own token:
+that token is addressed to the gateway and would let the server act as the caller anywhere the
+gateway accepts it. With token exchange (OAuth 2.0 Token Exchange, RFC 8693), the gateway sends
+the caller's token to Keycloak and gets back a new token for that one server group: its audience
+(`aud`) is the group, its subject (`sub`) is still the caller, and its authorized party (`azp`) is
+the gateway. The server receives only the new token. Token exchange is set per server group, so
+groups that need no identity get no token at all (sign-in at the gateway removes the caller's).
+
+This uses Keycloak's standard token exchange (Keycloak 26.2 and later), not the older preview
+feature. The realm in this directory is a working example of every step below.
+
+### 1. The gateway's client
+
+Create a confidential OpenID Connect client for the gateway (here `agw-plus-gateway`), with
+client authentication on and every sign-in flow off. Under its Capability config, turn on
+**Standard Token Exchange** (client attribute `standard.token.exchange.enabled: "true"`). Keep its
+secret in a secret store and give it to agentgateway as a file (here
+`/etc/agentgateway/secrets/keycloak-client-secret`).
+
+### 2. The caller's token must name the gateway
+
+Keycloak exchanges only a token whose `aud` already includes the client asking for the exchange.
+Every client whose tokens the gateway accepts therefore needs the gateway's client in the audience
+of its tokens: give those clients a client scope with an Audience mapper for the gateway's client
+(here `agw-plus-gateway-audience`, a default scope of `agw-plus-demo-cli`). agentgateway's
+`jwtAuth` requires the same audience, so a token without it never reaches the exchange.
+
+### 3. One audience per server group, from a client scope
+
+Keycloak gives an exchanged token only audiences that the gateway's client could already put in
+its own tokens. The `audience` parameter of the exchange request only narrows the new token to
+one of them; it cannot add a new one, and asking for any other audience fails with
+`Requested audience not available`. So, for each server group:
+
+1. Create a client that exists only to be the audience, with no flows enabled (here `premium`,
+   `kserve-fraud-primary`, and `kserve-fraud-fallback`). Its client ID is the audience.
+2. Create a client scope with an Audience mapper for that client, added to the access token only
+   (here `premium-audience`, and so on), with "Include in token scope" off.
+3. Add the scope to the gateway's client as a **default** client scope.
+
+Without the narrowing, a token exchanged with no `audience` would be addressed to every group; the
+agentgateway configuration below always asks for exactly one.
+
+### 4. agentgateway, per server group
+
+Each server in a group that needs the caller's identity gets a `backendAuth.oauthTokenExchange`
+policy naming its group's audience (see [`examples/agentgateway/config.yaml`](../agentgateway/config.yaml),
+the `premium` and `kserve-fraud-*` providers):
+
+```yaml
+policies:
+  backendAuth:
+    oauthTokenExchange:
+      host: keycloak:8080
+      path: /realms/agw-plus/protocol/openid-connect/token
+      subjectToken:
+        source: {expression: jwt.rawToken.unredacted()}
+      audiences: [premium]
+      clientAuth:
+        clientId: agw-plus-gateway
+        clientSecret:
+          file: /etc/agentgateway/secrets/keycloak-client-secret
+        method: clientSecretBasic
+```
+
+- `subjectToken` must read `jwt.rawToken.unredacted()`: the plain `jwt.rawToken` is redacted, and
+  with it agentgateway refuses every request with 400 without calling Keycloak.
+- `audiences` sends the `audience` parameter, from which Keycloak chooses the new token's
+  audience. Use it rather than `resources` (the `resource` parameter of RFC 8693).
+- agentgateway caches each exchanged token by default, per caller token and audience, until 15
+  seconds before it expires, so a server group does not cost a Keycloak call on every request.
+- The server check (`extAuthz`) on the same server runs first; the exchange happens only for an
+  attempt the check allowed.
+
+### What happens when an exchange fails
+
+A failed exchange refuses the request; agentgateway never sends the caller's token, or any other
+credential, in its place, and the server receives nothing. The failed exchange is not retried,
+even on a route that retries 502 answers.
+
+By itself agentgateway answers with a terse plain-text body. The example routes with token
+exchange (`group-premium` and `group-kserve-fraud` in
+[`examples/agentgateway/config.yaml`](../agentgateway/config.yaml)) therefore add a
+`transformations` policy that replaces only these answers with a JSON error saying what happened,
+keeping agentgateway's status:
+
+```json
+{"error": {"type": "token_exchange_refused", "message": "The identity provider refused to exchange the caller's token for one addressed to this model server."}}
+```
+
+Copy that policy to every route with token exchange. What callers and operators see, tested with
+agentgateway 1.8.1 in [`token_exchange`](../../crates/behaviour-tests/README.md#what-is-tested):
+
+| What happened | Caller gets, with the example's policy | Without the policy | What the operator sees at agentgateway's default log level |
+|---|---|---|---|
+| Keycloak refused the exchange (a 400 answer, such as `Requested audience not available`) | 400, JSON error type `token_exchange_refused` | 400, `invalid request` | The request's log entry, with `error` `invalid request` only. Keycloak's reason is logged only at debug level, or in Keycloak's own event log. |
+| Keycloak refused the gateway's own client credentials (401 or 403, such as a wrong client secret) | 500, JSON error type `token_exchange_unavailable` | 500, `backend authentication failed` | The request's log entry, with `error` naming the status Keycloak returned (`token exchange returned status 401 Unauthorized`). |
+| Keycloak could not be reached, or answered with a server error | 502, JSON error type `token_exchange_unavailable` | 502, `backend authentication failed` | The request's log entry, with `error` naming the cause (`token exchange request failed: ...` for a connection failure, `token exchange returned status 503 ...` for a server error). |
+| The caller has no token to exchange (an API-key caller) | 400, `invalid request` (left unchanged) | the same | The request's log entry, with `error` `invalid request`. |
+
+How the policy tells these apart, and its limits:
+
+- It reads the error agentgateway made for the request (`proxy.error.message`, in CEL). A failed
+  exchange that Keycloak could not serve is `backend authentication failed: token exchange ...`,
+  which nothing else produces. A refused exchange is only `invalid request`; the policy counts it
+  as a refusal when the caller signed in with a token (`jwt.sub` is set). In agentgateway
+  1.8.1's source, every other gateway-made `invalid request` for such a caller (a malformed host
+  or path) is answered before a route is chosen, so it never reaches the route's policy; the only
+  other cause on these routes is a configuration mistake, reading the redacted `jwt.rawToken`.
+- Everything else passes unchanged: answers from model servers (including their errors and
+  streamed replies), refusals from the server check, and the no-token answer. The behaviour test
+  compares them with and without the policy.
+- agentgateway documents its error messages as subject to change. The behaviour tests check them
+  for the pinned release, so an upgrade that changes them fails the tests instead of silently
+  leaving callers with the terse answers.
+- It cannot go on the server (`backendAuth`) itself: agentgateway applies a server-level
+  transformation only after the exchange has succeeded. The companion service cannot add detail
+  either: its server check runs, and writes its audit record, before the exchange.
+
+### Delegation (`act`)
+
+Keycloak can add an `act` (actor) claim naming the gateway to exchanged tokens only with a preview
+feature, which is off by default. The example does not use it: the `azp` claim already names the
+gateway's client.

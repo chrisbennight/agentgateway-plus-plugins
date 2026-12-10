@@ -110,8 +110,10 @@ gateways:
     # variable references, written with a dollar sign, anywhere in this file, comments included,
     # and refuses to start if a variable is not set.) Give the key to its owner through a secret
     # store. A key must name its team: the companion service charges the key's requests to that
-    # team and refuses a key without one. API-key callers have no token to exchange, so the
-    # companion service refuses their requests to the KServe group.
+    # team and refuses a key without one. API-key callers have no token to exchange, so they
+    # cannot use a server group with token exchange (the premium and KServe groups): the example
+    # Cedar rules refuse API keys the KServe model, and agentgateway refuses an API key's request
+    # to the premium group with 400 when it tries to exchange the missing token.
     apiKey:
       mode: optional
       keys:
@@ -236,7 +238,9 @@ routes:
                     agw-plus-key: *key-entry
 
 # The "premium" server group: the expensive model, on its own server. The example Cedar policies
-# allow it to the ml-platform team only.
+# allow it to the ml-platform team only. The server needs the caller's identity, so the caller's
+# token is exchanged for one addressed to this group, as for the KServe groups below; a failed
+# exchange refuses the request.
 - name: group-premium
   matches:
   - path: {pathPrefix: /v1/}
@@ -246,6 +250,31 @@ routes:
   policies:
     retry: *retry-server-errors
     ai: *openai-paths
+    # A failed token exchange is refused by agentgateway with a terse plain-text answer. This
+    # replaces only those answers with a JSON error that says what happened, keeping the status:
+    # 400 when the identity provider refused to exchange the caller's token, and 500 or 502 when
+    # it could not be reached, failed, or refused the gateway's own credentials. It matches the
+    # gateway's own error message for these failures (`proxy.error.message`), which agentgateway
+    # may change in a later release; the behaviour tests check it for the pinned release. Every
+    # other answer, from a model server, the server check, or the gateway, passes unchanged; a
+    # request without a token (an API key) keeps agentgateway's `invalid request`. A header set to
+    # null is removed, so the content type is otherwise set to what it already was.
+    transformations: &token-exchange-errors
+      response:
+        set:
+          content-type: >-
+            (default(proxy.error.message, '') == 'invalid request'
+            && default(jwt.sub, '') != '')
+            || default(proxy.error.message, '').startsWith('backend authentication failed: token exchange')
+            ? 'application/json' : default(response.headers['content-type'], null)
+        body: >-
+          default(proxy.error.message, '') == 'invalid request' && default(jwt.sub, '') != ''
+          ? {'error': {'type': 'token_exchange_refused', 'message':
+          "The identity provider refused to exchange the caller's token for one addressed to this model server."}}
+          : default(proxy.error.message, '').startsWith('backend authentication failed: token exchange')
+          ? {'error': {'type': 'token_exchange_unavailable', 'message':
+          'The identity provider could not be reached or failed, so no token for this model server could be obtained.'}}
+          : null
   backends:
   - ai:
       groups:
@@ -256,6 +285,23 @@ routes:
               formats: [{type: completions}]
           hostOverride: mock-model-premium:8000
           policies:
+            # Token exchange (RFC 8693) at Keycloak, as the confidential client agw-plus-gateway.
+            # It runs after the server check below has allowed the attempt. examples/keycloak
+            # ("Configure token exchange with Keycloak") explains each setting.
+            backendAuth:
+              oauthTokenExchange:
+                host: keycloak:8080
+                path: /realms/agw-plus/protocol/openid-connect/token
+                subjectToken:
+                  source: {expression: jwt.rawToken.unredacted()}
+                audiences: [premium]
+                clientAuth: &gateway-client
+                  clientId: agw-plus-gateway
+                  # Read from a file so the secret is not in this configuration. Mount it from
+                  # a secret store; examples/keycloak documents the demo value.
+                  clientSecret:
+                    file: /etc/agentgateway/secrets/keycloak-client-secret
+                  method: clientSecretBasic
             extAuthz:
               host: companion:9000
               failureMode: deny
@@ -282,6 +328,8 @@ routes:
       value: {exact: kserve-fraud}
   policies:
     retry: *retry-server-errors
+    # Explains a failed token exchange, as on the premium route.
+    transformations: *token-exchange-errors
   backends:
   - ai:
       groups:
@@ -304,13 +352,7 @@ routes:
                 subjectToken:
                   source: {expression: jwt.rawToken.unredacted()}
                 audiences: [kserve-fraud-primary]
-                clientAuth: &gateway-client
-                  clientId: agw-plus-gateway
-                  # Read from a file so the secret is not in this configuration. Mount it from
-                  # a secret store; examples/keycloak documents the demo value.
-                  clientSecret:
-                    file: /etc/agentgateway/secrets/keycloak-client-secret
-                  method: clientSecretBasic
+                clientAuth: *gateway-client
             # The server check for KServe. The model is named in the path,
             # /v2/models/{name}/..., whose fourth part is the name.
             extAuthz:
