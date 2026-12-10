@@ -22,6 +22,7 @@
 
 mod admin;
 mod budgets;
+mod kserve;
 mod prices;
 
 use std::path::PathBuf;
@@ -236,6 +237,31 @@ impl Stack {
     /// Runs `docker compose` for this project with the example environment file, and returns
     /// its output. The arguments are passed as a list, never through a shell.
     fn compose(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("docker compose runs")
+    }
+
+    /// Like [`Stack::compose`], with `input` on the command's standard input, so a value such as
+    /// a token reaches a command inside a container without appearing in any argument list.
+    fn compose_with_input(&self, args: &[&str], input: &[u8]) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("docker compose runs");
+        child
+            .stdin
+            .take()
+            .expect("standard input")
+            .write_all(input)
+            .expect("input written");
+        child.wait_with_output().expect("docker compose finishes")
+    }
+
+    /// The `docker compose` command for this project with `args`.
+    fn command(&self, args: &[&str]) -> std::process::Command {
         let root = repository();
         let mut command = std::process::Command::new("docker");
         command
@@ -261,7 +287,7 @@ impl Stack {
         if let Some(prices) = &self.prices {
             command.env("AGW_PLUS_PRICES", prices);
         }
-        command.output().expect("docker compose runs")
+        command
     }
 
     /// Like [`Stack::compose`], but fails the test, with Compose's output, unless it succeeds.
@@ -719,23 +745,25 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     // Cost reports go from agentgateway through the collector to the companion service, which
     // charges alice's embedding (a positive cost: a pricing mistake that charged nothing would
-    // fail here) and her chat (more than the whole budget).
+    // fail here), her KServe inference call (at the example price per request, $0.000001, from
+    // the price list), and her chat (more than the whole budget).
     let query = "SELECT count(*), \
                         count(*) FILTER (WHERE cost_nanos > 0), \
-                        count(*) FILTER (WHERE cost_nanos > 1000000000) \
+                        count(*) FILTER (WHERE cost_nanos > 1000000000), \
+                        count(*) FILTER (WHERE cost_nanos = 1000 AND price_source = 'price_list') \
                  FROM charges";
     let mut charged = String::new();
     for _ in 0..60 {
         charged = stack.sql(query);
-        if charged.trim() == "2|2|1" {
+        if charged.trim() == "3|3|1|1" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(
         charged.trim(),
-        "2|2|1",
-        "the embedding and the chat are charged, the chat above one dollar"
+        "3|3|1|1",
+        "the embedding, the inference call, and the chat are charged, the chat above one dollar"
     );
 
     // The charge used up the team's one-dollar budget, so the server check refuses alice's next
@@ -814,8 +842,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         assert_eq!(record[3], user, "record {index}: {records:?}");
     }
 
-    // Each charge is for the request it priced: the embedding (record 0) at a positive cost
-    // below the budget, and the first chat (record 5) above it.
+    // Each charge is for the request it priced: the embedding (record 0) and the inference call
+    // (record 2) at a positive cost below the budget, and the first chat (record 5) above it.
     let mut charges: Vec<String> = stack
         .sql("SELECT request_id, cost_nanos > 1000000000 FROM charges")
         .lines()
@@ -824,6 +852,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     charges.sort_unstable();
     let mut expected = vec![
         format!("{}|f", records[0][0]),
+        format!("{}|f", records[2][0]),
         format!("{}|t", records[5][0]),
     ];
     expected.sort_unstable();

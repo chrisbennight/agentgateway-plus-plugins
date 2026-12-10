@@ -6,14 +6,17 @@
 //! inference requests as chat requests, and failover between the groups still works. Servers
 //! that need the caller's identity get a token exchanged for their own audience.
 
+use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE_URN, TOKEN_EXCHANGE_GRANT, TokenIssuer};
 use behaviour_tests::kserve::{KServeServer, OUTPUT_VALUE};
+use behaviour_tests::otlp::{OtlpLogsReceiver, attribute, int_attribute, string_attribute};
 use behaviour_tests::recording::RecordedRequest;
 use behaviour_tests::wait::Gate;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use crate::report_support::{COST_FIELD, wait_for_otlp_records};
 use crate::support::{
     config_with_routes, config_with_routes_and_admin, open_once_out_of_rotation, send,
     with_long_eviction,
@@ -377,5 +380,133 @@ async fn token_exchange_from_the_redacted_raw_token_refuses_the_request() {
     assert!(
         primary.requests().is_empty() && fallback.requests().is_empty(),
         "a refused request reached a KServe server"
+    );
+}
+
+/// Headers describing a request body.
+type Headers = Vec<(&'static str, String)>;
+
+/// What the companion service charges KServe inference calls by. agentgateway passes the calls
+/// through unchanged and reads no token counts, so the access log record it exports for each
+/// request carries no cost and no token counts; it does carry the request id the access log
+/// copies from the header, the path without its query (`url.path`), and the status answered to
+/// the caller (`http.response.status_code`), for inference, metadata, and failed calls alike. The
+/// companion service charges a price per request on a record for an inference path with a 2xx
+/// status. The answers, JSON and binary alike, reach the caller byte for byte as the server sent
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_access_log_records_carry_the_path_and_status_and_no_cost() {
+    const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
+    let server = KServeServer::start().await.expect("start KServe server");
+    let otlp = OtlpLogsReceiver::start().await.expect("start receiver");
+    let provider = |name: &str| kserve_provider(name, &server, json!({}));
+    let mut config = config_with_routes(json!([kserve_route(
+        provider("primary"),
+        provider("fallback"),
+        json!({}),
+    )]));
+    config["frontendPolicies"] = json!({"accessLog": {
+        "add": {"agw_plus.request_id": format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
+        "otlp": {"host": address_from_gateway(otlp.port())},
+    }});
+    let gateway = Gateway::start(config).await.expect("start gateway");
+
+    // The answer the server gives each request directly, and through the gateway.
+    let (header_length, binary) = binary_body();
+    let direct = reqwest::Client::new();
+    let calls: [(&str, Vec<u8>, Headers); 2] = [
+        (
+            "a",
+            JSON_BODY.to_vec(),
+            vec![("content-type", "application/json".to_owned())],
+        ),
+        (
+            "b",
+            binary,
+            vec![
+                ("content-type", "application/octet-stream".to_owned()),
+                ("inference-header-content-length", header_length.to_string()),
+            ],
+        ),
+    ];
+    for (id, body, headers) in &calls {
+        let mut through = gateway
+            .client()
+            .post(gateway.url(&format!("{INFER_PATH}?trace=1")))
+            .header(REQUEST_ID_HEADER, id.repeat(32));
+        let mut straight = direct.post(format!("http://127.0.0.1:{}{INFER_PATH}", server.port()));
+        for (name, value) in headers {
+            through = through.header(*name, value);
+            straight = straight.header(*name, value);
+        }
+        let through = through.body(body.clone()).send().await.expect("gateway");
+        let straight = straight.body(body.clone()).send().await.expect("server");
+        assert_eq!(through.status(), StatusCode::OK);
+        assert_eq!(
+            through.headers().get("content-type"),
+            straight.headers().get("content-type")
+        );
+        let (through, straight) = (
+            through.bytes().await.expect("body"),
+            straight.bytes().await.expect("body"),
+        );
+        assert_eq!(through, straight, "the answer to request {id} changed");
+    }
+    let (status, _) = send(
+        gateway
+            .client()
+            .get(gateway.url("/v2/models/fraud-detector"))
+            .header(REQUEST_ID_HEADER, "c".repeat(32)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    server.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = send(
+        gateway
+            .client()
+            .post(gateway.url(INFER_PATH))
+            .header(REQUEST_ID_HEADER, "d".repeat(32))
+            .header("content-type", "application/json")
+            .body(JSON_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let records = wait_for_otlp_records(&otlp, 4).await;
+    let mut seen: Vec<(String, String, i64)> = records
+        .iter()
+        .map(|record| {
+            for absent in [
+                COST_FIELD,
+                "gen_ai.usage.input_tokens",
+                "gen_ai.usage.output_tokens",
+            ] {
+                assert!(
+                    attribute(record, absent).is_none(),
+                    "a KServe record carries {absent}: {record:?}"
+                );
+            }
+            (
+                string_attribute(record, "agw_plus.request_id")
+                    .expect("the request id")
+                    .chars()
+                    .take(1)
+                    .collect(),
+                string_attribute(record, "url.path")
+                    .expect("the path")
+                    .to_owned(),
+                int_attribute(record, "http.response.status_code").expect("the status"),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("a".to_owned(), INFER_PATH.to_owned(), 200),
+            ("b".to_owned(), INFER_PATH.to_owned(), 200),
+            ("c".to_owned(), "/v2/models/fraud-detector".to_owned(), 200),
+            ("d".to_owned(), INFER_PATH.to_owned(), 503),
+        ]
     );
 }

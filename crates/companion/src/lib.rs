@@ -7,11 +7,12 @@
 //! - [`audit`]: the audit log, written with group commit.
 //! - [`budgets`]: the budget settings: time zone, default budgets, and initial budgets.
 //! - [`callers`]: user, team, and organization records, created when first seen, and blocking.
-//! - [`charging`]: the cost report receiver.
+//! - [`charging`]: the cost report receiver, which also charges KServe calls per request.
 //! - [`ledger`]: budgets and charges in Postgres.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
-//! - [`http`]: health, readiness, metrics, the model list, and the routes later work fills in.
+//! - [`http`]: health, readiness, metrics, the model list, KServe's server-level paths, and the
+//!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
 //! - [`prices`]: our price list's version, and the models refused for having no price.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.

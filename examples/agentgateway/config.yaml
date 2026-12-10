@@ -52,7 +52,9 @@ config:
   # provider name `custom`. This must hold exactly the price list's token prices: the
   # configuration check compares the two and refuses to let agentgateway start if they differ.
   # The companion service refuses a model once a cost report shows it has no price. KServe
-  # inference calls carry no token counts, so they are not priced here.
+  # inference calls carry no token counts, so they are not priced here: the companion service
+  # charges their price per request from the price list itself, when their access log record
+  # (below) shows the call succeeded.
   #
   # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
   # length, or for a service tier such as priority) with ones that change no rate, so only our
@@ -337,7 +339,9 @@ routes:
 
 # The KServe server group pair (v2, the Open Inference Protocol) for the fraud-detector model.
 # The servers pass every request through unchanged (`routes: {"*": passthrough}`), which keeps
-# the path and body byte for byte and still allows failover to the fallback group. Each group
+# the path and body byte for byte and still allows failover to the fallback group. With the
+# retries below, the first request to a failing primary normally fails over within itself;
+# without retries it would get the primary's error (docs/design.md, "agentgateway behaviours"). Each group
 # needs the caller's identity, so the caller's token is exchanged for one addressed to that
 # group; a failed exchange refuses the request.
 - name: group-kserve-fraud

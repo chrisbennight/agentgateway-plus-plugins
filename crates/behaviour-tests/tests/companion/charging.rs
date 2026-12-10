@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use behaviour_tests::gateway::http_client;
 use behaviour_tests::wait::poll_until;
-use companion::charging::{INPUT_TOKENS_ATTRIBUTE, OUTPUT_TOKENS_ATTRIBUTE, Receiver, record};
+use companion::charging::{
+    INPUT_TOKENS_ATTRIBUTE, OUTPUT_TOKENS_ATTRIBUTE, Receiver, passthrough_record, record,
+};
 use companion::ledger::{Owners, Report, budgets_for, charge};
 use companion::metrics::Metrics;
 use companion::period::{Period, Zone};
@@ -517,7 +519,9 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
             .await
             .map(|_| ())
     });
-    // Wait until the charge is waiting on the lock, so the export is truly in progress.
+    // Wait until the charge is waiting on the lock, so the export is truly in progress. The
+    // charge is the only statement here that can wait on a lock. Its text is not matched:
+    // Postgres shows only the first kilobyte of a statement, and the charge's is longer.
     let waiting = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
         let pool = database.pool.clone();
         async move {
@@ -525,7 +529,8 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
             let row = client
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO charges%'",
+                     WHERE wait_event_type = 'Lock' AND state = 'active'
+                       AND datname = current_database()",
                     &[],
                 )
                 .await
@@ -630,4 +635,114 @@ async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch()
         [(2, start, 700)],
         "only the remaining budget is charged"
     );
+}
+
+/// The price list of the KServe charging test.
+const KSERVE_PRICES: &[u8] = b"[inference.model-k]\nper_request = \"0.0001\"\n";
+
+/// Records a gateway allow of request `index` by alice for `model` with the policy `action`, and,
+/// if `server` is set, a server allow that read budget 1 under [`KSERVE_PRICES`].
+fn kserve_checks(index: u32, model: &str, action: &str, server: bool) -> String {
+    let mut sql = format!(
+        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, model,
+                                action, allowed, status, reason)
+         VALUES (to_timestamp({HOUR}), '{}', 'gateway', 'alice', 'blue', 'acme', '{model}',
+                 '{action}', true, 200, 'test');",
+        id(index),
+    );
+    if server {
+        sql.push_str(&format!(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, team_id, model,
+                                    action, allowed, status, reason, budget_ids, price_version)
+             VALUES (to_timestamp({HOUR}), '{}', 'server', 'k-primary', 'blue', '{model}',
+                     '{action}', true, 200, 'test', '{{1}}', '{}');",
+            id(index),
+            price_list::version_of(KSERVE_PRICES),
+        ));
+    }
+    sql
+}
+
+/// KServe inference calls are reported without a cost. A call a model server answered with a 2xx
+/// status is charged its model's price per request from the price list, once however often its
+/// record is delivered, to the budgets its server check read, marked as priced from the list,
+/// and counted in the spending metrics. Metadata and readiness calls, failed calls, and calls no
+/// server check allowed are not charged; a successful call of a model with no price per request
+/// is not charged and the model is refused from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_inference_is_charged_its_price_per_request_once() {
+    let database = Database::migrated().await;
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+                 VALUES ('user', 'alice', 'hour', 1000000000);
+             {}{}{}{}{}",
+            kserve_checks(1, "model-k", "infer", true),
+            kserve_checks(2, "model-k", "list", true),
+            kserve_checks(3, "model-k", "infer", true),
+            kserve_checks(4, "model-x", "infer", true),
+            kserve_checks(5, "model-k", "infer", false),
+        ))
+        .await;
+    let prices = companion::prices::Prices::new(
+        price_list::PriceList::parse(KSERVE_PRICES).expect("valid"),
+        false,
+    );
+    let receiver = Receiver {
+        pool: database.pool.clone(),
+        metrics: Arc::new(Metrics::default()),
+        zone: Zone::utc(),
+        prices: Arc::new(prices),
+    };
+    let infer = "/v2/models/model-k/infer";
+    let records = vec![
+        passthrough_record(&id(1), infer, 200),
+        passthrough_record(&id(1), infer, 200),
+        passthrough_record(&id(2), "/v2/models/model-k", 200),
+        passthrough_record(&id(3), infer, 503),
+        passthrough_record(&id(4), "/v2/models/model-x/infer", 200),
+        passthrough_record(&id(5), infer, 200),
+    ];
+    for delivery in 0..2 {
+        receiver
+            .export(tonic::Request::new(export(records.clone())))
+            .await
+            .unwrap_or_else(|status| panic!("delivery {delivery} refused: {status}"));
+    }
+
+    let client = database.pool.get().await.expect("connection");
+    let charges: Vec<(String, i64, String)> = client
+        .query(
+            "SELECT request_id, cost_nanos, price_source FROM charges ORDER BY request_id",
+            &[],
+        )
+        .await
+        .expect("charges")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(charges, [(id(1), 100_000, "price_list".to_owned())]);
+    assert_eq!(usage(&database).await, [(1, HOUR, 100_000)]);
+    let unpriced: Vec<String> = client
+        .query("SELECT model FROM unpriced_models", &[])
+        .await
+        .expect("unpriced")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(unpriced, ["model-x"]);
+    assert!(receiver.prices.refusal("model-x").is_some());
+    assert!(receiver.prices.refusal("model-k").is_none());
+
+    let metrics = receiver.metrics.encode().expect("metrics");
+    for line in [
+        // The first delivery charged request 1 once, the rest of both deliveries are duplicates.
+        "companion_cost_report_records_total{outcome=\"charged\"} 1",
+        "companion_cost_report_records_total{outcome=\"duplicate\"} 3",
+        "companion_cost_report_records_total{outcome=\"unmatched\"} 2",
+        "companion_spend_dollars_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-k\"} 0.0001",
+        "companion_charged_requests_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-k\"} 1",
+    ] {
+        assert!(metrics.contains(line), "{line} missing from\n{metrics}");
+    }
 }

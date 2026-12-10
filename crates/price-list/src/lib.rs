@@ -34,10 +34,21 @@
 //! check requires them. The price list itself has no tiers: a model is charged its list rates
 //! whatever the context length or service tier.
 //!
-//! **Other kinds of price** go in tables of their own, which the configuration check does not copy
-//! into agentgateway. Pricing KServe inference calls, which carry no token counts, would add a
-//! table such as `[inference.<model>]` with a `per_request` price that the companion service
-//! charges itself; models in it then count as priced too.
+//! **Prices per request** (`[inference.<model>]`) are for KServe inference calls, which carry no
+//! token counts, so agentgateway reports no cost for them. The companion service charges these
+//! itself, once for every inference call a model server answered successfully. The configuration
+//! check does not copy them into agentgateway.
+//!
+//! ```toml
+//! # US dollars per inference call, written as decimal text.
+//! [inference.fraud-detector]
+//! per_request = "0.000001"
+//! ```
+//!
+//! A price per request has at most [`MAX_REQUEST_PRICE_DECIMALS`] decimal places (a billionth of
+//! a dollar, the ledger's unit) and is at most [`MAX_REQUEST_PRICE_DOLLARS`], the most one
+//! request may be charged. A model is priced either by tokens or per request, never both, so its
+//! charge has one meaning.
 //!
 //! **The version** of a price list is the SHA-256 digest of the file's bytes, written
 //! `sha256:<hex>`. Any change to the file, even to a comment, gives a new version. The companion
@@ -69,6 +80,14 @@ pub const SERVICE_TIERS: [&str; 6] = [
 
 /// The longest provider or model name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
+
+/// The most decimal places a price per request may have: nine, a billionth of a dollar, the
+/// unit the ledger counts in.
+pub const MAX_REQUEST_PRICE_DECIMALS: usize = 9;
+
+/// The most a price per request may be: $10,000, the most the companion service charges for one
+/// request.
+pub const MAX_REQUEST_PRICE_DOLLARS: u64 = 10_000;
 
 /// Why a price list cannot be used. The message names the entry and the rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,11 +216,53 @@ pub struct ModelKey {
     pub model: String,
 }
 
+/// A price per request in US dollars, counted in nano-dollars (billionths of a dollar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RequestPrice {
+    nanos: u64,
+}
+
+impl RequestPrice {
+    /// Reads a price per request: a non-negative decimal with at most
+    /// [`MAX_REQUEST_PRICE_DECIMALS`] decimal places, without a sign or an exponent, and at most
+    /// [`MAX_REQUEST_PRICE_DOLLARS`].
+    pub fn parse(text: &str) -> Option<Self> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty()
+            || !digits(whole)
+            || !digits(fraction)
+            || (text.contains('.') && fraction.is_empty())
+            || fraction.len() > MAX_REQUEST_PRICE_DECIMALS
+            || whole.len() > 6
+        {
+            return None;
+        }
+        let whole: u64 = whole.parse().ok()?;
+        let mut nanos = whole * 1_000_000_000;
+        let mut scale = 100_000_000;
+        for byte in fraction.bytes() {
+            nanos += u64::from(byte - b'0') * scale;
+            scale /= 10;
+        }
+        if nanos > MAX_REQUEST_PRICE_DOLLARS * 1_000_000_000 {
+            return None;
+        }
+        Some(Self { nanos })
+    }
+
+    /// The price in nano-dollars.
+    pub fn nanos(self) -> u64 {
+        self.nanos
+    }
+}
+
 /// A checked price list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriceList {
     version: String,
     tokens: BTreeMap<ModelKey, BTreeMap<RateKind, Rate>>,
+    inference: BTreeMap<String, RequestPrice>,
 }
 
 /// The file as written.
@@ -210,6 +271,14 @@ pub struct PriceList {
 struct File {
     #[serde(default)]
     tokens: BTreeMap<String, BTreeMap<String, TokenEntry>>,
+    #[serde(default)]
+    inference: BTreeMap<String, InferenceEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceEntry {
+    per_request: String,
 }
 
 #[derive(Deserialize)]
@@ -304,9 +373,33 @@ impl PriceList {
                 );
             }
         }
+        let mut inference = BTreeMap::new();
+        for (model, entry) in file.inference {
+            if !is_name(&model) {
+                return Err(PriceListError(format!(
+                    "inference: a model name must be 1 to {MAX_NAME_BYTES} bytes without \
+                     control characters, quotes, or backslashes"
+                )));
+            }
+            if tokens.keys().any(|key: &ModelKey| key.model == model) {
+                return Err(PriceListError(format!(
+                    "inference.{model}: the model also has token prices; a model is priced by \
+                     tokens or per request, not both"
+                )));
+            }
+            let price = RequestPrice::parse(&entry.per_request).ok_or_else(|| {
+                PriceListError(format!(
+                    "inference.{model}.per_request: a price must be a non-negative decimal such \
+                     as \"0.0001\", with at most {MAX_REQUEST_PRICE_DECIMALS} decimal places, of \
+                     at most {MAX_REQUEST_PRICE_DOLLARS} dollars"
+                ))
+            })?;
+            inference.insert(model, price);
+        }
         Ok(Self {
             version: version_of(bytes),
             tokens,
+            inference,
         })
     }
 
@@ -320,16 +413,28 @@ impl PriceList {
         &self.tokens
     }
 
-    /// True if the list prices `model` for any provider.
-    pub fn prices_model(&self, model: &str) -> bool {
-        self.tokens.keys().any(|key| key.model == model)
+    /// Every price per request, by model.
+    pub fn inference(&self) -> &BTreeMap<String, RequestPrice> {
+        &self.inference
     }
 
-    /// Every model name the list prices, for any provider, sorted, each once.
+    /// The price per request of `model`, if the list prices it per request.
+    pub fn per_request(&self, model: &str) -> Option<RequestPrice> {
+        self.inference.get(model).copied()
+    }
+
+    /// True if the list prices `model`: by tokens for any provider, or per request.
+    pub fn prices_model(&self, model: &str) -> bool {
+        self.inference.contains_key(model) || self.tokens.keys().any(|key| key.model == model)
+    }
+
+    /// Every model name the list prices, by tokens for any provider or per request, sorted, each
+    /// once.
     pub fn models(&self) -> impl Iterator<Item = &str> {
         self.tokens
             .keys()
             .map(|key| key.model.as_str())
+            .chain(self.inference.keys().map(String::as_str))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
     }
@@ -493,6 +598,85 @@ mod tests {
             assert!(error.contains(expected), "{text}: {error}");
         }
         assert!(PriceList::parse(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn reads_prices_per_request_for_inference_models() {
+        let text = format!("{EXAMPLE}\n[inference.fraud-detector]\nper_request = \"0.000001\"\n");
+        let list = PriceList::parse(text.as_bytes()).expect("valid");
+        assert_eq!(
+            list.per_request("fraud-detector").map(RequestPrice::nanos),
+            Some(1_000)
+        );
+        assert_eq!(list.per_request("general-chat"), None);
+        assert!(list.prices_model("fraud-detector"));
+        assert_eq!(
+            list.models().collect::<Vec<_>>(),
+            ["fraud-detector", "general-chat", "gpt-4.1"]
+        );
+        // Token prices alone are what the configuration check copies into agentgateway.
+        assert_eq!(list.tokens().len(), 2);
+    }
+
+    #[test]
+    fn prices_per_request_are_plain_decimals_up_to_the_ceiling() {
+        for (text, nanos) in [
+            ("0", 0),
+            ("0.000000001", 1),
+            ("0.0001", 100_000),
+            ("2.5", 2_500_000_000),
+            ("10000", 10_000_000_000_000),
+        ] {
+            assert_eq!(
+                RequestPrice::parse(text).map(RequestPrice::nanos),
+                Some(nanos),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            ".5",
+            "5.",
+            "-1",
+            "+1",
+            "1e3",
+            "0.0000000001",
+            "10000.000000001",
+            "1000000",
+            " 1",
+        ] {
+            assert_eq!(RequestPrice::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn inference_mistakes_are_refused_naming_the_entry() {
+        for (text, expected) in [
+            (
+                "[inference.m]\nper_request = \"-1\"\n",
+                "inference.m.per_request: a price must be",
+            ),
+            ("[inference.m]\nper_request = 1\n", "not a valid price list"),
+            ("[inference.m]\n", "not a valid price list"),
+            (
+                "[inference.m]\nper_request = \"1\"\nper_token = \"1\"\n",
+                "not a valid price list",
+            ),
+            (
+                "[tokens.custom.m]\ninput = \"1\"\noutput = \"1\"\n\
+                 [inference.m]\nper_request = \"1\"\n",
+                "inference.m: the model also has token prices",
+            ),
+            (
+                "[inference.\"m\\\"\"]\nper_request = \"1\"\n",
+                "inference: a model name",
+            ),
+        ] {
+            let error = PriceList::parse(text.as_bytes())
+                .expect_err(text)
+                .to_string();
+            assert!(error.contains(expected), "{text}: {error}");
+        }
     }
 
     #[test]

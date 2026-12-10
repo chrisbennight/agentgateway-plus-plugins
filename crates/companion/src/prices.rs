@@ -1,12 +1,18 @@
 //! Our price list in the companion service, and the models refused for having no price.
 //!
 //! The price list (`crates/price-list`) is the file agentgateway's prices are checked against.
-//! The service reads it at startup and uses it three ways:
+//! The service reads it at startup and uses it four ways:
 //!
 //! - **Its version** is recorded with every decision in the audit log and, through the request's
 //!   last allowed server check, with every charge.
+//! - **Prices per request.** KServe inference calls carry no token counts, so agentgateway
+//!   reports them without a cost. The service charges the model's price per request from the
+//!   list for every inference call a model server answered successfully (see
+//!   [`crate::charging`]).
 //! - **Models without a price.** agentgateway charges nothing for a model it has no price for: it
-//!   reports the request's token counts but no cost. When a cost report shows this, the model is
+//!   reports the request's token counts but no cost. A successful KServe inference call of a model
+//!   the list has no price per request for cannot be charged either. When a cost report shows
+//!   either, the model is
 //!   recorded in the `unpriced_models` table, an error is logged and counted
 //!   (`companion_unpriced_model_reports_total`), and every check refuses the model from then on.
 //!   Only a request checked under the price list now in force can do this: a report of a request
@@ -18,9 +24,8 @@
 //!   price list prices is removed from the table, unless its refusal was recorded under this same
 //!   version of the list, which already named it and still left agentgateway without a price. An administrator can also delete a model's row;
 //!   each instance stops refusing it once restarted.
-//! - **Strict mode** (`strict = true`) refuses every model the price list does not name, from its
-//!   first request. That includes KServe models, which have no token prices; KServe inference is
-//!   not charged yet.
+//! - **Strict mode** (`strict = true`) refuses every model the price list does not name, by tokens
+//!   or per request, from its first request.
 //!
 //! A model is matched by name alone, whatever its provider: the companion service sees the model
 //! a request names, not the provider agentgateway prices it under.
@@ -87,6 +92,13 @@ impl Prices {
     /// The price list's version, if there is one.
     pub fn version(&self) -> Option<&str> {
         self.list.as_ref().map(PriceList::version)
+    }
+
+    /// The price per request of `model` in nano-dollars, if the list prices it per request.
+    pub fn per_request_nanos(&self, model: &str) -> Option<i64> {
+        let price = self.list.as_ref()?.per_request(model)?;
+        // The price list allows at most $10,000, far below the largest count.
+        i64::try_from(price.nanos()).ok()
     }
 
     /// The refusal of `model`, if it may not be used: it is known to have no price, or strict
@@ -343,6 +355,19 @@ mod tests {
             ..Prices::none()
         };
         assert!(none.refusal("priced").is_some());
+    }
+
+    #[test]
+    fn prices_per_request_count_as_listed() {
+        let prices = Prices::new(
+            PriceList::parse(b"[inference.model-k]\nper_request = \"0.0001\"\n").expect("valid"),
+            true,
+        );
+        assert_eq!(prices.per_request_nanos("model-k"), Some(100_000));
+        assert_eq!(prices.per_request_nanos("other"), None);
+        assert_eq!(prices.refusal("model-k"), None, "strict mode allows it");
+        assert!(prices.refusal("other").is_some());
+        assert_eq!(Prices::none().per_request_nanos("model-k"), None);
     }
 
     #[test]

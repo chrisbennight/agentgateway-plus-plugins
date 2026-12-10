@@ -79,7 +79,7 @@ the other items, such as token exchange and custom prices.
 | Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it; the configuration check refuses a configuration whose prices differ from the list (tested end to end). |
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
-| KServe pricing | The companion service prices each `/infer` call from our price list. |
+| KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
 ## How a request flows
@@ -139,8 +139,9 @@ the other items, such as token exchange and custom prices.
    the header. The companion service charges the cost to every budget that applies and links it to
    the audit records by that id. For chat and embeddings the cost
    comes from the report; KServe inference calls carry no cost in the report, so the companion
-   service charges the price from our price list. KServe metadata, readiness, and health calls are
-   checked but not charged.
+   service charges the model's price per request from our price list when the report shows the
+   call succeeded (tested end to end). KServe metadata, readiness, and health calls are checked but
+   not charged (tested end to end).
 
 ## Budgets
 
@@ -204,12 +205,27 @@ the other items, such as token exchange and custom prices.
     not charged. Adding its price to the list (and to agentgateway's configuration) and
     restarting the companion service lifts the refusal (tested end to end); a refusal recorded
     under the list version still in force stays, because that list already named the model.
-  - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name from
-    its first request, KServe models included until KServe inference is priced (tested end to
-    end).
-  - **KServe prices** will be a table of their own in the same file, such as
-    `[inference.<model>] per_request = "0.0001"`, which the configuration check does not copy into
-    agentgateway and the companion service charges itself.
+  - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name, by
+    tokens or per request, from its first request (tested end to end).
+  - **KServe prices** are a table of their own in the same file, `[inference.<model>]
+    per_request = "0.000001"`, in dollars per inference call, which the configuration check does
+    not copy into agentgateway. A model is priced by tokens or per request, never both.
+    agentgateway passes KServe calls through unchanged and reads no token counts, so its access
+    log record of the call carries no cost; it does carry the request id, the path (`url.path`),
+    and the status answered to the caller (`http.response.status_code`) (tested on 1.8.1). The
+    companion service takes that record as the sign that the call finished: a record for an
+    inference path (`/v2/models/{name}[/versions/{version}]/infer`) with a 2xx status is charged
+    the model's price per request, if the request's gateway check recorded the action `infer`
+    and a server check allowed an attempt, in the same transaction and with the same rules as a
+    reported cost (once per request, to the budgets the last allowed server check read). A call
+    that failed, including one that failed in every server group, and the metadata, readiness,
+    and health paths are not charged. A successful call of a model the list has no price per
+    request for is handled like a model without a price: it is refused from then on. The price
+    is the one in the list the service runs with when the record arrives, so a request checked
+    just before a restart with a new price is charged the new one. Each charge records where its
+    cost came from (`charges.price_source`: `cost_report` or `price_list`); agentgateway's cost
+    metric does not count KServe calls, so the reconciliation below compares only `cost_report`
+    charges (tested end to end, and in `companion::charging`).
 - **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
   from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
   interval and records how much it grew in each interval. Both sides are dated by completion: the
@@ -313,10 +329,10 @@ the other items, such as token exchange and custom prices.
     error; the next request goes to the next group (8 of 8 runs by hand).
   - With `attempts: 2`, the failing server is usually tried twice and the second retry goes to the
     next group, so the request succeeds (tested for KServe and chat, with the failing server's
-    second answer held until it is out of rotation). If the gateway is so loaded that all three
-    attempts are chosen before the server is out of rotation, the caller gets the server's error;
-    a later request fails over once the server is out of rotation (one sent straight away can
-    still reach it).
+    second answer held until it is out of rotation, and end to end for KServe and chat). If the
+    gateway is so loaded that all three attempts are chosen before the server is out of
+    rotation, the caller gets the server's error, which is not charged; a later request fails
+    over once the server is out of rotation (one sent straight away can still reach it).
 
   KServe routes and model group routes therefore retry 5xx answers (500, 502, 503, 504) with
   `attempts: 2`.
@@ -385,7 +401,8 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
 - The request id from the route check reaches every attempt's server check and the request's
   log record after a failover (tested), so the record that carries the request's cost can be
   linked to the audit records of all its attempts. The cost field itself was tested on a
-  single-attempt request; #11 tests charging after a failover end to end.
+  single-attempt request, and charging after a failover end to end, for a KServe call that failed
+  over to its fallback group (`compose::kserve`).
 
 The companion service owns the mapping from model to server group. The group header must only
 ever come from the route check, because the group routes match any path under `/v1/` or `/v2/`:
@@ -421,8 +438,8 @@ noisy. Moving the check to the listener costs nothing measurable.
 - The gateway holds the body before choosing a route only up to
   `frontendPolicies.http.maxBufferSize`, 2 MiB by default. A larger body leaves the model unknown
   to the route check, which refuses it (tested). Set the limit to the largest request body the
-  deployment accepts, for example one with images. How KServe requests above this limit behave is
-  tested with the KServe outcome (#13).
+  deployment accepts, for example one with images. KServe requests name their model in the path,
+  so a KServe body above the limit is still checked and passed on unchanged (tested).
 - Routes are chosen per request by header, so the model list served by the `llm` section is not
   available; the companion service serves `/v1/models` instead.
 
@@ -447,23 +464,31 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 
 - **Chat completions, embeddings, and KServe inference.** Sign-in, then the gateway check
   (Cedar), then the server check before every attempt (Cedar and budgets)
-  (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`). Chat and
-  embedding calls are charged; KServe inference is not charged yet, because agentgateway reports
-  no cost for it and the price list has no KServe prices yet (see [Budgets](#budgets)), so KServe
-  use alone cannot use up a dollar budget today.
+  (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`,
+  `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
+  embedding calls are charged their reported cost, and successful KServe inference calls their
+  price per request (see [Budgets](#budgets)).
 - **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
   to a chat completion for the example servers, and the call is charged
   (`compose::` stack test, through `paths_around_the_checks_are_closed`).
 - **KServe model metadata and readiness** (`/v2/models/{name}`, `.../ready`). Sign-in, Cedar's
-  `list` action at both checks, and budgets with money left at the server check. They are not
-  charged, because they do not run the model.
+  `list` action at both checks, and budgets with money left at the server check; they go to the
+  model's server group. They are not charged, because they do not run the model (tested end to
+  end).
 - **The model lists** (`/v1/models`, `/models`). Sign-in at the gateway check, then the companion
   service answers with only the models Cedar allows, recording each decision
   (`compose::` stack test; `first_slice::the_model_list_shows_each_caller_only_the_models_they_may_use`).
   A list runs no model, so there is no budget to check.
 - **KServe's server-level paths** (`/v2`, `/v2/health/live`, `/v2/health/ready`). Sign-in at the
-  gateway check; they go to the companion service, which does not serve them yet (501), and reach
-  no model.
+  gateway check, which also refuses blocked callers; they name no model, so Cedar is not asked.
+  They go to the companion service through exact-path routes, which answers them for the whole
+  deployment once it finds the request's gateway check by its request id (claimed once, within
+  10 seconds, as for the model list): `/v2` with the deployment's name and version and no
+  protocol extensions (each model's servers decide those), `/v2/health/live` with
+  `{"live": true}`, and `/v2/health/ready` with `{"ready": true}` while the companion service can
+  check requests (503 otherwise). Whether one model's servers are ready is
+  `/v2/models/{name}/ready`. They reach no model and are not charged (tested end to end, and in
+  `companion::first_slice`).
 - **Requests over HTTP/2 without TLS.** A request asking to upgrade to it (`Upgrade: h2c`) is
   answered over HTTP/1.1, because agentgateway ignores HTTP/2 upgrades since 1.8.0 (advisory
   GHSA-865q-jmwq-g7g3; the pinned release is 1.8.1), and a request that speaks HTTP/2 from its

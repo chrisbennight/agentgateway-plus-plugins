@@ -24,6 +24,10 @@ const CUSTOM_ANCHOR: i64 = 1_767_205_800;
 /// $0.60 per million, in nano-dollars.
 const CHAT_NANOS: i64 = 5_850;
 
+/// What one KServe inference call costs at the example's price per request, $0.000001, in
+/// nano-dollars.
+const INFER_NANOS: i64 = 1_000;
+
 /// The burst team's daily limit, in nano-dollars ($0.0001, a little over 17 chats).
 const BURST_LIMIT_NANOS: i64 = 100_000;
 
@@ -318,14 +322,17 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     refused(&gateway, &alice, true, ("user", "hour"), "inference").await;
 
     // The hour ends: the hourly spending starts again from zero; the weekly spending is
-    // unchanged.
+    // unchanged. Her inference call is charged its price per request.
     end_the_hour(&stack);
     assert_eq!(user_spent(&stack, "week"), (2 * CHAT_NANOS).to_string());
     allowed(&gateway, &alice, true, "alice's inference in the new hour").await;
     allowed(&gateway, &alice, false, "alice's third chat").await;
     allowed(&gateway, &alice, false, "alice's fourth chat").await;
-    charged(&stack, 4).await;
-    assert_eq!(user_spent(&stack, "week"), (4 * CHAT_NANOS).to_string());
+    charged(&stack, 5).await;
+    assert_eq!(
+        user_spent(&stack, "week"),
+        (4 * CHAT_NANOS + INFER_NANOS).to_string()
+    );
     // Both are used up now; the refusal names the one that resets last, the week, which ends
     // on Monday at midnight in India.
     let (_, resets_at) = refused(&gateway, &alice, false, ("user", "week"), "chat").await;
@@ -344,7 +351,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     // one chat uses up; his own hourly budget still has money left. The day ends at midnight in
     // India.
     allowed(&gateway, &dave, false, "dave's first chat").await;
-    charged(&stack, 5).await;
+    charged(&stack, 6).await;
     let (wait, resets_at) = refused(
         &gateway,
         &dave,
@@ -368,7 +375,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     ))
     .await;
     allowed(&gateway, &batch_key, false, "the batch key's chat").await;
-    charged(&stack, 6).await;
+    charged(&stack, 7).await;
     let (status, retry_after, body) = send(&gateway, &batch_key, false).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     let budget = &body["error"]["budget"];
@@ -395,7 +402,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         "the batch key once its period reset",
     )
     .await;
-    charged(&stack, 7).await;
+    charged(&stack, 8).await;
 
     // A burst near a limit, across both gateways. The burst team has a daily $0.0001; fifteen
     // chats bring it close, then fifty concurrent requests arrive, half at each gateway.
@@ -408,7 +415,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         )
         .await;
     }
-    charged(&stack, 22).await;
+    charged(&stack, 23).await;
     let requests: Vec<_> = (0..50)
         .map(|index| {
             let gateway = if index % 2 == 0 {
@@ -429,7 +436,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
             other => panic!("a burst request got {other}"),
         }
     }
-    charged(&stack, 22 + allowed_in_burst).await;
+    charged(&stack, 23 + allowed_in_burst).await;
     // What the burst cost, judged from commit times and audit records:
     //
     // - Postgres records when each charge's transaction committed (the stack's Postgres runs

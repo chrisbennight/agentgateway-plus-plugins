@@ -228,10 +228,16 @@ impl Slice {
                 ),
             }},
             "routes": [{
-                // The model list, served by the companion service, as in the example
-                // configuration.
+                // The model list and KServe's server-level paths, served by the companion
+                // service, as in the example configuration.
                 "name": "companion-paths",
-                "matches": [{"path": {"exact": "/v1/models"}}, {"path": {"exact": "/models"}}],
+                "matches": [
+                    {"path": {"exact": "/v1/models"}},
+                    {"path": {"exact": "/models"}},
+                    {"path": {"exact": "/v2"}},
+                    {"path": {"exact": "/v2/health/live"}},
+                    {"path": {"exact": "/v2/health/ready"}},
+                ],
                 "backends": [{"host": address_from_gateway(started.http.port())}],
             }, {
                 "name": CHAT_GROUP,
@@ -588,6 +594,157 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
     slice.stop_companion().await;
 }
 
+/// KServe's metadata, readiness, and health paths through the gateway. Per model
+/// (`/v2/models/{name}`, `.../ready`), they go to the model's server group after Cedar's `list`
+/// action at both checks: alice gets the server's answers, dave, whom the example rules do not
+/// allow the model, is refused with 403 at the gateway check and reaches no server. Server-level
+/// (`/v2`, `/v2/health/live`, `/v2/health/ready`), they name no model: every signed-in caller gets
+/// the companion service's answer, and a caller without sign-in is refused with 401. A request
+/// that does not read them is refused with 405. None of them is charged. Asked directly, without
+/// a request id the gateway check handed out or with one already used, the companion service
+/// refuses with 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn kserve_metadata_readiness_and_health_paths_check_access() {
+    let mut slice = Slice::start().await;
+    let alice = slice.token("alice", "ml-platform", "acme", &["researcher"]);
+    let dave = slice.token("dave", "support", "globex", &[]);
+    let get = |path: &str, token: Option<&str>| {
+        let mut request = slice.gateway.client().get(slice.gateway.url(path));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request
+    };
+
+    // Per model, through the KServe server group.
+    let (status, body) = slice
+        .send(get("/v2/models/fraud-detector", Some(&alice)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "fraud-detector");
+    let (status, body) = slice
+        .send(get("/v2/models/fraud-detector/ready", Some(&alice)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ready"], true);
+    assert_eq!(slice.kserve_server.requests().len(), 2);
+    for path in [
+        "/v2/models/fraud-detector",
+        "/v2/models/fraud-detector/ready",
+    ] {
+        let (status, body) = slice.send(get(path, Some(&dave))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        let (status, body) = slice.send(get(path, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+    }
+    assert_eq!(
+        slice.kserve_server.requests().len(),
+        2,
+        "no server was tried"
+    );
+
+    // Server-level, answered by the companion service.
+    for token in [&alice, &dave] {
+        let (status, body) = slice.send(get("/v2", Some(token))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "agentgateway-plus-plugins", "{body}");
+        assert_eq!(body["extensions"], json!([]), "{body}");
+        assert!(body["version"].is_string(), "{body}");
+        let (status, body) = slice.send(get("/v2/health/live", Some(token))).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({"live": true})));
+        let (status, body) = slice.send(get("/v2/health/ready", Some(token))).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({"ready": true})));
+    }
+    for path in ["/v2", "/v2/health/live", "/v2/health/ready"] {
+        let (status, body) = slice.send(get(path, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+    }
+    let (status, body) = slice
+        .send(
+            slice
+                .gateway
+                .client()
+                .post(slice.gateway.url("/v2/health/live"))
+                .bearer_auth(&alice),
+        )
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+    assert_eq!(
+        slice.kserve_server.requests().len(),
+        2,
+        "no server was tried"
+    );
+
+    // The gateway checks are recorded with their actions; nothing is charged.
+    let client = slice.database.pool.get().await.expect("connection");
+    let rows = client
+        .query(
+            "SELECT point, coalesce(action, '-'), coalesce(model, '-'), allowed, status
+             FROM audit_log WHERE allowed ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("audit rows");
+    let allowed: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let model_check = |point: &str| {
+        (
+            point.to_owned(),
+            "list".to_owned(),
+            "fraud-detector".to_owned(),
+        )
+    };
+    let server_status = (
+        "gateway".to_owned(),
+        "server_status".to_owned(),
+        "-".to_owned(),
+    );
+    let mut expected = vec![
+        model_check("gateway"),
+        model_check("server"),
+        model_check("gateway"),
+        model_check("server"),
+    ];
+    expected.extend(std::iter::repeat_n(server_status, 7));
+    assert_eq!(allowed, expected);
+    // The cost reports of these requests arrive within seconds; none may be charged.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let charges: i64 = client
+        .query_one("SELECT count(*) FROM charges", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(
+        charges, 0,
+        "metadata, readiness, and health calls are not charged"
+    );
+
+    // Straight to the companion service, past the gateway.
+    let used: String = client
+        .query_one(
+            "SELECT request_id FROM audit_log WHERE action = 'server_status' ORDER BY id LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("a server-level request")
+        .get(0);
+    let made_up = "0123456789abcdef0123456789abcdef".to_owned();
+    let direct = format!("http://127.0.0.1:{}/v2/health/ready", slice.companion_http);
+    for id in [None, Some(made_up), Some(used)] {
+        let mut request = http_client().get(&direct);
+        if let Some(id) = &id {
+            request = request.header(REQUEST_ID_HEADER, id);
+        }
+        let (status, body) = slice.send(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id:?}: {body}");
+        assert_eq!(body["error"]["type"], "forbidden", "{id:?}");
+    }
+
+    slice.stop_companion().await;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuditRow {
     request_id: Option<String>,
@@ -628,6 +785,10 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
         "alice runs the KServe model: {body}"
     );
     assert_eq!(slice.kserve_server.requests().len(), 1);
+    let infer_id = slice.kserve_server.requests()[0]
+        .header(REQUEST_ID_HEADER)
+        .expect("the KServe server receives the request id")
+        .to_owned();
     let (status, body) = slice.chat(&alice).await;
     assert_eq!(status, StatusCode::OK, "alice chats: {body}");
     let chat_id = slice.chat_server.requests()[0]
@@ -705,6 +866,8 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
     // the server check refuses her next requests with 429, for either model.
     let charge = slice.charged(&chat_id).await.expect("the chat is charged");
     assert!(charge >= 1_000_000_000, "{charge}");
+    // Her inference call is charged the example price per request, $0.000001.
+    assert_eq!(slice.charged(&infer_id).await, Some(1_000));
     let (status, body) = slice.chat(&alice).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["error"]["type"], "budget_exceeded");

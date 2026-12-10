@@ -486,15 +486,32 @@ frontendPolicies:
 - A record with token counts but no cost, for a request a server check allowed, is for a model
   agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
   that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
+- **KServe inference calls** are passed through unchanged, so agentgateway reads no token counts
+  and their records carry no cost. Their record still arrives when the call finishes, with the
+  request id, the path (`url.path`), and the status answered to the caller
+  (`http.response.status_code`). A record for an inference path
+  (`/v2/models/{name}[/versions/{version}]/infer`) with a 2xx status is charged the model's price
+  per request from the price list, in the same transaction as the export's other charges and
+  with the same rules (once per request, to the budgets of the last allowed server check), if the
+  request's gateway check recorded the action `infer` and a server check allowed an attempt. The
+  charge is recorded with `charges.price_source = 'price_list'` (`cost_report` for every other
+  charge) and counted in the spending metrics under the model's name. Failed calls (any other
+  status) and the metadata, readiness, and health paths are not charged. A successful call of a
+  model the price list has no price per request for is not charged, and the model is refused
+  from then on, as above. The price is the one in the list the service runs with when the
+  record arrives.
 
 ## Prices
 
 Our price list ([`examples/companion/prices.toml`](../../examples/companion/prices.toml); the
 format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds token prices keyed
-by provider and model name. agentgateway applies them: each entry is copied into its
-configuration's `config.modelCatalog`, with tiers that replace agentgateway's built-in price
-tiers so only our rates apply, and the configuration check refuses a configuration whose prices
-or tiers differ. The service reads the file named by `[prices] file` at startup ([`src/prices.rs`](src/prices.rs)):
+by provider and model name, and prices per request of KServe models (`[inference.<model>]
+per_request = "..."`, in dollars per inference call). agentgateway applies the token prices: each
+entry is copied into its configuration's `config.modelCatalog`, with tiers that replace
+agentgateway's built-in price tiers so only our rates apply, and the configuration check refuses
+a configuration whose prices or tiers differ. The service charges the prices per request itself
+(see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
+startup ([`src/prices.rs`](src/prices.rs)):
 
 - **Version.** The file's SHA-256 digest is written into every audit record (`price_version`)
   and, through the request's last allowed server check, into every charge.
@@ -515,9 +532,8 @@ or tiers differ. The service reads the file named by `[prices] file` at startup 
   the list names it under another provider than agentgateway looks it up under). Deleting a model's
   row (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts it, once each instance has
   restarted; until then the instances that had read it keep refusing it.
-- **Strict mode** (`strict = true`) refuses every model the price list does not name, from its
-  first request, at both checks. KServe models have no token prices, so they are refused too in
-  strict mode until KServe inference is priced.
+- **Strict mode** (`strict = true`) refuses every model the price list does not name, by tokens
+  or per request, from its first request, at both checks.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
 - To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
@@ -527,7 +543,9 @@ or tiers differ. The service reads the file named by `[prices] file` at startup 
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
 metrics port (15020) of every gateway in `[reconciliation] gateways`. Both sides are dated by
 completion: the counter grows when a request finishes, and a charge is recorded
-(`charges.charged_at`) when its report arrives a moment later.
+(`charges.charged_at`) when its report arrives a moment later. Only charges of reported costs are compared
+(`charges.price_source = 'cost_report'`): agentgateway's counter does not count KServe inference
+calls, which are charged from the price list.
 
 - Every `interval_seconds` it reads every gateway's counter series and records the interval since
   the last reading with how much the counters grew in it (a reading that fails makes the next
@@ -605,7 +623,8 @@ dependency beyond the database client the service already uses.
 | `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
 | `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)); other methods get 405 and use up their request id. |
-| `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...` | 501 until KServe's server-level answers and budget reading are built. |
+| `GET /v2`, `GET /v2/health/live`, `GET /v2/health/ready` | KServe's server-level paths, for the whole deployment, once the request's gateway check is found by its request id (claimed once, within 10 seconds, as for the model list; 403 otherwise): the server metadata (`{"name": "agentgateway-plus-plugins", "version": ..., "extensions": []}`), `{"live": true}`, and `{"ready": true}` while the service is ready to check requests (503 and `{"ready": false}` otherwise). Other methods get 405 and use up their request id. Whether one model's servers are ready is `/v2/models/{name}/ready`, which goes to the model's server group. |
+| `/budgets/...` | 501 until budget reading is built. |
 
 The admin interface is on a port of its own; see [The admin interface](#the-admin-interface).
 
@@ -779,9 +798,10 @@ label while scraping: series that then share their labels overwrite each other a
 lost. To keep fewer series for long, add up with a recording rule instead, such as
 `sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result.
 
-A report without a cost (a model without a price, or a KServe call) is not charged and adds
-nothing to the dollar and charged-request counters, but the tokens it reports are counted, under
-the caller and model of its gateway allow. Nothing records such a report as seen, so one the
+A report without a cost (a model without a price) is not charged and adds nothing to the dollar
+and charged-request counters, but the tokens it reports are counted, under the caller and model
+of its gateway allow. A successful KServe inference call is charged its price per request and
+counted in the dollar and charged-request counters, with no tokens. Nothing records such a report as seen, so one the
 collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,
@@ -970,13 +990,10 @@ exactly this behind agentgateway.
 
 These belong to later work; the places they plug in are in place:
 
-- **KServe charging**: KServe calls carry no cost in their reports and are not charged yet. The
-  price list is ready for a table of per-request KServe prices (see
-  [`crates/price-list`](../price-list/src/lib.rs)).
 - **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
   id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
-- **KServe's server-level answers and budget reading**: their HTTP routes answer 501.
+- **Budget reading**: its HTTP routes answer 501.
 - **`GET /v1/models/{id}`** (one model's details) is not served: the gateway check refuses it
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
