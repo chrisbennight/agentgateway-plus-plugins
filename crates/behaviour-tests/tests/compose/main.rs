@@ -1,6 +1,8 @@
 //! Tests of the Compose stack in `compose.yaml`, run with Docker Compose exactly as a person
 //! would: from the repository root, with the example environment file `.env.example` as the
-//! only setting.
+//! only setting. A test that changes the stack (another agentgateway configuration, policy files
+//! of its own, an extra service) says so, and does it the way a person would: through the
+//! variables `compose.yaml` reads, or a second Compose file.
 //!
 //! The tests that start containers build every image of the stack and take several minutes, so
 //! they are ignored in the normal behaviour test run and have a CI job of their own:
@@ -167,11 +169,17 @@ fn write_config(project: &str, name: &str, text: &str) -> PathBuf {
     path
 }
 
+/// Stops and removes every container, network, and volume of a project, including those of
+/// services that start only on request (a Compose profile).
+const DOWN: [&str; 5] = ["--profile", "*", "down", "--volumes", "--remove-orphans"];
+
 /// One Compose project of the stack. Dropping it removes everything it started.
 struct Stack {
     project: String,
     /// The agentgateway configuration to use instead of the example, if any.
     gateway_config: Option<PathBuf>,
+    /// A Compose file read after `compose.yaml`, changing or adding services for a test, if any.
+    override_file: Option<PathBuf>,
 }
 
 impl Stack {
@@ -179,6 +187,7 @@ impl Stack {
         let stack = Self {
             project: format!("agw-plus-test-{name}-{}", std::process::id()),
             gateway_config: None,
+            override_file: None,
         };
         // Start from a clean state, whatever an earlier interrupted run left.
         stack.compose(&["down", "--volumes", "--remove-orphans"]);
@@ -193,7 +202,12 @@ impl Stack {
         command
             .current_dir(&root)
             .args(["compose", "--project-name", &self.project])
-            .args(["--file", "compose.yaml", "--env-file", ".env.example"])
+            .args(["--file", "compose.yaml"]);
+        if let Some(file) = &self.override_file {
+            command.arg("--file").arg(file);
+        }
+        command
+            .args(["--env-file", ".env.example"])
             .args(args)
             // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
             .env("AGW_PLUS_GATEWAY_PORT", "0")
@@ -278,7 +292,7 @@ impl Drop for Stack {
         if std::thread::panicking() {
             eprintln!("logs of {}:\n{}", self.project, self.logs());
         }
-        self.compose(&["down", "--volumes", "--remove-orphans"]);
+        self.compose(&DOWN);
         let configs = repository()
             .join("target/behaviour-tests/compose")
             .join(&self.project);
@@ -1102,5 +1116,562 @@ fn audiences(claims: &Value) -> Vec<String> {
             .filter_map(|audience| audience.as_str().map(str::to_owned))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The busybox image the stack already pins, which the test also runs as a policy service that
+/// answers every question unclearly.
+const BUSYBOX: &str = "docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
+
+/// Test policies, added next to the example ones. The first set takes the KServe model away
+/// from no one but gives it to the support team, and takes the chat model from that team.
+const SUPPORT_SWAP: &str = r#"
+@id("test-support-may-not-chat")
+forbid (principal in Team::"support", action == Action::"chat", resource == Model::"general-chat");
+
+@id("test-support-may-run-fraud-detector")
+permit (principal in Team::"support", action == Action::"infer", resource == Model::"fraud-detector");
+"#;
+
+/// The second set decides by server: the support team may not embed on the general group's
+/// primary server, the ml-platform team may not use its fallback server, and only researchers
+/// may chat with the general chat model.
+const BY_SERVER: &str = r#"
+@id("test-support-not-on-general-primary-for-embeddings")
+forbid (principal in Team::"support", action == Action::"embeddings", resource)
+when { resource has server && resource.server == "general-primary" };
+
+@id("test-ml-platform-not-on-general-fallback")
+forbid (principal in Team::"ml-platform", action, resource)
+when { resource has server && resource.server == "general-fallback" };
+
+@id("test-only-researchers-chat")
+forbid (principal, action == Action::"chat", resource == Model::"general-chat")
+unless { principal.roles.contains("researcher") };
+"#;
+
+/// A policy that fails validation: it reads an optional attribute without testing for it.
+const INVALID: &str = r#"
+@id("test-invalid")
+permit (principal, action, resource) when { resource.server == "general-primary" };
+"#;
+
+/// Writes `text` as the policy file `name`, or removes the file if `text` is `None`. A new file
+/// is written under another name and renamed into place, so the policy service never reads half
+/// of it.
+fn set_policy(directory: &std::path::Path, name: &str, text: Option<&str>) {
+    let path = directory.join(name);
+    match text {
+        Some(text) => {
+            let partial = directory.join(format!(".{name}.partial"));
+            std::fs::write(&partial, text).expect("policy file");
+            std::fs::rename(&partial, &path).expect("policy file in place");
+        }
+        None => std::fs::remove_file(&path).expect("policy file removed"),
+    }
+}
+
+/// The audit records written after record `cutoff`, one line per record:
+/// `request_id|point|server|team|model|allowed|status|policy_reason|policy_version`.
+fn audit_since(stack: &Stack, cutoff: i64) -> Vec<Vec<String>> {
+    stack
+        .sql(&format!(
+            "SELECT request_id, point, coalesce(server_label, '-'), coalesce(team_id, '-'), \
+                    coalesce(model, '-'), allowed, status, coalesce(policy_reason, '-'), \
+                    coalesce(policy_version, '-') \
+             FROM audit_log WHERE id > {cutoff} ORDER BY id"
+        ))
+        .lines()
+        .map(|line| line.split('|').map(str::to_owned).collect())
+        .collect()
+}
+
+/// The id of the newest audit record, or 0.
+fn last_audit_id(stack: &Stack) -> i64 {
+    stack
+        .sql("SELECT coalesce(max(id), 0) FROM audit_log")
+        .trim()
+        .parse()
+        .expect("a record id")
+}
+
+/// agentgateway's container: its id, when it was created and last started, how often Docker
+/// restarted it, and whether it is running. Any restart or new container changes it.
+fn gateway_container_state(stack: &Stack) -> String {
+    let id = stack.compose_ok(&["ps", "--quiet", "agentgateway"]);
+    let output = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.Id}} {{.Created}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Status}}",
+            id.trim(),
+        ])
+        .output()
+        .expect("docker runs");
+    assert!(
+        output.status.success(),
+        "docker inspect: {}",
+        shown(&output)
+    );
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert!(state.ends_with(" 0 running"), "agentgateway runs: {state}");
+    state
+}
+
+/// The companion service's log lines saying why the policy stage failed, one for each audit
+/// record written after record `cutoff`, found by the record's request id.
+async fn policy_failures(stack: &Stack, cutoff: i64) -> Vec<String> {
+    let ids: Vec<String> = audit_since(stack, cutoff)
+        .into_iter()
+        .map(|record| record[0].clone())
+        .collect();
+    let mut found = Vec::new();
+    for _ in 0..20 {
+        let logs = stack.compose_ok(&["logs", "--no-color", "companion"]);
+        found = ids
+            .iter()
+            .filter_map(|id| {
+                logs.lines()
+                    .find(|line| {
+                        line.contains("a check stage failed") && line.contains(id.as_str())
+                    })
+                    .map(str::to_owned)
+            })
+            .collect();
+        if found.len() == ids.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        found.len(),
+        ids.len(),
+        "a logged failure for each check: {found:?}"
+    );
+    found
+}
+
+/// The records of `records` without their request id and policy version, joined by spaces.
+fn summary(records: &[Vec<String>]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| record[1..8].join(" "))
+        .collect()
+}
+
+/// Cedar decides who may use which model and which server, through the running stack, with the
+/// example agentgateway configuration unchanged throughout:
+///
+/// - with the example policies, alice may chat and run the KServe model, and dave may chat but
+///   is refused the KServe model with 403 at the gateway check, before any server;
+/// - a changed policy file, put in use with SIGHUP to the policy service, swaps that: dave is now
+///   refused the chat model with 403 before any server and may run the KServe model; an invalid
+///   policy file is refused and the previous set kept;
+/// - policies that name servers: carol (support) is refused embeddings on the primary server at
+///   its server check, the request never moves on to the fallback server, and the refusals do not
+///   take the primary out of rotation for bob, whose next request still goes to it;
+/// - with the primary chat server failing: carol's chat fails over to the fallback; alice, whose
+///   team may not use the fallback, never gets an answer from it (its server check refuses her);
+///   and bob, refused the chat model, is refused at the gateway check without any server check;
+/// - when the policy service is slow (paused), down (stopped), or answers unclearly, every
+///   request is refused with 503 at the gateway check, before any server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
+async fn cedar_policies_decide_who_uses_which_model_and_server() {
+    assert_compose_runs_the_pinned_agentgateway_image();
+    let mut stack = Stack::new("cedar");
+
+    // The example policies, copied where the test can change them, mounted in place of the
+    // example directory; and a policy service that answers unclearly, started only on request.
+    let directory = repository()
+        .join("target/behaviour-tests/compose")
+        .join(&stack.project);
+    let policies = directory.join("policies");
+    std::fs::create_dir_all(&policies).expect("policy directory");
+    for entry in std::fs::read_dir(repository().join("examples/cedar/policies")).expect("examples")
+    {
+        let path = entry.expect("an example").path();
+        std::fs::copy(&path, policies.join(path.file_name().expect("a file name")))
+            .expect("copy an example policy");
+    }
+    let unclear = "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\
+                   Content-Length: 20\\r\\nConnection: close\\r\\n\\r\\n{\\\"decision\\\":\\\"maybe\\\"}";
+    let override_text = format!(
+        "services:\n\
+         \x20 mock-model:\n\
+         \x20   environment:\n\
+         \x20     MOCK_MODEL_SERVER_FAIL_FILE: /tmp/fail\n\
+         \x20 cedar-pdp:\n\
+         \x20   environment:\n\
+         \x20     CEDAR_PDP_POLICIES: /etc/cedar-pdp/test-policies\n\
+         \x20   volumes:\n\
+         \x20     - type: bind\n\
+         \x20       source: {policies}\n\
+         \x20       target: /etc/cedar-pdp/test-policies\n\
+         \x20       read_only: true\n\
+         \x20 unclear-policy-service:\n\
+         \x20   image: {BUSYBOX}\n\
+         \x20   profiles: [unclear-policy-service]\n\
+         \x20   command: [\"sh\", \"-c\", \"while true; do printf '{unclear}' | nc -l -p 8180 > /dev/null; done\"]\n\
+         \x20   networks:\n\
+         \x20     companion-private:\n\
+         \x20       aliases: [cedar-pdp]\n",
+        policies = policies.display(),
+    );
+    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+    stack.build_and_pull();
+    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+
+    let gateway = stack.published("agentgateway", "3000");
+    let keycloak = stack.published("keycloak", "8080");
+    let gateway_config = std::fs::read(repository().join("examples/agentgateway/config.yaml"))
+        .expect("the example configuration");
+    let gateway_started = gateway_container_state(&stack);
+    // alice and bob: team ml-platform; carol and dave: team support. alice and carol are
+    // researchers.
+    let alice = token(&keycloak, "alice").await;
+    let bob = token(&keycloak, "bob").await;
+    let carol = token(&keycloak, "carol").await;
+    let dave = token(&keycloak, "dave").await;
+    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
+    let embed = json!({"model": "general-embed", "input": "Hi"});
+    let infer = json!({"inputs": [{
+        "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
+    }]});
+    let chat_path = "/v1/chat/completions";
+    let embed_path = "/v1/embeddings";
+    let infer_path = "/v2/models/fraud-detector/infer";
+
+    // The example policies.
+    let cutoff = last_audit_id(&stack);
+    for (who, token, path, body, expected) in [
+        ("alice", &alice, chat_path, &chat, StatusCode::OK),
+        ("alice", &alice, infer_path, &infer, StatusCode::OK),
+        ("dave", &dave, chat_path, &chat, StatusCode::OK),
+        ("dave", &dave, infer_path, &infer, StatusCode::FORBIDDEN),
+    ] {
+        let (status, answer) = post(&gateway, path, token, body.clone()).await;
+        assert_eq!(status, expected, "{who} on {path}: {answer}");
+    }
+    let records = audit_since(&stack, cutoff);
+    assert_eq!(
+        summary(&records),
+        [
+            "gateway - ml-platform general-chat t 200 permitted",
+            "server general-primary ml-platform general-chat t 200 permitted",
+            "gateway - ml-platform fraud-detector t 200 permitted",
+            "server kserve-fraud-primary ml-platform fraud-detector t 200 permitted",
+            "gateway - support general-chat t 200 permitted",
+            "server general-primary support general-chat t 200 permitted",
+            "gateway - support fraud-detector f 403 no_permitting_policy",
+        ],
+        "the example policies: {records:?}"
+    );
+    let example_version = records[0][8].clone();
+
+    // A changed policy file, put in use without touching agentgateway. The reload takes effect
+    // once the policy service has handled the signal, so the test waits for dave's chat to be
+    // refused.
+    set_policy(&policies, "test.cedar", Some(SUPPORT_SWAP));
+    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
+    let mut status = StatusCode::OK;
+    for _ in 0..40 {
+        (status, _) = post(&gateway, chat_path, &dave, chat.clone()).await;
+        if status != StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the changed policies are in use"
+    );
+    let cutoff = last_audit_id(&stack);
+    for (who, token, path, body, expected) in [
+        ("dave", &dave, chat_path, &chat, StatusCode::FORBIDDEN),
+        ("dave", &dave, infer_path, &infer, StatusCode::OK),
+        ("alice", &alice, chat_path, &chat, StatusCode::OK),
+        ("alice", &alice, infer_path, &infer, StatusCode::OK),
+    ] {
+        let (status, answer) = post(&gateway, path, token, body.clone()).await;
+        assert_eq!(status, expected, "{who} on {path}: {answer}");
+        if status == StatusCode::FORBIDDEN {
+            let refusal: Value = serde_json::from_str(&answer).expect("a JSON refusal");
+            assert_eq!(refusal["error"]["type"], "forbidden", "{answer}");
+        }
+    }
+    let records = audit_since(&stack, cutoff);
+    assert_eq!(
+        summary(&records),
+        [
+            "gateway - support general-chat f 403 forbidden",
+            "gateway - support fraud-detector t 200 permitted",
+            "server kserve-fraud-primary support fraud-detector t 200 permitted",
+            "gateway - ml-platform general-chat t 200 permitted",
+            "server general-primary ml-platform general-chat t 200 permitted",
+            "gateway - ml-platform fraud-detector t 200 permitted",
+            "server kserve-fraud-primary ml-platform fraud-detector t 200 permitted",
+        ],
+        "the changed policies: {records:?}"
+    );
+    let changed_version = records[0][8].clone();
+    assert_ne!(
+        changed_version, example_version,
+        "the policy version changed"
+    );
+
+    // An invalid policy file is refused, and the previous policies stay in use.
+    set_policy(&policies, "test-invalid.cedar", Some(INVALID));
+    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
+    let mut logs = String::new();
+    for _ in 0..40 {
+        logs = stack.compose_ok(&["logs", "--no-color", "cedar-pdp"]);
+        if logs.contains("cannot reload the Cedar schema and policies") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        logs.contains("cannot reload the Cedar schema and policies")
+            && logs.contains("test-invalid.cedar"),
+        "the policy service refused the invalid file: {logs}"
+    );
+    let cutoff = last_audit_id(&stack);
+    let (status, answer) = post(&gateway, chat_path, &dave, chat.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "still refused: {answer}");
+    let (status, answer) = post(&gateway, infer_path, &dave, infer.clone()).await;
+    assert_eq!(status, StatusCode::OK, "still allowed: {answer}");
+    let records = audit_since(&stack, cutoff);
+    assert!(
+        records.iter().all(|record| record[8] == changed_version),
+        "the previous policies answered: {records:?}"
+    );
+    set_policy(&policies, "test-invalid.cedar", None);
+
+    // Policies that name servers.
+    set_policy(&policies, "test.cedar", Some(BY_SERVER));
+    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
+    let mut status = StatusCode::OK;
+    for _ in 0..40 {
+        (status, _) = post(&gateway, embed_path, &carol, embed.clone()).await;
+        if status != StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the server policies are in use"
+    );
+
+    // carol is refused at the primary's server check, again and again; the request does not
+    // move on to the fallback, and the refusals do not take the primary out of rotation: bob's
+    // embedding, sent just after, is answered by the primary. Had the primary been taken out of
+    // rotation, bob's request would have gone to the fallback, which his team may not use.
+    let cutoff = last_audit_id(&stack);
+    for _ in 0..5 {
+        let (status, answer) = post(&gateway, embed_path, &carol, embed.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "carol embeds: {answer}");
+        let refusal: Value = serde_json::from_str(&answer).expect("a JSON refusal");
+        assert_eq!(refusal["error"]["type"], "forbidden", "{answer}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, answer) = post(&gateway, embed_path, &bob, embed.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "bob embeds on the primary: {answer}"
+    );
+    let records = audit_since(&stack, cutoff);
+    let mut expected = [
+        "gateway - support general-embed t 200 permitted",
+        "server general-primary support general-embed f 403 forbidden",
+    ]
+    .repeat(5);
+    expected.extend([
+        "gateway - ml-platform general-embed t 200 permitted",
+        "server general-primary ml-platform general-embed t 200 permitted",
+    ]);
+    assert_eq!(
+        summary(&records),
+        expected,
+        "server refusals stay on their server: {records:?}"
+    );
+
+    // The primary chat server fails: it answers 503 while the file the test copies into it
+    // exists. carol's chat fails over to the fallback; the first requests after the failure may
+    // still be answered by the primary, until agentgateway has taken it out of rotation.
+    let fail = directory.join("fail");
+    std::fs::write(&fail, "").expect("fail file");
+    let fail_source = fail.to_str().expect("a UTF-8 path");
+    stack.compose_ok(&["cp", fail_source, "mock-model:/tmp/fail"]);
+    let cutoff = last_audit_id(&stack);
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..10 {
+        (status, _) = post(&gateway, chat_path, &carol, chat.clone()).await;
+        if status == StatusCode::OK {
+            break;
+        }
+    }
+    assert_eq!(status, StatusCode::OK, "carol's chat fails over");
+    let records = audit_since(&stack, cutoff);
+    assert_eq!(
+        summary(&records).last().map(String::as_str),
+        Some("server general-fallback support general-chat t 200 permitted"),
+        "the fallback answered carol: {records:?}"
+    );
+
+    // alice may chat, but her team may not use the fallback: while the primary fails she gets
+    // no answer, and every attempt on the fallback is refused at its server check. The fallback
+    // server itself logs every request it receives, and receives none of hers.
+    let fallback_requests = |stack: &Stack| {
+        stack
+            .compose_ok(&["logs", "--no-color", "mock-model-fallback"])
+            .lines()
+            .filter(|line| line.contains("model=\"general-chat\""))
+            .count()
+    };
+    let fallback_before = fallback_requests(&stack);
+    assert!(
+        fallback_before > 0,
+        "the fallback server logs the requests it answers, such as carol's"
+    );
+    let cutoff = last_audit_id(&stack);
+    let mut statuses = Vec::new();
+    for _ in 0..5 {
+        let (status, answer) = post(&gateway, chat_path, &alice, chat.clone()).await;
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "alice never reaches the fallback: {answer}"
+        );
+        statuses.push(status);
+    }
+    let records = audit_since(&stack, cutoff);
+    let fallback: Vec<String> = summary(&records)
+        .into_iter()
+        .filter(|record| record.starts_with("server general-fallback"))
+        .collect();
+    assert!(
+        !fallback.is_empty()
+            && fallback.iter().all(|record| {
+                record == "server general-fallback ml-platform general-chat f 403 forbidden"
+            }),
+        "the fallback's server check refused alice: {records:?}"
+    );
+    assert!(
+        statuses.contains(&StatusCode::FORBIDDEN),
+        "alice is refused by the fallback's server check: {statuses:?}"
+    );
+    assert_eq!(
+        fallback_requests(&stack),
+        fallback_before,
+        "the fallback server received none of alice's requests"
+    );
+
+    // bob may not use the chat model at all: refused at the gateway check, no server tried.
+    let cutoff = last_audit_id(&stack);
+    let (status, answer) = post(&gateway, chat_path, &bob, chat.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "bob may not chat: {answer}");
+    let records = audit_since(&stack, cutoff);
+    assert_eq!(
+        summary(&records),
+        ["gateway - ml-platform general-chat f 403 forbidden"],
+        "bob is refused before any server: {records:?}"
+    );
+
+    // The policy service is slow (paused), down (stopped), or answers unclearly: every request
+    // is refused with 503 at the gateway check, on the chat path and the KServe path, and no
+    // server is tried.
+    let refused_without_policy = |stack: &Stack, gateway: String, alice: String| {
+        let (chat, infer) = (chat.clone(), infer.clone());
+        let cutoff = last_audit_id(stack);
+        async move {
+            for (path, body) in [(chat_path, chat), (infer_path, infer)] {
+                let (status, answer) = post(&gateway, path, &alice, body).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {answer}");
+                let refusal: Value = serde_json::from_str(&answer).expect("a JSON refusal");
+                assert_eq!(refusal["error"]["type"], "check_unavailable", "{answer}");
+            }
+            cutoff
+        }
+    };
+    let expect_refused = |stack: &Stack, cutoff: i64, what: &str| {
+        let records = audit_since(stack, cutoff);
+        assert_eq!(
+            summary(&records),
+            [
+                "gateway - ml-platform general-chat f 503 -",
+                "gateway - ml-platform fraud-detector f 503 -",
+            ],
+            "{what}: {records:?}"
+        );
+    };
+    // The companion service logs why each check failed, with the request id, so the test can
+    // tell an unclear answer from no answer.
+    const UNCLEAR: &str = "the policy service's answer is not a clear decision";
+    stack.compose_ok(&["pause", "cedar-pdp"]);
+    let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
+    expect_refused(&stack, cutoff, "a slow policy service");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(!failure.contains(UNCLEAR), "no answer at all: {failure}");
+    }
+    stack.compose_ok(&["unpause", "cedar-pdp"]);
+
+    stack.compose_ok(&["stop", "cedar-pdp"]);
+    let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
+    expect_refused(&stack, cutoff, "a stopped policy service");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(!failure.contains(UNCLEAR), "no answer at all: {failure}");
+    }
+
+    // The stand-in that answers unclearly. Until it listens, checks fail as above, so the test
+    // waits until a check has been refused for its answer.
+    stack.compose_ok(&[
+        "--profile",
+        "unclear-policy-service",
+        "up",
+        "--detach",
+        "--no-deps",
+        "unclear-policy-service",
+    ]);
+    let mut answered = false;
+    for _ in 0..40 {
+        let cutoff = last_audit_id(&stack);
+        post(&gateway, chat_path, &alice, chat.clone()).await;
+        if policy_failures(&stack, cutoff)
+            .await
+            .iter()
+            .all(|failure| failure.contains(UNCLEAR))
+        {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(answered, "the stand-in policy service answers");
+    let cutoff = refused_without_policy(&stack, gateway.clone(), alice.clone()).await;
+    expect_refused(&stack, cutoff, "an unclear answer");
+    for failure in policy_failures(&stack, cutoff).await {
+        assert!(failure.contains(UNCLEAR), "an unclear answer: {failure}");
+    }
+
+    // agentgateway ran from start to end on the unchanged example configuration.
+    assert_eq!(
+        std::fs::read(repository().join("examples/agentgateway/config.yaml"))
+            .expect("the example configuration"),
+        gateway_config
+    );
+    assert_eq!(
+        gateway_container_state(&stack),
+        gateway_started,
+        "agentgateway was not restarted or recreated"
+    );
+
+    stack.compose_ok(&DOWN);
+    for kind in ["ps", "network", "volume"] {
+        assert_eq!(stack.leftovers(kind), "", "no {kind} left");
     }
 }

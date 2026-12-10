@@ -16,7 +16,7 @@
 #   budget-seed           adds the example one-dollar team budget (examples/companion/budget.sql);
 #                         runs once after the companion service has created its tables
 #   otel-collector        forwards agentgateway's cost reports to the companion service
-#   keycloak, mock-model, kserve-model
+#   keycloak, mock-model, mock-model-fallback, kserve-model
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
 #                         signing keys, and refuses every request while the companion service is
 #                         down
@@ -89,17 +89,23 @@ services:
       timeout: 2s
       retries: 30
 
+  # After editing the schema or policy files, `docker compose kill --signal SIGHUP cedar-pdp`
+  # puts them in use without a restart; a set that fails its checks is refused and the old one kept (see
+  # crates/cedar-pdp/README.md).
   cedar-pdp:
     image: agw-plus-cedar-pdp:local
     pull_policy: build
     build:
       context: .
       dockerfile: crates/cedar-pdp/Dockerfile
+    # The whole examples/cedar directory is mounted, not single files: a file mounted on its own
+    # stays the old file in the container once an editor replaces it on the host.
     environment:
       CEDAR_PDP_URL: http://cedar-pdp:8180
+      CEDAR_PDP_SCHEMA: /etc/cedar-pdp/cedar/schema.cedarschema
+      CEDAR_PDP_POLICIES: /etc/cedar-pdp/cedar/policies
     volumes:
-      - ./examples/cedar/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro
-      - ./examples/cedar/policies:/etc/cedar-pdp/policies:ro
+      - ./examples/cedar:/etc/cedar-pdp/cedar:ro
     networks: [companion-private]
     healthcheck:
       test: ["CMD", "/usr/local/bin/cedar-pdp", "--health-check"]
@@ -186,7 +192,10 @@ services:
       timeout: 3s
       retries: 12
 
-  # One mock server answers for every chat and embedding server the agentgateway example names.
+  # Mock chat and embedding servers for the servers the agentgateway example names: one for the
+  # primary and premium servers, and one of its own for the general group's fallback server, so
+  # the primary can fail while the fallback answers (see MOCK_MODEL_SERVER_FAIL_FILE in
+  # examples/mock-model-server).
   mock-model:
     image: agw-plus-mock-model-server:local
     pull_policy: build
@@ -195,8 +204,18 @@ services:
       dockerfile: examples/mock-model-server/Dockerfile
     networks:
       model-private:
-        aliases: [mock-model-general-primary, mock-model-general-fallback, mock-model-premium]
+        aliases: [mock-model-general-primary, mock-model-premium]
     # The image's own health check (mock-model-server --health-check).
+
+  mock-model-fallback:
+    image: agw-plus-mock-model-server:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: examples/mock-model-server/Dockerfile
+    networks:
+      model-private:
+        aliases: [mock-model-general-fallback]
 
   # One KServe server answers for both KServe server groups.
   kserve-model:
@@ -242,6 +261,8 @@ services:
       otel-collector:
         condition: service_healthy
       mock-model:
+        condition: service_healthy
+      mock-model-fallback:
         condition: service_healthy
       kserve-model:
         condition: service_healthy

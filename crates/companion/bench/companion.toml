@@ -16,5 +16,9 @@ bench = ["bench-model"]
 [policy]
 kind = "allow-signed-in"
 
+# The load generator's tokens name the organization in the claim `org`.
+[sign_in.claims]
+organization = "org"
+
 [log]
 level = "warn"

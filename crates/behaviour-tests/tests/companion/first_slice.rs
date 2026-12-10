@@ -91,10 +91,10 @@ impl PolicyService {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
-        let state = Arc::new(AppState {
+        let state = Arc::new(AppState::new(
             store,
-            metadata: Metadata::new(&format!("http://{address}")).expect("metadata"),
-        });
+            Metadata::new(&format!("http://{address}")).expect("metadata"),
+        ));
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             axum::serve(listener, router(state))

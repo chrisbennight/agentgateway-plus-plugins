@@ -411,6 +411,62 @@ two, so neither run settles it. The 16-request row, with fewer requests per seco
 40% to the prototype under identical conditions: the gateway check reading the body at the
 listener, the larger check metadata, and the larger audit records.
 
+### With the Cedar policy service
+
+The runs above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
+`run.sh throughput cedar` measures the same setup with
+[`bench/companion-cedar.toml`](bench/companion-cedar.toml): both checks ask the policy service
+([`crates/cedar-pdp`](../cedar-pdp/README.md), the example schema, and the one policy in
+[`bench/cedar/`](bench/cedar/bench.cedar), which allows every request), with the deployment's
+150 ms limit. `run.sh throughput baseline companion cedar` measures all three one after another.
+
+Since the service began refusing token issuers that are not http or https URLs, it had refused
+every request of the load generator, whose tokens named the issuer `ledger-bench`, with 401. The
+tool now names `http://ledger-bench`, and both measurement settings read the organization from
+the tokens' `org` claim, so each server check reads all 6 budgets as described above.
+
+Measured on 2026-12-09 (between 22:57 and 23:15 local time), in two runs about ten minutes apart:
+`run.sh throughput baseline companion cedar`, then `run.sh throughput cedar baseline`. The machine
+was the same shared Apple M6 laptop (12 cores; Docker in a Colima virtual machine with 8 CPUs and
+12 GB), with a host load average of 4.3 to 6.3 and a virtual machine load average of 3.7 to 12;
+one disk flush took 0.14 to 0.28 ms. Each row is 30 seconds after 5 seconds of warm-up. "Added"
+is the time the two checks add to a request: the latency with the checks minus the gateways
+alone (`baseline`) in the same run and at the same concurrency. The latencies are of answered
+requests (status 200) only; requests refused with 403, such as those in the first run below, are
+counted separately and are not in these percentiles.
+
+| Concurrent requests | Run | Gateways alone: median / slowest 1% | Both checks with Cedar: requests/s, median / slowest 1% | Added by both checks with Cedar: median / slowest 1% | Without Cedar (`companion`, first run): added median / slowest 1% |
+|---|---|---|---|---|---|
+| 1 | first | 0.11 ms / 0.17 ms | 397, 1.7 ms / 13.9 ms | 1.6 ms / 13.8 ms | 0.86 ms / 2.1 ms |
+| 1 | second | 0.12 ms / 0.20 ms | 690, 1.4 ms / 2.9 ms | 1.3 ms / 2.7 ms | |
+| 16 | first | 0.32 ms / 1.2 ms | 3,199, 3.8 ms / 10.7 ms | 3.5 ms / 9.5 ms | 2.6 ms / 9.6 ms |
+| 16 | second | 0.30 ms / 0.72 ms | 3,521, 4.2 ms / 10.1 ms | 3.9 ms / 9.4 ms | |
+| 64 | first | 0.90 ms / 2.3 ms | 7,015, 8.1 ms / 31.3 ms | 7.2 ms / 29.0 ms | 5.4 ms / 9.6 ms |
+| 64 | second | 0.89 ms / 2.2 ms | 7,340, 8.2 ms / 17.4 ms | 7.3 ms / 15.2 ms | |
+
+Inside the service (its check duration histogram, interpolated within buckets), each check with
+Cedar took 0.4 to 0.75 ms at the median with one request at a time, 1.5 ms at 16, and 2.6 ms at
+64; the slowest 1% took 1.1 to 6.2 ms, 4.9 ms, and 7.6 to 12 ms. Without Cedar the same checks
+took 0.26 ms, 1.1 to 1.2 ms, and 1.9 ms at the median. The policy service used about half a CPU
+core at 64 concurrent requests.
+
+- **Within the target, with one exception:** at 64 concurrent requests both runs handled more
+  than 5,000 requests per second, with 7.2 to 7.3 ms added at the median and 15 to 29 ms for
+  the slowest 1%. But in the first run agentgateway refused 143 requests with 403 (20 at 16
+  concurrent requests, 123 at 64), while the companion service's audit log shows every check it
+  answered allowed. These are agentgateway's own refusals when a check gets no answer within its
+  300 ms limit (`failureMode: deny`). They came in bursts: 123 of them in one second, in which
+  the gateways answered a fifth of their usual number of requests, so something stalled for
+  longer than 300 ms. The second run, and the run without Cedar, had no refusals. The prototype
+  had refusals of the same kind on this machine (see above). Whether they come from the busy
+  machine or from the service needs a run on a quiet machine.
+- **Noisy at one request at a time:** the two runs' slowest 1% at one request differ fivefold
+  (13.8 ms and 2.7 ms added), while the medians agree within 0.3 ms. The machine's load changed
+  from minute to minute (see [the measurements above](#speed)).
+- Cedar adds about 0.4 to 0.7 ms at the median per request at one request at a time, and about
+  1.9 ms at 64, over the same checks without it: two HTTP calls to the policy service per
+  request, each about 10 µs of evaluation (see [cedar-pdp's latency](../cedar-pdp/README.md#latency)).
+
 ## The first slice
 
 [`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings
