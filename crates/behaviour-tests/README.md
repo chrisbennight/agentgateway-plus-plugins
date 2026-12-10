@@ -11,7 +11,7 @@ agentgateway upgrade starts opening connections of its own, for example to fetch
 report usage, they never reach the internet, and a feature that depends on them fails in the
 tests. A refused attempt that the gateway quietly ignores does not fail most tests, but the
 firewall counts every refusal (`Gateway::refused_packets`), and the egress test checks that a
-freshly started gateway has made no attempts. Each gateway
+freshly started gateway has made no refused attempts. Each gateway
 runs in a network owned by a small holder container: the Kubernetes `pause` image, pinned in
 [`deploy/test-network-holder.image`](../../deploy/test-network-holder.image). Before the gateway
 starts, a one-off container from

@@ -103,8 +103,10 @@ impl Family {
 
 /// Firewall rules, in `iptables-restore` form, that let the gateway's network send only to its
 /// loopback interface, as replies on connections made to it, and to `allowed` (the Docker host's
-/// addresses of this family). Everything else is refused: TCP with a reset, anything else (such
-/// as DNS over UDP) with an "administratively prohibited" message.
+/// addresses of this family). IPv6 also sends neighbour discovery messages, which carry no data
+/// but are how IPv6 finds an allowed address on the same network. Everything else is refused:
+/// TCP with a reset, anything else (such as DNS over UDP) with an "administratively prohibited"
+/// message.
 pub fn rules(family: Family, allowed: &[IpAddr]) -> String {
     let mut text = String::from(
         "*filter\n\
@@ -114,6 +116,12 @@ pub fn rules(family: Family, allowed: &[IpAddr]) -> String {
          -A OUTPUT -o lo -j ACCEPT\n\
          -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
     );
+    if family == Family::V6 {
+        text.push_str(
+            "-A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -j ACCEPT\n\
+             -A OUTPUT -p ipv6-icmp --icmpv6-type neighbour-advertisement -j ACCEPT\n",
+        );
+    }
     for address in allowed.iter().filter(|address| family.holds(address)) {
         text.push_str(&format!(
             "-A OUTPUT -d {address}/{} -j ACCEPT\n",
@@ -130,16 +138,24 @@ pub fn rules(family: Family, allowed: &[IpAddr]) -> String {
 }
 
 /// The number of packets the refusing rules have refused, read from `iptables-save --counters`
-/// output, in which each rule starts with `[packets:bytes]`.
+/// output, in which each rule starts with `[packets:bytes]`. Output without both refusing rules
+/// is an error, so reading the counters also shows the firewall is loaded.
 pub fn refused_packets(saved: &str) -> Result<u64, String> {
     let mut total = 0;
+    let mut rules = 0;
     for line in saved.lines().filter(|line| line.contains(" -j REJECT")) {
+        rules += 1;
         let packets = line
             .strip_prefix('[')
             .and_then(|rest| rest.split_once(':'))
             .and_then(|(packets, _)| packets.parse::<u64>().ok())
             .ok_or_else(|| format!("a refusing rule has no packet counter: {line}"))?;
         total += packets;
+    }
+    if rules != 2 {
+        return Err(format!(
+            "expected the firewall's two refusing rules, found {rules}:\n{saved}"
+        ));
     }
     Ok(total)
 }
@@ -176,6 +192,10 @@ mod tests {
                      COMMIT\n";
         assert_eq!(refused_packets(saved), Ok(3));
         assert!(refused_packets("-A OUTPUT -j REJECT\n").is_err());
+        assert!(
+            refused_packets("*filter\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n").is_err(),
+            "a network without the firewall is reported, not counted as zero"
+        );
     }
 
     #[test]
@@ -196,5 +216,7 @@ mod tests {
         assert!(v6.contains("-A OUTPUT -d fd00::2/128 -j ACCEPT\n"));
         assert!(!v6.contains("192.168.5.2"));
         assert!(v6.contains("--reject-with icmp6-adm-prohibited"));
+        assert!(v6.contains("--icmpv6-type neighbour-solicitation -j ACCEPT"));
+        assert!(!v4.contains("icmpv6"));
     }
 }

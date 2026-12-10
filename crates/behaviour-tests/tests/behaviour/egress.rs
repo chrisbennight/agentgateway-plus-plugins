@@ -59,8 +59,10 @@ async fn logs_refused_connection(gateway: &Gateway, address: &str) -> bool {
 /// A gateway under test reaches a fake in the test process, but a connection to another container
 /// or to an internet address is refused at once, by its own firewall. The control, a gateway whose
 /// firewall also allows the other container, reaches it, so the refusal comes from the firewall
-/// and not from the container being unreachable. The firewall refuses nothing before the test's
-/// own requests, so the gateway made no connection attempts of its own while starting.
+/// and not from the container being unreachable. Reading the counters shows both the IPv4 and the
+/// IPv6 firewall are loaded. The firewall has refused nothing before the test's blocked requests,
+/// so the gateway made no refused connection attempts of its own while starting and serving the
+/// first request; connections to allowed addresses are not counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_reaches_the_test_process_and_nothing_else() {
     let host_fake = ModelServer::start().await.expect("start the fake server");
@@ -125,7 +127,7 @@ async fn gateway_reaches_the_test_process_and_nothing_else() {
         .expect("read the firewall's counters");
     assert_eq!(
         refused, 0,
-        "the gateway tried no connections of its own before the test's requests"
+        "the gateway made no refused connection attempts before the test's blocked requests"
     );
     for (path, address) in &targets[1..] {
         let response = confined

@@ -335,7 +335,8 @@ impl Gateway {
 
     /// How many packets the gateway's firewall has refused so far, over IPv4 and IPv6. Each
     /// refused connection attempt counts at least once, so a test can tell that a failed
-    /// connection was refused inside the gateway's own network and not somewhere beyond it.
+    /// connection was refused inside the gateway's own network and not somewhere beyond it. It
+    /// fails if either family's firewall is not loaded.
     pub async fn refused_packets(&self) -> Result<u64> {
         let mut total = 0;
         for family in [Family::V4, Family::V6] {
