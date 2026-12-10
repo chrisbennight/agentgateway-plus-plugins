@@ -33,7 +33,7 @@ routes:
     policies:
       jwtAuth:
         mode: strict
-        issuer: ledger-bench
+        issuer: http://ledger-bench
         audiences: [ledger-bench-gateway]
         jwks:
           file: /keys/jwks.json

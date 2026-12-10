@@ -9,11 +9,14 @@
 //! The behaviour tests use [`reply`] inside their own recording fake; the `mock-model-server`
 //! binary serves [`router`] for the examples.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
@@ -64,25 +67,50 @@ pub fn reply(method: &Method, path: &str, body: &[u8], listed_models: &[String])
 
 /// A router that serves [`reply`] on every path, listing `listed_models`, plus `GET /healthz`.
 pub fn router(listed_models: Vec<String>) -> Router {
+    router_failing_while(listed_models, None)
+}
+
+/// Like [`router`], but while the file `fail_file` exists every request other than
+/// `GET /healthz` gets `503 Service Unavailable`, so a test can make a running server fail
+/// and recover without restarting it.
+pub fn router_failing_while(listed_models: Vec<String>, fail_file: Option<PathBuf>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .fallback(serve)
         // Accept bodies as large as the example gateway buffers (16 MiB), so a request the
         // gateway lets through is never refused here for its size.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(std::sync::Arc::new(listed_models))
+        .with_state(Arc::new(Settings {
+            listed_models,
+            fail_file,
+        }))
+}
+
+struct Settings {
+    listed_models: Vec<String>,
+    fail_file: Option<PathBuf>,
 }
 
 /// The largest request body the mock server accepts, matching the example gateway's buffer.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 async fn serve(
-    State(listed_models): State<std::sync::Arc<Vec<String>>>,
+    State(settings): State<Arc<Settings>>,
     method: Method,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    reply(&method, uri.path(), &body, &listed_models)
+    if let Some(fail_file) = &settings.fail_file
+        // A file that cannot be checked counts as absent: the switch is for tests only.
+        && fail_file.try_exists().unwrap_or(false)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"type": "unavailable", "message": "told to fail"}})),
+        )
+            .into_response();
+    }
+    reply(&method, uri.path(), &body, &settings.listed_models)
 }
 
 fn usage() -> Value {
@@ -237,6 +265,34 @@ mod tests {
             content_type,
             String::from_utf8(bytes.to_vec()).expect("UTF-8"),
         )
+    }
+
+    #[tokio::test]
+    async fn requests_fail_with_503_while_the_fail_file_exists() {
+        let dir = std::env::temp_dir().join(format!("mock-model-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let fail_file = dir.join("fail");
+        let app = router_failing_while(Vec::new(), Some(fail_file.clone()));
+        let status = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(Body::from("{}"))
+                    .expect("request builds");
+                app.oneshot(request).await.expect("router answers").status()
+            }
+        };
+        assert_eq!(status("/v1/chat/completions").await, StatusCode::OK);
+        std::fs::write(&fail_file, "").expect("fail file");
+        assert_eq!(
+            status("/v1/chat/completions").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        std::fs::remove_file(&fail_file).expect("fail file removed");
+        assert_eq!(status("/v1/chat/completions").await, StatusCode::OK);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[tokio::test]

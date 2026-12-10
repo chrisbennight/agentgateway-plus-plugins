@@ -137,7 +137,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = Arc::new(AppState { store, metadata });
+    let state = Arc::new(AppState::new(store, metadata));
+    #[cfg(unix)]
+    runtime.spawn(reload_on_hangup(
+        schema.to_path_buf(),
+        policies.to_path_buf(),
+        Arc::clone(&state),
+    ));
     match runtime.block_on(serve(args.listen, state)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -166,6 +172,61 @@ fn health_check(listen: SocketAddr) -> std::io::Result<bool> {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer)?;
     Ok(answer.starts_with(b"HTTP/1.0 200") || answer.starts_with(b"HTTP/1.1 200"))
+}
+
+/// Reloads the schema and policies each time the process receives SIGHUP. The new set is loaded
+/// and checked exactly as at startup, and replaces the one in use only if it passes; otherwise
+/// the service keeps answering with the set it had and logs why the new one was refused.
+#[cfg(unix)]
+async fn reload_on_hangup(schema: PathBuf, policies: PathBuf, state: Arc<AppState>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangups = match signal(SignalKind::hangup()) {
+        Ok(hangups) => hangups,
+        Err(error) => {
+            tracing::error!("cannot listen for SIGHUP; policies will not be reloaded: {error}");
+            return;
+        }
+    };
+    while hangups.recv().await.is_some() {
+        let (schema, policies) = (schema.clone(), policies.clone());
+        let loaded =
+            tokio::task::spawn_blocking(move || PolicyStore::load(&schema, &policies)).await;
+        let current = state.store();
+        match loaded {
+            Ok(Ok(store)) if store.version() == current.version() => {
+                tracing::info!(
+                    policy_version = current.version(),
+                    "reload requested; the schema and policies are unchanged"
+                );
+            }
+            Ok(Ok(store)) => {
+                for warning in store.warnings() {
+                    tracing::warn!("{warning}");
+                }
+                tracing::info!(
+                    policy_version = store.version(),
+                    previous_policy_version = current.version(),
+                    policies = store.policy_ids().count(),
+                    "reloaded the Cedar schema and policies"
+                );
+                state.replace_store(store);
+            }
+            Ok(Err(error)) => {
+                tracing::error!(
+                    policy_version = current.version(),
+                    "cannot reload the Cedar schema and policies; still using the ones loaded \
+                     before:\n{error}"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    policy_version = current.version(),
+                    "the reload stopped unexpectedly; still using the policies loaded before: \
+                     {error}"
+                );
+            }
+        }
+    }
 }
 
 async fn serve(listen: SocketAddr, state: Arc<AppState>) -> std::io::Result<()> {

@@ -1,15 +1,17 @@
-# The load measurement for the companion service: Postgres, the companion service, a fake model
-# server, two agentgateway instances, and the load generator. Everything runs on one private
-# Docker network, so the numbers do not include the host's port forwarding.
+# The load measurement for the companion service: Postgres, the companion service, the Cedar
+# policy service, a fake model server, two agentgateway instances, and the load generator.
+# Everything runs on one private Docker network, so the numbers do not include the host's port forwarding.
 #
 # The fake model server and the load generator are the ledger prototype's measurement tool
 # (`ledger-bench`), used unchanged.
 #
 # Use run.sh rather than calling this directly; it sets the variables below.
-#   AGW_IMAGE       the agentgateway image, read from deploy/agentgateway.image
-#   GATEWAY_CONFIG  baseline or companion (a file in gateway/)
-#   WORK_DIR        host directory holding keys/ and results/
-#   BENCH_USER      uid:gid the load generator runs as: the owner of WORK_DIR
+#   AGW_IMAGE         the agentgateway image, read from deploy/agentgateway.image
+#   GATEWAY_CONFIG    baseline or companion (a file in gateway/)
+#   COMPANION_CONFIG  companion (no policy service) or companion-cedar (asks cedar-pdp); a file
+#                     next to this one, without .toml
+#   WORK_DIR          host directory holding keys/ and results/
+#   BENCH_USER        uid:gid the load generator runs as: the owner of WORK_DIR
 name: companion-bench
 
 x-bench-image: &bench-image
@@ -53,7 +55,7 @@ services:
       context: ../../..
       dockerfile: crates/companion/Dockerfile
     volumes:
-      - ./companion.toml:/etc/companion/companion.toml:ro
+      - ./${COMPANION_CONFIG:-companion}.toml:/etc/companion/companion.toml:ro
     # Healthy once migrations are applied and Postgres answers (the image's own health check,
     # checked more often here).
     healthcheck:
@@ -64,6 +66,27 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      cedar-pdp:
+        condition: service_healthy
+
+  # The Cedar policy service with the example schema and one policy that allows every request,
+  # asked by the companion service only with companion-cedar.toml.
+  cedar-pdp:
+    image: cedar-pdp:bench
+    build:
+      context: ../../..
+      dockerfile: crates/cedar-pdp/Dockerfile
+    environment:
+      CEDAR_PDP_URL: http://cedar-pdp:8180
+      CEDAR_PDP_LOG_LEVEL: warn
+    volumes:
+      - ../../../examples/cedar/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro
+      - ./cedar:/etc/cedar-pdp/policies:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/cedar-pdp", "--health-check"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
 
   model:
     <<: *bench-image

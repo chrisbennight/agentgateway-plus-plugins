@@ -41,8 +41,8 @@ project builds, and the agentgateway behaviours the design relies on.
 
 **Not for production.** [`compose.yaml`](compose.yaml) runs the first working slice on one machine
 with Docker Compose: agentgateway, the companion service, the Cedar policy service, Postgres, an
-OpenTelemetry Collector, the example Keycloak, a mock chat and embedding model server, and a
-KServe model server. It uses published demo passwords and plain HTTP.
+OpenTelemetry Collector, the example Keycloak, mock chat and embedding model servers (a primary
+and a fallback), and a KServe model server. It uses published demo passwords and plain HTTP.
 
 ```sh
 cp .env.example .env            # placeholder passwords that work for a local demo
@@ -66,7 +66,11 @@ Before agentgateway starts, a configuration check
 that would weaken the checks, naming the setting, and agentgateway then does not start. The check
 runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
 runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
-file, then start it again with `docker compose up --wait`. Stop the stack and remove all its data
+file, then start it again with `docker compose up --wait`. Cedar policies, by contrast, change
+who may use which model without touching agentgateway: edit the files in
+[`examples/cedar/policies`](examples/cedar/README.md) and run
+`docker compose kill --signal SIGHUP cedar-pdp`; a policy set that fails its checks is refused
+and the previous one kept. Stop the stack and remove all its data
 with `docker compose down -v`. Changes made in the Keycloak admin console are lost whenever the
 Keycloak container is recreated (for example by `docker compose down` and `up`), because Keycloak
 keeps its data inside the container and a new container imports the demo realm fresh.

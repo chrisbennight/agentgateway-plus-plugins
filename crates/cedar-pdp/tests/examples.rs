@@ -63,7 +63,7 @@ async fn decide(subject: &Value, action: &str, resource: &Value) -> bool {
     )
     .expect("example policies load");
     let metadata = Metadata::new("https://pdp.example.com").expect("valid URL");
-    let app = router(Arc::new(AppState { store, metadata }));
+    let app = router(Arc::new(AppState::new(store, metadata)));
     let body = json!({"subject": subject, "action": {"name": action}, "resource": resource});
     let request = Request::builder()
         .method(Method::POST)

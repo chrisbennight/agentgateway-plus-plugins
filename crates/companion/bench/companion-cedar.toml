@@ -1,0 +1,27 @@
+# Settings of the companion service for the load measurement with Cedar: the same as
+# companion.toml, except that every check asks the Cedar policy service.
+[listen]
+checks = "0.0.0.0:9000"
+cost_reports = "0.0.0.0:4317"
+http = "0.0.0.0:9100"
+
+[database]
+# No password: the database is reachable only on the measurement's private network.
+url = "postgres://companion@postgres:5432/companion"
+pool_size = 48
+audit_writers = 4
+
+[model_groups]
+bench = ["bench-model"]
+
+[policy]
+kind = "cedar"
+url = "http://cedar-pdp:8180"
+timeout_ms = 150
+
+# The load generator's tokens name the organization in the claim `org`.
+[sign_in.claims]
+organization = "org"
+
+[log]
+level = "warn"

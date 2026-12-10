@@ -58,7 +58,21 @@ each policy file's name and text, in file name order. Editing, adding, removing,
 policy file, or editing the schema, changes the version; restarting with the same files does not.
 The `/healthz` response also reports it.
 
-Policies are loaded once at startup. To change them, restart the service.
+### Changing policies while the service runs
+
+Send the process `SIGHUP` (in the Compose stack, `docker compose kill --signal SIGHUP cedar-pdp`)
+after changing the policy files or the schema. The service reads and checks them exactly as at
+startup and, if every check passes, answers from the new set from then on, with its new policy
+version; a request already being answered finishes with the set it started with. If any check
+fails, the service keeps answering from the set it had, and logs an error that names the problem
+the same way a refused startup does. Nothing else changes: the companion service and agentgateway
+need no restart and no new configuration, because they only ask questions and do not keep
+decisions. A restart also loads the current files, but the service refuses every check while it is
+down.
+
+Write a new policy file under another name and then rename it into place, so the reload never
+reads a half-written file. (A half-written file usually fails its checks and is refused, but one
+cut off between two policies would pass with the later policies missing.)
 
 ## Endpoints
 

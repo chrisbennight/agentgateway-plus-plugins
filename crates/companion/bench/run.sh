@@ -2,9 +2,11 @@
 # Measures how much time the companion service's checks add under load. See the companion
 # service's README for the results.
 #
-#   run.sh build                  build the companion and measurement tool images
+#   run.sh build                  build the companion, policy service, and measurement tool images
 #   run.sh throughput [config...] requests per second and latency at 1, 16, and 64 concurrent
-#                                 requests; configs are files in gateway/
+#                                 requests; configs are baseline (no checks), companion (both
+#                                 checks, policy allows every signed-in caller), and cedar (both
+#                                 checks, each asking the Cedar policy service)
 #                                 (default: baseline companion)
 #   run.sh compose ...            run docker compose with this setup's settings
 #   run.sh down                   stop and remove everything this setup started
@@ -18,6 +20,7 @@ export WORK_DIR="$root/target/companion-bench"
 AGW_IMAGE="$(tr -d '[:space:]' < "$root/deploy/agentgateway.image")"
 export AGW_IMAGE
 export GATEWAY_CONFIG="${GATEWAY_CONFIG:-companion}"
+export COMPANION_CONFIG="${COMPANION_CONFIG:-companion}"
 # The load generator runs as the user running this script, who owns the key and result
 # directories it writes into.
 BENCH_USER="$(id -u):$(id -g)"
@@ -66,7 +69,7 @@ create_budgets() {
     INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
     SELECT kind, id, period, 1000000000000000
     FROM (
-      SELECT 'user', 'ledger-bench#user-' || i FROM generate_series(0, 999) AS i
+      SELECT 'user', 'http://ledger-bench#user-' || i FROM generate_series(0, 999) AS i
       UNION ALL SELECT 'team', 'team-' || i FROM generate_series(0, 49) AS i
       UNION ALL SELECT 'org', 'org-' || i FROM generate_series(0, 4) AS i
     ) AS owners (kind, id)
@@ -77,11 +80,16 @@ create_budgets() {
     ANALYZE budgets;"
 }
 
-# Starts a fresh stack with the given gateway configuration.
+# Starts a fresh stack for one measured configuration.
 start() {
-  export GATEWAY_CONFIG="$1"
+  case "$1" in
+    baseline) export GATEWAY_CONFIG=baseline COMPANION_CONFIG=companion ;;
+    companion) export GATEWAY_CONFIG=companion COMPANION_CONFIG=companion ;;
+    cedar) export GATEWAY_CONFIG=companion COMPANION_CONFIG=companion-cedar ;;
+    *) echo "unknown configuration: $1 (baseline, companion, or cedar)" >&2; exit 2 ;;
+  esac
   compose down --volumes --remove-orphans > /dev/null 2>&1 || true
-  compose up --detach --wait postgres companion model
+  compose up --detach --wait postgres cedar-pdp companion model
   compose up --detach gw1 gw2
   create_budgets
   warm_up
@@ -90,7 +98,7 @@ start() {
 # Runs load that is not measured, then a checkpoint, so Postgres has created and recycled its
 # write-ahead log files as a long-running server would have.
 warm_up() {
-  bench load --label "warmup-$GATEWAY_CONFIG" --concurrency 32 --duration-secs 20 \
+  bench load --label "warmup-$GATEWAY_CONFIG-$COMPANION_CONFIG" --concurrency 32 --duration-secs 20 \
     --warmup-secs 0 > /dev/null
   psql_run CHECKPOINT > /dev/null
 }
@@ -176,7 +184,7 @@ check_times() {
 }
 
 build() {
-  compose build companion model
+  compose build companion cedar-pdp model
 }
 
 # Arguments: gateway configurations to measure (default: baseline companion).
@@ -188,7 +196,7 @@ throughput() {
     for concurrency in 1 16 64; do
       label="throughput-$config-c$concurrency"
       record_machine "$label"
-      if [ "$config" = companion ]; then
+      if [ "$config" != baseline ]; then
         # Saved after the load's own 5-second warm-up, so the times cover the measured period.
         ( sleep 5 && save_metrics "$label.metrics-before.txt" ) &
       fi
@@ -199,20 +207,20 @@ throughput() {
       docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' \
         | grep companion-bench > "$results/$label.cpu.txt" || true
       wait "$load_pid"
-      if [ "$config" = companion ]; then
+      if [ "$config" != baseline ]; then
         wait
         save_metrics "$label.metrics-after.txt"
         check_times "$results/$label.metrics-before.txt" "$results/$label.metrics-after.txt" \
           | tee "$results/$label.check-times.txt"
       fi
     done
-    if [ "$config" = companion ]; then
+    if [ "$config" != baseline ]; then
       # What the companion service decided and counted, to show any refusals it caused.
       psql_run "SELECT point, allowed, status, count(*) FROM audit_log GROUP BY 1, 2, 3 ORDER BY 1, 2, 3" \
-        > "$results/throughput-companion.decisions.txt"
+        > "$results/throughput-$config.decisions.txt"
       compose exec -T postgres wget -q -O - http://companion:9100/metrics \
         | grep -E '^companion_(checks_total|stage_errors_total|audit_records_total|cost_report)' \
-        > "$results/throughput-companion.metrics.txt" || true
+        > "$results/throughput-$config.metrics.txt" || true
     fi
   done
   compose down --volumes --remove-orphans
