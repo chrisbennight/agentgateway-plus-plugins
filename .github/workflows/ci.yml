@@ -186,7 +186,8 @@ jobs:
       # configuration check refuses each forbidden setting, starts the stack, runs the first
       # slice's end-to-end scenario, and removes everything with `docker compose down -v`. A
       # failing test prints every service's log before removing its stack. compose.yaml must name
-      # the image verified above (a test in this run checks that).
+      # the image verified above (a test in this run checks that). One test also drives the admin
+      # web page in headless Chromium, from the image pinned in deploy/browser-test.image.
       - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
         # Ends the tests well before the job's limit, so the step below still runs.
         timeout-minutes: 45
