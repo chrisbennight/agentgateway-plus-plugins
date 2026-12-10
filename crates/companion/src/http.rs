@@ -1,4 +1,5 @@
-//! The HTTP server: health, readiness, metrics, and the routes later work fills in.
+//! The HTTP server: health, readiness, metrics, the model list, KServe's server-level paths, and
+//! the routes later work fills in.
 //!
 //! | Path | Answer |
 //! |---|---|
@@ -6,7 +7,7 @@
 //! | `GET /readyz` | 200 once migrations are applied, Postgres answers, and audit records can be written; 503 otherwise. |
 //! | `GET /metrics` | Prometheus metrics. |
 //! | `GET /v1/models`, `GET /models` | The model list, showing only the models the caller may use (see [`crate::models`]). |
-//! | `/v2`, `/v2/health/live`, `/v2/health/ready` | KServe's server-level paths. Not built yet: 501. |
+//! | `GET /v2`, `GET /v2/health/live`, `GET /v2/health/ready` | KServe's server-level paths (see [`kserve_server_path`]). |
 //! | `/budgets`, `/budgets/...` | Reading budgets. Not built yet: 501. |
 //!
 //! The routes not built yet answer 501 with a JSON error, so a deployment wired to them fails
@@ -105,10 +106,11 @@ pub fn router(state: HttpState) -> Router {
         // Every method, so a request that does not read the list still uses up its id.
         .route("/v1/models", any(model_list))
         .route("/models", any(model_list))
-        // KServe's server-level paths, which name no model.
-        .route("/v2", any(not_built_yet))
-        .route("/v2/health/live", any(not_built_yet))
-        .route("/v2/health/ready", any(not_built_yet))
+        // KServe's server-level paths, which name no model. Every method, so a request that
+        // does not read them still uses up its id.
+        .route("/v2", any(kserve_server_path))
+        .route("/v2/health/live", any(kserve_server_path))
+        .route("/v2/health/ready", any(kserve_server_path))
         // Reading budgets.
         .route("/budgets", any(not_built_yet))
         .route("/budgets/{*rest}", any(not_built_yet))
@@ -160,6 +162,78 @@ async fn model_list(
             .into_response(),
         ListAnswer::Refused(refusal) => refused(&refusal),
     }
+}
+
+/// The name this deployment gives in KServe's server metadata.
+pub const KSERVE_SERVER_NAME: &str = "agentgateway-plus-plugins";
+
+/// KServe's server-level paths, which name no model, answered here for the whole deployment, in
+/// the Open Inference Protocol's format, once the gateway check of the request is found (see
+/// [`ModelList::admit_server_path`](crate::models::ModelList::admit_server_path)):
+///
+/// - `GET /v2`: the server metadata: this deployment's name and version, and no protocol
+///   extensions, because each model's servers decide which they support.
+/// - `GET /v2/health/live`: `{"live": true}`: the gateway and this service answer.
+/// - `GET /v2/health/ready`: `{"ready": true}` while this service is ready to check requests
+///   (see [`Readiness`]), so inference requests can be admitted; otherwise 503 with
+///   `{"ready": false}`. Whether one model's servers are ready is `GET
+///   /v2/models/{name}/ready`, which goes to that model's server group.
+///
+/// Another method is refused with 405. These paths reach no model server and are not charged.
+async fn kserve_server_path(
+    State(state): State<HttpState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(models) = state.models.get() else {
+        return refused(&Refusal::failed("the service is starting"));
+    };
+    let request_id = headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok());
+    if let Some(refusal) = models
+        .admit_server_path(request_id, SystemTime::now())
+        .await
+    {
+        return refused(&refusal);
+    }
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        let mut refusal = Refusal::new(
+            405,
+            "method_not_allowed",
+            "This path is read with GET.",
+            "the request does not read the path",
+        );
+        refusal
+            .headers
+            .push(("allow".to_owned(), "GET, HEAD".to_owned()));
+        return refused(&refusal);
+    }
+    let (status, body) = match uri.path() {
+        "/v2/health/live" => (StatusCode::OK, serde_json::json!({"live": true})),
+        "/v2/health/ready" => match state.readiness.check().await {
+            Ok(()) => (StatusCode::OK, serde_json::json!({"ready": true})),
+            Err(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"ready": false}),
+            ),
+        },
+        _ => (
+            StatusCode::OK,
+            serde_json::json!({
+                "name": KSERVE_SERVER_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+                "extensions": [],
+            }),
+        ),
+    };
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// A refusal as an HTTP answer: its status, JSON body, and headers.
@@ -238,12 +312,20 @@ mod tests {
         let (status, body) = get(router(state.clone()), "/metrics").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("companion_ready"), "{body}");
-        for path in ["/v1/models", "/models"] {
+        // The model list and KServe's server-level paths need the database, set up only once
+        // migrations are applied.
+        for path in [
+            "/v1/models",
+            "/models",
+            "/v2",
+            "/v2/health/live",
+            "/v2/health/ready",
+        ] {
             let (status, body) = get(router(state.clone()), path).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert!(body.contains("check_unavailable"), "{path}: {body}");
         }
-        for path in ["/v2", "/v2/health/ready", "/budgets", "/budgets/team/blue"] {
+        for path in ["/budgets", "/budgets/team/blue"] {
             let (status, body) = get(router(state.clone()), path).await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
             assert!(body.contains("not_implemented"), "{path}: {body}");

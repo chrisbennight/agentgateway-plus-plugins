@@ -14,7 +14,7 @@ use crate::check::input::Point;
 use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
-use crate::prices::Prices;
+use crate::prices::{PriceKind, Prices};
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,8 +281,10 @@ pub async fn budgets_for(
 /// organization must have money left. The gateway check reads no budgets; it chooses where the
 /// request goes, and each attempt is checked on its own.
 ///
-/// Both checks first refuse a model whose use cannot be charged: one a cost report showed has no
-/// price, and, in strict mode, one the price list does not name (see [`crate::prices`]).
+/// Both checks first refuse a model whose use cannot be charged with the kind of price the
+/// request needs (per request for KServe paths, by tokens otherwise): one a report showed has no
+/// such price, and, in strict mode, one the price list does not price that way (see
+/// [`crate::prices`]).
 ///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
 /// go over by the cost of requests not yet charged when the budget ran out. The ids of the
@@ -302,7 +304,11 @@ impl BudgetStage for LedgerBudgets {
         target: &Target<'_>,
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
-        if let Some(refusal) = target.model.and_then(|model| self.prices.refusal(model)) {
+        let kind = PriceKind::for_path(target.path);
+        if let Some(refusal) = target
+            .model
+            .and_then(|model| self.prices.refusal(model, kind))
+        {
             return Ok(BudgetDecision {
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
@@ -368,6 +374,30 @@ pub struct Report {
     /// The token counts the report gives, if any.
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// Where the cost comes from.
+    pub source: PriceSource,
+}
+
+/// Where a charge's cost comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PriceSource {
+    /// The cost agentgateway reported, which its cost metric also counts.
+    #[default]
+    CostReport,
+    /// A price per request from our price list, for a call agentgateway reports no cost for
+    /// (KServe inference). agentgateway's cost metric does not count it, so the comparison with
+    /// that metric leaves it out.
+    PriceList,
+}
+
+impl PriceSource {
+    /// The name stored in `charges.price_source`.
+    pub fn stored(self) -> &'static str {
+        match self {
+            Self::CostReport => "cost_report",
+            Self::PriceList => "price_list",
+        }
+    }
 }
 
 /// What happened to a batch of cost reports.
@@ -404,17 +434,18 @@ struct NewCharge {
     budget_ids: Vec<i64>,
 }
 
-/// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
-/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, with
-/// the price list version that server check recorded, and return every matched request with whom
-/// it is charged to, its model, the budgets its server check recorded, and whether it was charged
-/// now.
+/// The charge's first statement: for request ids `$1` with costs `$2` from the price sources
+/// `$3`, find each request's gateway allow and its last server allow, insert a `charges` row for
+/// those not yet charged, with the price list version that server check recorded, and return
+/// every matched request with whom it is charged to, its model, the budgets its server check
+/// recorded, and whether it was charged now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
-                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
+                 SELECT * FROM unnest($1::text[], $2::bigint[], $3::text[])
+                     AS t(request_id, cost_nanos, price_source)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id,
-                        a.org_id, a.model, s.budget_ids, s.price_version
+                 SELECT i.request_id, i.cost_nanos, i.price_source, a.recorded_at, a.user_id,
+                        a.team_id, a.org_id, a.model, s.budget_ids, s.price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
@@ -427,8 +458,10 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                  ) s ON true
              ),
              inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at, price_version)
-                 SELECT request_id, cost_nanos, recorded_at, price_version FROM matched
+                 INSERT INTO charges (request_id, cost_nanos, started_at, price_version,
+                                      price_source)
+                 SELECT request_id, cost_nanos, recorded_at, price_version, price_source
+                 FROM matched
                  -- Overlapping batches insert in the same order, so they cannot deadlock.
                  ORDER BY request_id
                  ON CONFLICT (request_id) DO NOTHING
@@ -458,10 +491,16 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     let (distinct, within_batch_duplicates) = distinct_reports(reports);
     let request_ids: Vec<&str> = distinct.keys().copied().collect();
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
+    let sources: Vec<&str> = distinct
+        .values()
+        .map(|report| report.source.stored())
+        .collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
     let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
-    let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
+    let rows = transaction
+        .query(&insert, &[&request_ids, &costs, &sources])
+        .await?;
     let mut new_charges = Vec::new();
     let mut outcome = ChargeOutcome {
         duplicates: within_batch_duplicates,
@@ -616,10 +655,10 @@ fn usage_additions(
     Ok(additions)
 }
 
-/// The caller and model of each request id in `$1` that the gateway check and a server check
-/// allowed, and the price list version its last allowed server check recorded.
+/// The caller, model, and action of each request id in `$1` that the gateway check and a server
+/// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version
+            s.price_version, a.action
      FROM audit_log a
      JOIN LATERAL (
          SELECT price_version FROM audit_log
@@ -628,12 +667,14 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
      ) s ON true
      WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed";
 
-/// Who made a request and for which model, as its gateway allow recorded them, and the price
-/// list version its last allowed server check recorded.
+/// Who made a request, for which model, and what it asked to do (its policy action), as its
+/// gateway allow recorded them, and the price list version its last allowed server check
+/// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
     pub owners: Owners,
     pub model: Option<String>,
+    pub action: Option<String>,
     pub price_version: Option<String>,
 }
 
@@ -656,6 +697,7 @@ pub async fn callers_of(
             },
             model: row.try_get(4)?,
             price_version: row.try_get(5)?,
+            action: row.try_get(6)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }

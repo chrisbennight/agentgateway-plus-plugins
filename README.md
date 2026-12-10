@@ -44,7 +44,8 @@ agentgateway, and the upstream changes to watch.
 **Not for production.** [`compose.yaml`](compose.yaml) runs the first working slice on one machine
 with Docker Compose: agentgateway, the companion service, the Cedar policy service, Postgres, an
 OpenTelemetry Collector, the example Keycloak, mock chat and embedding model servers (a primary
-and a fallback), and a KServe model server. It uses published demo passwords and plain HTTP.
+and a fallback), and two KServe model servers (a primary and a fallback). It uses published demo
+passwords and plain HTTP.
 
 ```sh
 cp .env.example .env            # placeholder passwords that work for a local demo

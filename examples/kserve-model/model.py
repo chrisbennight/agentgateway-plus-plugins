@@ -13,18 +13,27 @@ logged or returned.
 The token is decoded WITHOUT checking its signature, issuer, audience, or expiry. It is only
 reported, never trusted. A real model server that relies on the caller's identity must verify
 the token first.
+
+So that failover can be tried, inference requests fail with 503 while the file named by the
+environment variable KSERVE_MODEL_FAIL_FILE exists (not set by default). Health, readiness, and
+metadata requests still succeed, as a server whose model is failing would answer them.
 """
 
 import base64
 import binascii
 import json
 import math
+import os
 
 import kserve
 from kserve import InferOutput, InferRequest, InferResponse
+from kserve.errors import ServerNotReady
 from kserve.logging import logger
 
 MODEL_NAME = "fraud-detector"
+
+# While a file exists at this path, inference requests fail with 503.
+FAIL_FILE = os.environ.get("KSERVE_MODEL_FAIL_FILE")
 
 # The claims reported for each request. Anything else in the token, such as the user's team or
 # roles, is left out of the logs.
@@ -85,6 +94,9 @@ class FraudDetector(kserve.Model):
             reported["sub"],
             reported["azp"],
         )
+        if FAIL_FILE and os.path.exists(FAIL_FILE):
+            # The KServe SDK answers this error with 503.
+            raise ServerNotReady("failing on purpose: the fail file exists")
 
         # Take the mean in numpy, without copying the tensor into Python numbers.
         tensor = payload.inputs[0].as_numpy()

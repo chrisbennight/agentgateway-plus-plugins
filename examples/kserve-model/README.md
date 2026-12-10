@@ -30,6 +30,18 @@ gateway exchanged the caller's token for one addressed to this server group:
 The token itself is never logged or returned, and other claims, such as the user's team, are left
 out.
 
+## Making it fail
+
+While the file named by the environment variable `KSERVE_MODEL_FAIL_FILE` exists (not set by
+default), every inference request is logged as above and then answered with `503`, so the gateway's
+failover to another server group can be tried without a restart. Health, readiness, and metadata
+requests still succeed. For example, with `KSERVE_MODEL_FAIL_FILE=/tmp/fail`:
+
+```sh
+docker exec <container> python -I -c "open('/tmp/fail', 'w').close()"   # fail
+docker exec <container> python -I -c "import os; os.remove('/tmp/fail')"  # recover
+```
+
 ## Run it
 
 ```sh

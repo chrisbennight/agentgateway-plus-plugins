@@ -45,12 +45,23 @@ fn alice() -> Caller {
     }
 }
 
-/// What the budget stage of an instance with `prices` decides for alice's request for `model`
-/// at `point`: `None` for an allow, or the refusal's type.
+/// What the budget stage of an instance with `prices` decides for alice's chat request for
+/// `model` at `point`: `None` for an allow, or the refusal's type.
 async fn decide(
     database: &Database,
     prices: &Arc<Prices>,
     point: &Point,
+    model: &str,
+) -> Option<String> {
+    decide_on(database, prices, point, "/v1/chat/completions", model).await
+}
+
+/// Like [`decide`], for a request to `path`.
+async fn decide_on(
+    database: &Database,
+    prices: &Arc<Prices>,
+    point: &Point,
+    path: &str,
     model: &str,
 ) -> Option<String> {
     let stage = LedgerBudgets {
@@ -60,7 +71,7 @@ async fn decide(
     };
     let target = Target {
         point,
-        path: "/v1/chat/completions",
+        path,
         model: Some(model),
         group: Some("group-a"),
     };
@@ -376,6 +387,84 @@ async fn strict_mode_refuses_models_the_price_list_does_not_name_from_the_first_
     assert_eq!(
         both_checks(&database, &lenient, "model-b").await,
         [None, None]
+    );
+
+    // The kind of price matters: model-a has token prices only, model-k a price per request
+    // only. A KServe call needs a price per request, so model-a is refused on a KServe path,
+    // where its inference could not be charged, and model-k on a chat path.
+    let mixed = Arc::new(Prices::new(
+        list(
+            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+              [inference.model-k]\nper_request = \"0.001\"\n",
+        ),
+        true,
+    ));
+    let server = Point::Server {
+        label: "k-primary".to_owned(),
+    };
+    for point in [&Point::Gateway, &server] {
+        for (path, model, expected) in [
+            ("/v2/models/model-k/infer", "model-k", None),
+            ("/v2/models/model-k/ready", "model-k", None),
+            ("/v1/chat/completions", "model-a", None),
+            ("/v2/models/model-a/infer", "model-a", REFUSED),
+            ("/v1/chat/completions", "model-k", REFUSED),
+        ] {
+            assert_eq!(
+                decide_on(&database, &mixed, point, path, model)
+                    .await
+                    .as_deref(),
+                expected,
+                "{point:?} {path} {model}"
+            );
+        }
+    }
+}
+
+/// A model found without a price per request (a successful inference call) stays refused at
+/// startup under a price list that gives it only token prices, and is lifted under one that
+/// gives it a price per request; one found without a token price likewise needs a token price.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_lifted_only_by_the_kind_of_price_it_lacked() {
+    let database = Database::migrated().await;
+    database
+        .execute(&format!(
+            "INSERT INTO unpriced_models (model, price_kind, request_id, price_version) VALUES
+                 ('model-k', 'per_request', '{}', 'sha256:old'),
+                 ('model-a', 'tokens', '{}', 'sha256:old');",
+            id(1),
+            id(2),
+        ))
+        .await;
+    let tokens_only = Prices::new(pricing(&["model-k"]), false);
+    assert!(
+        tokens_only
+            .lift_priced(&database.pool)
+            .await
+            .expect("lifted")
+            .is_empty()
+    );
+    let per_request = Prices::new(
+        list("[inference.model-a]\nper_request = \"0.001\"\n"),
+        false,
+    );
+    assert!(
+        per_request
+            .lift_priced(&database.pool)
+            .await
+            .expect("lifted")
+            .is_empty()
+    );
+    let both = Prices::new(
+        list(
+            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+              [inference.model-k]\nper_request = \"0.001\"\n",
+        ),
+        false,
+    );
+    assert_eq!(
+        both.lift_priced(&database.pool).await.expect("lifted"),
+        ["model-a", "model-k"]
     );
 }
 

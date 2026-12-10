@@ -11,6 +11,20 @@
 //! A record with token counts but no cost is for a model agentgateway has no price for. Its model
 //! is recorded as unpriced, and refused from then on (see [`crate::prices`]); if that record
 //! cannot be written, the export is answered `UNAVAILABLE` too, so it is sent again.
+//!
+//! **KServe inference calls** pass through agentgateway unchanged, so it reads no token counts
+//! and reports no cost for them. Their access log record is still exported when the request
+//! finishes, with the request id, the path (`url.path`), and the status answered to the caller
+//! (`http.response.status_code`); this record is the sign that the call finished. A record for an
+//! inference path (`/v2/models/{name}[/versions/{version}]/infer`) answered with a 2xx status is
+//! charged the model's price per request from our price list, in the same transaction as the
+//! export's reported costs, and the charge is marked as priced from the list. The model is the
+//! one the request's gateway check recorded, and the call is charged only if that check recorded
+//! the action `infer` and a server check allowed an attempt, so the model metadata, readiness,
+//! and health paths are never charged. A call that failed (any other status, for example a 5xx
+//! after every server group failed) is not charged. A successful call of a model the list has no
+//! price per request for is handled like a model without a price: the model is refused from then
+//! on. The price is the one in the list the service runs with when the record arrives.
 
 use std::sync::Arc;
 
@@ -26,12 +40,13 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status};
 
+use crate::check::policy::action_for_path;
 use crate::is_request_id;
-use crate::ledger::{self, Report};
+use crate::ledger::{self, PriceSource, Report, RequestCaller};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
 use crate::period::Zone;
-use crate::prices::{Prices, UnpricedReport};
+use crate::prices::{PriceKind, Prices, UnpricedReport};
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -42,6 +57,15 @@ pub const REQUEST_ID_ATTRIBUTE: &str = "agw_plus.request_id";
 /// The attributes holding a request's input and output token counts, as numbers.
 pub const INPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.input_tokens";
 pub const OUTPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.output_tokens";
+
+/// The attributes holding the request's path, without its query, as text, and the HTTP status
+/// answered to the caller, as a number. agentgateway's exported access log uses OpenTelemetry's
+/// names for them.
+pub const PATH_ATTRIBUTE: &str = "url.path";
+pub const STATUS_ATTRIBUTE: &str = "http.response.status_code";
+
+/// The policy action of a KServe inference call, the only call charged a price per request.
+pub const INFER_ACTION: &str = "infer";
 
 /// Charges slower than this are logged, to explain delays in charging.
 const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -77,7 +101,7 @@ impl LogsService for Receiver {
             .into_iter()
             .flat_map(|resource| resource.scope_logs)
             .flat_map(|scope| scope.log_records);
-        let parsed = parse_records(records);
+        let mut parsed = parse_records(records);
         self.metrics
             .count_reports(ReportOutcome::WithoutId, parsed.without_id);
         self.metrics
@@ -91,8 +115,11 @@ impl LogsService for Receiver {
                  not charged and mark no model as unpriced"
             );
         }
+        let inference = self.price_inference(&parsed.inference).await?;
+        parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
             self.uncharged(&parsed.tokens_only).await?;
+            self.unpriced_inference(&inference.unpriced).await?;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
@@ -115,6 +142,7 @@ impl LogsService for Receiver {
                     self.metrics.count_spending(request);
                 }
                 self.uncharged(&parsed.tokens_only).await?;
+                self.unpriced_inference(&inference.unpriced).await?;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -161,6 +189,7 @@ impl Receiver {
                 let caller = callers.get(report.request_id.as_str())?;
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
+                    kind: PriceKind::Tokens,
                     request_id: report.request_id.clone(),
                     price_version: caller.price_version.clone(),
                 })
@@ -183,6 +212,65 @@ impl Receiver {
         Ok(())
     }
 
+    /// Prices the successful KServe inference calls of an export from the price list: a report
+    /// at the model's price per request for each call whose gateway check recorded the action
+    /// `infer` and whose attempt a server check allowed, and the calls of models the list has no
+    /// price per request for. A call with no such checks is counted as unmatched and not charged,
+    /// as a cost report would be.
+    async fn price_inference(&self, calls: &[String]) -> Result<PricedInference, Status> {
+        let mut priced = PricedInference::default();
+        if calls.is_empty() {
+            return Ok(priced);
+        }
+        let ids: Vec<&str> = calls.iter().map(String::as_str).collect();
+        let callers = ledger::callers_of(&self.pool, &ids)
+            .await
+            .map_err(|error| self.retry(calls.len(), "find the callers of", &error))?;
+        let mut unmatched = 0;
+        for request_id in calls {
+            match price_call(callers.get(request_id.as_str()), &self.prices) {
+                CallPrice::Charge(cost_nanos) => priced.reports.push(Report {
+                    request_id: request_id.clone(),
+                    cost_nanos,
+                    source: PriceSource::PriceList,
+                    ..Report::default()
+                }),
+                CallPrice::Unpriced {
+                    model,
+                    price_version,
+                } => {
+                    priced.unpriced.push(UnpricedReport {
+                        model,
+                        kind: PriceKind::PerRequest,
+                        request_id: request_id.clone(),
+                        price_version,
+                    });
+                }
+                CallPrice::NotInference => {}
+                CallPrice::Unmatched => unmatched += 1,
+            }
+        }
+        self.metrics
+            .count_reports(ReportOutcome::Unmatched, unmatched);
+        let not_charged = (calls.len() - priced.reports.len()) as u64 - unmatched;
+        self.metrics
+            .count_reports(ReportOutcome::WithoutCost, not_charged);
+        Ok(priced)
+    }
+
+    /// Records the models of successful inference calls that the price list has no price per
+    /// request for, so they are refused from then on, as for a model without a token price. Runs
+    /// only once the export's charges are committed.
+    async fn unpriced_inference(&self, reports: &[UnpricedReport]) -> Result<(), Status> {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        self.prices
+            .record_unpriced(&self.pool, reports, &self.metrics)
+            .await
+            .map_err(|error| self.retry(reports.len(), "record the models of", &error))
+    }
+
     /// Logs a failure to handle reports without a cost, and asks the sender to retry.
     fn retry(&self, reports: usize, what: &str, error: &crate::Error) -> Status {
         self.metrics.cost_exports_failed.inc();
@@ -195,6 +283,51 @@ impl Receiver {
     }
 }
 
+/// The successful inference calls of an export, priced from the price list.
+#[derive(Debug, Default)]
+struct PricedInference {
+    /// The calls to charge, at their models' prices per request.
+    reports: Vec<Report>,
+    /// The calls of models the price list has no price per request for.
+    unpriced: Vec<UnpricedReport>,
+}
+
+/// What to do with a successful inference call.
+#[derive(Debug, PartialEq, Eq)]
+enum CallPrice {
+    /// Charge this many nano-dollars.
+    Charge(i64),
+    /// The model has no price per request.
+    Unpriced {
+        model: String,
+        price_version: Option<String>,
+    },
+    /// The gateway check recorded another action, so this is no inference call.
+    NotInference,
+    /// No gateway allow and server allow, or no model, recorded for the request.
+    Unmatched,
+}
+
+/// How to charge a successful inference call whose checks recorded `caller`.
+fn price_call(caller: Option<&RequestCaller>, prices: &Prices) -> CallPrice {
+    let Some(caller) = caller else {
+        return CallPrice::Unmatched;
+    };
+    if caller.action.as_deref() != Some(INFER_ACTION) {
+        return CallPrice::NotInference;
+    }
+    let Some(model) = caller.model.clone() else {
+        return CallPrice::Unmatched;
+    };
+    match prices.per_request_nanos(&model) {
+        Some(nanos) => CallPrice::Charge(nanos),
+        None => CallPrice::Unpriced {
+            model,
+            price_version: caller.price_version.clone(),
+        },
+    }
+}
+
 /// The reports of one export, and counts of the records that cannot be charged.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -202,12 +335,16 @@ pub struct Parsed {
     pub received: u64,
     /// Records without a request id, for example requests refused at the gateway check.
     pub without_id: u64,
-    /// Records with a request id but no cost: a model without a price, a KServe call (priced
-    /// from our own price list instead), a model list or KServe server-level request (which
-    /// reaches no model), or a request that failed before the model answered.
+    /// Records with a request id but no cost, other than successful KServe inference calls: a
+    /// model without a price, a model list, KServe metadata, or server-level request (which runs
+    /// no model), or a request that failed before the model answered.
     pub without_cost: u64,
     /// The records without a cost that carry token counts, for the token metrics only.
     pub tokens_only: Vec<Report>,
+    /// The request ids of successful KServe inference calls: records without a cost or token
+    /// counts for an inference path, answered with a 2xx status. They are charged a price per
+    /// request from the price list.
+    pub inference: Vec<String>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -240,16 +377,21 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 continue;
             }
             Cost::Missing => {
-                parsed.without_cost += 1;
                 // Not charged, but its tokens still count in the metrics: a model without a
                 // price is reported with its token counts and no cost.
                 if input_tokens.is_some() || output_tokens.is_some() {
+                    parsed.without_cost += 1;
                     parsed.tokens_only.push(Report {
                         request_id: request_id.to_owned(),
                         cost_nanos: 0,
                         input_tokens,
                         output_tokens,
+                        source: PriceSource::CostReport,
                     });
+                } else if is_successful_inference(&record.attributes) {
+                    parsed.inference.push(request_id.to_owned());
+                } else {
+                    parsed.without_cost += 1;
                 }
                 continue;
             }
@@ -260,11 +402,25 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 cost_nanos,
                 input_tokens,
                 output_tokens,
+                source: PriceSource::CostReport,
             }),
             Err(_) => parsed.rejected += 1,
         }
     }
     parsed
+}
+
+/// True if the record is for a KServe inference path and its answer to the caller had a 2xx
+/// status.
+fn is_successful_inference(attributes: &[KeyValue]) -> bool {
+    let path = string_attribute(attributes, PATH_ATTRIBUTE);
+    let status = attributes
+        .iter()
+        .find(|attribute| attribute.key == STATUS_ATTRIBUTE)
+        .and_then(|attribute| attribute.value.as_ref()?.value.as_ref());
+    let success =
+        matches!(status, Some(any_value::Value::IntValue(code)) if (200..300).contains(code));
+    success && path.and_then(action_for_path) == Some(INFER_ACTION)
 }
 
 /// A record's cost attribute, as agentgateway may write it.
@@ -329,6 +485,27 @@ fn count_attribute(attributes: &[KeyValue], key: &str) -> Option<i64> {
     }
 }
 
+/// Builds the access log record agentgateway exports for a request passed through to a KServe
+/// server: no cost or token counts, with the request's path and the status answered.
+pub fn passthrough_record(request_id: &str, path: &str, status: i64) -> LogRecord {
+    let mut record = record(Some(request_id), None);
+    record.attributes.push(KeyValue {
+        key: PATH_ATTRIBUTE.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(path.to_owned())),
+        }),
+        ..Default::default()
+    });
+    record.attributes.push(KeyValue {
+        key: STATUS_ATTRIBUTE.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(status)),
+        }),
+        ..Default::default()
+    });
+    record
+}
+
 /// Builds an access log record as agentgateway exports it, for tests and measurements.
 pub fn record(request_id: Option<&str>, cost: Option<&str>) -> LogRecord {
     let text = |key: &str, value: &str| KeyValue {
@@ -389,7 +566,80 @@ mod tests {
                 without_cost: 1,
                 rejected: 1,
                 tokens_only: Vec::new(),
+                inference: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn successful_inference_calls_are_set_apart_for_their_price_per_request() {
+        let parsed = parse_records([
+            passthrough_record(A, "/v2/models/model-k/infer", 200),
+            passthrough_record(B, "/v2/models/model-k/versions/3/infer", 201),
+            // Failed, metadata, readiness, server-level, and other paths are not charged.
+            passthrough_record(C, "/v2/models/model-k/infer", 503),
+            passthrough_record(C, "/v2/models/model-k/infer", 403),
+            passthrough_record(C, "/v2/models/model-k", 200),
+            passthrough_record(C, "/v2/models/model-k/ready", 200),
+            passthrough_record(C, "/v2/health/ready", 200),
+            passthrough_record(C, "/v1/models", 200),
+            // No status: the call cannot be known to have succeeded.
+            record(Some(C), None),
+        ]);
+        assert_eq!(parsed.inference, [A, B]);
+        assert_eq!(parsed.without_cost, 7);
+        assert!(parsed.reports.is_empty());
+        // A record with a cost is charged that cost, whatever its path.
+        let mut with_cost = passthrough_record(A, "/v2/models/model-k/infer", 200);
+        with_cost.attributes.push(KeyValue {
+            key: COST_ATTRIBUTE.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue("0.5".to_owned())),
+            }),
+            ..Default::default()
+        });
+        let parsed = parse_records([with_cost]);
+        assert!(parsed.inference.is_empty());
+        assert_eq!(parsed.reports[0].cost_nanos, 500_000_000);
+        assert_eq!(parsed.reports[0].source, PriceSource::CostReport);
+    }
+
+    #[test]
+    fn an_inference_call_is_charged_its_models_price_per_request() {
+        let prices = Prices::new(
+            price_list::PriceList::parse(b"[inference.model-k]\nper_request = \"0.0001\"\n")
+                .expect("valid"),
+            false,
+        );
+        let caller = |model: &str, action: &str| RequestCaller {
+            model: Some(model.to_owned()),
+            action: Some(action.to_owned()),
+            price_version: Some("v1".to_owned()),
+            ..RequestCaller::default()
+        };
+        assert_eq!(
+            price_call(Some(&caller("model-k", "infer")), &prices),
+            CallPrice::Charge(100_000)
+        );
+        assert_eq!(
+            price_call(Some(&caller("model-x", "infer")), &prices),
+            CallPrice::Unpriced {
+                model: "model-x".to_owned(),
+                price_version: Some("v1".to_owned())
+            }
+        );
+        assert_eq!(
+            price_call(Some(&caller("model-k", "list")), &prices),
+            CallPrice::NotInference
+        );
+        assert_eq!(price_call(None, &prices), CallPrice::Unmatched);
+        let without_model = RequestCaller {
+            action: Some("infer".to_owned()),
+            ..RequestCaller::default()
+        };
+        assert_eq!(
+            price_call(Some(&without_model), &prices),
+            CallPrice::Unmatched
         );
     }
 
@@ -451,6 +701,7 @@ mod tests {
                 cost_nanos: 0,
                 input_tokens: Some(5),
                 output_tokens: None,
+                source: PriceSource::CostReport,
             }]
         );
         assert_eq!(parsed.reports[0].input_tokens, Some(11));

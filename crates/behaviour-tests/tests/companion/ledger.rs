@@ -178,11 +178,12 @@ async fn the_charge_finds_gateway_allows_by_index_on_a_filled_ledger() {
         .await;
     let ids: Vec<String> = (60_000..60_200).map(|i: u32| format!("{i:032x}")).collect();
     let costs: Vec<i64> = vec![1; ids.len()];
+    let sources: Vec<&str> = vec!["cost_report"; ids.len()];
     let client = database.pool.get().await.expect("connection");
     let plan: Vec<String> = client
         .query(
             &format!("EXPLAIN {}", companion::ledger::CHARGE_INSERT),
-            &[&ids, &costs],
+            &[&ids, &costs, &sources],
         )
         .await
         .expect("plan")

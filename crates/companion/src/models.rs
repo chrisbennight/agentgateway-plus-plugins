@@ -18,6 +18,12 @@
 //!
 //! Hiding a model from the list does not stop anyone from calling it: every call is still checked
 //! on its own.
+//!
+//! KServe's server-level paths (`/v2`, `/v2/health/live`, `/v2/health/ready`) reach this service
+//! the same way, and are admitted the same way: by claiming the request id their gateway check
+//! handed out, within [`CLAIM_WINDOW`] (see [`ModelList::admit_server_path`]). They name no model,
+//! so there is nothing to ask the policy service about; the gateway check has already required
+//! sign-in and refused blocked callers, and recorded the request.
 
 use std::time::{Duration, SystemTime};
 
@@ -28,7 +34,9 @@ use crate::Error;
 use crate::audit::AuditLog;
 use crate::check::identity::{Caller, CallerKind};
 use crate::check::pipeline::{AuditRecord, Refusal};
-use crate::check::policy::{ConfiguredPolicy, LIST_ACTION, LIST_MODELS_ACTION, Listing};
+use crate::check::policy::{
+    ConfiguredPolicy, LIST_ACTION, LIST_MODELS_ACTION, Listing, SERVER_STATUS_ACTION,
+};
 use crate::is_request_id;
 
 /// The audit record point of a model list decision.
@@ -186,7 +194,7 @@ impl ModelList {
         };
         record.request_id = Some(request_id.to_owned());
         let caller = match self
-            .claim(request_id, now)
+            .claim(request_id, LIST_MODELS_ACTION, now)
             .await
             .map_err(|error| ("identity", error))?
         {
@@ -228,10 +236,55 @@ impl ModelList {
         Ok(Decision::Listed(listing))
     }
 
-    /// Finds the allowed model list request at the gateway with `request_id`, and, if its check
-    /// was within [`CLAIM_WINDOW`] before `now`, claims the id, in one statement. Of two
-    /// attempts at once, the second waits for the first's claim to commit and then finds it.
-    async fn claim(&self, request_id: &str, now: SystemTime) -> Result<Claim, Error> {
+    /// Admits a request to one of KServe's server-level paths if its gateway check allowed it:
+    /// claims the request id that check handed out, as the model list does, so an id serves one
+    /// request only, within [`CLAIM_WINDOW`], and a request that did not pass the gateway check is
+    /// refused with 403. A claim that could not be made is refused with 503. Returns the refusal,
+    /// or `None` when the request is admitted.
+    pub async fn admit_server_path(
+        &self,
+        request_id: Option<&str>,
+        now: SystemTime,
+    ) -> Option<Refusal> {
+        let refused = |reason: &str| {
+            Refusal::new(
+                403,
+                "forbidden",
+                "The request was not checked at the gateway.",
+                reason,
+            )
+        };
+        let Some(request_id) = request_id.filter(|id| is_request_id(id)) else {
+            return Some(refused(
+                "the request carries no request id the gateway check handed out",
+            ));
+        };
+        match self.claim(request_id, SERVER_STATUS_ACTION, now).await {
+            Ok(Claim::Claimed(_)) => None,
+            Ok(Claim::Nothing) => Some(refused(
+                "no server-level request allowed at the gateway has this request id",
+            )),
+            Ok(Claim::Expired) => Some(refused(
+                "the gateway check of this request id is too long ago",
+            )),
+            Ok(Claim::AlreadyUsed) => Some(refused("this request id was already used")),
+            Err(error) => {
+                tracing::warn!(
+                    error = %crate::db::describe_any(&error),
+                    request_id,
+                    "could not claim a server-level request's id; refusing"
+                );
+                Some(Refusal::failed("the identity stage failed"))
+            }
+        }
+    }
+
+    /// Finds the allowed request at the gateway with `request_id` and the recorded `action`, and,
+    /// if its check was within [`CLAIM_WINDOW`] before `now`, claims the id, in one statement.
+    /// Of two attempts at once, the second waits for the first's claim to commit and then finds
+    /// it. The claims of every path this service serves share one table: a request id belongs to
+    /// one request, whatever its path.
+    async fn claim(&self, request_id: &str, action: &str, now: SystemTime) -> Result<Claim, Error> {
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
@@ -249,12 +302,7 @@ impl ModelList {
                  SELECT caller_kind, user_id, team_id, org_id, roles::text, fresh,
                         EXISTS (SELECT 1 FROM claimed)
                  FROM gateway",
-                &[
-                    &request_id,
-                    &LIST_MODELS_ACTION,
-                    &now,
-                    &CLAIM_WINDOW.as_secs_f64(),
-                ],
+                &[&request_id, &action, &now, &CLAIM_WINDOW.as_secs_f64()],
             )
             .await?;
         let Some(row) = row else {

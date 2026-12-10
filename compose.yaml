@@ -17,7 +17,7 @@
 #                         settings (examples/companion/companion.toml) give the example team its
 #                         one-dollar budget and turn on the admin interface
 #   otel-collector        forwards agentgateway's cost reports to the companion service
-#   keycloak, mock-model, mock-model-fallback, kserve-model
+#   keycloak, mock-model, mock-model-fallback, kserve-model, kserve-model-fallback
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
 #                         signing keys, and refuses every request while the companion service is
 #                         down
@@ -223,7 +223,9 @@ services:
       model-private:
         aliases: [mock-model-general-fallback]
 
-  # One KServe server answers for both KServe server groups.
+  # Two KServe servers, one for each KServe server group, so the primary can fail while the
+  # fallback answers (see KSERVE_MODEL_FAIL_FILE in examples/kserve-model), and each server's log
+  # shows which requests reached it.
   kserve-model:
     image: agw-plus-kserve-model:local
     pull_policy: build
@@ -232,8 +234,18 @@ services:
       dockerfile: examples/kserve-model/Dockerfile
     networks:
       model-private:
-        aliases: [kserve-fraud-primary, kserve-fraud-fallback]
+        aliases: [kserve-fraud-primary]
     # The image's own health check (/v2/health/ready).
+
+  kserve-model-fallback:
+    image: agw-plus-kserve-model:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: examples/kserve-model/Dockerfile
+    networks:
+      model-private:
+        aliases: [kserve-fraud-fallback]
 
   agentgateway:
     # Must equal deploy/agentgateway.image (see the top of this file).
@@ -269,6 +281,8 @@ services:
       mock-model-fallback:
         condition: service_healthy
       kserve-model:
+        condition: service_healthy
+      kserve-model-fallback:
         condition: service_healthy
 
 secrets:

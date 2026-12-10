@@ -964,7 +964,9 @@ async fn embedding_requests_reach_their_group_with_a_server_check_and_a_cost() {
 /// its frontend buffer limit (`frontendPolicies.http.maxBufferSize`, 2 MiB by default) before a
 /// route is chosen. A larger body leaves the model unknown to the check, so the request is refused
 /// as one that names no model. The limit must therefore be at least the largest request body the
-/// deployment accepts. This test uses a 64 KiB limit to keep the bodies small.
+/// deployment accepts. KServe requests name their model in the path, so a KServe body over the
+/// limit is still checked and passed on unchanged. This test uses a 64 KiB limit to keep the
+/// bodies small.
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
     const LIMIT: usize = 64 * 1024;
@@ -997,6 +999,27 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
         "the check should see the model only in the body within the limit"
     );
     assert_eq!(setup.server_requests(), [1, 0, 0, 0]);
+
+    // A KServe request names its model in the path, so a body over the limit does not hide it:
+    // a binary inference request twice the limit is checked and reaches the KServe server
+    // unchanged.
+    let mut large = vec![0x7f_u8; LIMIT * 2];
+    large[..2].copy_from_slice(b"{}");
+    let (status, body) = send(
+        setup
+            .post(INFER_PATH)
+            .header("content-type", "application/octet-stream")
+            .header("inference-header-content-length", "2")
+            .body(large.clone()),
+    )
+    .await;
+    assert_inference_reply(status, &body, "a KServe body over the limit");
+    let received = setup.k_only.requests();
+    assert_eq!(received.len(), 1);
+    assert!(
+        received[0].body.as_ref() == large.as_slice(),
+        "the large body did not reach the KServe server unchanged"
+    );
 }
 
 /// Sign-in happens before the gateway check, which sees the verified identity and refuses a

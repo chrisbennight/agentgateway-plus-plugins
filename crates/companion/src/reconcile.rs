@@ -4,7 +4,9 @@
 //! agentgateway adds every request's cost to the Prometheus counter
 //! `agentgateway_gen_ai_client_cost_usd_total` when the request finishes, and sends a cost report
 //! that is charged a moment later. Both sides are therefore dated by completion: the counter by
-//! when it grew, the ledger by when each charge was recorded (`charges.charged_at`).
+//! when it grew, the ledger by when each charge was recorded (`charges.charged_at`). Only charges
+//! of reported costs are compared: KServe inference calls, charged at a price per request from
+//! our price list (`charges.price_source = 'price_list'`), are not in agentgateway's metric.
 //!
 //! Every `interval_seconds` the service reads that counter from every gateway listed in
 //! `[reconciliation]` and records the interval since the last reading with how much the counters
@@ -455,7 +457,9 @@ impl Reconciler {
                 "SELECT coalesce(sum(c.cost_nanos), 0)::bigint
                  FROM unnest($1::timestamptz[], $2::timestamptz[]) AS r(range_start, range_end)
                  JOIN charges c
-                   ON c.charged_at >= r.range_start AND c.charged_at < r.range_end",
+                   ON c.charged_at >= r.range_start AND c.charged_at < r.range_end
+                 -- Prices per request from our price list are not in agentgateway's metric.
+                 WHERE c.price_source = 'cost_report'",
                 &[&starts, &ends],
             )
             .await?;
