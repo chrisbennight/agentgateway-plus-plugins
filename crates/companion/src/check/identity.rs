@@ -314,6 +314,7 @@ mod tests {
                 token_type: token_type.map(str::to_owned),
             }),
             api_key: api_key.map(object),
+            upgrade: false,
         }
     }
 
