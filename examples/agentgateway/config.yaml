@@ -53,6 +53,10 @@ config:
   # configuration check compares the two and refuses to let agentgateway start if they differ.
   # The companion service refuses a model once a cost report shows it has no price. KServe
   # inference calls carry no token counts, so they are not priced here.
+  #
+  # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
+  # length, or for a service tier such as priority) with ones that change no rate, so only our
+  # rates apply; the check requires them. The anchor writes them once.
   modelCatalog:
   - inline:
       providers:
@@ -60,10 +64,20 @@ config:
           models:
             general-chat:
               rates: {input: "0.15", output: "0.60"}
+              tiers: &no-built-in-tiers
+              - {rates: {}}
+              - {serviceTier: standard, rates: {}}
+              - {serviceTier: flex, rates: {}}
+              - {serviceTier: priority, rates: {}}
+              - {serviceTier: reserved, rates: {}}
+              - {serviceTier: ultrafast, rates: {}}
+              - {serviceTier: fast, rates: {}}
             frontier-large:
               rates: {input: "15", output: "75"}
+              tiers: *no-built-in-tiers
             general-embed:
               rates: {input: "0.02", output: "0"}
+              tiers: *no-built-in-tiers
 
 frontendPolicies:
   http:

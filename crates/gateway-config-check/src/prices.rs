@@ -14,13 +14,21 @@
 //!         models:
 //!           general-chat:
 //!             rates: {input: "0.15", output: "0.60"}
+//!             tiers: [{rates: {}}, {serviceTier: standard, rates: {}}, {serviceTier: flex, rates: {}},
+//!               {serviceTier: priority, rates: {}}, {serviceTier: reserved, rates: {}},
+//!               {serviceTier: ultrafast, rates: {}}, {serviceTier: fast, rates: {}}]
 //! ```
+//!
+//! The `tiers` are required: without them agentgateway keeps a built-in model's price tiers
+//! (other rates above a context length, or for a service tier such as `priority`), which would
+//! charge rates the price list does not have. An entry's tiers replace the built-in tiers of each
+//! service tier they name, and a tier with empty rates changes nothing, so these leave only our
+//! rates (checked against agentgateway 1.8.1 by a behaviour test). A YAML anchor writes them once.
 //!
 //! Anything else is refused, naming the setting: a model or rate the price list does not have, a
 //! model or rate it has that is missing, a rate that differs (compared by value, so `"0.6"` and
-//! `"0.60"` agree), and any other source or setting, such as a file, `metadata` (which would make
-//! the entry a base catalog in place of the built-in prices), or price tiers, whose prices the
-//! price list does not set.
+//! `"0.60"` agree), missing or different tiers, and any other source or setting, such as a file or
+//! `metadata` (which would make the entry a base catalog in place of the built-in prices).
 
 use price_list::{PriceList, Rate, RateKind};
 use yaml_rust2::{Yaml, YamlLoader};
@@ -134,7 +142,7 @@ pub fn check_prices(text: &str, prices: &PriceList) -> Vec<Problem> {
                 ));
                 continue;
             };
-            let Some(rates) = only_key(entry, &place, "rates", &mut problems) else {
+            let Some(rates) = model_entry(entry, &place, &mut problems) else {
                 continue;
             };
             let place = format!("{place}.rates");
@@ -196,6 +204,85 @@ pub fn check_prices(text: &str, prices: &PriceList) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// A model's entry must hold `rates` and the neutral `tiers` (see [`check_tiers`]), and nothing
+/// else. Returns its rates.
+fn model_entry<'a>(entry: &'a Yaml, base: &str, problems: &mut Vec<Problem>) -> Option<&'a Yaml> {
+    let Yaml::Hash(fields) = entry else {
+        problems.push(problem(
+            base,
+            "must be a mapping with `rates` and `tiers`".to_owned(),
+        ));
+        return None;
+    };
+    for name in fields.keys() {
+        if !matches!(name.as_str(), Some("rates" | "tiers")) {
+            let shown = name.as_str().unwrap_or("(key that is not text)");
+            problems.push(problem(
+                &format!("{base}.{shown}"),
+                "must not be set: a model's entry holds only `rates` and `tiers`, because the \
+                 price list sets nothing else"
+                    .to_owned(),
+            ));
+        }
+    }
+    check_tiers(&entry["tiers"], &format!("{base}.tiers"), problems);
+    let rates = &entry["rates"];
+    if rates.is_badvalue() {
+        problems.push(problem(&format!("{base}.rates"), "must be set".to_owned()));
+        return None;
+    }
+    Some(rates)
+}
+
+/// The tiers of a model's entry must replace every built-in price tier with one that changes no
+/// rate. agentgateway keeps a built-in model's tiers (other rates above a context length, or for
+/// a service tier) under an entry that sets only rates, so a reply could be charged at a rate the
+/// price list does not have. An entry's tiers replace the built-in tiers of each service tier
+/// they name, so the entry must hold, for "any service tier" (no `serviceTier`) and for each of
+/// [`price_list::SERVICE_TIERS`], exactly one tier with empty `rates` and nothing else.
+fn check_tiers(tiers: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let rule = || {
+        format!(
+            "must be exactly one tier with empty rates (`{{rates: {{}}}}`) and one for each \
+             serviceTier ({}), so agentgateway's built-in price tiers cannot charge rates the \
+             price list does not have",
+            price_list::SERVICE_TIERS.join(", ")
+        )
+    };
+    let Yaml::Array(tiers) = tiers else {
+        problems.push(problem(base, rule()));
+        return;
+    };
+    let mut seen: Vec<Option<&str>> = Vec::new();
+    let mut valid = true;
+    for tier in tiers {
+        let Yaml::Hash(fields) = tier else {
+            valid = false;
+            continue;
+        };
+        let only_known = fields
+            .keys()
+            .all(|key| matches!(key.as_str(), Some("rates" | "serviceTier")));
+        let empty_rates = matches!(&tier["rates"], Yaml::Hash(rates) if rates.is_empty());
+        let service_tier = match &tier["serviceTier"] {
+            Yaml::BadValue => Some(None),
+            Yaml::String(name) if price_list::SERVICE_TIERS.contains(&name.as_str()) => {
+                Some(Some(name.as_str()))
+            }
+            _ => None,
+        };
+        match service_tier {
+            Some(service_tier) if only_known && empty_rates && !seen.contains(&service_tier) => {
+                seen.push(service_tier);
+            }
+            _ => valid = false,
+        }
+    }
+    if !valid || seen.len() != price_list::SERVICE_TIERS.len() + 1 {
+        problems.push(problem(base, rule()));
+    }
 }
 
 /// The value of `key` in the mapping `node`, which must have no other key. Problems are named
@@ -303,7 +390,7 @@ mod tests {
             ),
             (
                 EXAMPLE.replace(
-                    "            general-embed:\n              rates: {input: \"0.02\", output: \"0\"}\n",
+                    "            general-embed:\n              rates: {input: \"0.02\", output: \"0\"}\n              tiers: *no-built-in-tiers\n",
                     "",
                 ),
                 format!("{MODELS}.general-embed"),
@@ -317,10 +404,42 @@ mod tests {
             ),
             (
                 EXAMPLE.replace(
-                    "            general-embed:\n              rates:",
-                    "            general-embed:\n              tiers: []\n              rates:",
+                    "              tiers: *no-built-in-tiers\n            general-embed:",
+                    "            general-embed:",
                 ),
-                format!("{MODELS}.general-embed.tiers"),
+                format!("{MODELS}.frontier-large.tiers"),
+            ),
+            (
+                EXAMPLE.replace("              - {serviceTier: flex, rates: {}}\n", ""),
+                format!("{MODELS}.general-chat.tiers"),
+            ),
+            (
+                EXAMPLE.replace(
+                    "              - {serviceTier: flex, rates: {}}\n",
+                    "              - {serviceTier: flex, rates: {input: \"9\"}}\n",
+                ),
+                format!("{MODELS}.general-chat.tiers"),
+            ),
+            (
+                EXAMPLE.replace(
+                    "              - {serviceTier: flex, rates: {}}\n",
+                    "              - {serviceTier: flex, contextOver: 1000, rates: {}}\n",
+                ),
+                format!("{MODELS}.general-chat.tiers"),
+            ),
+            (
+                EXAMPLE.replace(
+                    "              - {serviceTier: flex, rates: {}}\n",
+                    "              - {serviceTier: priority, rates: {}}\n",
+                ),
+                format!("{MODELS}.general-chat.tiers"),
+            ),
+            (
+                EXAMPLE.replace(
+                    "              tiers: *no-built-in-tiers\n            general-embed:",
+                    "              tiers: *no-built-in-tiers\n              endpoints: [chat]\n            general-embed:",
+                ),
+                format!("{MODELS}.frontier-large.endpoints"),
             ),
             (
                 EXAMPLE.replace(

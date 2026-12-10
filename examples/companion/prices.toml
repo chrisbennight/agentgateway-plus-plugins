@@ -5,7 +5,8 @@
 #
 # Each entry replaces agentgateway's built-in price for that provider and model. It reaches
 # agentgateway as a `config.modelCatalog` entry in examples/agentgateway/config.yaml, which must
-# hold exactly the entries below: the configuration check refuses to let agentgateway start
+# hold exactly the entries below (each with tiers that replace agentgateway's built-in price
+# tiers, so only these rates apply): the configuration check refuses to let agentgateway start
 # otherwise, and names each entry that differs. The companion service reads this file too
 # (examples/companion/companion.toml, `[prices]`): it records the file's version with every
 # decision and charge, and in strict mode refuses every model not named here.

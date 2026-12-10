@@ -282,7 +282,8 @@ async fn unpriced_count(database: &Database) -> i64 {
 
 /// A report without a cost for a request checked under another price list, such as one queued
 /// before the model was priced and delivered after its refusal was lifted, is counted but refuses
-/// nothing; the same report for a request checked under the list in force refuses the model.
+/// nothing; the same report for a request checked under the list in force refuses the model, and
+/// only a changed list lifts that refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
     let database = Database::migrated().await;
@@ -295,7 +296,7 @@ async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
             checked_under(2, Some(current.version()))
         ))
         .await;
-    let prices = Arc::new(Prices::new(current, false));
+    let prices = Arc::new(Prices::new(current.clone(), false));
     let metrics = Arc::new(Metrics::default());
     let receiver = Receiver {
         pool: database.pool.clone(),
@@ -333,6 +334,31 @@ async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
         .expect("acknowledged");
     assert_eq!(unpriced_count(&database).await, 1);
     assert_eq!(both_checks(&database, &prices, "model-a").await, refused());
+
+    // This list names model-a, yet agentgateway had no price for it under this very list (as
+    // when the list names it under another provider), so starting again with the same list
+    // lifts nothing; a changed list that prices it does.
+    let restarted = Arc::new(Prices::new(current, false));
+    assert!(
+        restarted
+            .lift_priced(&database.pool)
+            .await
+            .expect("nothing to lift")
+            .is_empty()
+    );
+    restarted
+        .refresh(&database.pool, &Metrics::default())
+        .await
+        .expect("refreshed");
+    assert_eq!(
+        both_checks(&database, &restarted, "model-a").await,
+        refused()
+    );
+    let changed = Prices::new(pricing(&["model-a", "model-c"]), false);
+    assert_eq!(
+        changed.lift_priced(&database.pool).await.expect("lifted"),
+        vec!["model-a".to_owned()]
+    );
 }
 
 /// In strict mode, a model the price list does not name is refused at both checks from its first

@@ -40,19 +40,37 @@ input = "0.02"
 output = "0"
 "#;
 
-/// The agentgateway prices that match each price list.
+/// The agentgateway prices that match each price list, each with the tiers that replace
+/// agentgateway's built-in ones.
 fn catalog(with_embedding: bool) -> String {
-    let embedding = if with_embedding {
-        "            general-embed:\n              rates: {input: \"0.02\", output: \"0\"}\n"
-    } else {
-        ""
-    };
-    format!(
-        "  modelCatalog:\n  - inline:\n      providers:\n        openai:\n          models:\n\
-         \x20           gpt-4o-mini:\n              rates: {{input: \"1000\", output: \"2000\"}}\n\
-         \x20           general-chat:\n              rates: {{input: \"0.15\", output: \"0.60\"}}\n\
-         {embedding}\n"
-    )
+    let mut lines = vec![
+        "  modelCatalog:",
+        "  - inline:",
+        "      providers:",
+        "        openai:",
+        "          models:",
+        "            gpt-4o-mini:",
+        "              rates: {input: \"1000\", output: \"2000\"}",
+        "              tiers: &no-built-in-tiers",
+        "              - {rates: {}}",
+        "              - {serviceTier: standard, rates: {}}",
+        "              - {serviceTier: flex, rates: {}}",
+        "              - {serviceTier: priority, rates: {}}",
+        "              - {serviceTier: reserved, rates: {}}",
+        "              - {serviceTier: ultrafast, rates: {}}",
+        "              - {serviceTier: fast, rates: {}}",
+        "            general-chat:",
+        "              rates: {input: \"0.15\", output: \"0.60\"}",
+        "              tiers: *no-built-in-tiers",
+    ];
+    if with_embedding {
+        lines.extend([
+            "            general-embed:",
+            "              rates: {input: \"0.02\", output: \"0\"}",
+            "              tiers: *no-built-in-tiers",
+        ]);
+    }
+    format!("{}\n\n", lines.join("\n"))
 }
 
 /// The example agentgateway configuration with the general group's primary server as an `openAI`

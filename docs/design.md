@@ -185,8 +185,12 @@ the other items, such as token exchange and custom prices.
     check (`gateway-config-check --prices`) refuses to let agentgateway start unless that
     catalog holds exactly the list's token prices, naming each entry that differs. Each rate
     given replaces agentgateway's built-in rate; a rate left out keeps the built-in one, so the
-    list requires input and output rates, and built-in price tiers (by context length or service
-    tier) stay in force.
+    list requires input and output rates. agentgateway also keeps a built-in model's price tiers
+    (other rates above a context length or for a service tier such as `priority`; 326 of its
+    1,141 built-in models have some) under an entry that sets only rates, so each entry also
+    carries tiers with empty rates for every service tier, which replace the built-in ones and
+    change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
+    tier is charged at our rate only with them).
   - **Its version** is the SHA-256 digest of the file (`sha256:<hex>`). The companion service
     records it in every audit record (`price_version`) and with every charge (the version its
     request's last allowed server check recorded), so every charged cost links to its request,
@@ -198,7 +202,8 @@ the other items, such as token exchange and custom prices.
     then on; every instance reads the record within a second. A late report of a request checked
     under an earlier list is only counted. Its first request is answered and
     not charged. Adding its price to the list (and to agentgateway's configuration) and
-    restarting the companion service lifts the refusal (tested end to end).
+    restarting the companion service lifts the refusal (tested end to end); a refusal recorded
+    under the list version still in force stays, because that list already named the model.
   - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name from
     its first request, KServe models included until KServe inference is priced (tested end to
     end).
@@ -207,16 +212,19 @@ the other items, such as token exchange and custom prices.
     agentgateway and the companion service charges itself.
 - **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
   from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
-  interval and records how much it grew in each interval. Once an interval is older than the
-  settling time, it is compared with the charges for requests whose gateway check fell in it, and
-  the differences are added up over a horizon (a day by default), so many small losses add up and
-  newer, correctly charged traffic does not hide them. A positive total (shortfall) means lost
-  reports; a negative one (excess) a report charged more than once. A total beyond the tolerance
-  ($0.01 by default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an
-  error. A gateway restart is recognised by its counter series going down or disappearing
-  (agentgateway exposes no process start time). A report delivered twice is still charged once
-  (tested end to end, with the collector losing one model's reports and delivering every other
-  report twice; the counting is tested with simulated traffic in `src/reconcile.rs`).
+  interval and records how much it grew in each interval. Both sides are dated by completion: the
+  counter grows when a request finishes, and a charge is recorded when its report arrives. Each
+  round compares the intervals that ended at least the settling time ago and within a horizon (a
+  day by default) with the charges recorded in them, so many small losses add up and newer,
+  correctly charged traffic does not hide them. A positive total (shortfall) means lost reports; a
+  negative one (excess) a report charged more than once. A total beyond the tolerance ($0.01 by
+  default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an error. An
+  interval in which a gateway restarted (a counter series went down or disappeared; agentgateway
+  exposes no process start time) is left out on both sides. The remaining limit: up to one report
+  delay's worth of traffic can be on one side only at the edges of the compared time, so the
+  tolerance must be above that. A report delivered twice is still charged once (tested end to
+  end, with the collector losing one model's reports and delivering every other report twice;
+  the counting is tested with simulated traffic in `src/reconcile.rs`).
 - **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
   model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 

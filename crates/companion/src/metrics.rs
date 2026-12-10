@@ -189,6 +189,7 @@ pub struct Metrics {
     pub reconciliation_alert: Gauge,
     pub reconciliation_alerts: Counter,
     pub reconciliation_failures: Counter,
+    pub reconciliation_skipped: Counter,
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
@@ -296,14 +297,14 @@ impl Default for Metrics {
         registry.register(
             "reconciliation_shortfall_dollars",
             "Cost agentgateway's cost metric counted that the ledger has not charged, over the \
-             settled part of the comparison's horizon",
+             compared part of the horizon",
             reconciliation_shortfall.clone(),
         );
         let reconciliation_excess = Gauge::<f64, AtomicU64>::default();
         registry.register(
             "reconciliation_excess_dollars",
             "Cost the ledger charged beyond what agentgateway's cost metric counted, over the \
-             settled part of the comparison's horizon",
+             compared part of the horizon",
             reconciliation_excess.clone(),
         );
         let reconciliation_alert = Gauge::default();
@@ -326,6 +327,13 @@ impl Default for Metrics {
             "Comparisons skipped because agentgateway's metrics or the ledger could not be read",
             reconciliation_failures.clone(),
         );
+        let reconciliation_skipped = Counter::default();
+        registry.register(
+            "reconciliation_intervals_not_compared",
+            "Intervals left out of the comparison because an agentgateway instance restarted in \
+             them",
+            reconciliation_skipped.clone(),
+        );
         Self {
             registry,
             checks,
@@ -347,6 +355,7 @@ impl Default for Metrics {
             reconciliation_alert,
             reconciliation_alerts,
             reconciliation_failures,
+            reconciliation_skipped,
         }
     }
 }

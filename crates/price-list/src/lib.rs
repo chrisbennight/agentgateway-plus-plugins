@@ -24,8 +24,15 @@
 //! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
 //! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional. Each
 //! rate given replaces agentgateway's built-in rate for that model; a rate left out keeps the
-//! built-in one, if agentgateway has one, so write every rate the model is billed for. Built-in
-//! price tiers (other prices above a context length, or for a service tier) also stay in force.
+//! built-in one, if agentgateway has one, so write every rate the model is billed for.
+//!
+//! agentgateway also keeps a built-in model's price tiers (other rates above a context length,
+//! or for a service tier such as `priority`; 326 of the 1,141 built-in models in 1.8.1 have
+//! some) unless the entry replaces them. So each entry in agentgateway's configuration also
+//! carries one tier with empty rates for any service tier and one for each of
+//! [`SERVICE_TIERS`], which replace the built-in tiers and change no rate; the configuration
+//! check requires them. The price list itself has no tiers: a model is charged its list rates
+//! whatever the context length or service tier.
 //!
 //! **Other kinds of price** go in tables of their own, which the configuration check does not copy
 //! into agentgateway. Pricing KServe inference calls, which carry no token counts, would add a
@@ -49,6 +56,16 @@ pub const MAX_RATE_DOLLARS: u64 = 1_000_000;
 
 /// The most decimal places a rate may have; agentgateway refuses more.
 pub const MAX_RATE_DECIMALS: usize = 6;
+
+/// The service tiers agentgateway 1.8.1 prices separately (`serviceTier` in its catalog).
+pub const SERVICE_TIERS: [&str; 6] = [
+    "standard",
+    "flex",
+    "priority",
+    "reserved",
+    "ultrafast",
+    "fast",
+];
 
 /// The longest provider or model name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;

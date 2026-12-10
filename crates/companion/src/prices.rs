@@ -15,7 +15,8 @@
 //!   Each instance reads the table every second, so all of them refuse it. The refusal is lifted
 //!   by adding the model's price to the price list (and to agentgateway's configuration, which
 //!   the configuration check enforces) and restarting the service: at startup, every model the
-//!   price list prices is removed from the table. An administrator can also delete a model's row;
+//!   price list prices is removed from the table, unless its refusal was recorded under this same
+//!   version of the list, which already named it and still left agentgateway without a price. An administrator can also delete a model's row;
 //!   each instance stops refusing it once restarted.
 //! - **Strict mode** (`strict = true`) refuses every model the price list does not name, from its
 //!   first request. That includes KServe models, which have no token prices; KServe inference is
@@ -135,8 +136,10 @@ impl Prices {
             .set(i64::try_from(unpriced.len()).unwrap_or(i64::MAX));
     }
 
-    /// At startup: lifts the refusal of every model the price list now prices, and returns
-    /// them.
+    /// At startup: lifts the refusal of every model the price list now prices, if the refusal
+    /// was recorded under another version of the list, and returns them. A refusal recorded
+    /// under this very version stays: agentgateway had no price for the model even with this
+    /// list (for example, the list names it under another provider than agentgateway uses).
     pub async fn lift_priced(&self, pool: &Pool) -> Result<Vec<String>, Error> {
         let Some(list) = &self.list else {
             return Ok(Vec::new());
@@ -145,8 +148,10 @@ impl Prices {
         let client = pool.get().await?;
         let rows = client
             .query(
-                "DELETE FROM unpriced_models WHERE model = ANY($1::text[]) RETURNING model",
-                &[&models],
+                "DELETE FROM unpriced_models
+                 WHERE model = ANY($1::text[]) AND price_version IS DISTINCT FROM $2
+                 RETURNING model",
+                &[&models, &list.version()],
             )
             .await?;
         let mut lifted = rows

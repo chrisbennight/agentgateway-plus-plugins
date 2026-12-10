@@ -97,8 +97,8 @@ strict = false                # optional: refuse every model the list does not n
 [reconciliation]              # optional; see "Prices" below
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
 interval_seconds = 15         # optional: how often to compare
-settle_seconds = 60           # optional: longer than the longest request plus a report's delay
-horizon_seconds = 86400       # optional: how far back the comparison adds up; above settle_seconds
+settle_seconds = 60           # optional: how long a report may take; also how long a difference must last
+horizon_seconds = 86400       # optional: how far back the comparison adds up; at least settle + 2 intervals
 tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
 
 [admin]                       # optional: the admin interface; left out, there is none
@@ -491,8 +491,9 @@ frontendPolicies:
 Our price list ([`examples/companion/prices.toml`](../../examples/companion/prices.toml); the
 format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds token prices keyed
 by provider and model name. agentgateway applies them: each entry is copied into its
-configuration's `config.modelCatalog`, and the configuration check refuses a configuration whose
-prices differ. The service reads the file named by `[prices] file` at startup ([`src/prices.rs`](src/prices.rs)):
+configuration's `config.modelCatalog`, with tiers that replace agentgateway's built-in price
+tiers so only our rates apply, and the configuration check refuses a configuration whose prices
+or tiers differ. The service reads the file named by `[prices] file` at startup ([`src/prices.rs`](src/prices.rs)):
 
 - **Version.** The file's SHA-256 digest is written into every audit record (`price_version`)
   and, through the request's last allowed server check, into every charge.
@@ -507,7 +508,10 @@ prices differ. The service reads the file named by `[prices] file` at startup ([
   and counted, and refuses nothing.
 - **Lifting a refusal.** Add the model's price to the price list and to agentgateway's
   `modelCatalog`, run the configuration check, and restart the service: at startup it removes
-  from `unpriced_models` every model the price list now prices, and logs them. Deleting a model's
+  from `unpriced_models` every model the price list now prices whose refusal was recorded under
+  an earlier version of the list, and logs them. A refusal recorded under the version in force
+  stays: that list already named the model, yet agentgateway had no price for it (for example,
+  the list names it under another provider than agentgateway looks it up under). Deleting a model's
   row (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts it, once each instance has
   restarted; until then the instances that had read it keep refusing it.
 - **Strict mode** (`strict = true`) refuses every model the price list does not name, from its
@@ -520,33 +524,37 @@ prices differ. The service reads the file named by `[prices] file` at startup ([
 
 **Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
-metrics port (15020) of every gateway in `[reconciliation] gateways`:
+metrics port (15020) of every gateway in `[reconciliation] gateways`. Both sides are dated by
+completion: the counter grows when a request finishes, and a charge is recorded
+(`charges.charged_at`) when its report arrives a moment later.
 
 - Every `interval_seconds` it reads every gateway's counter series and records the interval since
   the last reading with how much the counters grew in it (a reading that fails makes the next
   interval cover the gap).
-- Once an interval is `settle_seconds` old, every request that started in it should be charged.
-  The settled intervals of the last `horizon_seconds` are compared with the charges for requests
-  whose gateway check was within them (`charges.started_at`): what the counters grew by minus
-  what was charged. Positive is a **shortfall** (reports lost, or later than `settle_seconds`);
-  negative an **excess** (the ledger charged more than agentgateway counted, such as one report
-  charged twice).
+- Each round compares the intervals that ended at least `settle_seconds` ago and within the last
+  `horizon_seconds`: what the counters grew by in them minus what the ledger recorded in them.
+  Positive is a **shortfall** (reports lost or late); negative an **excess** (the ledger charged
+  more than agentgateway counted, such as one report charged twice).
 - Differences add up over the whole horizon, so many small losses raise the alert once together
-  they pass `tolerance`, and later traffic that is charged correctly does not hide them. Nothing
-  is forgotten until it is older than the horizon, and a long `settle_seconds` only delays the
-  first result.
-- The counter counts a request when it finishes and the ledger by when it started, so a request
-  running across either end of the compared time is on one side only until the intervals around
-  it settle; with steady traffic the two ends cancel. The alert is raised only once the
-  difference has stayed beyond the tolerance for `settle_seconds`, and cleared when it is back
-  within it; an error is logged when it is raised and an info line when it clears. Set
-  `settle_seconds` above the longest request plus a report's delay, and the tolerance above the
-  cost of the requests running at one moment, when traffic changes a lot.
+  they pass `tolerance`, newer traffic charged correctly does not hide older losses, and nothing
+  is forgotten until it is older than the horizon. `horizon_seconds` must be at least
+  `settle_seconds` plus two intervals (the settings are refused otherwise), so there is always
+  something to compare; intervals leave the horizon by their end time.
+- The alert is raised once the difference has stayed beyond the tolerance for `settle_seconds`,
+  and cleared when it is back within it; an error is logged when it is raised and an info line
+  when it clears.
 - **Gateway restarts.** agentgateway 1.8.1 exposes no process start time. A counter series that
-  went down or disappeared marks a restart, and the interval then counts everything the new
-  process counted. The blind spot: a restart after which every series the old process had has
-  grown past its old value by the next reading; the cost the old process counted after its last
-  reading is then missed, which shows as an excess. Short intervals make this unlikely.
+  went down or disappeared marks a restart, after which what the old process counted since the
+  last reading is unknown. Such an interval is left out on both sides (its counter growth and the
+  charges recorded in it), logged, and counted in
+  `companion_reconciliation_intervals_not_compared_total`. A restart after which every series the
+  old process had has already grown past its old value by the next reading is not recognised;
+  short intervals make that unlikely.
+- **The remaining limit.** A report is charged a moment after its request is counted, so at each
+  end of the compared time, and around an interval left out, up to one report delay's worth of
+  traffic is on one side only. With steady traffic the ends cancel; when traffic changes, the
+  difference can move by that much. Set `tolerance` above the cost of one report delay's worth of
+  traffic.
 - Every instance makes the same comparison, from when it started. List every agentgateway
   instance: one left out shows as an excess. The ledger side is one indexed sum over the
   horizon's charges each round; shorten `horizon_seconds` if that is too much.
@@ -750,10 +758,11 @@ was recorded under:
 | `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of requests a server check allowed, when their report gives them, whether or not the report has a cost. |
 | `companion_unpriced_model_reports_total` | `model` | Reports with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
-| `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they agree again. |
+| `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
 | `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Prices](#prices)): cost counted but not charged, or charged but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
+| `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
 `organization` are empty when the caller has none; `model` is the configured model name. Each

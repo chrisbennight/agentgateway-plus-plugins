@@ -3,43 +3,42 @@
 //!
 //! agentgateway adds every request's cost to the Prometheus counter
 //! `agentgateway_gen_ai_client_cost_usd_total` when the request finishes, and sends a cost report
-//! that reaches the ledger a moment later. Every `interval_seconds` the service reads that counter
-//! from every gateway listed in `[reconciliation]`, and records how much it grew since the last
-//! reading: one interval of time, and the cost agentgateway counted in it.
+//! that is charged a moment later. Both sides are therefore dated by completion: the counter by
+//! when it grew, the ledger by when each charge was recorded (`charges.charged_at`).
 //!
-//! Once an interval is older than `settle_seconds`, every report for a request that started in it
-//! should have been charged. The comparison then covers every such settled interval of the last
-//! `horizon_seconds`: the cost the counters grew by in them, against the charges for requests
-//! whose gateway check happened within them (`charges.started_at`, the time of the request's
-//! gateway allow). The difference is the cost not accounted for:
+//! Every `interval_seconds` the service reads that counter from every gateway listed in
+//! `[reconciliation]` and records the interval since the last reading with how much the counters
+//! grew in it. Each round compares the intervals that ended at least `settle_seconds` ago and
+//! within the last `horizon_seconds`: what the counters grew by in them, against what the ledger
+//! charged in them. The difference is the cost not accounted for:
 //!
 //! - positive, a **shortfall**: agentgateway counted cost the ledger never charged, so reports were
-//!   lost (or are later than `settle_seconds`);
+//!   lost (or are late);
 //! - negative, an **excess**: the ledger charged more than agentgateway counted, such as one report
 //!   charged twice.
 //!
-//! Losses add up over the whole horizon, so many small losses raise the alert once together they
-//! pass the tolerance, and newer traffic that is charged correctly does not hide them. Nothing is
-//! forgotten until it is older than the horizon.
+//! Differences add up over the whole horizon: many small losses raise the alert once together they
+//! pass the tolerance, newer traffic that is charged correctly does not hide older losses, and
+//! nothing is forgotten until it is older than the horizon. The alert is raised once the difference
+//! has stayed beyond the tolerance for `settle_seconds`, and cleared when it is back within it.
 //!
-//! The counter counts a request when it finishes and the ledger by when it started, so a request
-//! running across either end of the compared time shows on one side only until the intervals
-//! around it settle. The alert is therefore raised only once the difference has stayed beyond the
-//! tolerance for `settle_seconds`: a real loss stays for the whole horizon, while a request in
-//! flight at an edge is accounted for once it ends (requests longer than `settle_seconds` can
-//! still raise it).
+//! **The remaining limit.** A report is charged a moment after its request is counted, so at
+//! each end of the compared time (and around an interval left out, below) up to one report
+//! delay's worth of traffic is on one side only. With steady traffic the two ends cancel; when
+//! traffic changes, the difference can move by that much, so set the tolerance above the cost of
+//! one report delay's worth of traffic.
 //!
 //! **Restarts.** agentgateway 1.8.1 exposes no process start time, so a restart is recognised by
-//! its counter series: a series that went down or disappeared means the process started again
-//! from zero, and the interval then counts everything the new process has counted. The remaining
-//! blind spot is a restart after which every series the old process had has already grown past
-//! its old value by the next reading; the interval then misses what the old process counted
-//! since the reading before, which shows as an excess. Reading every few seconds makes this
-//! unlikely.
+//! its counter series: a series that went down or disappeared means a new process, counting from
+//! zero, which has lost what the old one counted since the last reading. An interval in which any
+//! gateway restarted is left out of the comparison on both sides (its counter growth and the
+//! charges recorded in it), and logged and counted as not compared. A restart after which every
+//! series of the old process has already grown past its old value by the next reading is not
+//! recognised; reading every few seconds makes that unlikely.
 //!
-//! Times are taken from the companion service's clock, the same clock that stamps the gateway
-//! checks the charges are dated by. Every instance makes the same comparison, from when it
-//! started; list every gateway instance, because one left out shows as an excess.
+//! Every instance makes the same comparison, from when it started; list every gateway instance,
+//! because one left out shows as an excess. Interval times come from Postgres's clock, the clock
+//! that stamps the charges.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -68,11 +67,12 @@ pub struct ReconciliationSettings {
     /// How often to read the counters and compare, in seconds.
     #[serde(default = "default_interval")]
     pub interval_seconds: u64,
-    /// How long after a request starts its cost report is surely charged, in seconds: longer
-    /// than the longest request plus the time a report takes to arrive.
+    /// How long a cost report may take to be charged, in seconds; also how long a difference
+    /// must last before it raises the alert.
     #[serde(default = "default_settle")]
     pub settle_seconds: u64,
-    /// How far back the comparison adds up, in seconds; longer than `settle_seconds`.
+    /// How far back the comparison adds up, in seconds: at least `settle_seconds` plus two
+    /// intervals, so there is always something to compare.
     #[serde(default = "default_horizon")]
     pub horizon_seconds: u64,
     /// The largest disagreement that raises no alert, in dollars, as text such as `"0.01"`.
@@ -142,10 +142,12 @@ impl ReconciliationSettings {
         if !(1..=86_400).contains(&self.settle_seconds) {
             return Err("reconciliation.settle_seconds must be from 1 to 86400".into());
         }
-        if self.horizon_seconds <= self.settle_seconds || self.horizon_seconds > MAX_HORIZON_SECONDS
+        if self.horizon_seconds < self.settle_seconds + 2 * self.interval_seconds
+            || self.horizon_seconds > MAX_HORIZON_SECONDS
         {
             return Err(format!(
-                "reconciliation.horizon_seconds must be longer than settle_seconds and at most \
+                "reconciliation.horizon_seconds must be at least settle_seconds plus two \
+                 intervals, so there is always something to compare, and at most \
                  {MAX_HORIZON_SECONDS}"
             )
             .into());
@@ -234,19 +236,21 @@ pub fn growth(before: &BTreeMap<String, i64>, after: &BTreeMap<String, i64>) -> 
     }
 }
 
-/// One interval between two readings, and how much the counters of every gateway grew in it.
+/// One interval between two readings: how much the counters of every gateway grew in it, and
+/// whether a gateway restarted in it, which leaves it out of the comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Interval {
     start: SystemTime,
     end: SystemTime,
     growth: i64,
+    restarted: bool,
 }
 
-/// The settled part of the horizon: from `start` to `end`, the counters grew by `counted`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub start: SystemTime,
-    pub end: SystemTime,
+/// What a round compares: the times whose counter growth and charges are compared (each from its
+/// start, inclusive, to its end), and how much the counters grew in them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Compared {
+    pub ranges: Vec<(SystemTime, SystemTime)>,
     pub counted: i64,
 }
 
@@ -264,63 +268,69 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Records a reading of every gateway taken at `at`, and returns how many gateways restarted
-    /// since the last one. The first reading only marks the start.
-    pub fn observe(&mut self, at: SystemTime, readings: Vec<BTreeMap<String, i64>>) -> usize {
-        let mut restarts = 0;
+    /// Records a reading of every gateway taken at `at`, and returns whether a gateway restarted
+    /// since the last one (the interval is then left out). The first reading only marks the
+    /// start.
+    pub fn observe(&mut self, at: SystemTime, readings: Vec<BTreeMap<String, i64>>) -> bool {
+        let mut restarted = false;
         if let Some((since, before)) = &self.last {
             let mut grown: i64 = 0;
             for (index, after) in readings.iter().enumerate() {
-                let (growth, restarted) = match before.get(index) {
+                let (growth, again) = match before.get(index) {
                     Some(before) => growth(before, after),
                     None => growth(&BTreeMap::new(), after),
                 };
-                restarts += usize::from(restarted);
+                restarted |= again;
                 grown = grown.saturating_add(growth);
             }
             self.intervals.push_back(Interval {
                 start: *since,
                 end: at,
                 growth: grown,
+                restarted,
             });
         }
         self.last = Some((at, readings));
-        restarts
+        restarted
     }
 
-    /// The settled intervals within the horizon at `now`, after dropping those older than it;
-    /// `None` while no interval has settled.
-    pub fn window(
+    /// What to compare at `now`: the intervals that ended at least `settle` ago and no more than
+    /// `horizon` ago, without those a restart left out, joined into ranges. Intervals that ended
+    /// before the horizon are dropped. `None` while there is nothing to compare.
+    pub fn compared(
         &mut self,
         now: SystemTime,
         settle: Duration,
         horizon: Duration,
-    ) -> Option<Window> {
+    ) -> Option<Compared> {
         if let Some(oldest) = now.checked_sub(horizon) {
             while self
                 .intervals
                 .front()
-                .is_some_and(|interval| interval.start < oldest)
+                .is_some_and(|interval| interval.end < oldest)
             {
                 self.intervals.pop_front();
             }
         }
         let settled_by = now.checked_sub(settle)?;
-        let mut window: Option<Window> = None;
+        let mut compared = Compared::default();
+        let mut any = false;
         for interval in self
             .intervals
             .iter()
             .take_while(|interval| interval.end <= settled_by)
         {
-            let current = window.get_or_insert(Window {
-                start: interval.start,
-                end: interval.end,
-                counted: 0,
-            });
-            current.end = interval.end;
-            current.counted = current.counted.saturating_add(interval.growth);
+            any = true;
+            if interval.restarted {
+                continue;
+            }
+            compared.counted = compared.counted.saturating_add(interval.growth);
+            match compared.ranges.last_mut() {
+                Some((_, end)) if *end == interval.start => *end = interval.end,
+                _ => compared.ranges.push((interval.start, interval.end)),
+            }
         }
-        window
+        any.then_some(compared)
     }
 
     /// Whether the alert is raised at `now`, given the difference found then: once it has been
@@ -391,38 +401,46 @@ impl Reconciler {
     }
 
     /// One round: read every gateway (a failure leaves the last reading in place, so the next
-    /// interval covers the gap), then compare the settled part of the horizon with the ledger.
+    /// interval covers the gap), then compare what has settled.
     async fn round(&mut self) -> Result<(), Error> {
-        let at = SystemTime::now();
+        let at = self.database_now().await?;
         let readings = self.read_counters().await?;
-        let restarts = self.tracker.observe(at, readings);
-        if restarts > 0 {
+        if self.tracker.observe(at, readings) {
+            self.metrics.reconciliation_skipped.inc();
             tracing::info!(
-                restarts,
-                "an agentgateway instance restarted; its counter is counted again from zero"
+                "an agentgateway instance restarted, so what it counted since the last reading is \
+                 unknown; this interval is not compared"
             );
         }
-        let now = SystemTime::now();
-        let Some(window) = self
+        let Some(compared) = self
             .tracker
-            .window(now, self.settings.settle, self.settings.horizon)
+            .compared(at, self.settings.settle, self.settings.horizon)
         else {
             return Ok(());
         };
-        let charged = self.charged_between(window.start, window.end).await?;
-        self.report(now, window.counted.saturating_sub(charged));
+        let charged = self.charged_in(&compared.ranges).await?;
+        self.report(at, compared.counted.saturating_sub(charged));
         Ok(())
     }
 
-    /// What the ledger charged for requests whose gateway check was at or after `start` and
-    /// before `end`, in nano-dollars.
-    async fn charged_between(&self, start: SystemTime, end: SystemTime) -> Result<i64, Error> {
+    async fn database_now(&self) -> Result<SystemTime, Error> {
+        let client = self.pool.get().await?;
+        Ok(client.query_one("SELECT now()", &[]).await?.try_get(0)?)
+    }
+
+    /// What the ledger charged within `ranges` (each from its start, inclusive, to its end), by
+    /// when each charge was recorded, in nano-dollars.
+    async fn charged_in(&self, ranges: &[(SystemTime, SystemTime)]) -> Result<i64, Error> {
+        let starts: Vec<SystemTime> = ranges.iter().map(|(start, _)| *start).collect();
+        let ends: Vec<SystemTime> = ranges.iter().map(|(_, end)| *end).collect();
         let client = self.pool.get().await?;
         let row = client
             .query_one(
-                "SELECT coalesce(sum(cost_nanos), 0)::bigint FROM charges
-                 WHERE started_at >= $1 AND started_at < $2",
-                &[&start, &end],
+                "SELECT coalesce(sum(c.cost_nanos), 0)::bigint
+                 FROM unnest($1::timestamptz[], $2::timestamptz[]) AS r(range_start, range_end)
+                 JOIN charges c
+                   ON c.charged_at >= r.range_start AND c.charged_at < r.range_end",
+                &[&starts, &ends],
             )
             .await?;
         Ok(row.try_get(0)?)
@@ -563,17 +581,16 @@ agentgateway_other_total 5
         assert_eq!(growth(&before, &series(&[("a", 400)])), (400, true));
     }
 
-    /// A simulated deployment, one request starting each second: each is counted by the gateway
-    /// when it finishes and charged some seconds later, unless its report is lost.
+    /// A simulated deployment: requests are counted by the gateway when they finish and charged
+    /// some seconds later, unless their report is lost.
     struct Simulation {
         settle: Duration,
         horizon: Duration,
         tolerance: i64,
-        /// Each request: when it starts and finishes, its cost, and when it is charged, if ever.
-        requests: Vec<(u64, u64, i64, Option<u64>)>,
-        /// Ledger rows no request explains, such as a report charged twice: (start, cost,
-        /// charged at).
-        extra_charges: Vec<(u64, i64, u64)>,
+        /// Each request: when it finishes, its cost, and when it is charged, if ever.
+        requests: Vec<(u64, i64, Option<u64>)>,
+        /// Ledger rows no request explains, such as a report charged twice: (cost, charged at).
+        extra_charges: Vec<(i64, u64)>,
         /// When the gateway restarted, if it did: its counters count again from zero.
         restart_at: Option<u64>,
         tracker: Tracker,
@@ -592,16 +609,11 @@ agentgateway_other_total 5
             }
         }
 
-        /// A request of `cost` starting each second before `until`, taking `duration` seconds,
-        /// charged `delay` seconds after it finishes. Request `n` starts at second `n`.
-        fn steady(&mut self, until: u64, cost: i64, duration: u64, delay: u64) {
-            for start in 0..until {
-                self.requests.push((
-                    start,
-                    start + duration,
-                    cost,
-                    Some(start + duration + delay),
-                ));
+        /// A request of `cost` finishing each second before `until`, charged `delay` seconds
+        /// later. Request `n` finishes at second `n`.
+        fn steady(&mut self, until: u64, cost: i64, delay: u64) {
+            for finish in 0..until {
+                self.requests.push((finish, cost, Some(finish + delay)));
             }
         }
 
@@ -613,7 +625,7 @@ agentgateway_other_total 5
                 .filter(|restart| now >= *restart)
                 .unwrap_or(0);
             let mut series = BTreeMap::new();
-            for (_, finish, cost, _) in &self.requests {
+            for (finish, cost, _) in &self.requests {
                 if *finish <= now && *finish >= from {
                     *series.entry(format!("cost=\"{cost}\"")).or_insert(0) += cost;
                 }
@@ -621,30 +633,33 @@ agentgateway_other_total 5
             series
         }
 
-        /// One round at second `now`: the difference, if any interval has settled, and the
-        /// alert.
+        /// One round at second `now`: the difference, if anything was compared, and the alert.
         fn round(&mut self, now: u64) -> (Option<i64>, bool) {
             let reading = self.reading(now);
             self.tracker.observe(at(now), vec![reading]);
-            let Some(window) = self.tracker.window(at(now), self.settle, self.horizon) else {
+            let Some(compared) = self.tracker.compared(at(now), self.settle, self.horizon) else {
                 return (None, self.tracker.alert);
             };
-            let within = |start: u64| at(start) >= window.start && at(start) < window.end;
+            let within = |charged: u64| {
+                charged <= now
+                    && compared
+                        .ranges
+                        .iter()
+                        .any(|(start, end)| at(charged) >= *start && at(charged) < *end)
+            };
             let charged: i64 = self
                 .requests
                 .iter()
-                .filter(|(start, _, _, charged)| {
-                    within(*start) && charged.is_some_and(|charged| charged <= now)
-                })
-                .map(|(_, _, cost, _)| cost)
+                .filter(|(_, _, charged)| charged.is_some_and(within))
+                .map(|(_, cost, _)| cost)
                 .chain(
                     self.extra_charges
                         .iter()
-                        .filter(|(start, _, charged)| within(*start) && *charged <= now)
-                        .map(|(_, cost, _)| cost),
+                        .filter(|(_, charged)| within(*charged))
+                        .map(|(cost, _)| cost),
                 )
                 .sum();
-            let difference = window.counted - charged;
+            let difference = compared.counted - charged;
             let alert = self
                 .tracker
                 .judge(at(now), difference, self.tolerance, self.settle);
@@ -664,15 +679,15 @@ agentgateway_other_total 5
     }
 
     #[test]
-    fn steady_traffic_charged_correctly_raises_nothing() {
+    fn steady_traffic_straddling_readings_raises_nothing() {
         let mut simulation = Simulation::new(20, 300);
-        // Requests of 3 that take 4 seconds and are charged 2 seconds later; four are running
-        // at every reading, including the first.
-        simulation.steady(800, 3, 4, 2);
+        // A request of 3 finishes every second and is charged 2 seconds later, so at every
+        // reading (every 5 seconds) two reports are on their way.
+        simulation.steady(800, 3, 2);
         for (now, difference, alert) in simulation.run(10, 700, 5) {
             assert!(!alert, "second {now}: {difference:?}");
             assert!(
-                difference.is_none_or(|difference| difference.abs() <= 3),
+                difference.is_none_or(|difference| difference.abs() <= 6),
                 "second {now}: {difference:?}"
             );
         }
@@ -681,18 +696,19 @@ agentgateway_other_total 5
     #[test]
     fn lost_reports_amid_steady_traffic_add_up_and_alert() {
         let mut simulation = Simulation::new(20, 600);
-        simulation.steady(500, 3, 1, 2);
+        simulation.steady(500, 3, 2);
         // Four reports of 3 lost, far apart: each alone is within the tolerance of 10, and
         // correctly charged traffic keeps arriving after each.
         for lost in [50, 120, 190, 260] {
-            simulation.requests[lost].3 = None;
+            simulation.requests[lost].2 = None;
         }
         let rounds = simulation.run(10, 400, 5);
         let first_alert = rounds
             .iter()
             .find(|(_, _, alert)| *alert)
             .expect("an alert");
-        // The fourth loss settles at 285 and must hold for 20 seconds more.
+        // The fourth loss is in the interval ending at 265, compared from 285, and must hold for
+        // 20 seconds more.
         assert!((285..=310).contains(&first_alert.0), "{first_alert:?}");
         let (_, difference, alert) = rounds.last().expect("rounds");
         assert_eq!(*difference, Some(12), "the losses stay counted");
@@ -702,9 +718,9 @@ agentgateway_other_total 5
     #[test]
     fn losses_are_forgotten_only_beyond_the_horizon() {
         let mut simulation = Simulation::new(10, 120);
-        simulation.steady(500, 3, 1, 1);
+        simulation.steady(500, 3, 1);
         for lost in [20, 21, 22, 23] {
-            simulation.requests[lost].3 = None;
+            simulation.requests[lost].2 = None;
         }
         let rounds = simulation.run(10, 400, 5);
         assert!(rounds.iter().any(|(now, _, alert)| *alert && *now < 150));
@@ -717,14 +733,14 @@ agentgateway_other_total 5
     fn duplicates_charged_once_raise_nothing_and_a_double_charge_is_an_excess() {
         // A report delivered twice is charged once, so the ledger is just as without it.
         let mut simulation = Simulation::new(10, 600);
-        simulation.steady(300, 3, 1, 1);
+        simulation.steady(300, 3, 1);
         for (now, difference, alert) in simulation.run(10, 250, 5) {
             assert!(!alert, "second {now}: {difference:?}");
         }
         // A request charged twice: a second ledger row of 30 the gateway never counted.
         let mut simulation = Simulation::new(10, 600);
-        simulation.steady(300, 30, 1, 1);
-        simulation.extra_charges.push((100, 30, 102));
+        simulation.steady(300, 30, 1);
+        simulation.extra_charges.push((30, 102));
         let rounds = simulation.run(10, 250, 5);
         let (_, difference, alert) = rounds.last().expect("rounds");
         assert_eq!(*difference, Some(-30));
@@ -732,37 +748,39 @@ agentgateway_other_total 5
     }
 
     #[test]
-    fn a_restart_past_the_old_value_does_not_distort_the_comparison() {
+    fn an_interval_with_a_restart_is_left_out_on_both_sides() {
         let mut simulation = Simulation::new(20, 600);
-        // Two kinds of request, so the gateway has two series. Only the cheaper kind runs
-        // around the restart, just after the reading at 145, so by the next reading the new
-        // process has counted far past the old value of that series while the other is
-        // missing.
-        simulation.steady(300, 3, 1, 1);
-        for start in (0..100).step_by(10) {
-            simulation
-                .requests
-                .push((start, start + 1, 7, Some(start + 2)));
-        }
-        simulation.restart_at = Some(146);
+        simulation.steady(300, 3, 2);
+        // The gateway restarts at 148, after the reading at 145: what it counted from 146 to
+        // 147, and a burst of 200 requests just before the restart, are lost from its counter
+        // but charged. Compared, that would be an excess of over 600.
         for _ in 0..200 {
-            simulation.requests.push((147, 148, 3, Some(149)));
+            simulation.requests.push((147, 3, Some(149)));
         }
-        for (now, difference, alert) in simulation.run(10, 300, 5) {
+        simulation.restart_at = Some(148);
+        let rounds = simulation.run(10, 300, 5);
+        for (now, difference, alert) in &rounds {
             assert!(!alert, "second {now}: {difference:?}");
             assert!(
-                difference.is_none_or(|difference| difference == 0),
+                difference.is_none_or(|difference| difference.abs() <= 6),
                 "second {now}: {difference:?}"
             );
         }
+        let skipped = simulation
+            .tracker
+            .intervals
+            .iter()
+            .filter(|interval| interval.restarted)
+            .count();
+        assert_eq!(skipped, 1, "only the interval with the restart is left out");
     }
 
     #[test]
     fn long_settling_times_still_produce_results() {
         let hour = 3_600;
         let mut simulation = Simulation::new(2 * hour, 24 * hour);
-        simulation.steady(5 * hour, 3, 1, 1);
-        simulation.requests[100].3 = None;
+        simulation.steady(5 * hour, 3, 1);
+        simulation.requests[100].2 = None;
         simulation.tolerance = 2;
         let rounds = simulation.run(10, 5 * hour, 60);
         assert!(
@@ -774,6 +792,28 @@ agentgateway_other_total 5
         let (_, difference, alert) = rounds.last().expect("rounds");
         assert_eq!(*difference, Some(3));
         assert!(alert);
+    }
+
+    #[test]
+    fn intervals_are_dropped_by_their_end() {
+        let mut tracker = Tracker::default();
+        tracker.observe(at(0), vec![BTreeMap::new()]);
+        // One long interval, from 0 to 100, then short ones.
+        tracker.observe(at(100), vec![series(&[("", 5)])]);
+        tracker.observe(at(105), vec![series(&[("", 6)])]);
+        // At 160 with a horizon of 70 the long interval started before the horizon but ended
+        // within it, so it is still compared.
+        let compared = tracker
+            .compared(at(160), Duration::from_secs(10), Duration::from_secs(70))
+            .expect("compared");
+        assert_eq!(compared.counted, 6);
+        assert_eq!(compared.ranges, vec![(at(0), at(105))]);
+        // Later it has ended before the horizon and is dropped.
+        let compared = tracker
+            .compared(at(171), Duration::from_secs(10), Duration::from_secs(70))
+            .expect("compared");
+        assert_eq!(compared.counted, 1);
+        assert_eq!(compared.ranges, vec![(at(100), at(105))]);
     }
 
     #[test]
@@ -790,6 +830,12 @@ agentgateway_other_total 5
         assert_eq!(checked.settle, Duration::from_secs(60));
         assert_eq!(checked.horizon, Duration::from_secs(86_400));
         assert_eq!(checked.tolerance_nanos, 10_000_000);
+        // The shortest horizon: the settling time plus two intervals.
+        settings(
+            "gateways = [\"http://a:1/\"]\ninterval_seconds = 10\nsettle_seconds = 60\n\
+             horizon_seconds = 80",
+        )
+        .expect("valid");
         for (text, expected) in [
             ("gateways = []", "must list every"),
             ("gateways = [\"https://a:1/metrics\"]", "gateways[0]"),
@@ -806,7 +852,12 @@ agentgateway_other_total 5
                 "settle_seconds",
             ),
             (
-                "gateways = [\"http://a:1/\"]\nsettle_seconds = 600\nhorizon_seconds = 600",
+                "gateways = [\"http://a:1/\"]\ninterval_seconds = 10\nsettle_seconds = 60\n\
+                 horizon_seconds = 79",
+                "horizon_seconds",
+            ),
+            (
+                "gateways = [\"http://a:1/\"]\nhorizon_seconds = 2600000",
                 "horizon_seconds",
             ),
             (

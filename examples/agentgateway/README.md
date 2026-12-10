@@ -47,7 +47,8 @@ server group"), and every setting the project relies on is explained by a commen
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
   model in every accepted body; access log export over OpenTelemetry with `agw_plus.request_id`;
   `config.standardAttributes.user`; our price list's token prices in `config.modelCatalog`, keyed
-  by provider and model, exactly as in [`examples/companion/prices.toml`](../companion/prices.toml);
+  by provider and model, exactly as in [`examples/companion/prices.toml`](../companion/prices.toml), each with tiers
+  that replace agentgateway's built-in price tiers;
   the admin port bound to the container's loopback address; `config.session.key:
   disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
   lists every way into the deployment and what stops it.

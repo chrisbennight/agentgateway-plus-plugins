@@ -44,10 +44,11 @@ strict = false
 
 # Compare the ledger with agentgateway's cost metric, read from its metrics port on the stack's
 # private network: every `interval_seconds`, how much the metric grew; once an interval is
-# `settle_seconds` old, with the charges for requests that started in it, added up over
-# `horizon_seconds`. An alert (the metric companion_reconciliation_alert, and an error in the
-# log) is raised when they have disagreed by more than the tolerance for `settle_seconds`. List
-# every agentgateway instance.
+# `settle_seconds` old, with the charges recorded in it, added up over `horizon_seconds` (at
+# least settle_seconds plus two intervals). An alert (the metric companion_reconciliation_alert,
+# and an error in the log) is raised when they have disagreed by more than the tolerance for
+# `settle_seconds`. Up to one report delay's worth of traffic can differ at the edges, so keep
+# the tolerance above that. List every agentgateway instance.
 [reconciliation]
 gateways = ["http://agentgateway:15020/metrics"]
 interval_seconds = 15
