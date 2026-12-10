@@ -113,7 +113,8 @@ pub struct Parsed {
     /// Records without a request id, for example requests refused at the gateway check.
     pub without_id: u64,
     /// Records with a request id but no cost: a model without a price, a KServe call (priced
-    /// from our own price list instead), or a request that failed before the model answered.
+    /// from our own price list instead), a model list or KServe server-level request (which
+    /// reaches no model), or a request that failed before the model answered.
     pub without_cost: u64,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is not a plain non-negative decimal or is above the per-request ceiling. The rest

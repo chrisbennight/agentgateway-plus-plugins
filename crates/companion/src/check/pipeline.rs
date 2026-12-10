@@ -164,19 +164,23 @@ pub trait AuditStage: Send + Sync + 'static {
     fn record(&self, record: AuditRecord) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-/// One decision, as written to the audit log.
+/// One decision, as written to the audit log. Postgres gives each record its decision id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRecord {
     pub recorded_at: SystemTime,
     pub request_id: Option<String>,
-    /// `gateway` or `server`.
+    /// `gateway`, `server`, or `list` (the model list's decision).
     pub point: &'static str,
     pub server_label: Option<String>,
+    /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
+    pub action: Option<&'static str>,
     /// `token` or `api_key`.
     pub caller_kind: Option<&'static str>,
     pub user: Option<String>,
     pub team: Option<String>,
     pub org: Option<String>,
+    /// The caller's roles, once a caller is identified.
+    pub roles: Option<Vec<String>>,
     pub model: Option<String>,
     pub model_group: Option<String>,
     pub allowed: bool,
@@ -187,6 +191,44 @@ pub struct AuditRecord {
     pub policy_version: Option<String>,
     /// The policy service's reason for its decision, when it was asked.
     pub policy_reason: Option<String>,
+    /// The version of the price list that priced the request. Always empty for now: this
+    /// service has no price list of its own yet.
+    pub price_version: Option<String>,
+}
+
+impl AuditRecord {
+    /// A refusal with status 0 and no caller yet, at `point`, for the stages to fill in.
+    pub fn new(recorded_at: SystemTime, point: &'static str, path: &str) -> Self {
+        Self {
+            recorded_at,
+            request_id: None,
+            point,
+            server_label: None,
+            action: crate::check::policy::recorded_action(path),
+            caller_kind: None,
+            user: None,
+            team: None,
+            org: None,
+            roles: None,
+            model: None,
+            model_group: None,
+            allowed: false,
+            status: 0,
+            reason: String::new(),
+            policy_version: None,
+            policy_reason: None,
+            price_version: None,
+        }
+    }
+
+    /// Names `caller` as the one who made the request.
+    pub fn name_caller(&mut self, caller: &Caller) {
+        self.caller_kind = Some(caller.kind.name());
+        self.user.clone_from(&caller.user);
+        self.team.clone_from(&caller.team);
+        self.org.clone_from(&caller.org);
+        self.roles = Some(caller.roles.clone());
+    }
 }
 
 /// The answer to a check.
@@ -237,28 +279,17 @@ where
 {
     /// Runs one check made at `now`.
     pub async fn check(&self, input: &CheckInput, now: SystemTime) -> Outcome {
-        let mut record = AuditRecord {
-            recorded_at: now,
-            request_id: None,
-            point: match input.point {
+        let mut record = AuditRecord::new(
+            now,
+            match input.point {
                 Point::Gateway => "gateway",
                 Point::Server { .. } => "server",
             },
-            server_label: match &input.point {
-                Point::Gateway => None,
-                Point::Server { label } => Some(label.clone()),
-            },
-            caller_kind: None,
-            user: None,
-            team: None,
-            org: None,
-            model: None,
-            model_group: None,
-            allowed: false,
-            status: 0,
-            reason: String::new(),
-            policy_version: None,
-            policy_reason: None,
+            &input.path,
+        );
+        record.server_label = match &input.point {
+            Point::Gateway => None,
+            Point::Server { label } => Some(label.clone()),
         };
         let (answer, failed_stage) = match self.decide(input, now, &mut record).await {
             Ok(answer) => (answer, None),
@@ -348,10 +379,7 @@ where
             Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
             Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
-        record.caller_kind = Some(caller.kind.name());
-        record.user.clone_from(&caller.user);
-        record.team.clone_from(&caller.team);
-        record.org.clone_from(&caller.org);
+        record.name_caller(&caller);
         if let Some(refusal) = blocked {
             return Ok(Answer::Refuse(refusal));
         }
@@ -405,10 +433,14 @@ where
                 remove: Vec::new(),
             },
             // A path that needs no model: no group header may reach route matching, whatever
-            // the caller sent, so only the exact-path routes can match.
+            // the caller sent, so only the exact-path routes can match. The request id goes
+            // with it: the model list finds the caller by this check's audit record.
             (Point::Gateway, None) => Answer::Allow {
-                set: Vec::new(),
-                remove: vec![MODEL_GROUP_HEADER.to_owned(), REQUEST_ID_HEADER.to_owned()],
+                set: vec![(
+                    REQUEST_ID_HEADER.to_owned(),
+                    record.request_id.clone().unwrap_or_default(),
+                )],
+                remove: vec![MODEL_GROUP_HEADER.to_owned()],
             },
             (Point::Server { .. }, _) => Answer::Allow {
                 set: Vec::new(),
@@ -633,21 +665,27 @@ mod tests {
         assert_eq!(record.recorded_at, now());
         assert_eq!(record.policy_version.as_deref(), Some("sha256:test"));
         assert_eq!(record.policy_reason.as_deref(), Some("policy"));
+        assert_eq!(record.action, Some("chat"));
+        assert_eq!(record.roles.as_deref(), Some(&[][..]));
+        assert_eq!(record.price_version, None);
     }
 
     #[tokio::test]
-    async fn a_path_without_a_model_is_allowed_with_the_routing_headers_removed() {
+    async fn a_path_without_a_model_is_allowed_with_a_new_id_and_no_group_header() {
         let log = Log::default();
         let outcome = pipeline(&log, &[])
             .check(&gateway_check("/v1/models", None), now())
             .await;
-        assert_eq!(
-            outcome.answer,
-            Answer::Allow {
-                set: Vec::new(),
-                remove: vec![MODEL_GROUP_HEADER.to_owned(), REQUEST_ID_HEADER.to_owned()],
-            }
-        );
+        let Answer::Allow { set, remove } = &outcome.answer else {
+            panic!("refused");
+        };
+        assert_eq!(remove, &[MODEL_GROUP_HEADER.to_owned()]);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert_eq!(set[0].0, REQUEST_ID_HEADER);
+        let record = &log.records()[0];
+        assert_eq!(record.request_id.as_deref(), Some(set[0].1.as_str()));
+        assert_eq!(record.action, Some("list_models"));
+        assert_eq!(record.model, None);
         let outcome = pipeline(&log, &[])
             .check(&gateway_check("/v1/foo", None), now())
             .await;

@@ -807,6 +807,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     );
 
     model_servers_receive_tokens_issued_for_them(&stack, &gateway, &keycloak).await;
+    model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &[&alice, &dave, &api_key])
+        .await;
 
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
@@ -1074,6 +1076,108 @@ async fn model_servers_receive_tokens_issued_for_them(
     assert_eq!(reported["token_aud"], "kserve-fraud-primary", "{body}");
     assert_eq!(reported["token_sub"], caller_subject, "{body}");
     assert_eq!(reported["token_azp"], "agw-plus-gateway", "{body}");
+}
+
+/// The model list through the running stack, then a search for secrets. alice (team
+/// ml-platform, researcher) sees every model, and dave and the API key (both team support, no
+/// role) only the general ones: the example Cedar rules decide, and chat and KServe models are
+/// filtered alike. Each list leaves a
+/// gateway record and a list record with the same request id.
+///
+/// Then no credential the test used (`credentials`: access tokens and the API key) appears,
+/// whole or as its signature, in any service's log or anywhere in the companion service's
+/// database, audit log included. The messages never show a credential.
+async fn model_lists_are_filtered_and_no_token_is_recorded(
+    stack: &Stack,
+    gateway: &str,
+    credentials: &[&str],
+) {
+    let [alice, dave, api_key] = credentials else {
+        panic!("alice's token, dave's token, and the API key");
+    };
+    for (who, credential, expected) in [
+        (
+            "alice",
+            alice,
+            &[
+                "fraud-detector",
+                "frontier-large",
+                "general-chat",
+                "general-embed",
+            ][..],
+        ),
+        ("dave", dave, &["general-chat", "general-embed"][..]),
+        (
+            "the API key",
+            api_key,
+            &["general-chat", "general-embed"][..],
+        ),
+    ] {
+        for path in ["/v1/models", "/models"] {
+            let response = client()
+                .get(format!("http://{gateway}{path}"))
+                .bearer_auth(credential)
+                .send()
+                .await
+                .expect("the gateway answers");
+            let status = response.status();
+            let body = response.text().await.expect("body");
+            assert_eq!(status, StatusCode::OK, "{who} lists {path}: {body}");
+            let list: Value = serde_json::from_str(&body).expect("a JSON list");
+            let models: Vec<&str> = list["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|model| model["id"].as_str().expect("an id"))
+                .collect();
+            assert_eq!(models, expected, "{who} lists {path}");
+        }
+    }
+    let lists = stack.sql(
+        "SELECT count(*), count(DISTINCT gateway.request_id) FROM audit_log gateway \
+         JOIN audit_log list ON list.request_id = gateway.request_id \
+         WHERE gateway.point = 'gateway' AND gateway.action = 'list_models' AND gateway.allowed \
+           AND list.point = 'list' AND list.action = 'list' AND list.allowed \
+           AND list.policy_version IS NOT NULL AND list.decision_id <> gateway.decision_id",
+    );
+    assert_eq!(lists.trim(), "6|6", "each list has its two records");
+
+    let logs = stack.compose(&["logs", "--no-color"]);
+    assert!(logs.status.success(), "docker compose logs runs");
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&logs.stdout),
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    let database = stack.compose_ok(&[
+        "exec",
+        "-T",
+        "postgres",
+        "pg_dump",
+        "--data-only",
+        "--username",
+        "companion",
+        "--dbname",
+        "companion",
+    ]);
+    assert!(
+        database.contains("COPY public.audit_log"),
+        "the dump holds the audit log"
+    );
+    for (index, credential) in credentials.iter().enumerate() {
+        // A token's signature is its last part; an API key has no parts, so it is searched whole.
+        let signature = credential.rsplit('.').next().unwrap_or(credential);
+        assert!(
+            signature.len() >= 20,
+            "credential {index} is long enough to search for"
+        );
+        for (place, text) in [("a service's log", &logs), ("the database", &database)] {
+            assert!(
+                !text.contains(*credential) && !text.contains(signature),
+                "credential {index} appears in {place}"
+            );
+        }
+    }
 }
 
 /// The public key Keycloak publishes under `kid` in the demo realm's key set.

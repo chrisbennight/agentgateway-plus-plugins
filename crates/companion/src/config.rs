@@ -25,6 +25,10 @@ pub const DEFAULT_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
 /// The longest model or group name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
 
+/// The most models `model_groups` may list: the model list asks the policy service about every
+/// model in one batch request, and the policy service accepts at most this many questions in one.
+pub const MAX_MODELS: usize = 1_000;
+
 /// Every setting.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,6 +451,9 @@ impl Config {
                 }
             }
         }
+        if routes.len() > MAX_MODELS {
+            return Err(format!("model_groups: at most {MAX_MODELS} models may be listed").into());
+        }
         Ok(routes)
     }
 }
@@ -632,6 +639,28 @@ mod tests {
             let error = Config::parse(&cedar(broken)).expect_err(broken).to_string();
             assert!(!error.contains("FakeSecret123"), "{error}");
         }
+    }
+
+    #[test]
+    fn no_more_models_than_one_policy_batch_holds_are_accepted() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|index| format!("\"model-{index}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let with = |count: usize| {
+            MINIMAL.replace(
+                r#"group-a = ["model-a", "model-b"]"#,
+                &format!("group-a = [{}]", names(count)),
+            )
+        };
+        // The KServe group's model counts too.
+        assert!(Config::parse(&with(MAX_MODELS - 1)).is_ok());
+        let error = Config::parse(&with(MAX_MODELS))
+            .expect_err("too many")
+            .to_string();
+        assert!(error.contains("at most"), "{error}");
     }
 
     #[test]

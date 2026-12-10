@@ -8,6 +8,8 @@ The service agentgateway calls before each request and before each server attemp
 - a receiver for agentgateway's cost reports, which charges each request once (see
   [Cost reports](#cost-reports));
 - its Postgres schema and migrations, applied at startup;
+- the model list, showing each caller only the models the policies let them use (see
+  [The model list](#the-model-list));
 - health, readiness, and Prometheus metrics over HTTP, and the HTTP routes later work fills in;
 - a container image.
 
@@ -103,10 +105,10 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed with both headers removed, whatever model the body names; any other request naming no model gets 400. The server check requires a model in a group. | |
+| Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it); any other request naming no model gets 400. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
-| Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned. | the audit log and its reconciliation |
+| Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
 
 The first step that refuses decides, and later steps do not run; the decision is always
 recorded. If any step fails (returns an error), the request is refused with 503 and a
@@ -171,7 +173,8 @@ role = "admin"                # or "viewer"
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
-server and are allowed without asking. Only a 200 answer with a JSON `decision` of `true` or
+server and are allowed without asking; the model list then asks about every model itself (see
+[The model list](#the-model-list)). Only a 200 answer with a JSON `decision` of `true` or
 `false` and a `context.policy_version` counts: `true` allows and `false` refuses with 403. No
 answer within `timeout_ms`, a refused connection, any other status, or an unclear body (including
 one that repeats `decision`, `context`, or a field inside it) is a
@@ -204,6 +207,84 @@ answered check's audit record and an acknowledged export's charge are on disk. T
 writers use their own connections (two per writer, in addition to `pool_size`), on which every
 statement has a 3-second time limit (`statement_timeout`): far beyond a normal batch, and short
 enough that a lock held on the audit log refuses checks rather than letting them pile up.
+
+### The audit log
+
+Every decision is one row of the `audit_log` table in the service's Postgres database, written
+before the decision is returned (see [The audit writer](#the-audit-writer)). A request has a
+record for its gateway check and one for each server attempt (every retry and fallback), and
+all of them carry the request id the gateway check handed out; a model list adds a record of its
+own under the same id. Each record holds:
+
+| Column | What it says |
+|---|---|
+| `decision_id` | A random id (a UUID) for this record alone, to name it outside the database. |
+| `recorded_at` | When the decision was made. |
+| `request_id` | The request id; empty only for a check that carried no id the gateway check handed out. |
+| `point` | `gateway`, `server` (a server attempt), or `list` (a model list). |
+| `server_label` | The server about to be tried, at a server check. |
+| `action` | What the request asked to do: the policy action (`chat`, `embeddings`, `messages`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. |
+| `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
+| `model`, `model_group` | The model and its server group. |
+| `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. |
+| `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
+| `price_version` | The version of the price list that priced the request. Empty for now: agentgateway prices chat and embedding requests from its own configuration, which this service does not read, and KServe calls are not priced yet. |
+
+No record holds a token, an API key, or a request or response body: identity comes from the
+verified claims agentgateway sends, and only the claims named above are kept.
+`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed` searches every
+service's log and the whole database for the credentials it used.
+
+**Append-only.** A trigger refuses every `UPDATE`, every `TRUNCATE`, and every `DELETE` of a
+record younger than six months, whoever runs it. The table's owner can still disable the
+trigger, so it stops mistakes and the service's own code, not the database's owner; keep the
+owner's credentials apart from the service's, or copy the log to storage the service cannot
+change, if that matters.
+
+**Location and retention.** The log lives in the service's own database (`database.url`), in
+the `audit_log` table. Keep it at least six months: that is the shortest time the EU AI Act
+(Articles 19 and 26) asks deployers of high-risk AI systems to keep their logs. A gateway on its
+own is not a high-risk system, but six months is a reasonable default, and the trigger allows
+nothing shorter. Nothing in the service deletes records; to keep the table from growing without
+end, run a job such as this once a day, with a longer interval to keep records longer:
+
+```sql
+DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
+```
+
+**A request's cost and its records.** The `charges` table holds each request's final cost under
+the same request id, so this lists every decision about a request with what it cost:
+
+```sql
+SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,
+       a.reason, c.cost_nanos
+FROM audit_log a LEFT JOIN charges c ON c.request_id = a.request_id
+WHERE a.request_id = $1
+ORDER BY a.id;
+```
+
+### The model list
+
+`GET /v1/models` and `GET /models` ([`src/models.rs`](src/models.rs)) answer with the models
+the caller may use, in OpenAI's list format (`{"object": "list", "data": [{"id": ...,
+"object": "model", "created": 0, "owned_by": <group>}]}`), chat and KServe models alike.
+agentgateway sends both paths here through exact-path routes, after the gateway check has
+allowed them. The gateway has removed the caller's token by then, so the service finds the
+caller by the request id the gateway check set: that check's audit record names the caller and
+their roles. The id serves one list only, so an id read from a log cannot be used to read the
+list again; without such an id, the list is refused with 403.
+
+The service then asks the Cedar policy service about every model in one AuthZEN batch request
+(`POST /access/v1/evaluations`, action `list`, one entry per model, all evaluated), with the
+same subject as a check, and lists the models it allows. As for a check, anything but a clear
+answer for every model within `timeout_ms` refuses the list with 503, and the decision is
+written to the audit log (point `list`, with the policies' version) before the answer; a list
+whose record cannot be written is refused with 503. The policy service accepts at most 1,000
+questions in one request, so `model_groups` may list at most 1,000 models. With the
+allow-signed-in policy, every model is listed.
+
+A model missing from the list can still be called by name; the call is checked on its own, so
+hiding a model does not replace checking it.
 
 ### Configuring agentgateway
 
@@ -288,7 +369,8 @@ dependency beyond the database client the service already uses.
 | `GET /healthz` | 200 while the process runs. |
 | `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
-| `/v1/models`, `/models`, `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until the model list, budget reading, and admin interface are built. |
+| `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)). |
+| `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until KServe's server-level answers, budget reading, and the admin interface are built. |
 
 ## Metrics
 
@@ -446,6 +528,11 @@ These belong to later work; the places they plug in are in place:
 - **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
   id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
-- **The model list, budget reading, and admin interface**: their HTTP routes answer 501.
+- **KServe's server-level answers, budget reading, and the admin interface**: their HTTP routes
+  answer 501.
+- **`GET /v1/models/{id}`** (one model's details) is not routed to this service, so it is still
+  answered by agentgateway's own list, unfiltered.
+- **Price versions**: audit records have a `price_version` column, empty until this service has
+  a price list of its own.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
   added.

@@ -6,7 +6,7 @@ use deadpool_postgres::Pool;
 /// A fresh Postgres reachable from the test process, and a pool connected to it.
 pub struct Database {
     /// Kept so the container lives as long as the pool; dropping it removes the container.
-    _postgres: Postgres,
+    postgres: Postgres,
     pub pool: Pool,
     pub url: String,
 }
@@ -14,14 +14,37 @@ pub struct Database {
 impl Database {
     /// Starts a fresh Postgres without applying any migration.
     pub async fn empty() -> Self {
-        let postgres = Postgres::start_for_host().await.expect("start Postgres");
+        Self::on(Postgres::start_for_host().await.expect("start Postgres")).await
+    }
+
+    /// Like [`Database::migrated`], on a server [`Database::restart_abruptly`] can restart.
+    pub async fn migrated_restartable() -> Self {
+        let database = Self::on(
+            Postgres::start_for_host_restartable()
+                .await
+                .expect("start Postgres"),
+        )
+        .await;
+        database.migrate().await;
+        database
+    }
+
+    /// Kills the database server and starts it again (see [`Postgres::restart_abruptly`]).
+    pub async fn restart_abruptly(&self) {
+        self.postgres
+            .restart_abruptly()
+            .await
+            .expect("Postgres restarts");
+    }
+
+    async fn on(postgres: Postgres) -> Self {
         let url = postgres.url_from_host().expect("published");
         let pool = companion::db::pool(url.parse().expect("url"), 16).expect("pool");
         companion::db::wait_until_reachable(&pool, std::time::Duration::from_secs(30))
             .await
             .expect("Postgres is reachable from the test process");
         Self {
-            _postgres: postgres,
+            postgres,
             pool,
             url,
         }
@@ -30,12 +53,15 @@ impl Database {
     /// Starts a fresh Postgres with the companion service's migrations applied.
     pub async fn migrated() -> Self {
         let database = Self::empty().await;
-        let mut client = database.pool.get().await.expect("connection");
+        database.migrate().await;
+        database
+    }
+
+    async fn migrate(&self) {
+        let mut client = self.pool.get().await.expect("connection");
         companion::migrations::apply(&mut client, companion::migrations::MIGRATIONS)
             .await
             .expect("migrations apply");
-        drop(client);
-        database
     }
 
     /// Runs SQL statements, failing the test if any fails.
