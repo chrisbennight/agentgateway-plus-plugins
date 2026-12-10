@@ -15,10 +15,12 @@ fn record(index: usize) -> AuditRecord {
         request_id: Some(format!("{index:032x}")),
         point: "server",
         server_label: Some("a-primary".to_owned()),
+        action: Some("chat"),
         caller_kind: Some("token"),
         user: Some("https://issuer#alice".to_owned()),
         team: Some("blue".to_owned()),
         org: None,
+        roles: Some(vec!["researcher".to_owned()]),
         model: Some("model-a".to_owned()),
         model_group: Some("group-a".to_owned()),
         allowed: true,
@@ -26,6 +28,7 @@ fn record(index: usize) -> AuditRecord {
         reason: "allowed".to_owned(),
         policy_version: Some("sha256:0123".to_owned()),
         policy_reason: Some("permitted".to_owned()),
+        price_version: None,
         budget_ids: Some(vec![3, 5]),
     }
 }
@@ -334,4 +337,309 @@ async fn a_stuck_audit_log_refuses_checks_within_the_deadline_and_reports_not_re
         .await
         .expect("task")
         .expect("stopped cleanly");
+}
+
+/// One answered check of [`no_answered_check_is_missing_from_the_audit_log_across_a_database_restart`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Answered {
+    /// The request id: handed out by an allowed gateway check, then sent with its server checks.
+    request_id: String,
+    point: &'static str,
+    status: i32,
+}
+
+/// The database server is killed and started again while checks keep arriving. Checks answered
+/// while it is down are refused with 503, and every check answered with anything else, allowed
+/// or refused, before, during, and after the restart, has its audit record: the service never
+/// answers before the record is durable, so no answered decision is lost with the server. Each
+/// request makes a gateway check, which hands out the request id, then an allowed server check
+/// and a server check refused for a model in no group, both carrying the id.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use companion::REQUEST_ID_HEADER;
+    use companion::check::input::build::check_request;
+    use companion::check::input::{
+        CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
+    };
+    use envoy_types::ext_authz::v3::pb::{CheckRequest, HttpResponse};
+    use envoy_types::pb::envoy::service::auth::v3::authorization_client::AuthorizationClient;
+    use serde_json::json;
+    use tonic::transport::Channel;
+
+    let database = Database::migrated_restartable().await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = companion::server::start(crate::support::config(&database.url), async {
+        let _ = stopped.await;
+    })
+    .await
+    .expect("starts");
+    let checks =
+        AuthorizationClient::connect(format!("http://127.0.0.1:{}", started.checks.port()))
+            .await
+            .expect("connect");
+
+    /// A chat check by alice at `context`, carrying request id `id` if given, for `model`.
+    fn request(context: (&str, &str), id: Option<&str>, model: &str) -> CheckRequest {
+        let headers: Vec<(&str, &str)> = id.map(|id| (REQUEST_ID_HEADER, id)).into_iter().collect();
+        let metadata = [
+            (
+                TOKEN_ENTRY,
+                json!({"claims": {"iss": "https://issuer", "sub": "alice", "roles": ["researcher"]}}),
+            ),
+            (TOKEN_TYPE_ENTRY, json!({"typ": "at+jwt"})),
+            (MODEL_ENTRY, json!({"model": model})),
+        ];
+        check_request(&[context], "/v1/chat/completions", &headers, &metadata)
+    }
+    // The answer's status, and the request id an allow hands out; `None` if no answer came.
+    async fn ask(
+        mut checks: AuthorizationClient<Channel>,
+        request: CheckRequest,
+    ) -> Option<(i32, Option<String>)> {
+        let answer = tokio::time::timeout(Duration::from_secs(10), checks.check(request))
+            .await
+            .ok()?
+            .ok()?
+            .into_inner();
+        match answer.http_response? {
+            HttpResponse::OkResponse(ok) => Some((
+                200,
+                ok.headers
+                    .iter()
+                    .filter_map(|option| option.header.as_ref())
+                    .find(|header| header.key == REQUEST_ID_HEADER)
+                    .map(|header| header.value.clone()),
+            )),
+            HttpResponse::DeniedResponse(denied) => {
+                Some((denied.status.map_or(0, |status| status.code), None))
+            }
+            _ => None,
+        }
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    let answered: Arc<Mutex<Vec<Answered>>> = Arc::default();
+    // Set from the kill until the restarted server accepts connections: only checks refused
+    // or unanswered in that window count as interrupted by the restart.
+    let restarting = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let (running, answered, restarting, interrupted, checks) = (
+            running.clone(),
+            answered.clone(),
+            restarting.clone(),
+            interrupted.clone(),
+            checks.clone(),
+        );
+        let count_interruption = move || {
+            if restarting.load(Ordering::SeqCst) {
+                interrupted.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        workers.push(tokio::spawn(async move {
+            while running.load(Ordering::SeqCst) {
+                let gateway = ask(
+                    checks.clone(),
+                    request((CHECK_CONTEXT, GATEWAY_CHECK), None, "model-a"),
+                )
+                .await;
+                let id = match gateway {
+                    Some((200, Some(id))) => id,
+                    Some((503, _)) | None => {
+                        count_interruption();
+                        // Refused while the database is down; try again shortly.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    other => panic!("unexpected gateway answer: {other:?}"),
+                };
+                let mut done = vec![Answered {
+                    request_id: id.clone(),
+                    point: "gateway",
+                    status: 200,
+                }];
+                for model in ["model-a", "no-such-model"] {
+                    match ask(
+                        checks.clone(),
+                        request((SERVER_CONTEXT, "a-primary"), Some(&id), model),
+                    )
+                    .await
+                    {
+                        Some((503, _)) | None => {
+                            count_interruption();
+                        }
+                        Some((status, _)) => done.push(Answered {
+                            request_id: id.clone(),
+                            point: "server",
+                            status,
+                        }),
+                    }
+                }
+                answered.lock().expect("lock").extend(done);
+            }
+        }));
+    }
+    let count = |answered: &Arc<Mutex<Vec<Answered>>>| answered.lock().expect("lock").len();
+    let wait_for = |at_least: usize| {
+        let answered = answered.clone();
+        behaviour_tests::wait::poll_until(
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            move || {
+                let enough = count(&answered) >= at_least;
+                async move { enough.then_some(()) }
+            },
+        )
+    };
+    assert!(wait_for(150).await.is_some(), "checks are answered");
+    let before_restart = count(&answered);
+    restarting.store(true, Ordering::SeqCst);
+    database.restart_abruptly().await;
+    restarting.store(false, Ordering::SeqCst);
+    let after_restart = count(&answered);
+    assert!(
+        wait_for(after_restart + 150).await.is_some(),
+        "checks are answered again after the restart"
+    );
+    running.store(false, Ordering::SeqCst);
+    for worker in workers {
+        worker.await.expect("worker");
+    }
+    stop.send(()).expect("running");
+    started
+        .finished
+        .await
+        .expect("task")
+        .expect("stopped cleanly");
+
+    let mut answered = answered.lock().expect("lock").clone();
+    let refused = interrupted.load(Ordering::SeqCst);
+    println!(
+        "{} checks answered ({before_restart} before the restart), {refused} refused with 503 \
+         or unanswered between the kill and the restarted server accepting connections",
+        answered.len()
+    );
+    assert!(
+        refused > 0,
+        "the restart interrupted checks while the server was down"
+    );
+    assert!(
+        answered.iter().any(|check| check.status == 404),
+        "refusals are among the answers"
+    );
+    // A pool connected after the restart: the test's own connections were lost with it.
+    let pool = companion::db::pool(database.url.parse().expect("url"), 2).expect("pool");
+    let client = pool.get().await.expect("connection");
+    let rows = client
+        .query(
+            // Only complete records count: each names the caller with their roles, the action,
+            // the group of the model it allowed, and its own decision id.
+            "SELECT request_id, point, status FROM audit_log
+             WHERE request_id = ANY($1) AND action = 'chat' AND user_id = 'https://issuer#alice'
+               AND roles = '[\"researcher\"]' AND decision_id IS NOT NULL
+               AND (status <> 200 OR model_group = 'group-a')
+               AND (point = 'gateway') = (server_label IS NULL)",
+            &[&answered
+                .iter()
+                .map(|check| check.request_id.clone())
+                .collect::<Vec<_>>()],
+        )
+        .await
+        .expect("audit rows");
+    let mut recorded: Vec<Answered> = rows
+        .iter()
+        .map(|row| Answered {
+            request_id: row.get(0),
+            point: if row.get::<_, &str>(1) == "gateway" {
+                "gateway"
+            } else {
+                "server"
+            },
+            status: i32::from(row.get::<_, i16>(2)),
+        })
+        .collect();
+    answered.sort();
+    recorded.sort();
+    // Every answered check has its record. A record may exist for a check whose answer was
+    // lost (written, then the gateway gave up), so the records may hold more, never less.
+    let missing: Vec<&Answered> = answered
+        .iter()
+        .filter(|check| recorded.binary_search(check).is_err())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} answered checks have no audit record: {missing:?}",
+        missing.len()
+    );
+}
+
+/// The audit log only grows: changing a record, deleting one younger than six months, or
+/// emptying the table is refused, even for the table's owner; a record older than six months may
+/// be deleted by a retention job. Every record gets its own decision id.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_refuses_changes_and_early_deletion() {
+    let database = Database::migrated().await;
+    database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, point, allowed, status, reason)
+             VALUES (now(), 'gateway', true, 200, 'allowed'),
+                    (now() - interval '7 months', 'gateway', true, 200, 'allowed')",
+        )
+        .await;
+    let client = database.pool.get().await.expect("connection");
+    for refused in [
+        "UPDATE audit_log SET allowed = false",
+        "UPDATE audit_log SET reason = 'changed' WHERE recorded_at < now() - interval '7 months'",
+        "DELETE FROM audit_log",
+        "DELETE FROM audit_log WHERE recorded_at > now() - interval '1 day'",
+        "TRUNCATE audit_log",
+    ] {
+        let error = client
+            .batch_execute(refused)
+            .await
+            .expect_err(refused)
+            .to_string();
+        assert!(error.contains("db error"), "{refused}: {error}");
+    }
+    let pruned = client
+        .execute(
+            "DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months'",
+            &[],
+        )
+        .await
+        .expect("an old record may be deleted");
+    assert_eq!(pruned, 1);
+    let row = client
+        .query_one(
+            "SELECT count(*), count(DISTINCT decision_id) FROM audit_log",
+            &[],
+        )
+        .await
+        .expect("count");
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (1, 1));
+}
+
+/// Records written together are all written, or, if Postgres refuses any of them, none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_written_together_are_all_or_nothing() {
+    use companion::audit::{AuditLog, writer_pool};
+    use std::sync::Arc;
+
+    let database = Database::migrated().await;
+    let audit = AuditLog::start(
+        writer_pool(database.url.parse().expect("url"), 1).expect("pool"),
+        1,
+        Arc::new(Metrics::default()),
+    );
+    let mut records: Vec<AuditRecord> = (0..10).map(record).collect();
+    records[7].reason = "allowed\0".to_owned();
+    assert!(audit.record_together(&records).await.is_err());
+    assert_eq!(audit_rows(&database).await, 0, "none of them is written");
+    records[7].reason = "allowed".to_owned();
+    audit.record_together(&records).await.expect("written");
+    assert_eq!(audit_rows(&database).await, 10);
 }

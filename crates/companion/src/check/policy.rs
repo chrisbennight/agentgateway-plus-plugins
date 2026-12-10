@@ -32,7 +32,8 @@
 //!   tried).
 //!
 //! Requests that name no model (the model lists and KServe's server-level paths) reach no model
-//! server, so they are allowed without asking; the model list will ask about each model itself.
+//! server, so they are allowed without asking. The model list then asks about every model in one
+//! AuthZEN batch request (see [`ConfiguredPolicy::list`]).
 
 use std::time::Duration;
 
@@ -48,11 +49,34 @@ use crate::config::{CedarSettings, Policy};
 /// The AuthZEN endpoint for one access question, under the policy service's URL.
 pub const EVALUATION_PATH: &str = "/access/v1/evaluation";
 
+/// The AuthZEN endpoint for several access questions in one request.
+pub const EVALUATIONS_PATH: &str = "/access/v1/evaluations";
+
+/// The policy action asked about each model when listing models: may the caller see it?
+pub const LIST_ACTION: &str = "list";
+
+/// The action recorded for the model list paths at the gateway check.
+pub const LIST_MODELS_ACTION: &str = "list_models";
+
+/// The action recorded for KServe's server-level health and metadata paths.
+pub const SERVER_STATUS_ACTION: &str = "server_status";
+
 /// The prefix of the subject id of a caller with an API key; the team follows.
 pub const API_KEY_SUBJECT_PREFIX: &str = "apikey:";
 
 /// The largest answer read from the policy service. Its answers are a few hundred bytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// The most bytes read per model from a batch answer. The policy service's largest decision is
+/// about 9 KiB (it lists at most 32 policy ids of at most 256 bytes each, with the version and
+/// reason), and an ordinary one about 150 bytes.
+pub const MAX_DECISION_BYTES: usize = 16 * 1024;
+
+/// The largest batch answer read for `count` models: [`MAX_DECISION_BYTES`] per model and 1 KiB
+/// for the rest. For the 1,000 models the settings allow, that is about 16 MiB.
+pub fn max_listing_bytes(count: usize) -> usize {
+    count * MAX_DECISION_BYTES + 1024
+}
 
 /// The longest policy version or reason accepted from the policy service, in bytes. Both are
 /// short fixed texts; the limit keeps audit records small.
@@ -72,6 +96,18 @@ impl PolicyStage for AllowSignedIn {
     }
 }
 
+/// Which models of a list the caller may see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    /// One answer per model, in the order asked.
+    pub allowed: Vec<bool>,
+    /// The policy service's reason for each answer, in the same order; empty when no policy
+    /// service decided or it gave none.
+    pub reasons: Vec<Option<String>>,
+    /// The version of the policies that decided, when a policy service decided.
+    pub policy_version: Option<String>,
+}
+
 /// The policy the settings chose.
 #[derive(Clone, Debug)]
 pub enum ConfiguredPolicy {
@@ -85,6 +121,24 @@ impl ConfiguredPolicy {
             Policy::AllowSignedIn {} => Self::AllowSignedIn(AllowSignedIn),
             Policy::Cedar(settings) => Self::Cedar(CedarAuthzen::new(settings)?),
         })
+    }
+
+    /// Which of `models` (each a model and its server group) `caller` may see in the model list:
+    /// the `list` action on each. The allow-signed-in policy shows every model; the Cedar policy
+    /// asks about all of them in one batch request.
+    pub async fn list(
+        &self,
+        caller: &Caller,
+        models: &[(String, String)],
+    ) -> Result<Listing, Error> {
+        match self {
+            Self::AllowSignedIn(_) => Ok(Listing {
+                allowed: vec![true; models.len()],
+                reasons: vec![None; models.len()],
+                policy_version: None,
+            }),
+            Self::Cedar(policy) => policy.list(caller, models).await,
+        }
     }
 }
 
@@ -115,12 +169,14 @@ impl PolicyStage for ConfiguredPolicy {
 pub struct CedarAuthzen {
     client: reqwest::Client,
     endpoint: reqwest::Url,
+    batch_endpoint: reqwest::Url,
     timeout: Duration,
 }
 
 impl CedarAuthzen {
     pub fn new(settings: &CedarSettings) -> Result<Self, Error> {
         let endpoint = settings.url()?.join(EVALUATION_PATH)?;
+        let batch_endpoint = settings.url()?.join(EVALUATIONS_PATH)?;
         let timeout = Duration::from_millis(settings.timeout_ms);
         let client = reqwest::Client::builder()
             // The policy service is on the private network; a proxy named in the environment
@@ -132,15 +188,68 @@ impl CedarAuthzen {
         Ok(Self {
             client,
             endpoint,
+            batch_endpoint,
             timeout,
         })
     }
 
+    /// Asks whether `caller` may see each of `models`, in one batch request within the time
+    /// limit. Anything but a clear answer for every model is an error, as for one question.
+    pub async fn list(
+        &self,
+        caller: &Caller,
+        models: &[(String, String)],
+    ) -> Result<Listing, Error> {
+        if models.is_empty() {
+            return Ok(Listing {
+                allowed: Vec::new(),
+                reasons: Vec::new(),
+                policy_version: None,
+            });
+        }
+        let request = list_request(caller, models)?;
+        let body = match tokio::time::timeout(
+            self.timeout,
+            self.post(
+                self.batch_endpoint.clone(),
+                &request,
+                max_listing_bytes(models.len()),
+            ),
+        )
+        .await
+        {
+            Ok(body) => body?,
+            Err(_) => {
+                return Err(format!(
+                    "the policy service did not answer within {} ms",
+                    self.timeout.as_millis()
+                )
+                .into());
+            }
+        };
+        read_listing(&body, models.len())
+    }
+
     /// Sends one evaluation request and reads the decision.
     async fn ask(&self, request: &Value) -> Result<PolicyDecision, Error> {
+        read_decision(
+            &self
+                .post(self.endpoint.clone(), request, MAX_ANSWER_BYTES)
+                .await?,
+        )
+    }
+
+    /// Posts `request` to `endpoint` and returns the body of a 200 answer of at most `limit`
+    /// bytes.
+    async fn post(
+        &self,
+        endpoint: reqwest::Url,
+        request: &Value,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut response = self
             .client
-            .post(self.endpoint.clone())
+            .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(request)?)
             .send()
@@ -155,12 +264,12 @@ impl CedarAuthzen {
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            if body.len() + chunk.len() > limit {
                 return Err("the policy service's answer is too large".into());
             }
             body.extend_from_slice(&chunk);
         }
-        read_decision(&body)
+        Ok(body)
     }
 }
 
@@ -206,6 +315,17 @@ pub fn action_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
+/// The action an audit record names for a request to `path`: the policy action of a path naming a
+/// model, [`LIST_MODELS_ACTION`] for the model list paths, [`SERVER_STATUS_ACTION`] for KServe's
+/// server-level paths, and `None` for any other path.
+pub fn recorded_action(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/models" | "/models" => Some(LIST_MODELS_ACTION),
+        "/v2" | "/v2/health/live" | "/v2/health/ready" => Some(SERVER_STATUS_ACTION),
+        _ => action_for_path(path),
+    }
+}
+
 /// The action for a KServe path naming a model.
 fn kserve_action(path: &str) -> Option<&'static str> {
     let rest = path.strip_prefix("/v2/models/")?;
@@ -233,6 +353,37 @@ pub fn evaluation_request(
     group: &str,
     point: &Point,
 ) -> Result<Value, Error> {
+    let mut resource = Map::new();
+    resource.insert("group".to_owned(), json!(group));
+    if let Point::Server { label } = point {
+        resource.insert("server".to_owned(), json!(label));
+    }
+    Ok(json!({
+        "subject": subject(caller)?,
+        "action": {"name": action},
+        "resource": {"type": "model", "id": model, "properties": resource},
+    }))
+}
+
+/// The AuthZEN batch request asking whether `caller` may list each of `models` (each a model and
+/// its group): the subject and action once, and one entry per model, every one evaluated.
+pub fn list_request(caller: &Caller, models: &[(String, String)]) -> Result<Value, Error> {
+    let evaluations: Vec<Value> = models
+        .iter()
+        .map(|(model, group)| {
+            json!({"resource": {"type": "model", "id": model, "properties": {"group": group}}})
+        })
+        .collect();
+    Ok(json!({
+        "subject": subject(caller)?,
+        "action": {"name": LIST_ACTION},
+        "evaluations": evaluations,
+        "options": {"evaluations_semantic": "execute_all"},
+    }))
+}
+
+/// The AuthZEN subject for `caller` (see the module documentation).
+fn subject(caller: &Caller) -> Result<Value, Error> {
     let id = match (caller.kind, &caller.user, &caller.team) {
         (CallerKind::Token, Some(user), _) => user.clone(),
         (CallerKind::ApiKey, _, Some(team)) => format!("{API_KEY_SUBJECT_PREFIX}{team}"),
@@ -247,16 +398,7 @@ pub fn evaluation_request(
         subject.insert("organization".to_owned(), json!(org));
     }
     subject.insert("roles".to_owned(), json!(caller.roles));
-    let mut resource = Map::new();
-    resource.insert("group".to_owned(), json!(group));
-    if let Point::Server { label } = point {
-        resource.insert("server".to_owned(), json!(label));
-    }
-    Ok(json!({
-        "subject": {"type": "user", "id": id, "properties": subject},
-        "action": {"name": action},
-        "resource": {"type": "model", "id": model, "properties": resource},
-    }))
+    Ok(json!({"type": "user", "id": id, "properties": subject}))
 }
 
 /// Reads an evaluation answer's body (see [`CedarAuthzen`] for what counts).
@@ -274,6 +416,56 @@ pub fn read_decision(body: &[u8]) -> Result<PolicyDecision, Error> {
     }
     let answer: EvaluationAnswer = serde_json::from_slice(body)
         .map_err(|_| "the policy service's answer is not a clear decision")?;
+    decision_from(answer)
+}
+
+/// Reads a batch answer's body for `count` questions: every entry must be a clear decision, as
+/// [`read_decision`] requires of one, there must be exactly `count` of them, and all must name
+/// the same policy version.
+pub fn read_listing(body: &[u8], count: usize) -> Result<Listing, Error> {
+    const UNCLEAR: &str = "the policy service's batch answer is not a clear decision";
+    // As in `read_decision`: check the shape as JSON first, so no array is read by position,
+    // then read typed fields, which refuse a repeated name.
+    let shape: Value = serde_json::from_slice(body).map_err(|_| UNCLEAR)?;
+    let entries_are_objects = match &shape {
+        Value::Object(top) => match top.get("evaluations") {
+            Some(Value::Array(entries)) => entries.iter().all(|entry| {
+                matches!(entry, Value::Object(entry)
+                    if matches!(entry.get("context"), Some(Value::Object(_))))
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !entries_are_objects {
+        return Err(UNCLEAR.into());
+    }
+    let answer: EvaluationsAnswer = serde_json::from_slice(body).map_err(|_| UNCLEAR)?;
+    if answer.evaluations.len() != count {
+        return Err("the policy service's batch answer has the wrong number of decisions".into());
+    }
+    let mut allowed = Vec::with_capacity(count);
+    let mut reasons = Vec::with_capacity(count);
+    let mut version: Option<String> = None;
+    for entry in answer.evaluations {
+        let decision = decision_from(entry)?;
+        match (&version, &decision.policy_version) {
+            (None, _) => version.clone_from(&decision.policy_version),
+            (Some(first), Some(this)) if first == this => {}
+            _ => return Err("the policy service's batch answer names two policy versions".into()),
+        }
+        allowed.push(decision.verdict == Verdict::Allow);
+        reasons.push(decision.policy_reason);
+    }
+    Ok(Listing {
+        allowed,
+        reasons,
+        policy_version: version,
+    })
+}
+
+/// A typed answer as a decision, if its policy version and reason are usable.
+fn decision_from(answer: EvaluationAnswer) -> Result<PolicyDecision, Error> {
     if !storable(&answer.context.policy_version) {
         return Err("the policy service's answer has no usable policy version".into());
     }
@@ -300,6 +492,12 @@ pub fn read_decision(body: &[u8]) -> Result<PolicyDecision, Error> {
         policy_version: Some(answer.context.policy_version),
         policy_reason: answer.context.reason,
     })
+}
+
+/// The parts of an AuthZEN batch answer this service reads.
+#[derive(Deserialize)]
+struct EvaluationsAnswer {
+    evaluations: Vec<EvaluationAnswer>,
 }
 
 /// The parts of an AuthZEN evaluation answer this service reads. Other members are ignored.
@@ -382,6 +580,230 @@ mod tests {
         ] {
             assert_eq!(action_for_path(path), action, "{path}");
         }
+    }
+
+    #[test]
+    fn every_path_a_request_may_use_has_a_recorded_action() {
+        for path in crate::check::routing::PATHS_WITHOUT_A_MODEL {
+            assert!(recorded_action(path).is_some(), "{path}");
+        }
+        assert_eq!(recorded_action("/v1/models"), Some(LIST_MODELS_ACTION));
+        assert_eq!(
+            recorded_action("/v2/health/ready"),
+            Some(SERVER_STATUS_ACTION)
+        );
+        assert_eq!(recorded_action("/v1/chat/completions"), Some("chat"));
+        assert_eq!(recorded_action("/v1/foo"), None);
+    }
+
+    fn models() -> Vec<(String, String)> {
+        vec![
+            ("fraud-detector".to_owned(), "kserve-fraud".to_owned()),
+            ("general-chat".to_owned(), "general".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn a_listing_asks_about_every_model_in_one_batch() {
+        assert_eq!(
+            list_request(&alice(), &models()).expect("request"),
+            json!({
+                "subject": {"type": "user", "id": "https://issuer#alice", "properties": {
+                    "team": "ml-platform", "organization": "acme", "roles": ["researcher"],
+                }},
+                "action": {"name": "list"},
+                "evaluations": [
+                    {"resource": {"type": "model", "id": "fraud-detector",
+                                  "properties": {"group": "kserve-fraud"}}},
+                    {"resource": {"type": "model", "id": "general-chat",
+                                  "properties": {"group": "general"}}},
+                ],
+                "options": {"evaluations_semantic": "execute_all"},
+            })
+        );
+    }
+
+    #[test]
+    fn batch_answers_are_read_strictly() {
+        let entry = |decision: bool, version: &str| {
+            format!(r#"{{"decision": {decision}, "context": {{"policy_version": "{version}"}}}}"#)
+        };
+        let body = format!(
+            r#"{{"evaluations": [{}, {}]}}"#,
+            entry(false, "v1"),
+            entry(true, "v1")
+        );
+        assert_eq!(
+            read_listing(body.as_bytes(), 2).expect("clear"),
+            Listing {
+                allowed: vec![false, true],
+                reasons: vec![None, None],
+                policy_version: Some("v1".to_owned()),
+            }
+        );
+        for (unclear, count) in [
+            (body.clone(), 3),
+            (body.clone(), 1),
+            (
+                format!(
+                    r#"{{"evaluations": [{}, {}]}}"#,
+                    entry(true, "v1"),
+                    entry(true, "v2")
+                ),
+                2,
+            ),
+            (
+                format!(r#"{{"evaluations": [{}, [true]]}}"#, entry(true, "v1")),
+                2,
+            ),
+            (format!(r#"[{}]"#, entry(true, "v1")), 1),
+            (
+                r#"{"evaluations": [{"decision": true, "context": {}}]}"#.to_owned(),
+                1,
+            ),
+            (
+                format!(
+                    r#"{{"evaluations": [{}], "evaluations": [{}]}}"#,
+                    entry(false, "v1"),
+                    entry(true, "v1")
+                ),
+                1,
+            ),
+            (r#"{"evaluations": {}}"#.to_owned(), 0),
+        ] {
+            assert!(
+                read_listing(unclear.as_bytes(), count).is_err(),
+                "{unclear}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_is_one_request_to_the_batch_endpoint() {
+        let service = batch_service(
+            r#"{"evaluations": [
+                {"decision": false, "context": {"policy_version": "sha256:v1",
+                                                "reason": "no_permitting_policy"}},
+                {"decision": true, "context": {"policy_version": "sha256:v1",
+                                               "reason": "permitted"}}
+            ]}"#
+            .to_owned(),
+        )
+        .await;
+        let listing = ConfiguredPolicy::Cedar(stage(service.address))
+            .list(&alice(), &models())
+            .await
+            .expect("answered");
+        assert_eq!(listing.allowed, [false, true]);
+        assert_eq!(
+            listing.reasons,
+            [
+                Some("no_permitting_policy".to_owned()),
+                Some("permitted".to_owned())
+            ]
+        );
+        assert_eq!(listing.policy_version.as_deref(), Some("sha256:v1"));
+        assert_eq!(service.bodies.lock().unwrap().len(), 1);
+        let everything = ConfiguredPolicy::AllowSignedIn(AllowSignedIn)
+            .list(&alice(), &models())
+            .await
+            .expect("decided");
+        assert_eq!(everything.allowed, [true, true]);
+        assert_eq!(everything.reasons, [None, None]);
+        assert_eq!(everything.policy_version, None);
+    }
+
+    /// A fake policy service whose batch endpoint always gives `answer`.
+    async fn batch_service(answer: String) -> FakeService {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                EVALUATIONS_PATH,
+                post(
+                    |State((answer, bodies)): State<(String, Arc<Mutex<Vec<Value>>>)>,
+                     body: Bytes| async move {
+                        bodies
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                        answer
+                    },
+                ),
+            )
+            .with_state((answer, bodies.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeService {
+            address,
+            bodies,
+            _task: task,
+        }
+    }
+
+    /// The batch answer for `count` models, each decision with `policies` listed policy ids of
+    /// the longest length the policy service allows, and `padding` extra bytes in the answer.
+    fn batch_answer(count: usize, policies: usize, padding: usize) -> String {
+        let ids: Vec<String> = (0..policies)
+            .map(|index| format!("deny-{index:03}-{}", "x".repeat(247)))
+            .collect();
+        let decision = json!({"decision": false, "context": {
+            "policy_version": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "reason": "no_permitting_policy",
+            "policies": ids,
+            "policies_truncated": policies > 0,
+        }});
+        serde_json::to_string(&json!({
+            "evaluations": vec![decision; count],
+            "padding": "x".repeat(padding),
+        }))
+        .expect("serializes")
+    }
+
+    /// A listing of the most models the settings allow is read whole, whether its decisions are
+    /// ordinary or the largest the policy service sends; an answer above the bound is an error.
+    #[tokio::test]
+    async fn a_listing_of_every_allowed_model_is_read_within_its_bound() {
+        let count = crate::config::MAX_MODELS;
+        let models: Vec<(String, String)> = (0..count)
+            .map(|index| (format!("model-{index:04}"), "group".to_owned()))
+            .collect();
+        // Loopback transfers of several MiB need more than a check's time limit.
+        let patient = |address| {
+            CedarAuthzen::new(&CedarSettings {
+                url: format!("http://{address}"),
+                timeout_ms: 30_000,
+            })
+            .expect("stage")
+        };
+        for policies in [0, 32] {
+            let answer = batch_answer(count, policies, 0);
+            assert!(
+                answer.len() <= max_listing_bytes(count),
+                "{} bytes",
+                answer.len()
+            );
+            if policies == 0 {
+                assert!(
+                    answer.len() > MAX_ANSWER_BYTES,
+                    "larger than one answer's limit"
+                );
+            }
+            let service = batch_service(answer).await;
+            let listing = patient(service.address)
+                .list(&alice(), &models)
+                .await
+                .expect("read whole");
+            assert_eq!(listing.allowed, vec![false; count]);
+        }
+        let two = &models[..2];
+        let answer = batch_answer(2, 0, max_listing_bytes(2));
+        let service = batch_service(answer).await;
+        assert!(patient(service.address).list(&alice(), two).await.is_err());
     }
 
     #[test]

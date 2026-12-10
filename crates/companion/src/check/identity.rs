@@ -67,7 +67,7 @@ pub struct Caller {
 }
 
 /// The most roles read from one caller; more refuses the check.
-const MAX_ROLES: usize = 64;
+pub const MAX_ROLES: usize = 64;
 
 /// The token types accepted from one issuer.
 #[derive(Clone, Debug, PartialEq, Eq)]

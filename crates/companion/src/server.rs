@@ -24,6 +24,7 @@ use crate::config::Config;
 use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
+use crate::models::ModelList;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
@@ -98,6 +99,7 @@ pub async fn start(
         config.database.charge_pool_size,
     )?;
     let readiness = Arc::new(Readiness::new(pool.clone()));
+    let models = Arc::new(std::sync::OnceLock::new());
     let http_listener = TcpListener::bind(config.listen.http).await?;
     let checks_listener = TcpListener::bind(config.listen.checks).await?;
     let cost_reports_listener = TcpListener::bind(config.listen.cost_reports).await?;
@@ -119,6 +121,7 @@ pub async fn start(
             crate::http::router(HttpState {
                 metrics: metrics.clone(),
                 readiness: readiness.clone(),
+                models: models.clone(),
             }),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
@@ -183,6 +186,12 @@ pub async fn start(
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
         readiness.watch_audit(pipeline.audit.health());
+        let _ = models.set(ModelList::new(
+            pool.clone(),
+            config.model_routes()?,
+            pipeline.policy.clone(),
+            pipeline.audit.clone(),
+        ));
         let checks_task = tokio::spawn(
             Server::builder()
                 .add_service(CheckService::new(pipeline, metrics.clone()).into_server())

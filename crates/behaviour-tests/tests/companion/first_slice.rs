@@ -133,6 +133,8 @@ struct Slice {
     kserve_server: KServeServer,
     issuer: TokenIssuer,
     gateway: Gateway,
+    /// The companion service's HTTP port, on the test machine.
+    companion_http: u16,
 }
 
 impl Drop for Slice {
@@ -217,6 +219,12 @@ impl Slice {
                 ),
             }},
             "routes": [{
+                // The model list, served by the companion service, as in the example
+                // configuration.
+                "name": "companion-paths",
+                "matches": [{"path": {"exact": "/v1/models"}}, {"path": {"exact": "/models"}}],
+                "backends": [{"host": address_from_gateway(started.http.port())}],
+            }, {
                 "name": CHAT_GROUP,
                 "matches": [{
                     "path": {"pathPrefix": "/v1/"},
@@ -265,6 +273,7 @@ impl Slice {
             kserve_server,
             issuer,
             gateway,
+            companion_http: started.http.port(),
         }
     }
 
@@ -316,6 +325,23 @@ impl Slice {
                 }]})),
         )
         .await
+    }
+
+    /// The model list at `path` through the gateway, as the caller with `token` sees it: the
+    /// status, and the model names when the answer is a list.
+    async fn models(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+        let mut request = self.gateway.client().get(self.gateway.url(path));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let (status, body) = self.send(request).await;
+        match body["data"].as_array() {
+            Some(models) if body["object"] == "list" => (
+                status,
+                models.iter().map(|model| model["id"].clone()).collect(),
+            ),
+            _ => (status, body),
+        }
     }
 
     /// The audit records so far, oldest first.
@@ -378,6 +404,179 @@ impl Slice {
                 .expect("the companion service stopped cleanly");
         }
     }
+}
+
+/// The model list through the gateway shows each caller only the models the example Cedar rules
+/// let them use, chat and KServe models alike, from one batch question to the policy service per
+/// list, and records the decision. alice (team ml-platform, researcher) sees all four models;
+/// dave (team support, no role) sees only the general ones. A request without sign-in is refused
+/// at the gateway check. Asked directly, without a request id the gateway check handed out, or
+/// with one already used for a list, the companion service refuses with 403. While the policy
+/// service is down the list is refused with 503, as every check is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
+    let mut slice = Slice::start().await;
+    let alice = slice.token("alice", "ml-platform", "acme", &["researcher"]);
+    let dave = slice.token("dave", "support", "globex", &[]);
+    let version = slice.policy.version.clone();
+
+    let everything = json!([
+        "fraud-detector",
+        "frontier-large",
+        "general-chat",
+        "general-embed"
+    ]);
+    let general = json!(["general-chat", "general-embed"]);
+    for path in ["/v1/models", "/models"] {
+        assert_eq!(
+            slice.models(path, Some(&alice)).await,
+            (StatusCode::OK, everything.clone()),
+            "{path}"
+        );
+        assert_eq!(
+            slice.models(path, Some(&dave)).await,
+            (StatusCode::OK, general.clone()),
+            "{path}"
+        );
+    }
+    let (status, body) = slice.models("/v1/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // Each list is a gateway check and one list record per model under the same request id,
+    // naming the caller, the action, whether the model was shown, the policy service's reason,
+    // and the policies' version.
+    let client = slice.database.pool.get().await.expect("connection");
+    let rows = client
+        .query(
+            "SELECT request_id, point, action, user_id, roles::text, model, allowed, status,
+                    coalesce(policy_version, '-'), coalesce(policy_reason, '-'),
+                    decision_id IS NOT NULL
+             FROM audit_log ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("audit rows");
+    let alice_user = format!("{}#alice", slice.issuer.issuer());
+    let dave_user = format!("{}#dave", slice.issuer.issuer());
+    let request_ids: Vec<Option<String>> = rows.iter().map(|row| row.get(0)).collect();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get::<_, &str>(1),
+                row.get::<_, Option<&str>>(2),
+                row.get::<_, Option<String>>(3),
+                row.get::<_, Option<&str>>(4),
+                row.get::<_, Option<&str>>(5),
+                row.get::<_, bool>(6),
+                row.get::<_, i16>(7),
+                row.get::<_, &str>(8),
+                row.get::<_, &str>(9),
+                row.get::<_, bool>(10),
+            )
+        })
+        .collect();
+    let list = |user: &str, roles: &'static str, shown: [bool; 4]| {
+        let mut records = vec![(
+            "gateway",
+            Some("list_models"),
+            Some(user.to_owned()),
+            Some(roles),
+            None,
+            true,
+            200,
+            "-",
+            "-",
+            true,
+        )];
+        for (model, shown) in [
+            "fraud-detector",
+            "frontier-large",
+            "general-chat",
+            "general-embed",
+        ]
+        .into_iter()
+        .zip(shown)
+        {
+            records.push((
+                "list",
+                Some("list"),
+                Some(user.to_owned()),
+                Some(roles),
+                Some(model),
+                shown,
+                200,
+                version.as_str(),
+                if shown {
+                    "permitted"
+                } else {
+                    "no_permitting_policy"
+                },
+                true,
+            ));
+        }
+        records
+    };
+    // Compared by request, each request's records in any order: two audit writers may commit a
+    // list's records and the next gateway check's in either order.
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        expected.push(list(&alice_user, r#"["researcher"]"#, [true; 4]));
+        expected.push(list(&dave_user, "[]", [false, false, true, true]));
+    }
+    // The request without sign-in: refused at the gateway check, before any caller is known.
+    expected.push(vec![(
+        "gateway",
+        Some("list_models"),
+        None,
+        None,
+        None,
+        false,
+        401,
+        "-",
+        "-",
+        true,
+    )]);
+    let mut by_request: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+    for (id, record) in request_ids.iter().zip(summary) {
+        by_request.entry(id.clone()).or_default().push(record);
+    }
+    let mut requests: Vec<_> = by_request.into_values().collect();
+    for records in requests.iter_mut().chain(expected.iter_mut()) {
+        records.sort();
+    }
+    requests.sort();
+    expected.sort();
+    assert_eq!(requests, expected);
+
+    // Straight to the companion service, past the gateway: without a request id, with one no
+    // gateway check handed out, or with one whose list was already served, the list is refused.
+    let direct = format!("http://127.0.0.1:{}/v1/models", slice.companion_http);
+    let used = request_ids
+        .iter()
+        .flatten()
+        .next()
+        .cloned()
+        .expect("request id");
+    let made_up = "0123456789abcdef0123456789abcdef".to_owned();
+    for id in [None, Some(made_up), Some(used)] {
+        let mut request = http_client().get(&direct);
+        if let Some(id) = &id {
+            request = request.header(REQUEST_ID_HEADER, id);
+        }
+        let (status, body) = slice.send(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id:?}: {body}");
+        assert_eq!(body["error"]["type"], "forbidden", "{id:?}");
+    }
+
+    // The policy service stops: the gateway check of a list asks it nothing, but the list does,
+    // so it is refused with 503.
+    slice.policy.stop().await;
+    let (status, body) = slice.models("/v1/models", Some(&alice)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["type"], "check_unavailable");
+
+    slice.stop_companion().await;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -30,6 +30,16 @@ const DATABASE: &str = "agentgateway";
 /// is headroom for slow machines and the first image pull.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Whether and how the container is published on the test machine's loopback interface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    No,
+    /// On a port Docker chooses.
+    AnyPort,
+    /// On this port.
+    Port(u16),
+}
+
 /// A running Postgres container. It is removed when dropped.
 pub struct Postgres {
     name: String,
@@ -41,17 +51,43 @@ pub struct Postgres {
 impl Postgres {
     /// Starts a Postgres container and waits until it accepts connections over TCP.
     pub async fn start() -> Result<Self> {
-        Self::start_with(false).await
+        Self::start_with(Publish::No).await
     }
 
     /// Like [`Postgres::start`], and also publishes the database on a free port of the test
     /// machine's loopback interface, so code in the test process can connect to
     /// [`Postgres::url_from_host`].
     pub async fn start_for_host() -> Result<Self> {
-        Self::start_with(true).await
+        Self::start_with(Publish::AnyPort).await
     }
 
-    async fn start_with(publish: bool) -> Result<Self> {
+    /// Like [`Postgres::start_for_host`], on a port that stays the same when the container is
+    /// restarted with [`Postgres::restart_abruptly`] (Docker gives a port it chose itself a new
+    /// number on every start). The port is one the operating system reported free a moment
+    /// before, so another program could take it in between; the start then fails.
+    pub async fn start_for_host_restartable() -> Result<Self> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        Self::start_with(Publish::Port(port)).await
+    }
+
+    /// Kills the database server at once, as a crash or a power cut would, without letting it
+    /// shut down cleanly, then starts it again and waits until it accepts connections. Every
+    /// connection to it is lost; what it had committed survives, recovered from its write-ahead
+    /// log.
+    pub async fn restart_abruptly(&self) -> Result<()> {
+        run_docker(
+            ["kill", "--signal", "KILL", &self.name]
+                .map(str::to_owned)
+                .to_vec(),
+        )
+        .await?;
+        run_docker(["start", &self.name].map(str::to_owned).to_vec()).await?;
+        self.wait_until_ready().await
+    }
+
+    async fn start_with(publish: Publish) -> Result<Self> {
         let mut postgres = Self {
             name: format!("{}-postgres", unique_name()),
             address: String::new(),
@@ -73,9 +109,15 @@ impl Postgres {
         ]
         .map(str::to_owned)
         .to_vec();
-        if publish {
+        match publish {
+            Publish::No => {}
             // A port chosen by Docker, on the loopback interface only.
-            arguments.extend(["--publish".to_owned(), "127.0.0.1::5432".to_owned()]);
+            Publish::AnyPort => {
+                arguments.extend(["--publish".to_owned(), "127.0.0.1::5432".to_owned()]);
+            }
+            Publish::Port(port) => {
+                arguments.extend(["--publish".to_owned(), format!("127.0.0.1:{port}:5432")]);
+            }
         }
         arguments.push(image().to_owned());
         run_docker(arguments).await?;
@@ -93,9 +135,30 @@ impl Postgres {
                 "the Postgres container has no address on the default bridge network".into(),
             );
         }
-        // While the image initialises the database it listens only on a local socket, so a
-        // successful check over TCP means the final server is up.
-        let name = postgres.name.clone();
+        postgres.wait_until_ready().await?;
+        if publish != Publish::No {
+            let published = run_docker(vec![
+                "port".to_owned(),
+                postgres.name.clone(),
+                "5432/tcp".to_owned(),
+            ])
+            .await?;
+            let address = published
+                .lines()
+                .find(|line| line.starts_with("127.0.0.1:"))
+                .ok_or_else(|| {
+                    format!("Postgres was not published on the loopback interface: {published}")
+                })?;
+            postgres.host_address = Some(address.trim().to_owned());
+        }
+        Ok(postgres)
+    }
+
+    /// Waits until the server accepts connections over TCP. While the image initialises the
+    /// database it listens only on a local socket, so a successful check over TCP means the
+    /// final server is up.
+    async fn wait_until_ready(&self) -> Result<()> {
+        let name = self.name.clone();
         let ready = poll_until(STARTUP_TIMEOUT, Duration::from_millis(250), || {
             let name = name.clone();
             async move {
@@ -119,29 +182,14 @@ impl Postgres {
             }
         })
         .await;
-        if ready.is_none() {
-            return Err(format!(
+        match ready {
+            Some(_) => Ok(()),
+            None => Err(format!(
                 "Postgres did not accept connections within {STARTUP_TIMEOUT:?}\n{}",
-                postgres.logs()
+                self.logs()
             )
-            .into());
+            .into()),
         }
-        if publish {
-            let published = run_docker(vec![
-                "port".to_owned(),
-                postgres.name.clone(),
-                "5432/tcp".to_owned(),
-            ])
-            .await?;
-            let address = published
-                .lines()
-                .find(|line| line.starts_with("127.0.0.1:"))
-                .ok_or_else(|| {
-                    format!("Postgres was not published on the loopback interface: {published}")
-                })?;
-            postgres.host_address = Some(address.trim().to_owned());
-        }
-        Ok(postgres)
     }
 
     /// The connection URL the test process uses, for a container started with

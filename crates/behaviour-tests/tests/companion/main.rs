@@ -10,4 +10,5 @@ mod first_slice;
 mod gateway;
 mod ledger;
 mod migrations;
+mod model_list;
 mod support;

@@ -10,7 +10,8 @@
 //! - [`ledger`]: budgets and charges in Postgres.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
-//! - [`http`]: health, readiness, metrics, and the routes later work fills in.
+//! - [`http`]: health, readiness, metrics, the model list, and the routes later work fills in.
+//! - [`models`]: the model list, filtered by policy.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
 //! - [`server`]: starts everything.
@@ -26,6 +27,7 @@ pub mod http;
 pub mod ledger;
 pub mod metrics;
 pub mod migrations;
+pub mod models;
 pub mod money;
 pub mod period;
 pub mod server;

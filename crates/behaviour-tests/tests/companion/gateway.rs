@@ -564,8 +564,8 @@ fn header_values(request: &behaviour_tests::recording::RecordedRequest, name: &s
 
 /// Against the service itself: a caller cannot choose the group or the request id. On a model
 /// request, forged headers are replaced, so the server receives exactly one of each, the
-/// service's; on a path that needs no model they are removed, so only the exact-path route can
-/// match and it receives neither. An API key with a team reaches its model, and its cost is
+/// service's; on a path that needs no model the group header is removed, so only the exact-path
+/// route can match, and the request id is replaced by a new one. An API key with a team reaches its model, and its cost is
 /// charged to its team's budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged_to_their_team() {
@@ -619,7 +619,19 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
     let listed = setup.model_list.requests();
     assert_eq!(listed.len(), 1, "the model list route answered");
     assert!(header_values(&listed[0], MODEL_GROUP_HEADER).is_empty());
-    assert!(header_values(&listed[0], REQUEST_ID_HEADER).is_empty());
+    // The model list route receives the service's own new request id, which names the caller in
+    // the gateway check's audit record, never the forged one.
+    let ids = header_values(&listed[0], REQUEST_ID_HEADER);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_ne!(ids[0], FORGED_ID);
+    assert_eq!(
+        setup
+            .audit()
+            .await
+            .last()
+            .map(|record| record.request_id.clone()),
+        Some(Some(ids[0].clone()))
+    );
     assert_eq!(
         setup.model_server.request_count(),
         1,

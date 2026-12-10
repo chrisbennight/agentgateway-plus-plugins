@@ -7,8 +7,9 @@
 //!   value the caller sent.
 //! - A request that names a model in no group is refused, whatever header it carries.
 //! - A request to one of [`PATHS_WITHOUT_A_MODEL`] is allowed, whatever model its body names,
-//!   with the group and request id headers removed, so only those paths' exact routes can match. Any other
-//!   request that names no model is refused.
+//!   with the group header removed, so only those paths' exact routes can match, and with a new
+//!   request id, by which the model list finds the caller. Any other request that names no model
+//!   is refused.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
 //! field. Under `/v2/` the model comes only from the path `/v2/models/{name}` and everything under

@@ -57,8 +57,9 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     drop(client);
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
 
-    // Every session of this database defaults to repeatable read; the migration must still see
-    // what the instance that held the lock before it committed.
+    // This database defaults to repeatable read; the migration must still see what the instance
+    // that held the lock before it committed. (The service's connections also set read committed
+    // themselves, so the default is read from the database's settings.)
     let fresh = database
         .new_database_with(
             "concurrent",
@@ -69,11 +70,15 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
         .get()
         .await
         .expect("connection")
-        .query_one("SHOW default_transaction_isolation", &[])
+        .query_one(
+            "SELECT array_to_string(setconfig, ',') FROM pg_db_role_setting
+             WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
         .await
-        .expect("show")
+        .expect("database settings")
         .get(0);
-    assert_eq!(isolation, "repeatable read");
+    assert_eq!(isolation, "default_transaction_isolation=repeatable read");
     let runs = (0..4).map(|_| {
         let pool = fresh.clone();
         tokio::spawn(async move {
