@@ -44,6 +44,12 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
+    /// Our price list, and whether models it does not name are refused (see
+    /// [`crate::prices`]). Without it, records name no price version.
+    pub prices: Option<crate::prices::PriceSettings>,
+    /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
+    /// it, no comparison is made.
+    pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
     #[serde(default)]
     pub log: Log,
 }
@@ -461,6 +467,9 @@ impl Config {
             }
         }
         crate::budgets::Budgets::from_settings(&self.budgets)?;
+        if let Some(reconciliation) = &self.reconciliation {
+            reconciliation.checked()?;
+        }
         if self.log.level.parse::<tracing::Level>().is_err() {
             return Err("log.level must be error, warn, info, debug, or trace".into());
         }
@@ -789,6 +798,13 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
+        let prices = config.prices.expect("a price list");
+        assert!(!prices.strict);
+        config
+            .reconciliation
+            .expect("a reconciliation")
+            .checked()
+            .expect("valid");
     }
 
     #[test]

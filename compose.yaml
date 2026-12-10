@@ -10,7 +10,8 @@
 #
 # What runs, in start order:
 #   gateway-config-check  refuses to let agentgateway start with a configuration that weakens
-#                         the checks (crates/gateway-config-check); runs once and exits
+#                         the checks or whose prices differ from our price list
+#                         (crates/gateway-config-check); runs once and exits
 #   postgres, cedar-pdp   the companion service's database and the Cedar policy service
 #   companion             the companion service (crates/companion), once both are healthy; its
 #                         settings (examples/companion/companion.toml) give the example team its
@@ -52,6 +53,13 @@ x-gateway-config: &gateway-config
   target: /etc/agentgateway/config.yaml
   read_only: true
 
+# Our price list. The configuration check compares agentgateway's prices with it, and the
+# companion service reads it. AGW_PLUS_PRICES points at another file to try one.
+x-price-list: &price-list
+  type: bind
+  source: ${AGW_PLUS_PRICES:-./examples/companion/prices.toml}
+  read_only: true
+
 services:
   gateway-config-check:
     image: agw-plus-gateway-config-check:local
@@ -60,8 +68,11 @@ services:
       context: .
       dockerfile: crates/gateway-config-check/Dockerfile
     network_mode: none
+    command: ["--prices", "/etc/agw-plus/prices.toml", "/etc/agentgateway/config.yaml"]
     volumes:
       - *gateway-config
+      - <<: *price-list
+        target: /etc/agw-plus/prices.toml
 
   # Copies a small static HTTP client (BusyBox's wget) into a volume for the health checks of
   # agentgateway and the collector, whose images have no shell or HTTP client; and gives the
@@ -123,6 +134,8 @@ services:
       COMPANION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
     volumes:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
+      - <<: *price-list
+        target: /etc/companion/prices.toml
     networks: [companion-private, gateway-private]
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.

@@ -12,6 +12,8 @@
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
 //! - [`http`]: health, readiness, metrics, the model list, and the routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
+//! - [`prices`]: our price list's version, and the models refused for having no price.
+//! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
 //! - [`server`]: starts everything.
@@ -30,6 +32,8 @@ pub mod migrations;
 pub mod models;
 pub mod money;
 pub mod period;
+pub mod prices;
+pub mod reconcile;
 pub mod server;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is

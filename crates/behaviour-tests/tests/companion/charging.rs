@@ -19,9 +19,9 @@ use tonic::codec::CompressionEncoding;
 use crate::support::{Database, config};
 
 /// The top of an hour, in seconds since the epoch: 2026-12-07T22:00:00Z.
-const HOUR: i64 = 1_796_680_800;
+pub(crate) const HOUR: i64 = 1_796_680_800;
 
-fn id(index: u32) -> String {
+pub(crate) fn id(index: u32) -> String {
     format!("{index:032x}")
 }
 
@@ -66,7 +66,7 @@ fn server_decision(index: u32, time: i64, budgets: &str, allowed: bool) -> Strin
 }
 
 /// A gateway allow and a server allow that read `budgets`.
-fn allowed(index: u32, time: i64, user: Option<&str>, budgets: &str) -> String {
+pub(crate) fn allowed(index: u32, time: i64, user: Option<&str>, budgets: &str) -> String {
     format!(
         "{}{}",
         gateway_decision(index, time, user, true),
@@ -329,7 +329,7 @@ async fn a_change_of_time_zone_mid_day_keeps_reads_and_charges_on_one_row() {
     assert!(budgets[0].used_up(), "the charges above the limit refuse");
 }
 
-fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
+pub(crate) fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             scope_logs: vec![ScopeLogs {
@@ -342,7 +342,7 @@ fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
 }
 
 /// `record` with its input and output token counts.
-fn with_tokens(mut record: LogRecord, input: i64, output: i64) -> LogRecord {
+pub(crate) fn with_tokens(mut record: LogRecord, input: i64, output: i64) -> LogRecord {
     for (key, count) in [
         (INPUT_TOKENS_ATTRIBUTE, input),
         (OUTPUT_TOKENS_ATTRIBUTE, output),
@@ -458,6 +458,7 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
         pool: database.pool_as("reader"),
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
+        prices: Arc::new(companion::prices::Prices::none()),
     };
     let status = receiver
         .export(tonic::Request::new(export(vec![record(

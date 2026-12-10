@@ -21,6 +21,7 @@
 //! service's log first.
 
 mod budgets;
+mod prices;
 
 use std::path::PathBuf;
 use std::process::Output;
@@ -44,11 +45,12 @@ fn repository() -> PathBuf {
 /// The variables the environment file sets, and those Compose reads from the environment that
 /// would change what the tests run. They are removed from the environment of every `docker
 /// compose` call, because the caller's environment takes priority over the environment file.
-const CLEARED_VARIABLES: [&str; 9] = [
+const CLEARED_VARIABLES: [&str; 10] = [
     "POSTGRES_PASSWORD",
     "KEYCLOAK_ADMIN_PASSWORD",
     "KEYCLOAK_GATEWAY_CLIENT_SECRET",
     "AGW_PLUS_GATEWAY_CONFIG",
+    "AGW_PLUS_PRICES",
     "COMPOSE_FILE",
     "COMPOSE_PROJECT_NAME",
     "COMPOSE_PROFILES",
@@ -59,7 +61,7 @@ const CLEARED_VARIABLES: [&str; 9] = [
 /// The forbidden settings the configuration check must refuse, each made by one edit of the
 /// example agentgateway configuration: (description, text replaced, replacement, occurrence of
 /// the replaced text counted from 0, the setting the refusal must name).
-const FORBIDDEN: [(&str, &str, &str, usize, &str); 9] = [
+const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
     (
         "a gateway check that allows requests when it fails",
         "failureMode: deny",
@@ -123,16 +125,28 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 9] = [
         0,
         "routes[0].backends[0].mcp",
     ),
+    (
+        "a price that differs from the price list",
+        "rates: {input: \"0.15\"",
+        "rates: {input: \"0.16\"",
+        0,
+        "config.modelCatalog[0].inline.providers.custom.models.general-chat.rates.input",
+    ),
 ];
 
 /// A test-only setting of the end-to-end scenario: the example price of the chat model,
-/// and the price that replaces it. The mock model server reports 11 input and 7 output tokens
-/// for every chat, so at the replacement price one chat costs $1.100007, more than the example's
-/// one-dollar team budget, and a single charged chat uses the budget up.
+/// and the price that replaces it, in the agentgateway configuration and in the price list. The
+/// mock model server reports 11 input and 7 output tokens for every chat, so at the replacement
+/// price one chat costs $1.100007, more than the example's one-dollar team budget, and a single
+/// charged chat uses the budget up.
 const EXAMPLE_CHAT_PRICE: &str =
     "general-chat:\n              rates: {input: \"0.15\", output: \"0.60\"}";
 const TEST_CHAT_PRICE: &str =
     "general-chat:\n              rates: {input: \"100000\", output: \"1\"}";
+const EXAMPLE_LISTED_CHAT_PRICE: &str =
+    "[tokens.custom.general-chat]\ninput = \"0.15\"\noutput = \"0.60\"";
+const TEST_LISTED_CHAT_PRICE: &str =
+    "[tokens.custom.general-chat]\ninput = \"100000\"\noutput = \"1\"";
 
 /// The example's placeholder API key entry, whose hash belongs to no key. The end-to-end scenario
 /// replaces it with the hash of a key the test makes up, in the team `support`, which has no
@@ -164,13 +178,30 @@ fn edited_example(from: &str, to: &str, occurrence: usize) -> String {
 /// because Docker on macOS can mount only some host directories, and the checkout is normally
 /// one of them.
 fn write_config(project: &str, name: &str, text: &str) -> PathBuf {
+    write_file(project, &format!("{name}.yaml"), text)
+}
+
+/// Writes the file `file_name` in the test's directory under `target/` (see [`write_config`]).
+/// Writing again replaces the contents of the same file, which a container that mounts it sees.
+fn write_file(project: &str, file_name: &str, text: &str) -> PathBuf {
     let directory = repository()
         .join("target/behaviour-tests/compose")
         .join(project);
     std::fs::create_dir_all(&directory).expect("configuration directory");
-    let path = directory.join(format!("{name}.yaml"));
+    let path = directory.join(file_name);
     std::fs::write(&path, text).expect("configuration file");
     path
+}
+
+/// The example price list with `from` replaced by `to`.
+fn edited_prices(from: &str, to: &str) -> String {
+    let example = std::fs::read_to_string(repository().join("examples/companion/prices.toml"))
+        .expect("the example price list");
+    assert!(
+        example.contains(from),
+        "the example price list has {from:?}"
+    );
+    example.replacen(from, to, 1)
 }
 
 /// Stops and removes every container, network, and volume of a project, including those of
@@ -184,6 +215,8 @@ struct Stack {
     gateway_config: Option<PathBuf>,
     /// A Compose file read after `compose.yaml`, changing or adding services for a test, if any.
     override_file: Option<PathBuf>,
+    /// The price list to use instead of the example's, if any.
+    prices: Option<PathBuf>,
 }
 
 impl Stack {
@@ -192,6 +225,7 @@ impl Stack {
             project: format!("agw-plus-test-{name}-{}", std::process::id()),
             gateway_config: None,
             override_file: None,
+            prices: None,
         };
         // Start from a clean state, whatever an earlier interrupted run left.
         stack.compose(&["down", "--volumes", "--remove-orphans"]);
@@ -221,6 +255,9 @@ impl Stack {
         }
         if let Some(config) = &self.gateway_config {
             command.env("AGW_PLUS_GATEWAY_CONFIG", config);
+        }
+        if let Some(prices) = &self.prices {
+            command.env("AGW_PLUS_PRICES", prices);
         }
         command.output().expect("docker compose runs")
     }
@@ -594,8 +631,9 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     );
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
 
-    // The example configuration, with the chat model's test-only price and a made-up API key:
-    // every service becomes healthy (or, for the one-shot services, finishes successfully).
+    // The example configuration, with the chat model's test-only price (in the configuration and
+    // the price list, which the configuration check compares) and a made-up API key: every
+    // service becomes healthy (or, for the one-shot services, finishes successfully).
     let priced = edited_example(EXAMPLE_CHAT_PRICE, TEST_CHAT_PRICE, 0);
     // A made-up API key in place of the example's placeholder; only its hash is written.
     let (api_key, api_key_digest) = made_up_api_key();
@@ -612,6 +650,11 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         1,
     );
     stack.gateway_config = Some(write_config(&stack.project, "priced", &configured));
+    stack.prices = Some(write_file(
+        &stack.project,
+        "prices.toml",
+        &edited_prices(EXAMPLE_LISTED_CHAT_PRICE, TEST_LISTED_CHAT_PRICE),
+    ));
     stack.compose_ok(&up);
 
     // The model servers are on a network of their own with agentgateway: they cannot reach the

@@ -46,8 +46,9 @@ server group"), and every setting the project relies on is explained by a commen
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
   model in every accepted body; access log export over OpenTelemetry with `agw_plus.request_id`;
-  `config.standardAttributes.user`; custom prices in `config.modelCatalog`, keyed by provider and
-  model; the admin port bound to the container's loopback address; `config.session.key:
+  `config.standardAttributes.user`; our price list's token prices in `config.modelCatalog`, keyed
+  by provider and model, exactly as in [`examples/companion/prices.toml`](../companion/prices.toml);
+  the admin port bound to the container's loopback address; `config.session.key:
   disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
   lists every way into the deployment and what stops it.
 
@@ -106,11 +107,13 @@ reads this file without the network or the secret file, and refuses settings tha
 checks: a missing gateway or server check, a check that does not call the companion service's
 check address (`companion:9000` unless `--companion-check HOST:PORT` gives another), a failure mode
 other than `deny`, a decision cache, no `jwtAuth` or one not in `permissive` mode, an admin address
-that is not loopback, and MCP or A2A settings. The Compose stack
+that is not loopback, and MCP or A2A settings. Given our price list (`--prices FILE`), it also
+refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
+entry that differs, so the prices agentgateway charges are the list's. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
 fails. It runs only at startup: agentgateway reloads edits to this file while it runs, without the
 check, so stop the stack before editing it. Run it by hand with
-`cargo run -p gateway-config-check -- examples/agentgateway/config.yaml`.
+`cargo run -p gateway-config-check -- --prices examples/companion/prices.toml examples/agentgateway/config.yaml`.
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) starts the pinned image with

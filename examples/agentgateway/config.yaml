@@ -45,12 +45,14 @@ config:
     # subject identify a person across identity providers. Requests made with an API key have no
     # token; the companion service identifies them from the key's metadata instead.
     user: "jwt.iss + '#' + jwt.sub"
-  # Custom prices, in US dollars per million tokens, written as decimal text, keyed by provider
-  # and model name. An entry without `metadata` replaces agentgateway's built-in price for that
-  # model, so the cost agentgateway reports already uses our prices. Models served by a `custom`
-  # provider are looked up under the provider name `custom`. The companion service refuses models
-  # with no price. KServe inference calls carry no token counts, so the companion service prices
-  # them itself.
+  # Our price list (examples/companion/prices.toml), in US dollars per million tokens, written as
+  # decimal text, keyed by provider and model name. An entry without `metadata` replaces
+  # agentgateway's built-in price for that model, so the cost agentgateway reports, and its cost
+  # metric, already use our prices. Models served by a `custom` provider are looked up under the
+  # provider name `custom`. This must hold exactly the price list's token prices: the
+  # configuration check compares the two and refuses to let agentgateway start if they differ.
+  # The companion service refuses a model once a cost report shows it has no price. KServe
+  # inference calls carry no token counts, so they are not priced here.
   modelCatalog:
   - inline:
       providers:
@@ -61,8 +63,7 @@ config:
             frontier-large:
               rates: {input: "15", output: "75"}
             general-embed:
-              endpoints: [embeddings]
-              rates: {input: "0.02"}
+              rates: {input: "0.02", output: "0"}
 
 frontendPolicies:
   http:

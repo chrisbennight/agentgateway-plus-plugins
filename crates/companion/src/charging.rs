@@ -7,6 +7,10 @@
 //! answers `UNAVAILABLE`, which the collector retries, and never a code the collector treats as
 //! permanent, which would drop the export. Duplicates are harmless, because each request is
 //! charged once. Exports compressed with gzip, the collector's default, are accepted.
+//!
+//! A record with token counts but no cost is for a model agentgateway has no price for. Its model
+//! is recorded as unpriced, and refused from then on (see [`crate::prices`]); if that record
+//! cannot be written, the export is answered `UNAVAILABLE` too, so it is sent again.
 
 use std::sync::Arc;
 
@@ -27,6 +31,7 @@ use crate::ledger::{self, Report};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
 use crate::period::Zone;
+use crate::prices::Prices;
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -49,6 +54,8 @@ pub struct Receiver {
     pub metrics: Arc<Metrics>,
     /// The time zone budget periods follow.
     pub zone: Zone,
+    /// Where models found without a price are recorded.
+    pub prices: Arc<Prices>,
 }
 
 impl Receiver {
@@ -78,7 +85,7 @@ impl LogsService for Receiver {
         self.metrics
             .count_reports(ReportOutcome::Rejected, parsed.rejected);
         if parsed.reports.is_empty() {
-            self.count_uncharged_tokens(&parsed.tokens_only).await;
+            self.uncharged(&parsed.tokens_only).await?;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
@@ -100,7 +107,7 @@ impl LogsService for Receiver {
                 for request in &outcome.requests {
                     self.metrics.count_spending(request);
                 }
-                self.count_uncharged_tokens(&parsed.tokens_only).await;
+                self.uncharged(&parsed.tokens_only).await?;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -119,39 +126,55 @@ impl LogsService for Receiver {
 }
 
 impl Receiver {
-    /// Counts the tokens of reports without a cost, under the caller and model their gateway
-    /// allow recorded, for requests a server check allowed. Nothing marks such a report as seen,
-    /// so a report delivered twice counts its tokens twice. This runs only once the export's
-    /// charges are committed, so an export retried after a failed charge is not counted twice
-    /// for that reason. The metrics are the only thing at stake: if the lookup fails, these
-    /// tokens are left uncounted and logged, and the export is still acknowledged.
-    async fn count_uncharged_tokens(&self, reports: &[Report]) {
+    /// Handles the reports that carry token counts but no cost, for requests a server check
+    /// allowed: their models have no price, so each is recorded as unpriced and refused from then
+    /// on, and their tokens are counted under the caller and model their gateway allow recorded.
+    ///
+    /// This runs only once the export's charges are committed. If the callers cannot be found or
+    /// the models cannot be recorded, the export is answered `UNAVAILABLE` and sent again; its
+    /// charges are then duplicates, and its tokens are counted only once the recording succeeds.
+    /// Nothing marks a report without a cost as seen, so a report delivered twice counts its
+    /// tokens twice.
+    async fn uncharged(&self, reports: &[Report]) -> Result<(), Status> {
         if reports.is_empty() {
-            return;
+            return Ok(());
         }
         let ids: Vec<&str> = reports
             .iter()
             .map(|report| report.request_id.as_str())
             .collect();
-        match ledger::callers_of(&self.pool, &ids).await {
-            Ok(callers) => {
-                for report in reports {
-                    if let Some((owners, model)) = callers.get(report.request_id.as_str()) {
-                        self.metrics.count_tokens(
-                            owners,
-                            model,
-                            report.input_tokens,
-                            report.output_tokens,
-                        );
-                    }
-                }
+        let callers = ledger::callers_of(&self.pool, &ids)
+            .await
+            .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
+        let unpriced: Vec<(String, String)> = reports
+            .iter()
+            .filter_map(|report| {
+                let (_, model) = callers.get(report.request_id.as_str())?;
+                Some((model.clone()?, report.request_id.clone()))
+            })
+            .collect();
+        self.prices
+            .record_unpriced(&self.pool, &unpriced, &self.metrics)
+            .await
+            .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
+        for report in reports {
+            if let Some((owners, model)) = callers.get(report.request_id.as_str()) {
+                self.metrics
+                    .count_tokens(owners, model, report.input_tokens, report.output_tokens);
             }
-            Err(error) => tracing::warn!(
-                reports = reports.len(),
-                error = %crate::db::describe_any(&error),
-                "could not find the callers of reports without a cost; their tokens are not counted"
-            ),
         }
+        Ok(())
+    }
+
+    /// Logs a failure to handle reports without a cost, and asks the sender to retry.
+    fn retry(&self, reports: usize, what: &str, error: &crate::Error) -> Status {
+        self.metrics.cost_exports_failed.inc();
+        tracing::warn!(
+            reports,
+            error = %crate::db::describe_any(error),
+            "could not {what} reports without a cost; asking the sender to retry"
+        );
+        Status::unavailable("recording reports without a cost failed; send the export again")
     }
 }
 

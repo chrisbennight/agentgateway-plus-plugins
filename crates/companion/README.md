@@ -90,6 +90,16 @@ length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
 start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
 limit = "2.00"
 
+[prices]                      # optional; see "Prices" below
+file = "/etc/companion/prices.toml"   # our price list (crates/price-list)
+strict = false                # optional: refuse every model the list does not name
+
+[reconciliation]              # optional; see "Prices" below
+gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
+interval_seconds = 15         # optional: how often to compare
+settle_seconds = 60           # optional: how long a cost report may take to reach the ledger
+tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
@@ -249,7 +259,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
-| `price_version` | The version of the price list that priced the request. Empty for now: agentgateway prices chat and embedding requests from its own configuration, which this service does not read, and KServe calls are not priced yet. |
+| `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. A charge records the version of its request's last allowed server check. |
 
 No record holds a token, an API key, or a request or response body: identity comes from the
 verified claims agentgateway sends, and only the claims named above are kept.
@@ -453,7 +463,58 @@ frontendPolicies:
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
   allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
-  report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
+  report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
+  price list version its request's last allowed server check recorded (`charges.price_version`).
+- A record with token counts but no cost, for a request a server check allowed, is for a model
+  agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
+  that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
+
+## Prices
+
+Our price list ([`examples/companion/prices.toml`](../../examples/companion/prices.toml); the
+format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds token prices keyed
+by provider and model name. agentgateway applies them: each entry is copied into its
+configuration's `config.modelCatalog`, and the configuration check refuses a configuration whose
+prices differ. The service reads the file named by `[prices] file` at startup ([`src/prices.rs`](src/prices.rs)):
+
+- **Version.** The file's SHA-256 digest is written into every audit record (`price_version`)
+  and, through the request's last allowed server check, into every charge.
+- **Models without a price.** agentgateway charges nothing for a model it has no price for; its
+  report has token counts and no cost. The service then records the model in `unpriced_models`
+  (with the request and price version), logs an error, counts the report in
+  `companion_unpriced_model_reports_total`, and refuses the model with 403
+  (`model_not_priced`) at both checks from then on. Every instance reads the table each second.
+  Requests already past their checks are answered and not charged.
+- **Lifting a refusal.** Add the model's price to the price list and to agentgateway's
+  `modelCatalog`, run the configuration check, and restart the service: at startup it removes
+  from `unpriced_models` every model the price list now prices, and logs them. Deleting a model's
+  row (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts it, once each instance has
+  restarted; until then the instances that had read it keep refusing it.
+- **Strict mode** (`strict = true`) refuses every model the price list does not name, from its
+  first request, at both checks. KServe models have no token prices, so they are refused too in
+  strict mode until KServe inference is priced.
+- Models are matched by name alone, whatever their provider, because the checks see the model a
+  request names, not the provider agentgateway prices it under.
+- To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
+  the stack, so the configuration check runs and every instance reads the new version.
+
+**Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
+agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
+metrics port (15020) of every gateway in `[reconciliation] gateways`, every `interval_seconds`.
+From a starting point (taken again every hour while no alert is raised) it computes:
+
+- the **shortfall**: what the counters had counted `settle_seconds` ago, minus what the ledger has
+  charged since the start. Positive means reports were lost or are later than `settle_seconds`.
+- the **excess**: what the ledger charged from `settle_seconds` after the start, minus what the
+  counters counted since the start. Positive means the ledger charged more than agentgateway
+  reported, such as one report charged twice.
+
+While either is above `tolerance`, `companion_reconciliation_alert` is 1; an error is logged when
+it starts and an info line when it clears. When every report arrives once within
+`settle_seconds`, neither can be positive, whatever the traffic. List every agentgateway
+instance: one left out shows as an excess. A gateway restart resets its counter; the service
+notices and keeps the earlier count, but costs counted between its last reading and the restart
+are missed, which can show as an excess up to that amount.
 
 ## Database migrations
 
@@ -499,6 +560,12 @@ was recorded under:
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
 | `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of requests a server check allowed, when their report gives them, whether or not the report has a cost. |
+| `companion_unpriced_model_reports_total` | `model` | Reports with token counts but no cost: agentgateway has no price for the model, which is refused from then on. |
+| `companion_unpriced_models` | | Models this instance refuses for having no price. |
+| `companion_reconciliation_alert` | | 1 while the ledger and agentgateway's cost metric disagree by more than the tolerance. |
+| `companion_reconciliation_alerts_total` | | Times that disagreement began. |
+| `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest shortfall and excess (see [Prices](#prices)); zero or below when they agree. |
+| `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
 `organization` are empty when the caller has none; `model` is the configured model name. Each
@@ -514,7 +581,9 @@ nothing to the dollar and charged-request counters, but the tokens it reports ar
 the caller and model of its gateway allow. Nothing records such a report as seen, so one the
 collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
-Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, and failed exports.
+Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,
+`companion_unpriced_model_reports_total`, `companion_reconciliation_alert`, and
+`companion_reconciliation_failures_total`.
 
 ## Container image
 
@@ -699,10 +768,9 @@ These belong to later work; the places they plug in are in place:
 
 - **Managing users, teams, and budgets**: blocking and unblocking, and changing budgets after
   startup, are done in the database until the admin interface is built.
-- **Prices**: our own price list file, the price version recorded with each charge, refusing
-  models without a price (and a strict mode refusing every model not in the list), and comparing
-  the ledger with agentgateway's cost metric are not built yet. KServe calls carry no cost in
-  their reports and are not charged yet.
+- **KServe charging**: KServe calls carry no cost in their reports and are not charged yet. The
+  price list is ready for a table of per-request KServe prices (see
+  [`crates/price-list`](../price-list/src/lib.rs)).
 - **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
   id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
@@ -710,7 +778,5 @@ These belong to later work; the places they plug in are in place:
   answer 501.
 - **`GET /v1/models/{id}`** (one model's details) is not served: the gateway check refuses it
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
-- **Price versions**: audit records have a `price_version` column, empty until this service has
-  a price list of its own.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
   added.

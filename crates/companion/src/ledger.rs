@@ -2,6 +2,7 @@
 //! the check pipeline, and charging the cost of finished requests.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use deadpool_postgres::Pool;
@@ -13,6 +14,7 @@ use crate::check::input::Point;
 use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
+use crate::prices::Prices;
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -235,6 +237,9 @@ pub async fn budgets_for(
 /// organization must have money left. The gateway check reads no budgets; it chooses where the
 /// request goes, and each attempt is checked on its own.
 ///
+/// Both checks first refuse a model whose use cannot be charged: one a cost report showed has no
+/// price, and, in strict mode, one the price list does not name (see [`crate::prices`]).
+///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
 /// go over by the cost of requests not yet charged when the budget ran out. The ids of the
 /// budgets read are recorded with the server check's decision, and a charge goes to exactly
@@ -243,6 +248,7 @@ pub async fn budgets_for(
 pub struct LedgerBudgets {
     pub pool: Pool,
     pub zone: Zone,
+    pub prices: Arc<Prices>,
 }
 
 impl BudgetStage for LedgerBudgets {
@@ -252,6 +258,12 @@ impl BudgetStage for LedgerBudgets {
         target: &Target<'_>,
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
+        if let Some(refusal) = target.model.and_then(|model| self.prices.refusal(model)) {
+            return Ok(BudgetDecision {
+                verdict: Verdict::Refuse(refusal),
+                budget_ids: None,
+            });
+        }
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
                 verdict: Verdict::Allow,
@@ -349,29 +361,30 @@ struct NewCharge {
 }
 
 /// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
-/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, and
-/// return every matched request with whom it is charged to, its model, the budgets its server
-/// check recorded, and whether it was charged now.
+/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, with
+/// the price list version that server check recorded, and return every matched request with whom
+/// it is charged to, its model, the budgets its server check recorded, and whether it was charged
+/// now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
                  SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
              ),
              matched AS (
                  SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id,
-                        a.org_id, a.model, s.budget_ids
+                        a.org_id, a.model, s.budget_ids, s.price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
-                     SELECT budget_ids FROM audit_log
+                     SELECT budget_ids, price_version FROM audit_log
                      WHERE request_id = i.request_id AND point = 'server' AND allowed
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
              ),
              inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at)
-                 SELECT request_id, cost_nanos, recorded_at FROM matched
+                 INSERT INTO charges (request_id, cost_nanos, started_at, price_version)
+                 SELECT request_id, cost_nanos, recorded_at, price_version FROM matched
                  -- Overlapping batches insert in the same order, so they cannot deadlock.
                  ORDER BY request_id
                  ON CONFLICT (request_id) DO NOTHING
@@ -388,8 +401,9 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
 /// requests inserted now add to the budgets. A request is charged only if the gateway check and
 /// at least one server check allowed it. Its cost is added to exactly the budgets its last
 /// allowed server check read, recorded with that check's decision, in the period (in `zone`) in
-/// which the request started (the time of its gateway allow). A budget added after the check is
-/// not charged, and a budget removed since is skipped. If the transaction fails, nothing is
+/// which the request started (the time of its gateway allow), and records the price list version
+/// that check recorded. A budget added after the check is not charged, and a budget removed since
+/// is skipped. If the transaction fails, nothing is
 /// charged and the whole batch can be sent again.
 ///
 /// Nothing in one report can make the whole batch fail: costs are capped per request when they

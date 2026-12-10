@@ -4,7 +4,8 @@
 //! from a request, so the number of series stays fixed. The one exception is spending: the
 //! spending and token counters are labelled with the user, team, organization, and model each
 //! charge was recorded under, as the audit log names them (a verified identity and a configured
-//! model), so they have one series for each combination that has spent money.
+//! model), so they have one series for each combination that has spent money. The count of
+//! reports for models without a price is labelled with the model, from the same configured list.
 
 use std::sync::atomic::AtomicU64;
 
@@ -128,6 +129,12 @@ pub struct TokenLabels {
     pub kind: TokenKind,
 }
 
+/// A configured model.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ModelLabels {
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct CheckLabels {
     pub point: Point,
@@ -175,6 +182,13 @@ pub struct Metrics {
     pub charged_requests: Family<SpendLabels, Counter>,
     pub tokens: Family<TokenLabels, Counter>,
     pub ready: Gauge,
+    pub unpriced_reports: Family<ModelLabels, Counter>,
+    pub unpriced_models: Gauge,
+    pub reconciliation_shortfall: Gauge<f64, AtomicU64>,
+    pub reconciliation_excess: Gauge<f64, AtomicU64>,
+    pub reconciliation_alert: Gauge,
+    pub reconciliation_alerts: Counter,
+    pub reconciliation_failures: Counter,
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
@@ -264,6 +278,53 @@ impl Default for Metrics {
             "1 once migrations are applied and the service takes checks",
             ready.clone(),
         );
+        let unpriced_reports = Family::<ModelLabels, Counter>::default();
+        registry.register(
+            "unpriced_model_reports",
+            "Cost reports with token counts but no cost: agentgateway has no price for the model, \
+             so it charged nothing, and the model is refused from then on",
+            unpriced_reports.clone(),
+        );
+        let unpriced_models = Gauge::default();
+        registry.register(
+            "unpriced_models",
+            "Models refused because a cost report showed they have no price",
+            unpriced_models.clone(),
+        );
+        let reconciliation_shortfall = Gauge::<f64, AtomicU64>::default();
+        registry.register(
+            "reconciliation_shortfall_dollars",
+            "Cost agentgateway's cost metric counted that the ledger has not charged, once \
+             reports have had time to arrive (since the comparison's starting point)",
+            reconciliation_shortfall.clone(),
+        );
+        let reconciliation_excess = Gauge::<f64, AtomicU64>::default();
+        registry.register(
+            "reconciliation_excess_dollars",
+            "Cost the ledger charged beyond what agentgateway's cost metric counted (since the \
+             comparison's starting point)",
+            reconciliation_excess.clone(),
+        );
+        let reconciliation_alert = Gauge::default();
+        registry.register(
+            "reconciliation_alert",
+            "1 while the ledger and agentgateway's cost metric disagree by more than the \
+             tolerance",
+            reconciliation_alert.clone(),
+        );
+        let reconciliation_alerts = Counter::default();
+        registry.register(
+            "reconciliation_alerts",
+            "Times the ledger and agentgateway's cost metric began to disagree by more than the \
+             tolerance",
+            reconciliation_alerts.clone(),
+        );
+        let reconciliation_failures = Counter::default();
+        registry.register(
+            "reconciliation_failures",
+            "Comparisons skipped because agentgateway's metrics or the ledger could not be read",
+            reconciliation_failures.clone(),
+        );
         Self {
             registry,
             checks,
@@ -278,6 +339,13 @@ impl Default for Metrics {
             charged_requests,
             tokens,
             ready,
+            unpriced_reports,
+            unpriced_models,
+            reconciliation_shortfall,
+            reconciliation_excess,
+            reconciliation_alert,
+            reconciliation_alerts,
+            reconciliation_failures,
         }
     }
 }

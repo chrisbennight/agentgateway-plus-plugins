@@ -63,7 +63,9 @@ curl -s http://127.0.0.1:3000/v1/chat/completions -H "authorization: Bearer $tok
 
 Before agentgateway starts, a configuration check
 ([`crates/gateway-config-check`](crates/gateway-config-check/src/lib.rs)) refuses a configuration
-that would weaken the checks, naming the setting, and agentgateway then does not start. The check
+that would weaken the checks, or whose prices differ from our price list
+([`examples/companion/prices.toml`](examples/companion/prices.toml)), naming the setting, and
+agentgateway then does not start. The check
 runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
 runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
 file, then start it again with `docker compose up --wait`. Cedar policies, by contrast, change
