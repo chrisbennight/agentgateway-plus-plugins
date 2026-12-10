@@ -1370,33 +1370,46 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
 /// The server check decides before the server is called: when it refuses an attempt, that server
 /// receives nothing and the caller gets the check's answer. Here the fallback's check refuses the
 /// failover attempt.
+///
+/// a-primary gets one or two attempts before failover, depending on whether the first retry is
+/// chosen before agentgateway takes it out of rotation (see
+/// `server_check_runs_before_every_attempt_including_retries_and_failover`), so the check refuses
+/// by server label rather than by the order of attempts, and the test waits until a-primary is out
+/// of rotation before the attempt that must fail over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_server_check_keeps_the_request_from_that_server() {
     let setup = Setup::start().await;
     setup.a_primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
-    setup.server_checks.queue_decisions([
-        Decision::Allow,
-        Decision::Allow,
-        Decision::Deny {
-            status: 429,
-            body: "budget used up".to_owned(),
-        },
-    ]);
+    let out_of_rotation = Gate::default();
+    setup.a_primary.hold_after_first(out_of_rotation.clone());
+    setup.server_checks.answer_with(|check| {
+        if context_value(check, "server") == Some(A_FALLBACK) {
+            Decision::Deny {
+                status: 429,
+                body: "budget used up".to_owned(),
+            }
+        } else {
+            Decision::Allow
+        }
+    });
 
-    let (status, body) = setup.chat(MODEL_A, None).await;
+    let ((status, body), ()) = tokio::join!(
+        setup.chat(MODEL_A, None),
+        open_once_out_of_rotation(&setup.gateway, A_PRIMARY, &out_of_rotation),
+    );
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
     assert_eq!(body, "budget used up");
-    assert_eq!(
-        setup.server_checks(),
-        vec![
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_FALLBACK, MODEL_A),
-        ]
+    let primary_attempts = setup.a_primary.request_count();
+    assert!(
+        (1..=2).contains(&primary_attempts),
+        "a-primary should be tried once or twice before failover, not {primary_attempts} times"
     );
+    let mut expected = vec![pair(A_PRIMARY, MODEL_A); primary_attempts];
+    expected.push(pair(A_FALLBACK, MODEL_A));
+    assert_eq!(setup.server_checks(), expected);
     assert_eq!(
         setup.server_requests(),
-        [2, 0, 0, 0],
+        [primary_attempts, 0, 0, 0],
         "the fallback server was called although its check refused the attempt"
     );
 }
