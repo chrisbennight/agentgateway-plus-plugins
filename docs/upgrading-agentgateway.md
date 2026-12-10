@@ -73,7 +73,10 @@ Run each command from the repository root. `NEW` is the release tag being consid
    with cosign, keyed to the release tag:
 
    ```sh
-   image="$(cat deploy/agentgateway.image)"
+   # The new reference, tag and digest. On a Renovate pull request it is already in the pin:
+   # image="$(cat deploy/agentgateway.image)". By hand, before changing the pin in step 4:
+   image="ghcr.io/agentgateway/agentgateway:$NEW@$(docker buildx imagetools inspect \
+     "ghcr.io/agentgateway/agentgateway:$NEW" --format '{{json .Manifest.Digest}}' | tr -d '"')"
    version="${image%@*}"; version="${version##*:}"
    cosign verify "$image" \
      --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
@@ -143,7 +146,8 @@ Run each command from the repository root. `NEW` is the release tag being consid
 
 - The [configuration check](../crates/gateway-config-check/src/lib.rs) refuses, by the setting's
   path, any configuration that weakens the checks; its unit tests change each forbidden setting
-  and assert the refusal names it, and the end-to-end tests do the same through the Compose stack.
+  and assert the refusal names it, and the end-to-end tests check a selection of them through the
+  Compose stack (the full list is in the unit tests).
 - Where the check accepts a setting being left out, it relies on agentgateway's default, and a
   behaviour test pins that default: a left-out `failureMode` refuses requests
   (`ext_authz_failure::`), and a left-out `config.adminAddr` keeps the admin interface on the

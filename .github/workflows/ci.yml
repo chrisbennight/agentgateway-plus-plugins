@@ -76,10 +76,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit and its first parent, the base branch, to see whether the pin changed.
+          fetch-depth: 2
       # Renovate opens agentgateway upgrades as soon as they appear, because the image registry
       # gives it no release dates; this job holds them until the release is a week old. It reads
       # the date when it runs, so re-run it on an upgrade pull request once the week has passed.
-      - run: deploy/check-agentgateway-release.sh
+      # It runs only on pull requests that change the pin, so an outage of the release lookup
+      # cannot fail unrelated changes.
+      - if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- deploy/agentgateway.image; then
+            echo "this pull request does not change the agentgateway pin"
+            exit 0
+          fi
+          deploy/check-agentgateway-release.sh
         env:
           GH_TOKEN: ${{ github.token }}
 
