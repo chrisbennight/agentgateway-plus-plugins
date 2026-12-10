@@ -32,7 +32,10 @@ pub fn pool_with_settings(
     config.application_name("agentgateway-plus-companion");
     // Every commit waits until it is on disk, whatever the database's or the role's default:
     // the audit record must be durable before a check is answered, and a charge before its
-    // export is acknowledged. Settings sent when connecting override those defaults. They are
+    // export is acknowledged. Every transaction runs at read committed, whatever the default:
+    // the service's statements are written for it (for example, a second claim of a model list
+    // id waits for the first and then finds it, where repeatable read would fail instead).
+    // Settings sent when connecting override those defaults. They are
     // added after any options the URL sets, so the URL's other settings are kept and, where both
     // name the same setting, these win.
     let options = connection_options(config.get_options(), settings);
@@ -55,7 +58,12 @@ pub fn pool_with_settings(
         .build()?)
 }
 
-/// The connection options: `existing` (from the URL), then durable commits, then `settings`.
+/// What every connection of the service sets. A space in a value is written with a backslash.
+const SERVICE_OPTIONS: &str =
+    "-c synchronous_commit=on -c default_transaction_isolation=read\\ committed";
+
+/// The connection options: `existing` (from the URL), then durable commits and read committed
+/// transactions, then `settings`.
 fn connection_options(existing: Option<&str>, settings: &[&str]) -> String {
     let mut options: Vec<String> = existing
         .map(str::trim)
@@ -63,7 +71,7 @@ fn connection_options(existing: Option<&str>, settings: &[&str]) -> String {
         .map(str::to_owned)
         .into_iter()
         .collect();
-    options.push("-c synchronous_commit=on".to_owned());
+    options.push(SERVICE_OPTIONS.to_owned());
     options.extend(settings.iter().map(|setting| format!("-c {setting}")));
     options.join(" ")
 }
@@ -195,15 +203,12 @@ mod tests {
 
     #[test]
     fn connection_options_keep_the_urls_and_add_durable_commits_last() {
-        assert_eq!(connection_options(None, &[]), "-c synchronous_commit=on");
+        assert_eq!(connection_options(None, &[]), SERVICE_OPTIONS);
         assert_eq!(
             connection_options(Some("-c search_path=custom"), &["statement_timeout=3000"]),
-            "-c search_path=custom -c synchronous_commit=on -c statement_timeout=3000"
+            format!("-c search_path=custom {SERVICE_OPTIONS} -c statement_timeout=3000")
         );
-        assert_eq!(
-            connection_options(Some("  "), &[]),
-            "-c synchronous_commit=on"
-        );
+        assert_eq!(connection_options(Some("  "), &[]), SERVICE_OPTIONS);
     }
 
     #[test]

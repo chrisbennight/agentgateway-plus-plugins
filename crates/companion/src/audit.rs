@@ -128,6 +128,8 @@ impl AuditHealth {
 pub struct AuditLog {
     sender: mpsc::Sender<(AuditRecord, Waiter)>,
     health: Arc<AuditHealth>,
+    pool: Pool,
+    metrics: Arc<Metrics>,
 }
 
 impl AuditLog {
@@ -145,12 +147,41 @@ impl AuditLog {
                 health.clone(),
             ));
         }
-        Self { sender, health }
+        Self {
+            sender,
+            health,
+            pool,
+            metrics,
+        }
     }
 
     /// Whether the writers can write, for readiness.
     pub fn health(&self) -> Arc<AuditHealth> {
         self.health.clone()
+    }
+}
+
+impl AuditLog {
+    /// Writes `records` in one statement, so either all of them are durable or none is: for
+    /// decisions that stand or fall together, such as the records of one model list. They skip
+    /// the queue; such groups are rare, so they gain little from sharing a commit.
+    pub async fn record_together(&self, records: &[AuditRecord]) -> Result<(), Error> {
+        self.metrics.audit_statements.inc();
+        let written = insert(&self.pool, records).await;
+        let count = records.len() as u64;
+        match &written {
+            Ok(()) => {
+                self.health.record(true);
+                self.metrics.count_audit(AuditOutcome::Written, count);
+            }
+            Err(error) => {
+                if !crate::db::is_data_error(error) {
+                    self.health.record(false);
+                }
+                self.metrics.count_audit(AuditOutcome::Failed, count);
+            }
+        }
+        written
     }
 }
 
@@ -305,6 +336,9 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut reasons = Vec::with_capacity(batch.len());
     let mut policy_versions = Vec::with_capacity(batch.len());
     let mut policy_reasons = Vec::with_capacity(batch.len());
+    let mut actions = Vec::with_capacity(batch.len());
+    let mut roles = Vec::with_capacity(batch.len());
+    let mut price_versions = Vec::with_capacity(batch.len());
     for record in batch {
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_deref());
@@ -321,6 +355,17 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         reasons.push(record.reason.as_str());
         policy_versions.push(record.policy_version.as_deref());
         policy_reasons.push(record.policy_reason.as_deref());
+        actions.push(record.action);
+        // Each record's roles go as one JSON text, because an array of arrays cannot be
+        // unnested one record at a time.
+        roles.push(
+            record
+                .roles
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        );
+        price_versions.push(record.price_version.as_deref());
     }
     let client = pool.get().await?;
     let statement = client
@@ -328,11 +373,17 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason)
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
-                                  $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
-                                  $10::text[], $11::bool[], $12::int2[], $13::text[],
-                                  $14::text[], $15::text[])",
+                  policy_reason, action, roles, price_version)
+             SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
+                    org_id, model, model_group, allowed, status, reason, policy_version,
+                    policy_reason, action, roles::jsonb, price_version
+             FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
+                         $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
+                         $10::text[], $11::bool[], $12::int2[], $13::text[],
+                         $14::text[], $15::text[], $16::text[], $17::text[], $18::text[])
+                  AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
+                            team_id, org_id, model, model_group, allowed, status, reason,
+                            policy_version, policy_reason, action, roles, price_version)",
         )
         .await?;
     client
@@ -354,6 +405,9 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &reasons,
                 &policy_versions,
                 &policy_reasons,
+                &actions,
+                &roles,
+                &price_versions,
             ],
         )
         .await?;

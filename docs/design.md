@@ -80,7 +80,7 @@ the other items, such as token exchange and custom prices.
 | Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
-| Policy-filtered model list | The companion service will serve `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested). |
+| Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is still answered by agentgateway's own list. |
 
 ## How a request flows
 
@@ -358,7 +358,7 @@ noisy. Moving the check to the listener costs nothing measurable.
   deployment accepts, for example one with images. How KServe requests above this limit behave is
   tested with the KServe outcome (#13).
 - Routes are chosen per request by header, so the model list served by the `llm` section is not
-  available; the companion service will serve `/v1/models` instead.
+  available; the companion service serves `/v1/models` instead.
 
 **Other mechanisms checked.** Sending each request through the gateway twice, or giving each
 server group its own path, was not needed. A top-level `policies` entry targeting the backend

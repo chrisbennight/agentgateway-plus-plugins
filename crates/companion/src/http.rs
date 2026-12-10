@@ -5,7 +5,7 @@
 //! | `GET /healthz` | 200 while the process runs (liveness). |
 //! | `GET /readyz` | 200 once migrations are applied, Postgres answers, and audit records can be written; 503 otherwise. |
 //! | `GET /metrics` | Prometheus metrics. |
-//! | `/v1/models`, `/models` | The policy-filtered model list. Not built yet: 501. |
+//! | `GET /v1/models`, `GET /models` | The model list, showing only the models the caller may use (see [`crate::models`]). |
 //! | `/v2`, `/v2/health/live`, `/v2/health/ready` | KServe's server-level paths. Not built yet: 501. |
 //! | `/budgets`, `/budgets/...` | Reading budgets. Not built yet: 501. |
 //! | `/admin`, `/admin/...` | The admin interface. Not built yet: 501. |
@@ -16,17 +16,20 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use deadpool_postgres::Pool;
 
+use crate::REQUEST_ID_HEADER;
 use crate::audit::AuditHealth;
+use crate::check::pipeline::Refusal;
 use crate::metrics::Metrics;
+use crate::models::{ListAnswer, ModelList};
 
 /// How long the readiness probe waits for Postgres.
 const READINESS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -36,6 +39,8 @@ const READINESS_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct HttpState {
     pub metrics: Arc<Metrics>,
     pub readiness: Arc<Readiness>,
+    /// The model list, set once migrations are applied and the audit log runs.
+    pub models: Arc<OnceLock<ModelList>>,
 }
 
 /// Whether the service is ready to take checks.
@@ -92,8 +97,9 @@ pub fn router(state: HttpState) -> Router {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         // The model list, served through exact-path routes on the gateway.
-        .route("/v1/models", any(not_built_yet))
-        .route("/models", any(not_built_yet))
+        // Every method, so a request that does not read the list still uses up its id.
+        .route("/v1/models", any(model_list))
+        .route("/models", any(model_list))
         // KServe's server-level paths, which name no model.
         .route("/v2", any(not_built_yet))
         .route("/v2/health/live", any(not_built_yet))
@@ -129,6 +135,48 @@ async fn metrics(State(state): State<HttpState>) -> Response {
             .into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+async fn model_list(
+    State(state): State<HttpState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(models) = state.models.get() else {
+        return refused(&Refusal::failed("the service is starting"));
+    };
+    let request_id = headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    match models.list(request_id, read, SystemTime::now()).await {
+        ListAnswer::Listed(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response(),
+        ListAnswer::Refused(refusal) => refused(&refusal),
+    }
+}
+
+/// A refusal as an HTTP answer: its status, JSON body, and headers.
+fn refused(refusal: &Refusal) -> Response {
+    let mut response = (
+        StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        [(header::CONTENT_TYPE, "application/json")],
+        refusal.body.to_string(),
+    )
+        .into_response();
+    for (name, value) in &refusal.headers {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::try_from(name.as_str()),
+            header::HeaderValue::try_from(value.as_str()),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response
 }
 
 async fn not_built_yet() -> Response {
@@ -174,6 +222,7 @@ mod tests {
         HttpState {
             metrics: Arc::new(Metrics::default()),
             readiness: Arc::new(Readiness::new(unreachable_pool())),
+            models: Arc::new(OnceLock::new()),
         }
     }
 
@@ -187,9 +236,12 @@ mod tests {
         let (status, body) = get(router(state.clone()), "/metrics").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("companion_ready"), "{body}");
+        for path in ["/v1/models", "/models"] {
+            let (status, body) = get(router(state.clone()), path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(body.contains("check_unavailable"), "{path}: {body}");
+        }
         for path in [
-            "/v1/models",
-            "/models",
             "/v2",
             "/v2/health/ready",
             "/budgets",

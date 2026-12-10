@@ -25,6 +25,10 @@ pub const DEFAULT_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
 /// The longest model or group name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
 
+/// The most models `model_groups` may list: the model list asks the policy service about every
+/// model in one batch request, and the policy service accepts at most this many questions in one.
+pub const MAX_MODELS: usize = 1_000;
+
 /// Every setting.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,9 +422,10 @@ impl Config {
         Ok(url)
     }
 
-    /// Each model's server group, checked: names are non-empty, at most [`MAX_NAME_BYTES`] long,
-    /// and printable ASCII without spaces (a group name becomes a header value that routes match
-    /// exactly), and no model is in two groups.
+    /// Each model's server group, checked: names are non-empty and at most [`MAX_NAME_BYTES`]
+    /// long, without control characters, quotes, or backslashes; group names are also printable
+    /// ASCII without spaces (a group name becomes a header value that routes match exactly); and
+    /// no model is in two groups.
     pub fn model_routes(&self) -> Result<HashMap<String, String>, Error> {
         let mut routes = HashMap::new();
         if self.model_groups.is_empty() {
@@ -430,15 +435,15 @@ impl Config {
             if !is_plain_name(group) {
                 return Err(format!(
                     "model_groups: a group name must be 1 to {MAX_NAME_BYTES} printable ASCII \
-                     characters without spaces"
+                     characters without spaces, quotes, or backslashes"
                 )
                 .into());
             }
             for model in models {
-                if model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0') {
+                if !is_model_name(model) {
                     return Err(format!(
                         "model_groups: model names must be 1 to {MAX_NAME_BYTES} bytes without \
-                         NUL characters"
+                         control characters, quotes, or backslashes"
                     )
                     .into());
                 }
@@ -446,6 +451,9 @@ impl Config {
                     return Err("model_groups: a model is listed in two groups, or twice".into());
                 }
             }
+        }
+        if routes.len() > MAX_MODELS {
+            return Err(format!("model_groups: at most {MAX_MODELS} models may be listed").into());
         }
         Ok(routes)
     }
@@ -490,10 +498,25 @@ fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
     }
 }
 
+/// A group name: printable ASCII without spaces, quotes, or backslashes.
 fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
-        && name.bytes().all(|byte| byte.is_ascii_graphic())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+}
+
+/// A model name: no control characters, quotes, or backslashes, which no model name needs. JSON
+/// writes each of them as an escape of up to six bytes, so leaving them out keeps the policy
+/// service's batch request for every model within its size limit (a behaviour test checks the
+/// largest one).
+fn is_model_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '"' | '\\'))
 }
 
 #[cfg(test)]
@@ -635,6 +658,28 @@ mod tests {
     }
 
     #[test]
+    fn no_more_models_than_one_policy_batch_holds_are_accepted() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|index| format!("\"model-{index}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let with = |count: usize| {
+            MINIMAL.replace(
+                r#"group-a = ["model-a", "model-b"]"#,
+                &format!("group-a = [{}]", names(count)),
+            )
+        };
+        // The KServe group's model counts too.
+        assert!(Config::parse(&with(MAX_MODELS - 1)).is_ok());
+        let error = Config::parse(&with(MAX_MODELS))
+            .expect_err("too many")
+            .to_string();
+        assert!(error.contains("at most"), "{error}");
+    }
+
+    #[test]
     fn the_first_slice_example_settings_are_valid() {
         let config = Config::parse(include_str!("../../../examples/companion/companion.toml"))
             .expect("the example settings are valid");
@@ -760,6 +805,24 @@ mod tests {
         assert!(Config::parse(&spaced).is_err());
         let empty_model = MINIMAL.replace("[\"fraud-detector\"]", "[\"\"]");
         assert!(Config::parse(&empty_model).is_err());
+        // Written as TOML escapes: a tab, an escape character, DEL, a quote, and a backslash in a
+        // model name; a quote and a backslash in a group name.
+        for model in [
+            r"fraud\tdetector",
+            r"fraud\u001b",
+            r"fraud\u007f",
+            r#"fraud\"x"#,
+            r"fraud\\x",
+        ] {
+            let text = MINIMAL.replace("\"fraud-detector\"", &format!("\"{model}\""));
+            assert!(Config::parse(&text).is_err(), "{model}");
+        }
+        for group in [r#""group\"k""#, r#""group\\k""#] {
+            let text = MINIMAL.replace("group-k =", &format!("{group} ="));
+            assert!(Config::parse(&text).is_err(), "{group}");
+        }
+        let unicode = MINIMAL.replace("\"fraud-detector\"", "\"détecteur-de-fraude\"");
+        assert!(Config::parse(&unicode).is_ok(), "other characters are fine");
     }
 
     #[test]
