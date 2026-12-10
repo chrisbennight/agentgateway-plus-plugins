@@ -41,7 +41,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 
 /// The token issuer and audience the gateway configurations in `bench/` trust.
-const ISSUER: &str = "ledger-bench";
+const ISSUER: &str = "http://ledger-bench";
 const AUDIENCE: &str = "ledger-bench-gateway";
 
 /// The model the gateway configurations price at $1 per million input tokens and $2 per million

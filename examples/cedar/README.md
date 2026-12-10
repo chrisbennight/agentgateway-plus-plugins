@@ -6,6 +6,10 @@ teams, and roles.
 They are for the Cedar policy service ([`crates/cedar-pdp`](../../crates/cedar-pdp/README.md)),
 which loads [`schema.cedarschema`](schema.cedarschema) and every `*.cedar` file in
 [`policies/`](policies) and refuses to start if any policy fails validation against the schema.
+In the Compose stack, run `docker compose kill --signal SIGHUP cedar-pdp` after changing a file
+here (the schema or a policy) to put the change in use without a restart; the stack mounts this
+whole directory, so a file an editor replaces is seen too; a set that fails validation is refused and the
+previous one kept.
 
 | File | Policy id | Rule |
 |---|---|---|

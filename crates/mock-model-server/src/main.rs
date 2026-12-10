@@ -37,6 +37,11 @@ struct Args {
     /// has no shell or HTTP client.
     #[arg(long)]
     health_check: bool,
+
+    /// While this file exists, answer every request except the health check with 503, so a
+    /// test can make the server fail and recover without restarting it.
+    #[arg(long, env = "MOCK_MODEL_SERVER_FAIL_FILE")]
+    fail_file: Option<std::path::PathBuf>,
 }
 
 /// How long the health check waits for an answer.
@@ -69,7 +74,7 @@ async fn main() -> ExitCode {
         args.listen,
         args.models.len()
     );
-    let app = mock_model_server::router(args.models);
+    let app = mock_model_server::router_failing_while(args.models, args.fail_file);
     match axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

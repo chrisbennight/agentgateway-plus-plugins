@@ -47,7 +47,7 @@ fn main() {
     report("decision only (mapping + Cedar)", &decide);
 
     let metadata = Metadata::new("https://pdp.example.com").expect("URL");
-    let app = router(Arc::new(AppState { store, metadata }));
+    let app = router(Arc::new(AppState::new(store, metadata)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime");

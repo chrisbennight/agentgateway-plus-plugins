@@ -99,7 +99,10 @@ the other items, such as token exchange and custom prices.
    write the audit record. It asks the Cedar policy service one AuthZEN question (the user, or
    `apikey:<team>` for an API key; an action read from the path; the model and its group) and
    records the decision with the policies' version; a deny is 403, and no clear answer within the
-   configured time limit (150 ms by default) refuses the request with 503 (tested). agentgateway
+   configured time limit (150 ms by default) refuses the request with 503 (tested, end to end
+   too, with the policy service paused, stopped, and answering unclearly). Policy files take
+   effect without touching agentgateway: the policy service reloads them on `SIGHUP`, keeping
+   the previous set if the new one fails its checks (tested end to end). agentgateway
    sends it the verified token's claims and type, or the API key's metadata, through
    `protocol.grpc.metadata`. The companion service refuses with 401 a request with neither, a token whose type its issuer is not configured to accept, or an API key
    without a team (tested), so no request
@@ -118,7 +121,11 @@ the other items, such as token exchange and custom prices.
    with the server's label, the model, the request id, and the same identity metadata as the
    route check to get the Cedar decision for that server (the same question, with the server's
    label added), check that every budget that applies has money left, and write the audit record
-   (tested). See
+   (tested). A refusal at the server check is the check's answer, not a failure of the server:
+   agentgateway does not retry a 403 and does not take the server out of rotation, so one
+   caller's refusal sends no other caller to a fallback server, and a caller refused on one
+   server is never sent on to the next (tested end to end). A caller whose policies refuse the
+   fallback server gets no answer from it when the primary fails (tested end to end). See
    [Sending each model to its own server group](#sending-each-model-to-its-own-server-group).
 4. If the server needs caller identity, agentgateway exchanges the token for one issued to that
    server group, after the server check has allowed the attempt. A failed exchange refuses the
@@ -402,6 +409,13 @@ audit record written and committed before each answer) and charging every reques
 
 The slowest answers wait for Postgres to flush its log to disk, so the companion service batches
 its database writes (group commit) and needs storage with low, steady flush times.
+
+**With Cedar.** Measured the same way on the same shared laptop, with both checks asking the
+Cedar policy service, the two checks added 1.3 to 1.6 ms at the median and 2.7 to 13.8 ms for
+the slowest 1% with one request at a time, and 7.2 to 7.3 ms and 15 to 29 ms at 64 concurrent
+requests (7,015 and 7,340 requests per second), in two runs ten minutes apart. One of the two
+runs had 143 refusals by agentgateway's 300 ms check timeout, in bursts; see
+[the companion service's README](../crates/companion/README.md#with-the-cedar-policy-service).
 
 **Target.** The gateway check and the server check together add at most 10 ms at the median and
 50 ms for the slowest 1% of requests at 64 concurrent requests, with at least 5,000 requests per

@@ -8,7 +8,7 @@
 //! Logs record the method and route name (standard values only), status, and time taken. They
 //! never contain request bodies, headers, or any other text the caller chose.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -43,8 +43,32 @@ static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 /// Everything the handlers share.
 #[derive(Debug)]
 pub struct AppState {
-    pub store: PolicyStore,
+    /// The policy set in use. A reload replaces it whole; each request takes the set current
+    /// when it starts and answers every question in it from that one set.
+    store: RwLock<Arc<PolicyStore>>,
     pub metadata: Metadata,
+}
+
+impl AppState {
+    pub fn new(store: PolicyStore, metadata: Metadata) -> Self {
+        Self {
+            store: RwLock::new(Arc::new(store)),
+            metadata,
+        }
+    }
+
+    /// The policy set in use now.
+    pub fn store(&self) -> Arc<PolicyStore> {
+        // The lock only guards a pointer swap, which cannot leave it half written, so a panic
+        // elsewhere while it was held leaves a usable value.
+        Arc::clone(&self.store.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Puts a new, already validated policy set in use for every request that starts after this
+    /// returns. Requests already running finish with the set they started with.
+    pub fn replace_store(&self, store: PolicyStore) {
+        *self.store.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(store);
+    }
 }
 
 /// Builds the router for the service.
@@ -68,7 +92,7 @@ async fn evaluation(
         Ok(request) => request,
         Err(response) => return response,
     };
-    let decision = state.store.decide(request.view());
+    let decision = state.store().decide(request.view());
     log_decision(decision.decision, &decision.context);
     Json(decision).into_response()
 }
@@ -82,10 +106,11 @@ async fn evaluations(
         Ok(request) => request,
         Err(response) => return response,
     };
+    let store = state.store();
     match request.expand() {
         Err(message) => bad_request(message),
         Ok(ExpandedRequest::Single(request)) => {
-            let decision = state.store.decide(request);
+            let decision = store.decide(request);
             log_decision(decision.decision, &decision.context);
             Json(decision).into_response()
         }
@@ -93,7 +118,7 @@ async fn evaluations(
             // Entries are evaluated one at a time, stopping as soon as the semantic allows.
             let mut evaluations = Vec::with_capacity(entries.len());
             for request in entries {
-                let decision = state.store.decide(request);
+                let decision = store.decide(request);
                 log_decision(decision.decision, &decision.context);
                 let allowed = decision.decision;
                 evaluations.push(decision);
@@ -116,7 +141,7 @@ async fn metadata(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Response {
-    Json(json!({"status": "ok", "policy_version": state.store.version()})).into_response()
+    Json(json!({"status": "ok", "policy_version": state.store().version()})).into_response()
 }
 
 /// Checks the content type and parses the body. On failure returns the error response to send.

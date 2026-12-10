@@ -35,7 +35,7 @@ gateways:
     port: 3000
     jwtAuth:
       mode: permissive
-      issuer: ledger-bench
+      issuer: http://ledger-bench
       audiences: [ledger-bench-gateway]
       jwks:
         file: /keys/jwks.json

@@ -42,6 +42,7 @@ curl -s 127.0.0.1:8000/v1/chat/completions -H 'content-type: application/json' \
 |---|---|
 | `MOCK_MODEL_SERVER_LISTEN` | Address and port. The image sets `0.0.0.0:8000`; the binary's default is `127.0.0.1:8000`. |
 | `MOCK_MODEL_SERVER_MODELS` | Models in the model list, separated by commas. The image lists `general-chat,frontier-large,general-embed`, the models in the example agentgateway configuration. |
+| `MOCK_MODEL_SERVER_FAIL_FILE` | Not set by default. While the file at this path exists, every request except `/healthz` gets `503`, so a server can be made to fail and recover without a restart, to try failover. The image has no shell; create the file with `docker cp`, for example into `/tmp`. |
 
 The image is `gcr.io/distroless/cc-debian12` (pinned by digest), runs as the `nonroot` user, and
 has no shell. Its health check runs `mock-model-server --health-check`, which asks the running

@@ -21,7 +21,7 @@ fn app() -> (Router, String) {
     .expect("fixtures load");
     let version = store.version().to_owned();
     let metadata = Metadata::new("https://pdp.example.com").expect("valid URL");
-    (router(Arc::new(AppState { store, metadata })), version)
+    (router(Arc::new(AppState::new(store, metadata))), version)
 }
 
 struct Reply {
