@@ -135,6 +135,13 @@ impl Postgres {
                 "the Postgres container has no address on the default bridge network".into(),
             );
         }
+        if postgres.address.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!(
+                "Docker gave the Postgres container an address that is not an IP address: {}",
+                postgres.address
+            )
+            .into());
+        }
         postgres.wait_until_ready().await?;
         if publish != Publish::No {
             let published = run_docker(vec![
@@ -200,6 +207,14 @@ impl Postgres {
             .as_deref()
             .ok_or("this Postgres container was not published to the test machine")?;
         Ok(format!("postgres://{DATABASE}@{address}/{DATABASE}"))
+    }
+
+    /// The container's address on Docker's default bridge network, for
+    /// [`Gateway::start_reaching`](crate::gateway::Gateway::start_reaching).
+    pub fn container_address(&self) -> std::net::IpAddr {
+        self.address
+            .parse()
+            .expect("Postgres::start checked that the address is an IP address")
     }
 
     /// The connection URL agentgateway uses to reach this database from its container.

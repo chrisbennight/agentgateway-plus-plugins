@@ -77,25 +77,28 @@ async fn api_key_metadata_from_postgres_reaches_ext_authz() {
     let model = ModelServer::start().await.expect("start model server");
     let check = ExtAuthzServer::start().await.expect("start check service");
     let postgres = Postgres::start().await.expect("start Postgres");
-    let gateway = Gateway::start(json!({
-        "config": {
-            "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
-            "database": {"url": postgres.url_from_gateway()},
-            "storage": {"mode": "hybrid"},
-        },
-        "llm": {
-            "port": LISTENER_PORT,
-            "policies": {
-                "apiKey": {"mode": "strict", "keys": []},
-                "extAuthz": ext_authz_with_key_metadata(&check),
+    let gateway = Gateway::start_reaching(
+        json!({
+            "config": {
+                "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
+                "database": {"url": postgres.url_from_gateway()},
+                "storage": {"mode": "hybrid"},
             },
-            "models": [{
-                "name": "any-model",
-                "provider": {"custom": {"formats": [{"type": "completions"}]}},
-                "params": {"baseUrl": model.base_url_from_gateway()},
-            }],
-        },
-    }))
+            "llm": {
+                "port": LISTENER_PORT,
+                "policies": {
+                    "apiKey": {"mode": "strict", "keys": []},
+                    "extAuthz": ext_authz_with_key_metadata(&check),
+                },
+                "models": [{
+                    "name": "any-model",
+                    "provider": {"custom": {"formats": [{"type": "completions"}]}},
+                    "params": {"baseUrl": model.base_url_from_gateway()},
+                }],
+            },
+        }),
+        &[postgres.container_address()],
+    )
     .await
     .expect("start gateway");
     let key = format!("agw-plus-test-{}", random_hex());
@@ -167,19 +170,22 @@ async fn api_key_metadata_from_postgres_reaches_ext_authz() {
 async fn postgres_api_keys_need_the_llm_section_api_key_policy() {
     let model = ModelServer::start().await.expect("start model server");
     let postgres = Postgres::start().await.expect("start Postgres");
-    let gateway = Gateway::start(json!({
-        "config": {
-            "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
-            "database": {"url": postgres.url_from_gateway()},
-            "storage": {"mode": "hybrid"},
-        },
-        "gateways": {"default": {"port": LISTENER_PORT}},
-        "routes": [{
-            "name": "chat",
-            "policies": {"apiKey": {"mode": "strict", "keys": []}},
-            "backends": [custom_ai_backend("self-hosted", &model)],
-        }],
-    }))
+    let gateway = Gateway::start_reaching(
+        json!({
+            "config": {
+                "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
+                "database": {"url": postgres.url_from_gateway()},
+                "storage": {"mode": "hybrid"},
+            },
+            "gateways": {"default": {"port": LISTENER_PORT}},
+            "routes": [{
+                "name": "chat",
+                "policies": {"apiKey": {"mode": "strict", "keys": []}},
+                "backends": [custom_ai_backend("self-hosted", &model)],
+            }],
+        }),
+        &[postgres.container_address()],
+    )
     .await
     .expect("start gateway");
 
@@ -219,22 +225,25 @@ async fn llm_section_models_cannot_use_a_backend_with_a_check() {
     let mut backend = custom_ai_backend("self-hosted", &model);
     backend["name"] = json!("self-hosted");
     backend["ai"]["policies"] = json!({"extAuthz": ext_authz_with_key_metadata(&backend_check)});
-    let started = Gateway::start(json!({
-        "config": {
-            "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
-            "database": {"url": postgres.url_from_gateway()},
-            "storage": {"mode": "hybrid"},
-        },
-        "backends": [backend],
-        "llm": {
-            "port": LISTENER_PORT,
-            "policies": {
-                "apiKey": {"mode": "strict", "keys": []},
-                "extAuthz": ext_authz_with_key_metadata(&route_check),
+    let started = Gateway::start_reaching(
+        json!({
+            "config": {
+                "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
+                "database": {"url": postgres.url_from_gateway()},
+                "storage": {"mode": "hybrid"},
             },
-            "models": [{"name": "any-model", "provider": {"reference": "self-hosted"}}],
-        },
-    }))
+            "backends": [backend],
+            "llm": {
+                "port": LISTENER_PORT,
+                "policies": {
+                    "apiKey": {"mode": "strict", "keys": []},
+                    "extAuthz": ext_authz_with_key_metadata(&route_check),
+                },
+                "models": [{"name": "any-model", "provider": {"reference": "self-hosted"}}],
+            },
+        }),
+        &[postgres.container_address()],
+    )
     .await;
     match started {
         Ok(_) => panic!(

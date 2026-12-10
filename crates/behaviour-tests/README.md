@@ -6,6 +6,25 @@ with its own configuration, points it at fake servers running inside the test pr
 what the gateway does. Every upstream the gateway is configured to call is one of these fakes, so
 the tests need no internet access or accounts.
 
+A firewall stops each gateway from reaching anything except the test process. So if an
+agentgateway upgrade starts opening connections of its own, for example to fetch a price list or
+report usage, they never reach the internet, and a feature that depends on them fails in the
+tests. A refused attempt that the gateway quietly ignores does not fail most tests, but the
+firewall counts every refusal (`Gateway::refused_packets`), and the egress test checks that a
+freshly started gateway has made no refused attempts. Each gateway
+runs in a network owned by a small holder container: the Kubernetes `pause` image, pinned in
+[`deploy/test-network-holder.image`](../../deploy/test-network-holder.image). Before the gateway
+starts, a one-off container from
+[`deploy/test-firewall.image`](../../deploy/test-firewall.image), Kubernetes' minimal `iptables`
+image, loads rules into that network. The rules allow connections only to the gateway's own
+loopback interface and to the Docker host, where the fakes listen, and refuse everything else
+immediately. The Docker host's address is read from the holder's `/etc/hosts`, because it differs
+between Linux, Colima, and Docker Desktop. The Docker host itself is allowed, so a service
+listening on the test machine is still reachable. A test that gives the gateway a database names
+that container's address with `Gateway::start_reaching`, and only that container is added. The
+Compose stack tests run the example deployment on its own networks and are not covered by this
+firewall.
+
 The image is pinned in [`deploy/agentgateway.image`](../../deploy/agentgateway.image), the only
 place it is written down, as `repository:version@digest`. Docker uses the digest; the version tag
 records which release it is. Change it there to test an upgrade.
@@ -33,7 +52,7 @@ cargo test -p behaviour-tests --locked
 
 Some tests also run the official Postgres image, pinned in
 [`deploy/postgres-test.image`](../../deploy/postgres-test.image) and used only by the tests. The
-first run pulls both images. Every test uses its own container, fake servers, and ports, so the
+first run pulls these images and the two firewall images. Every test uses its own container, fake servers, and ports, so the
 tests run in parallel. Containers are removed when each test ends, including when it fails; a
 failing test prints the gateway's logs. If a run is interrupted, find leftover containers with
 `docker ps -a --filter label=agentgateway-plus-plugins.behaviour-tests=true`.
@@ -93,6 +112,7 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
 | | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. A KServe request names its model in the path, so a binary inference body over the limit is checked and reaches the KServe server unchanged. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
 | | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
+| | The harness's own guarantee: a gateway under test reaches a fake in the test process, but its connections to another container and to an internet address are refused immediately by its own firewall, whose refusal counter goes up for each and is zero before them. A control gateway whose firewall also allows the other container reaches it. | `egress::gateway_reaches_the_test_process_and_nothing_else` |
 | | With `config.adminAddr` left out, the admin interface (which has no sign-in) cannot be reached from outside the container, while one set to every interface can; the configuration check accepts a file that leaves the setting out because of this default. | `defaults::admin_interface_left_unset_listens_on_loopback_only` |
 
 ### Matching a cost report to its checks
@@ -419,9 +439,9 @@ The library in [`src/`](src/) holds fakes that later tests can reuse:
   including a queue of answers for the next checks; it records each check request and each id it
   handed out.
 - `otlp::OtlpLogsReceiver`: an OpenTelemetry log receiver over gRPC that stores log records.
-- `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, waits until
-  it is ready, can rewrite its configuration, and removes the container when dropped.
-  It also publishes the metrics port and the admin port (the admin API is reachable only when the
+- `gateway::Gateway`: starts the pinned agentgateway image with a given configuration, behind the
+  firewall described above, waits until it is ready, can rewrite its configuration, and removes the
+  container when dropped. It also publishes the metrics port and the admin port (the admin API is reachable only when the
   configuration sets `config.adminAddr: 0.0.0.0:15000`), and can tell from the admin API whether
   an `ai` provider is out of rotation.
 - `postgres::Postgres`: runs the official Postgres image, pinned by digest, for tests that need
