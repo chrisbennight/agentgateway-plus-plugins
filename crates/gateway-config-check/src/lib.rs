@@ -32,6 +32,9 @@
 //! Given our price list, [`check_prices`] also refuses a file whose prices
 //! (`config.modelCatalog`) are not exactly the price list's token prices (see [`prices`]).
 //!
+//! [`approved`] writes the file the check passed, byte for byte, where agentgateway reads it, so
+//! agentgateway never loads a file the check has not seen (the Compose stack does this).
+//!
 //! Each problem names the setting by its path in the file, such as
 //! `gateways.default.extAuthz.failureMode`, and never repeats the value written there.
 //!
@@ -44,6 +47,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use yaml_rust2::{Yaml, YamlLoader};
 
+pub mod approved;
 pub mod prices;
 
 pub use prices::check_prices;
