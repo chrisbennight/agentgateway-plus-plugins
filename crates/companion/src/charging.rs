@@ -31,7 +31,7 @@ use crate::ledger::{self, Report};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
 use crate::period::Zone;
-use crate::prices::Prices;
+use crate::prices::{Prices, UnpricedReport};
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -127,8 +127,10 @@ impl LogsService for Receiver {
 
 impl Receiver {
     /// Handles the reports that carry token counts but no cost, for requests a server check
-    /// allowed: their models have no price, so each is recorded as unpriced and refused from then
-    /// on, and their tokens are counted under the caller and model their gateway allow recorded.
+    /// allowed: agentgateway had no price for their models, which are recorded as unpriced and
+    /// refused from then on if the request was checked under the price list now in force (see
+    /// [`Prices::record_unpriced`]); and their tokens are counted under the caller and model their
+    /// gateway allow recorded.
     ///
     /// This runs only once the export's charges are committed. If the callers cannot be found or
     /// the models cannot be recorded, the export is answered `UNAVAILABLE` and sent again; its
@@ -146,11 +148,15 @@ impl Receiver {
         let callers = ledger::callers_of(&self.pool, &ids)
             .await
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
-        let unpriced: Vec<(String, String)> = reports
+        let unpriced: Vec<UnpricedReport> = reports
             .iter()
             .filter_map(|report| {
-                let (_, model) = callers.get(report.request_id.as_str())?;
-                Some((model.clone()?, report.request_id.clone()))
+                let caller = callers.get(report.request_id.as_str())?;
+                Some(UnpricedReport {
+                    model: caller.model.clone()?,
+                    request_id: report.request_id.clone(),
+                    price_version: caller.price_version.clone(),
+                })
             })
             .collect();
         self.prices
@@ -158,9 +164,13 @@ impl Receiver {
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
         for report in reports {
-            if let Some((owners, model)) = callers.get(report.request_id.as_str()) {
-                self.metrics
-                    .count_tokens(owners, model, report.input_tokens, report.output_tokens);
+            if let Some(caller) = callers.get(report.request_id.as_str()) {
+                self.metrics.count_tokens(
+                    &caller.owners,
+                    &caller.model,
+                    report.input_tokens,
+                    report.output_tokens,
+                );
             }
         }
         Ok(())

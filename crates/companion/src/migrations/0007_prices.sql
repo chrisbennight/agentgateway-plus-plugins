@@ -6,9 +6,10 @@
 -- column existed, and when the settings name no price list.
 ALTER TABLE charges ADD COLUMN price_version text;
 
--- Charges by the time they were made: the reconciliation adds up the charges made since it began
--- comparing, without reading the whole table.
-CREATE INDEX charges_by_time ON charges (charged_at);
+-- Charges by when their request started (its gateway allow): the reconciliation adds up the
+-- charges for requests that started within the time it compares, without reading the whole
+-- table.
+CREATE INDEX charges_by_start ON charges (started_at);
 
 -- Models refused because a cost report showed agentgateway has no price for them: agentgateway
 -- then reports token counts but no cost, so nothing could be charged. Every instance reads this

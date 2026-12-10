@@ -18,7 +18,7 @@ use companion::prices::Prices;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
 use price_list::PriceList;
 
-use crate::charging::{HOUR, allowed, export, id, with_tokens};
+use crate::charging::{HOUR, export, id, with_tokens};
 use crate::support::Database;
 
 fn list(text: &str) -> PriceList {
@@ -104,6 +104,23 @@ fn refused() -> [Option<String>; 2] {
     [REFUSED.map(str::to_owned), REFUSED.map(str::to_owned)]
 }
 
+/// The gateway allow and server allow of alice's request `index` for `model-a`, the server
+/// check recording the price list `version`.
+fn checked_under(index: u32, version: Option<&str>) -> String {
+    let version = version.map_or("NULL".to_owned(), |version| format!("'{version}'"));
+    format!(
+        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, model,
+                                allowed, status, reason, price_version)
+         VALUES (to_timestamp({HOUR}), '{id}', 'gateway', 'alice', 'blue', 'acme', 'model-a',
+                 true, 200, 'test', {version});
+         INSERT INTO audit_log (recorded_at, request_id, point, server_label, team_id, allowed,
+                                status, reason, budget_ids, price_version)
+         VALUES (to_timestamp({HOUR}), '{id}', 'server', 'a-primary', 'blue', true, 200, 'test',
+                 '{{}}', {version});",
+        id = id(index),
+    )
+}
+
 /// A cost report with token counts but no cost shows agentgateway has no price for the model:
 /// the model is recorded with the request and price version, counted in the metrics, and refused
 /// at once by the instance that received the report, and by every other instance once it reads
@@ -112,14 +129,14 @@ fn refused() -> [Option<String>; 2] {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_is_priced() {
     let database = Database::migrated().await;
+    let without = pricing(&["model-b"]);
     database
         .execute(&format!(
             "{}{}",
-            allowed(1, HOUR, Some("alice"), "{}"),
-            allowed(2, HOUR, Some("alice"), "{}")
+            checked_under(1, Some(without.version())),
+            checked_under(2, Some(without.version()))
         ))
         .await;
-    let without = pricing(&["model-b"]);
     let receiving = Arc::new(Prices::new(without.clone(), false));
     let other = Arc::new(Prices::new(without.clone(), false));
     let metrics = Arc::new(Metrics::default());
@@ -249,6 +266,73 @@ async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_
             .expect("nothing to lift")
             .is_empty()
     );
+}
+
+async fn unpriced_count(database: &Database) -> i64 {
+    database
+        .pool
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM unpriced_models", &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// A report without a cost for a request checked under another price list, such as one queued
+/// before the model was priced and delivered after its refusal was lifted, is counted but refuses
+/// nothing; the same report for a request checked under the list in force refuses the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
+    let database = Database::migrated().await;
+    let earlier = pricing(&["model-b"]);
+    let current = pricing(&["model-a", "model-b"]);
+    database
+        .execute(&format!(
+            "{}{}",
+            checked_under(1, Some(earlier.version())),
+            checked_under(2, Some(current.version()))
+        ))
+        .await;
+    let prices = Arc::new(Prices::new(current, false));
+    let metrics = Arc::new(Metrics::default());
+    let receiver = Receiver {
+        pool: database.pool.clone(),
+        metrics: metrics.clone(),
+        zone: Zone::utc(),
+        prices: prices.clone(),
+    };
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            record(Some(&id(1)), None),
+            11,
+            7,
+        )])))
+        .await
+        .expect("acknowledged");
+    assert_eq!(unpriced_count(&database).await, 0, "nothing recorded");
+    assert_eq!(
+        both_checks(&database, &prices, "model-a").await,
+        [None, None]
+    );
+    let text = metrics.encode().expect("metrics");
+    assert!(
+        text.contains("companion_unpriced_model_reports_total{model=\"model-a\"} 1"),
+        "counted: {text}"
+    );
+
+    // Under the list in force, the same kind of report refuses the model.
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            record(Some(&id(2)), None),
+            11,
+            7,
+        )])))
+        .await
+        .expect("acknowledged");
+    assert_eq!(unpriced_count(&database).await, 1);
+    assert_eq!(both_checks(&database, &prices, "model-a").await, refused());
 }
 
 /// In strict mode, a model the price list does not name is refused at both checks from its first

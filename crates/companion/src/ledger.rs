@@ -567,30 +567,47 @@ fn usage_additions(
 }
 
 /// The caller and model of each request id in `$1` that the gateway check and a server check
-/// allowed.
-pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model
+/// allowed, and the price list version its last allowed server check recorded.
+pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
+            s.price_version
      FROM audit_log a
-     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
-       AND EXISTS (SELECT 1 FROM audit_log s
-                   WHERE s.request_id = a.request_id AND s.point = 'server' AND s.allowed)";
+     JOIN LATERAL (
+         SELECT price_version FROM audit_log
+         WHERE request_id = a.request_id AND point = 'server' AND allowed
+         ORDER BY id DESC LIMIT 1
+     ) s ON true
+     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed";
 
-/// Whom each request was made by, and for which model, by request id, as the gateway allow
-/// recorded them; only for requests a server check allowed, as for charges.
+/// Who made a request and for which model, as its gateway allow recorded them, and the price
+/// list version its last allowed server check recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestCaller {
+    pub owners: Owners,
+    pub model: Option<String>,
+    pub price_version: Option<String>,
+}
+
+/// The caller of each request, by request id; only for requests a server check allowed, as for
+/// charges.
 pub async fn callers_of(
     pool: &Pool,
     request_ids: &[&str],
-) -> Result<HashMap<String, (Owners, Option<String>)>, Error> {
+) -> Result<HashMap<String, RequestCaller>, Error> {
     let client = pool.get().await?;
     let statement = client.prepare_cached(CALLERS_OF).await?;
     let rows = client.query(&statement, &[&request_ids]).await?;
     let mut callers = HashMap::with_capacity(rows.len());
     for row in &rows {
-        let owners = Owners {
-            user: row.try_get(1)?,
-            team: row.try_get(2)?,
-            org: row.try_get(3)?,
+        let caller = RequestCaller {
+            owners: Owners {
+                user: row.try_get(1)?,
+                team: row.try_get(2)?,
+                org: row.try_get(3)?,
+            },
+            model: row.try_get(4)?,
+            price_version: row.try_get(5)?,
         };
-        callers.insert(row.try_get::<_, String>(0)?, (owners, row.try_get(4)?));
+        callers.insert(row.try_get::<_, String>(0)?, caller);
     }
     Ok(callers)
 }

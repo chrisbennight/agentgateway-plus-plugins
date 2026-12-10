@@ -188,10 +188,12 @@ the other items, such as token exchange and custom prices.
     records it in every audit record (`price_version`) and with every charge (the version its
     request's last allowed server check recorded), so every charged cost links to its request,
     its audit records, and the prices in force (tested end to end).
-  - **A model with no price at all** is reported with its token counts and no cost. The
-    companion service records the model as unpriced in Postgres, logs an error, counts it in
+  - **A model with no price at all** is reported with its token counts and no cost. If the
+    request was checked under the price list now in force, the companion service records the
+    model as unpriced in Postgres, logs an error, counts it in
     `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
-    then on; every instance reads the record within a second. Its first request is answered and
+    then on; every instance reads the record within a second. A late report of a request checked
+    under an earlier list is only counted. Its first request is answered and
     not charged. Adding its price to the list (and to agentgateway's configuration) and
     restarting the companion service lifts the refusal (tested end to end).
   - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name from
@@ -201,14 +203,17 @@ the other items, such as token exchange and custom prices.
     `[inference.<model>] per_request = "0.0001"`, which the configuration check does not copy into
     agentgateway and the companion service charges itself.
 - **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
-  from every agentgateway instance (its metrics port, 15020, on the private network) and compares
-  its growth with the charges made since. A shortfall (cost the metric counted at least
-  `settle_seconds` ago that the ledger has not charged) means lost reports; an excess (charges
-  beyond what the metric counted) means a report charged more than once. Either above the
-  tolerance ($0.01 by default) sets `companion_reconciliation_alert` to 1 and logs an error. With
-  every report arriving once within the settling time, neither can be positive, however busy the
-  gateway. A report delivered twice is still charged once (tested end to end, with the collector
-  losing one model's reports and delivering every other report twice).
+  from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
+  interval and records how much it grew in each interval. Once an interval is older than the
+  settling time, it is compared with the charges for requests whose gateway check fell in it, and
+  the differences are added up over a horizon (a day by default), so many small losses add up and
+  newer, correctly charged traffic does not hide them. A positive total (shortfall) means lost
+  reports; a negative one (excess) a report charged more than once. A total beyond the tolerance
+  ($0.01 by default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an
+  error. A gateway restart is recognised by its counter series going down or disappearing
+  (agentgateway exposes no process start time). A report delivered twice is still charged once
+  (tested end to end, with the collector losing one model's reports and delivering every other
+  report twice; the counting is tested with simulated traffic in `src/reconcile.rs`).
 - **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
   model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 

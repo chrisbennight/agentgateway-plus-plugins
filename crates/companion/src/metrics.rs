@@ -281,8 +281,9 @@ impl Default for Metrics {
         let unpriced_reports = Family::<ModelLabels, Counter>::default();
         registry.register(
             "unpriced_model_reports",
-            "Cost reports with token counts but no cost: agentgateway has no price for the model, \
-             so it charged nothing, and the model is refused from then on",
+            "Cost reports with token counts but no cost: agentgateway had no price for the model, \
+             so it charged nothing; the model is refused from then on if the request was checked \
+             under the price list in force",
             unpriced_reports.clone(),
         );
         let unpriced_models = Gauge::default();
@@ -294,22 +295,22 @@ impl Default for Metrics {
         let reconciliation_shortfall = Gauge::<f64, AtomicU64>::default();
         registry.register(
             "reconciliation_shortfall_dollars",
-            "Cost agentgateway's cost metric counted that the ledger has not charged, once \
-             reports have had time to arrive (since the comparison's starting point)",
+            "Cost agentgateway's cost metric counted that the ledger has not charged, over the \
+             settled part of the comparison's horizon",
             reconciliation_shortfall.clone(),
         );
         let reconciliation_excess = Gauge::<f64, AtomicU64>::default();
         registry.register(
             "reconciliation_excess_dollars",
-            "Cost the ledger charged beyond what agentgateway's cost metric counted (since the \
-             comparison's starting point)",
+            "Cost the ledger charged beyond what agentgateway's cost metric counted, over the \
+             settled part of the comparison's horizon",
             reconciliation_excess.clone(),
         );
         let reconciliation_alert = Gauge::default();
         registry.register(
             "reconciliation_alert",
-            "1 while the ledger and agentgateway's cost metric disagree by more than the \
-             tolerance",
+            "1 once the ledger and agentgateway's cost metric have disagreed by more than the \
+             tolerance for the settling time, until they agree again",
             reconciliation_alert.clone(),
         );
         let reconciliation_alerts = Counter::default();

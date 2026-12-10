@@ -91,8 +91,9 @@ fn companion_settings(strict: bool) -> String {
         ),
         ("strict = false", format!("strict = {strict}")),
         (
-            "interval_seconds = 15\nsettle_seconds = 60\ntolerance = \"0.01\"",
-            "interval_seconds = 1\nsettle_seconds = 8\ntolerance = \"0.000001\"".to_owned(),
+            "interval_seconds = 15\nsettle_seconds = 60\nhorizon_seconds = 86400\ntolerance = \"0.01\"",
+            "interval_seconds = 1\nsettle_seconds = 8\nhorizon_seconds = 86400\ntolerance = \"0.000001\""
+                .to_owned(),
         ),
     ];
     let mut settings = example;

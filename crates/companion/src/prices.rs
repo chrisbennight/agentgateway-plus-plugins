@@ -9,6 +9,9 @@
 //!   reports the request's token counts but no cost. When a cost report shows this, the model is
 //!   recorded in the `unpriced_models` table, an error is logged and counted
 //!   (`companion_unpriced_model_reports_total`), and every check refuses the model from then on.
+//!   Only a request checked under the price list now in force can do this: a report of a request
+//!   checked under an earlier list (delivered late, after the model was priced) is only logged
+//!   and counted.
 //!   Each instance reads the table every second, so all of them refuse it. The refusal is lifted
 //!   by adding the model's price to the price list (and to agentgateway's configuration, which
 //!   the configuration check enforces) and restarting the service: at startup, every model the
@@ -204,22 +207,46 @@ impl Prices {
         }
     }
 
-    /// Records the models that cost reports showed have no price, given as each report's model
-    /// and request id, so that every instance refuses them. Returns once the records are
-    /// durable; an error means they may not be, and the reports should be sent again.
+    /// Records the models that cost reports showed have no price, so that every instance
+    /// refuses them. Returns once the records are durable; an error means they may not be, and
+    /// the reports should be sent again.
+    ///
+    /// Only a request checked under the price list now in force (its last allowed server check
+    /// recorded this version) shows the model has no price under this list. A report of a
+    /// request checked under another version, such as one queued in the collector before the
+    /// model was priced and delivered after the refusal was lifted, is logged and counted but
+    /// refuses nothing.
     pub async fn record_unpriced(
         &self,
         pool: &Pool,
-        reports: &[(String, String)],
+        reports: &[UnpricedReport],
         metrics: &Metrics,
     ) -> Result<(), Error> {
-        if reports.is_empty() {
-            return Ok(());
-        }
-        // The first request of each model, in a fixed order.
+        let current = self.version();
+        // The first request of each model checked under the current list, in a fixed order.
         let mut first: BTreeMap<&str, &str> = BTreeMap::new();
-        for (model, request_id) in reports {
-            first.entry(model).or_insert(request_id);
+        for report in reports {
+            metrics
+                .unpriced_reports
+                .get_or_create(&ModelLabels {
+                    model: report.model.clone(),
+                })
+                .inc();
+            if report.price_version.as_deref() == current {
+                first.entry(&report.model).or_insert(&report.request_id);
+            } else {
+                tracing::warn!(
+                    model = report.model,
+                    request_id = report.request_id,
+                    request_price_version = report.price_version.as_deref().unwrap_or("none"),
+                    price_version = current.unwrap_or("none"),
+                    "a report without a cost for a request checked under another price list; \
+                     the model is not refused for it"
+                );
+            }
+        }
+        if first.is_empty() {
+            return Ok(());
         }
         let models: Vec<&str> = first.keys().copied().collect();
         let request_ids: Vec<&str> = first.values().copied().collect();
@@ -231,25 +258,19 @@ impl Prices {
                      AS t(model, request_id)
                  ON CONFLICT (model) DO NOTHING
                  RETURNING model",
-                &[&models, &request_ids, &self.version()],
+                &[&models, &request_ids, &current],
             )
             .await?;
         let added: BTreeSet<String> = rows
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<_, _>>()?;
-        for (model, request_id) in reports {
-            metrics
-                .unpriced_reports
-                .get_or_create(&ModelLabels {
-                    model: model.clone(),
-                })
-                .inc();
-            if added.contains(model) {
+        for (model, request_id) in &first {
+            if added.contains(*model) {
                 tracing::error!(
                     model,
                     request_id,
-                    price_version = self.version().unwrap_or("none"),
+                    price_version = current.unwrap_or("none"),
                     "agentgateway has no price for this model, so it charged nothing for the \
                      request; the model is refused from now on. Add its price to the price list \
                      and restart to lift the refusal"
@@ -265,6 +286,15 @@ impl Prices {
         self.add_unpriced(models, metrics);
         Ok(())
     }
+}
+
+/// A report with token counts but no cost: the model its gateway check recorded, the request,
+/// and the price list version its last allowed server check recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpricedReport {
+    pub model: String,
+    pub request_id: String,
+    pub price_version: Option<String>,
 }
 
 #[cfg(test)]
