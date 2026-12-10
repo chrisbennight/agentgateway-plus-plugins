@@ -20,7 +20,12 @@
 //! - the admin interface, which has no sign-in, listens on a loopback address only;
 //! - no MCP or A2A settings, and no backend other than `ai` servers and the companion service's
 //!   own HTTP routes (a plain `host` backend on the host name of the companion service's check
-//!   address);
+//!   address): so no dynamic backend (whose target is read from the request), no backend that
+//!   serves agentgateway's admin interface (`internal`), and no `requestMirror`, which sends a copy
+//!   of each request to a backend with no server check;
+//! - every gateway serves HTTP on its own port, with no `listeners` (whose routes and sign-in
+//!   settings this check does not read) and no TCP or TLS protocol (which carries TCP routes
+//!   that no check sees);
 //! - nothing the check cannot read with certainty: one YAML document, no merge keys (`<<`), and
 //!   only the top-level sections it knows.
 //!
@@ -200,6 +205,14 @@ fn walk(
                             .to_owned(),
                     ));
                 }
+                if name == "requestMirror" {
+                    problems.push(problem(
+                        &here,
+                        "must not be set: the copy of each request goes to a backend with no \
+                         server check and no budget"
+                            .to_owned(),
+                    ));
+                }
                 if name == "extAuthz"
                     && matches!(value, Yaml::Hash(_))
                     && value["host"].as_str() != Some(companion_check)
@@ -332,6 +345,23 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
     for (name, gateway) in gateways {
         let name = name.as_str().unwrap_or("(key that is not text)");
         let base = format!("gateways.{name}");
+        if !gateway["listeners"].is_badvalue() {
+            problems.push(problem(
+                &format!("{base}.listeners"),
+                "must not be set: this check reads the sign-in, the gateway check, and the routes \
+                 of the gateway itself, not of separate listeners"
+                    .to_owned(),
+            ));
+        }
+        let protocol = &gateway["protocol"];
+        if !protocol.is_badvalue() && !matches!(protocol.as_str(), Some("HTTP" | "HTTPS")) {
+            problems.push(problem(
+                &format!("{base}.protocol"),
+                "must be HTTP or HTTPS (or left out): a TCP or TLS gateway carries connections \
+                 that no check sees"
+                    .to_owned(),
+            ));
+        }
         let sign_in = &gateway["jwtAuth"];
         if !matches!(sign_in, Yaml::Hash(_)) {
             problems.push(problem(
@@ -739,6 +769,11 @@ mod tests {
                 edit("      mode: permissive\n", "", 0),
                 "gateways.default.jwtAuth.mode",
             ),
+            // Sign-in that lets a request with an invalid token through without its claims.
+            (
+                edit("mode: permissive", "mode: optional", 0),
+                "gateways.default.jwtAuth.mode",
+            ),
         ];
         for (text, setting) in cases {
             assert_ne!(text, EXAMPLE);
@@ -747,6 +782,120 @@ mod tests {
                 found.iter().any(|found| found == setting),
                 "{setting} not refused; problems: {found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn backends_that_skip_the_server_check_are_refused() {
+        // Each replaces the companion service's own backend, the one plain backend allowed.
+        for (backend, setting) in [
+            // A dynamic backend, whose target comes from the request.
+            ("dynamic: {}", "routes[0].backends[0]"),
+            (
+                "dynamic: {target: 'request.headers[\"x-target\"]'}",
+                "routes[0].backends[0]",
+            ),
+            // agentgateway's own admin interface, which has no sign-in.
+            ("internal: forward", "routes[0].backends[0]"),
+            // A backend named in another section, a service, and an AWS agent runtime.
+            ("backend: elsewhere", "routes[0].backends[0]"),
+            (
+                "service: {name: default/model, port: 80}",
+                "routes[0].backends[0]",
+            ),
+            (
+                "aws: {agentCore: {agentRuntimeArn: example}}",
+                "routes[0].backends[0]",
+            ),
+            // MCP.
+            ("mcp: {targets: []}", "routes[0].backends[0].mcp"),
+        ] {
+            let text = edit("  - host: companion:9100", &format!("  - {backend}"), 0);
+            let found = settings(&text);
+            assert!(
+                found.iter().any(|found| found == setting),
+                "{backend}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_agent_to_agent_and_mirrored_traffic_are_refused() {
+        for (policy, setting) in [
+            ("a2a: {}", "routes[0].policies.a2a"),
+            (
+                "mcpAuthorization: {rules: []}",
+                "routes[0].policies.mcpAuthorization",
+            ),
+            (
+                "mcpAuthentication: {}",
+                "routes[0].policies.mcpAuthentication",
+            ),
+            (
+                "requestMirror: {backend: {host: mock-model-premium:8000}, percentage: 1.0}",
+                "routes[0].policies.requestMirror",
+            ),
+        ] {
+            let text = edit(
+                "- name: companion-paths\n",
+                &format!("- name: companion-paths\n  policies:\n    {policy}\n"),
+                0,
+            );
+            let found = settings(&text);
+            assert!(
+                found.iter().any(|found| found == setting),
+                "{policy}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sections_that_add_listeners_or_backends_are_refused() {
+        // MCP, the `llm` section, TCP routes, agentgateway's web interface, and backends,
+        // services, and policies written outside the routes.
+        for section in [
+            "mcp",
+            "llm",
+            "tcpRoutes",
+            "ui",
+            "backends",
+            "services",
+            "policies",
+            "binds",
+            "routeGroups",
+            "workloads",
+        ] {
+            let text = format!("{EXAMPLE}\n{section}: {{}}\n");
+            assert!(settings(&text).contains(&section.to_owned()), "{section}");
+        }
+    }
+
+    #[test]
+    fn a_gateway_must_serve_http_without_separate_listeners() {
+        let text = edit(
+            "    port: 3000\n",
+            "    port: 3000\n    listeners: [{name: other, routes: []}]\n",
+            0,
+        );
+        assert!(settings(&text).contains(&"gateways.default.listeners".to_owned()));
+        for protocol in ["TCP", "TLS"] {
+            let text = edit(
+                "    port: 3000\n",
+                &format!("    port: 3000\n    protocol: {protocol}\n"),
+                0,
+            );
+            assert!(
+                settings(&text).contains(&"gateways.default.protocol".to_owned()),
+                "{protocol}"
+            );
+        }
+        for protocol in ["HTTP", "HTTPS"] {
+            let text = edit(
+                "    port: 3000\n",
+                &format!("    port: 3000\n    protocol: {protocol}\n"),
+                0,
+            );
+            assert_eq!(check(&text, DEFAULT_COMPANION_CHECK), vec![], "{protocol}");
         }
     }
 

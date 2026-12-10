@@ -32,6 +32,8 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use yaml_rust2::YamlLoader;
 
+mod skip_paths;
+
 /// The repository's root directory, where `compose.yaml` is.
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -825,6 +827,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     );
 
     model_servers_receive_tokens_issued_for_them(&stack, &gateway, &keycloak).await;
+    skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &keycloak).await;
     model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &[&alice, &dave, &api_key])
         .await;
 

@@ -211,6 +211,16 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
         .expect("the example configuration");
     assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
+    // The checks get three seconds instead of the example's 300 ms: fifty concurrent requests
+    // on a small CI machine can take longer than 300 ms to check, and agentgateway then refuses
+    // them itself. This test measures what the budget lets through, not how fast the checks are
+    // (the benchmark measures that), so a timeout would only make it fail for the wrong reason.
+    assert_eq!(
+        example.matches("requestTimeout: 300ms").count(),
+        1,
+        "one shared check timeout"
+    );
+    let example = example.replacen("requestTimeout: 300ms", "requestTimeout: 3s", 1);
     let gateway_config = write_config(
         &stack.project,
         "gateway",

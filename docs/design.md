@@ -77,10 +77,10 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
 | Price overrides | Our price list, keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry becomes a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#the-admin-interface). |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
-| Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is still answered by agentgateway's own list. |
+| Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
 ## How a request flows
 
@@ -160,7 +160,7 @@ the other items, such as token exchange and custom prices.
   The companion service's settings give the time zone, the default budgets of new users, teams,
   and organizations, and initial budgets of named owners, written to Postgres the first time
   they are listed (tested end to end). After that the database holds the budgets: admins change
-  them in [the admin interface](#the-admin-interface), and a later start neither overwrites a
+  them in [the admin interface](#paths-around-the-checks), and a later start neither overwrites a
   change nor adds back a budget an admin removed. Budgets can be exported to a file and imported
   again. Prices are not managed there; they stay a reviewed file.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
@@ -351,6 +351,12 @@ ever come from the route check, because the group routes match any path under `/
   match (tested). Any other request that names no model is refused (tested, with a forged group
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
+- A request to any path other than those and the model APIs the policies have an action for
+  (chat completions, embeddings, Anthropic messages, and KServe's inference, model metadata,
+  and readiness paths) is refused with 404, whatever model it names. The group routes match any
+  path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
+  a chat completion, so without this rule other APIs would reach a server group (tested; see
+  [Paths around the checks](#paths-around-the-checks)).
 - When a server check refuses an attempt, that server receives nothing and the caller gets the
   check's answer (tested with a refused failover attempt).
 
@@ -378,30 +384,135 @@ that model's server is called, but it depends on an internal name, and the check
 skipped when the model is reached through `llm.virtualModels`, which is how the `llm` section
 fails over (both checked by hand). Route matches accept no CEL expression.
 
-## The admin interface
+## Paths around the checks
 
-The companion service's admin interface changes budgets and blocks users and teams, so it is a
-path around the checks unless it is closed to everyone but admins:
+No path through the deployment lets a caller reach a model, or change the gateway's
+configuration, without sign-in, the Cedar check, and the budget check. Each way in is either
+covered by the checks, disabled, or an accepted exception listed below with its reason. Test names
+are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless marked otherwise;
+`compose::` tests run the whole Compose stack, and the "paths around the checks" part of
+`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed` is in
+[`tests/compose/skip_paths.rs`](../crates/behaviour-tests/tests/compose/skip_paths.rs).
+
+**Covered by every check:**
+
+- **Chat completions, embeddings, and KServe inference.** Sign-in, then the gateway check
+  (Cedar), then the server check before every attempt (Cedar and budgets)
+  (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`). Chat and
+  embedding calls are charged; KServe inference is not charged yet, because agentgateway reports
+  no cost for it and the price list that will price it is still to come (see the cost section
+  above), so KServe use alone cannot use up a dollar budget today.
+- **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
+  to a chat completion for the example servers, and the call is charged
+  (`compose::` stack test, through `paths_around_the_checks_are_closed`).
+- **KServe model metadata and readiness** (`/v2/models/{name}`, `.../ready`). Sign-in, Cedar's
+  `list` action at both checks, and budgets with money left at the server check. They are not
+  charged, because they do not run the model.
+- **The model lists** (`/v1/models`, `/models`). Sign-in at the gateway check, then the companion
+  service answers with only the models Cedar allows, recording each decision
+  (`compose::` stack test; `first_slice::the_model_list_shows_each_caller_only_the_models_they_may_use`).
+  A list runs no model, so there is no budget to check.
+- **KServe's server-level paths** (`/v2`, `/v2/health/live`, `/v2/health/ready`). Sign-in at the
+  gateway check; they go to the companion service, which does not serve them yet (501), and reach
+  no model.
+- **Requests over HTTP/2 without TLS.** A request asking to upgrade to it (`Upgrade: h2c`) is
+  answered over HTTP/1.1, because agentgateway ignores HTTP/2 upgrades since 1.8.0 (advisory
+  GHSA-865q-jmwq-g7g3; the pinned release is 1.8.1), and a request that speaks HTTP/2 from its
+  first byte is accepted by the listener; both are checked like any other request: 401 without a
+  credential, and with one, sent on only after both checks (`compose::` stack test). agentgateway
+  then speaks HTTP/2 to the model server as well, which the example servers do not, so in the
+  example stack such a request fails with 503 after its checks; callers should use HTTP/1.1.
+
+**Disabled:**
+
+- **APIs this deployment does not check and price.** Images, audio, files, uploads, batches,
+  fine-tuning, vector stores, moderations, the Responses API, legacy completions, realtime,
+  rerank, token counting, and every other path that is not one of the model APIs above. The
+  gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever
+  model the body names and whichever policy the companion service is configured with (the unit
+  tests of `crates/companion/src/check/routing.rs`; `compose::` stack test). Supporting one means
+  adding its path to the companion service's actions, to `policies.ai.routes`, and to the
+  policies, and making sure its cost is reported.
+- **One model by its id** (`/v1/models/{id}`, `/models/{id}`). Refused with 404 at the gateway
+  check (same tests). Serving it would take a prefix route to the companion service and a
+  single-model variant of the model list; the list already tells a client which models it may
+  use, so this is left until a client needs it.
+- **MCP and agent-to-agent (A2A).** The configuration check refuses every MCP or A2A setting and
+  the `mcp` section (`gateway-config-check` unit tests), and their usual paths (`/mcp`, `/sse`,
+  `/`, `/.well-known/agent.json`, `/.well-known/agent-card.json`) are refused at the gateway
+  check and reach no backend (`compose::` stack test).
+- **Backends other than checked model servers.** The configuration check allows only `ai`
+  backends whose every server has a server check, and a plain `host` backend only to the
+  companion service. It refuses dynamic backends (whose target comes from the request; advisory
+  GHSA-8qfj-9cv9-8898 let such a route reach loopback addresses in 1.7.0), the `internal` backend
+  that serves agentgateway's admin interface, named backends and services, `requestMirror` (a
+  copy of each request to an unchecked backend), TCP and TLS gateways, separate `listeners`, and
+  the sections that add any of these, such as `tcpRoutes`, `llm`, `backends`, and `ui`
+  (`gateway-config-check` unit tests).
+- **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
+  on to the server, which could turn the connection into a tunnel no check sees. The companion
+  service refuses any request with an `upgrade` header at both checks with 400
+  (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
+  which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
+- **Unsafe settings.** The configuration check refuses a failure mode that allows requests, a
+  decision cache, `jwtAuth` in any mode but `permissive` (including `optional` and `strict`), a
+  missing gateway or server check, a check sent anywhere but the companion service, and identity
+  metadata that does not come from agentgateway's own verification (`gateway-config-check` unit
+  tests; `compose::the_configuration_check_refuses_each_forbidden_setting_by_name`). The Compose
+  stack runs the check before agentgateway starts and never starts the gateway with a refused file
+  (`compose::` stack test).
+- **agentgateway's admin interface** (port 15000), which has no sign-in and can change keys,
+  budgets, and models. It listens on the container's loopback address only, the configuration
+  check refuses any other address, the port is not published, and a model server on the gateway's
+  network cannot reach it (`compose::` stack test). If it is ever exposed, put sign-in in front of
+  it.
+
+**Accepted exceptions:**
+
+- **agentgateway's readiness and metrics ports** (15021 and 15020) have no sign-in and listen on
+  every interface of the container, because Docker's health check and the comparison of the
+  ledger with the cost metric need them. They are read-only, are not published on the host, and
+  are reachable only from the containers on the gateway's private networks, which include the
+  model servers (`compose::` stack test). The metrics are counts, durations, token counts, and
+  costs; they carry no credential.
+- **The companion service's ports** (checks on 9000, cost reports on 4317, HTTP on 9100) have no
+  sign-in of their own: a check request carries the identity agentgateway verified, and a cost
+  report charges budgets. In the Compose stack they listen on every interface of the companion's
+  container, and the containers sharing a network with it are agentgateway, the collector and
+  Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
+  the model servers cannot reach them (`compose::` stack test). Anything that can reach them
+  must be trusted like the gateway itself.
+- **Editing the configuration file of a running gateway.** agentgateway reloads edits without
+  the configuration check, which runs only when the stack starts (see `compose.yaml`). Changing
+  the file needs access to the host, and the stack should be stopped to change it.
+- **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
+  path to a model, but its admin console can change which roles and teams a user's token claims.
+  Its demo administrator password must be replaced outside local testing.
+
+**Covered by its own sign-in: the companion service's admin interface.** It changes budgets and
+blocks users and teams, so it is closed to everyone but admins:
 
 - **Its own port.** It listens on `admin.listen` (127.0.0.1:9200 by default), not on the gateway's
-  listener or agentgateway's admin port, and the gateway has no route to it; a request for it
+  listener or agentgateway's admin port, and the gateway has no route to it: a request for it
   through the gateway gets no answer from it (`compose::admin` stack test). The example stack
   publishes the port on 127.0.0.1 only, from a network of its own that holds only the companion
   service.
 - **Its own sign-in.** The gateway is not in front of it, so the companion service verifies each
-  admin's access token itself: a signature by a key the issuer publishes, used only with the
-  algorithms that key is for; the issuer, audience, expiry, and start of validity; and the
-  accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
+  admin's access token itself: a signature by a key the issuer publishes over https (plain http
+  only with a per-issuer opt-in meant for the demo stack, warned about at startup), used only
+  with the algorithms that key is for; the issuer, audience, expiry, and start of validity; and
+  the accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
   minutes or for an unknown key (at most once a minute); when they cannot be had, it refuses with
   503 rather than guess. Only a claim value on the allow list (`sign_in.admin_claims`) grants a
   role: admin (changes) or viewer (reads only). Every API endpoint refuses a request without a
   valid token with 401, a valid token without a listed claim with 403, and a viewer on every
   changing endpoint with 403 (tested for every endpoint the OpenAPI document lists, against
-  Postgres with a fake identity provider and end to end with Keycloak).
-- **Every change is recorded** in an append-only table next to the audit log, in the same
-  transaction as the change, with the admin, the time, and the target before and after. A change
-  is made only at the version of the target the admin read, so the record says exactly what it
-  replaced.
+  Postgres with a fake identity provider, `companion::admin`, and end to end with Keycloak,
+  `compose::admin`).
+- **Every change is recorded** in a table next to the audit log, under the same rule (no change,
+  no removal of a record younger than six months), in the same transaction as the change, with
+  the admin, the time, and the target before and after. A change is made only at the version of
+  the target the admin read, so the record says exactly what it replaced.
 - **Changes apply from the next request.** Nothing the checks read is cached: blocked flags are
   read at every gateway check and budgets at every server check, so a change applies at every
   instance from the first check that starts after the API answers.

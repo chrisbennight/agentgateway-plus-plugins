@@ -35,6 +35,12 @@ tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-
 tonic = { version = "0.14.9", default-features = false, features = ["channel", "router", "server", "transport", "gzip"] }
 
 [dev-dependencies]
+# An HTTP/2 client without TLS, for the test that speaks HTTP/2 to the gateway from the first
+# byte. All three are already in the lockfile through the HTTP and gRPC crates; reqwest's own
+# HTTP/2 support would add a TLS stack.
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http2"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 # SHA-256, to write test API keys in the hashed form agentgateway accepts. Already in the lockfile
 # through the RSA and token crates.
 sha2 = "0.11.3"

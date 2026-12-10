@@ -33,8 +33,10 @@ server group"), and every setting the project relies on is explained by a commen
 
   Each route retries 500, 502, 503, and 504 with `attempts: 2`. Where a route has a fallback
   priority group (`general`, `kserve-fraud`), a failing server fails over within the request; the
-  single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`;
-  the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
+  single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`
+  (chat completions, embeddings, and Anthropic messages, which agentgateway translates to chat
+  completions for these servers; the gateway check refuses every other path before a route is
+  chosen); the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
   the path for KServe), and the same three identity entries. The `premium` group and each KServe
   group exchange the caller's token for one addressed to that group (`jwt.rawToken.unredacted()`,
@@ -46,7 +48,8 @@ server group"), and every setting the project relies on is explained by a commen
   model in every accepted body; access log export over OpenTelemetry with `agw_plus.request_id`;
   `config.standardAttributes.user`; custom prices in `config.modelCatalog`, keyed by provider and
   model; the admin port bound to the container's loopback address; `config.session.key:
-  disabled`. MCP and A2A are not configured.
+  disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
+  lists every way into the deployment and what stops it.
 
 The model groups match the example Cedar policies in [`examples/cedar`](../cedar/README.md).
 
