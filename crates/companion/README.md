@@ -498,9 +498,10 @@ In the spending metrics, `user` is `issuer#subject` and is empty for an API key;
 `organization` are empty when the caller has none; `model` is the configured model name. Each
 instance counts the charges it made, from when it started, so sum them across instances
 (`sum by (team) (rate(companion_spend_dollars_total[1h]))`, for example). They have one series for
-every combination that has spent money, so with many users they are large; drop the `user` label
-when scraping (a Prometheus `labeldrop` relabelling rule) if only teams and organizations are
-needed. A request whose report carries no cost (a model without a price, or a KServe call) is not
+every combination that has spent money, so with many users they are large. Do not drop the `user`
+label while scraping: series that then share their labels overwrite each other and counts are
+lost. To keep fewer series for long, add up with a recording rule instead, such as
+`sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result. A request whose report carries no cost (a model without a price, or a KServe call) is not
 charged and not counted.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, and failed exports.

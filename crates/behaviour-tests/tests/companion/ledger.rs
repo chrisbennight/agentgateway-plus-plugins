@@ -134,7 +134,11 @@ async fn the_budget_read_uses_indexes_on_a_filled_ledger() {
                 &Some("user-7"),
                 &Some("blue"),
                 &None::<&str>,
-                &(HOUR as f64),
+                &HOUR,
+                &HOUR,
+                &(HOUR - 22 * 3_600),
+                &(HOUR - 22 * 3_600),
+                &(HOUR - 22 * 3_600 - 6 * 86_400),
             ],
         )
         .await

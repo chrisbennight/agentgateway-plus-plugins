@@ -241,6 +241,8 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         .expect("deploy/agentgateway.image");
     let override_text = format!(
         "services:\n\
+         \x20 postgres:\n\
+         \x20   command: [\"postgres\", \"-c\", \"track_commit_timestamp=on\"]\n\
          \x20 companion:\n\
          \x20   volumes:\n\
          \x20     - type: bind\n\
@@ -418,64 +420,70 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         }
     }
     charged(&stack, 22 + allowed_in_burst).await;
-    // When each charge was made, and when each server check of the burst team allowed one, in
-    // seconds since the epoch.
-    let charges: Vec<(f64, i64)> = stack
-        .sql(
-            "SELECT extract(epoch FROM c.charged_at), c.cost_nanos FROM charges c \
-             JOIN audit_log a ON a.request_id = c.request_id AND a.point = 'gateway' \
-             WHERE a.team_id = 'burst' ORDER BY c.charged_at",
-        )
-        .lines()
-        .map(|line| {
-            let (at, cost) = line.split_once('|').expect("two columns");
-            (at.parse().expect("a time"), cost.parse().expect("a cost"))
-        })
+    // What the burst cost, judged from commit times and audit records:
+    //
+    // - Postgres records when each charge's transaction committed (the stack's Postgres runs
+    //   with `track_commit_timestamp` on for this test). Ordering the burst team's charges by
+    //   commit time finds the commit that first brought its spending to the limit.
+    // - A server check's audit record holds the time the check arrived, before it read the
+    //   budgets. Each read is one statement at read committed, so it sees every transaction
+    //   committed before it began. A check that arrived after the crossing commit therefore saw
+    //   the budget used up and refused, so no allow may be recorded after it. Both times come
+    //   from the same host clock (the containers share the kernel's), and a commit becomes
+    //   visible a moment after its time is taken, which 10 ms allows for.
+    // - The requests that could still be admitted are those whose last allowed server check was
+    //   recorded no later than that commit and whose own charge was not committed before it:
+    //   the requests not yet charged when the budget ran out. The overspend is at most their
+    //   cost.
+    let measured = stack.sql(&format!(
+        "WITH burst AS ( \
+             SELECT c.request_id, c.cost_nanos, pg_xact_commit_timestamp(c.xmin) AS committed \
+             FROM charges c \
+             JOIN audit_log g ON g.request_id = c.request_id \
+               AND g.point = 'gateway' AND g.allowed \
+             WHERE g.team_id = 'burst'), \
+         running AS ( \
+             SELECT committed, sum(cost_nanos) OVER (ORDER BY committed) AS total FROM burst), \
+         crossed AS ( \
+             SELECT min(committed) AS at FROM running WHERE total >= {BURST_LIMIT_NANOS}), \
+         in_flight AS ( \
+             SELECT b.cost_nanos FROM burst b, crossed \
+             WHERE b.committed >= crossed.at \
+               AND (SELECT max(s.recorded_at) FROM audit_log s \
+                    WHERE s.request_id = b.request_id AND s.point = 'server' AND s.allowed) \
+                   <= crossed.at) \
+         SELECT (SELECT sum(cost_nanos) FROM burst), \
+                (SELECT coalesce(sum(cost_nanos), 0) FROM in_flight), \
+                (SELECT count(*) FROM in_flight), \
+                (SELECT count(*) FROM audit_log s, crossed \
+                 WHERE s.point = 'server' AND s.allowed AND s.team_id = 'burst' \
+                   AND s.recorded_at > crossed.at + interval '10 milliseconds')"
+    ));
+    let numbers: Vec<i64> = measured
+        .trim()
+        .split('|')
+        .map(|value| value.parse().expect("a number"))
         .collect();
-    let spent: i64 = charges.iter().map(|(_, cost)| cost).sum();
-    let mut running = 0;
-    let ran_out = charges
-        .iter()
-        .find(|(_, cost)| {
-            running += cost;
-            running >= BURST_LIMIT_NANOS
-        })
-        .map(|(at, _)| *at)
-        .expect("the burst used the budget up");
-    // The requests not yet charged when the budget ran out: those charged in that moment's
-    // batch or later.
-    let uncharged: Vec<i64> = charges
-        .iter()
-        .filter(|(at, _)| *at >= ran_out)
-        .map(|(_, cost)| *cost)
-        .collect();
+    let [spent, in_flight_cost, in_flight, late_allows] = numbers[..] else {
+        panic!("four numbers: {measured}");
+    };
     let overspend = spent - BURST_LIMIT_NANOS;
     eprintln!(
         "burst: {allowed_in_burst} of 50 allowed across two gateways; spent {spent} nano-dollars \
-         against a limit of {BURST_LIMIT_NANOS}: overspend {overspend} nano-dollars (${:.6}), \
-         the cost of {} requests not yet charged when the budget ran out",
+         against a limit of {BURST_LIMIT_NANOS}: overspend {overspend} nano-dollars (${:.6}); \
+         {in_flight} requests costing {in_flight_cost} were admitted but not yet charged when \
+         the budget ran out",
         overspend as f64 / 1e9,
-        uncharged.len()
     );
     assert!(
-        overspend <= uncharged.iter().sum::<i64>(),
+        overspend > 0,
+        "the burst went over the limit, so the bound is tested"
+    );
+    assert!(
+        overspend <= in_flight_cost,
         "the overspend is at most the cost of the requests not yet charged when the budget ran out"
     );
-    // No server check allowed the team after its budget was seen used up (a second allows for
-    // a check that read the ledger just before the charge committed).
-    let late_allows = stack.sql(&format!(
-        "WITH burst AS ( \
-             SELECT c.charged_at, c.cost_nanos FROM charges c \
-             JOIN audit_log a ON a.request_id = c.request_id AND a.point = 'gateway' \
-             WHERE a.team_id = 'burst'), \
-         running AS ( \
-             SELECT charged_at, sum(cost_nanos) OVER (ORDER BY charged_at) AS total FROM burst), \
-         ran_out AS (SELECT min(charged_at) AS at FROM running WHERE total >= {BURST_LIMIT_NANOS}) \
-         SELECT count(*) FROM audit_log, ran_out \
-         WHERE point = 'server' AND allowed AND team_id = 'burst' \
-           AND recorded_at > ran_out.at + interval '1 second'"
-    ));
-    assert_eq!(late_allows.trim(), "0", "allowed after the budget ran out");
+    assert_eq!(late_allows, 0, "allowed after the budget ran out");
     // Further requests are refused, at both gateways.
     for gateway in [&gateway, &second_gateway] {
         let (status, _, body) = send(gateway, &burst_key, false).await;

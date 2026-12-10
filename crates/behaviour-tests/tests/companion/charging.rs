@@ -280,6 +280,54 @@ async fn charges_count_in_the_periods_of_the_time_zone() {
     assert_eq!(budgets[0].period_end, local_midnight + 86_400);
 }
 
+/// The time zone changes in the middle of a UTC day, from UTC to India, where that day began at
+/// 18:30 UTC the day before. Charges after the change go to the new zone's period row, and the
+/// budget read finds exactly that row, so charges above the limit refuse at once, even though a
+/// row for the same UTC day exists and starts later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_time_zone_mid_day_keeps_reads_and_charges_on_one_row() {
+    let database = Database::migrated().await;
+    let utc = Zone::utc();
+    let india = Zone::named("Asia/Kolkata").expect("zone");
+    // 2026-12-07T12:00:00Z: noon in UTC, 17:30 in India.
+    let noon = HOUR - 10 * 3_600;
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+                 VALUES ('team', 'blue', 'day', 1000);
+             {}{}",
+            allowed(1, noon, None, "{1}"),
+            allowed(2, noon + 60, None, "{1}")
+        ))
+        .await;
+    let blue = Owners {
+        user: None,
+        team: Some("blue".to_owned()),
+        org: None,
+    };
+    // Before the change: 400 in the UTC day.
+    charge(&database.pool, &[report(1, 400)], &utc)
+        .await
+        .expect("charges");
+    // After the change: 1,200 more, above the limit, in India's day.
+    charge(&database.pool, &[report(2, 1_200)], &india)
+        .await
+        .expect("charges");
+    let utc_day = Period::Day.start(noon, &utc).expect("day");
+    let india_day = Period::Day.start(noon, &india).expect("day");
+    assert!(india_day < utc_day);
+    assert_eq!(
+        usage(&database).await,
+        [(1, india_day, 1_200), (1, utc_day, 400)]
+    );
+    let budgets = budgets_for(&database.pool, &blue, noon + 120, &india)
+        .await
+        .expect("read");
+    assert_eq!(budgets[0].period_start, india_day);
+    assert_eq!(budgets[0].spent_nanos, 1_200);
+    assert!(budgets[0].used_up(), "the charges above the limit refuse");
+}
+
 fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {

@@ -8,15 +8,14 @@
 //!   that already exist keep the budgets they have. When the settings leave defaults out, the
 //!   stored defaults are kept, so they can be managed elsewhere.
 //! - **Initial budgets** are added for their named owner only if the owner has no budget with
-//!   the same period yet, so starting again adds nothing, and a budget changed in the database is
+//!   the same period yet (for a custom period: the same length and the same boundaries, whichever
+//!   of its starts is named), so starting again adds nothing, and a budget changed in the database is
 //!   never overwritten. The owner's record is created too if it does not exist, so an owner named
 //!   here never receives the default budgets as well: its budgets are exactly the ones listed
 //!   (plus any added in the database).
 //!
 //! Instances that start at the same time take turns through a Postgres advisory lock, so the
 //! defaults are replaced whole by one instance at a time and an initial budget is added once.
-
-use deadpool_postgres::Pool;
 
 use crate::Error;
 use crate::config::{BudgetEntry, BudgetSettings};
@@ -77,12 +76,13 @@ fn parse_all(
     for (index, entry) in entries.iter().enumerate() {
         let place = format!("{list}[{index}]");
         let spec = parse_entry(entry, zone, named).map_err(|error| format!("{place}: {error}"))?;
-        // Two budgets of one owner with the same period would always be charged the same, so
-        // only the smaller would matter; listing both is a mistake.
+        // Two budgets of one owner with the same periods (custom starts a whole number of
+        // lengths apart count as the same) would always be charged the same, so only the
+        // smaller would matter; listing both is a mistake.
         if specs.iter().any(|other| {
             other.owner_kind == spec.owner_kind
                 && other.owner_id == spec.owner_id
-                && other.period == spec.period
+                && other.period.same_periods(spec.period)
         }) {
             return Err(format!("{place}: the same owner and period are listed twice").into());
         }
@@ -161,8 +161,10 @@ pub struct Applied {
 }
 
 /// Writes the settings' default and initial budgets (see the module documentation).
-pub async fn apply(pool: &Pool, budgets: &Budgets) -> Result<Applied, Error> {
-    let mut client = pool.get().await?;
+pub async fn apply(
+    client: &mut tokio_postgres::Client,
+    budgets: &Budgets,
+) -> Result<Applied, Error> {
     let transaction = client.transaction().await?;
     // Read committed, whatever the database's default, so after waiting for the lock each
     // statement sees what the instance that held it committed.
@@ -230,7 +232,13 @@ pub async fn apply(pool: &Pool, budgets: &Budgets) -> Result<Applied, Error> {
                      WHERE owner_kind = $1::text AND owner_id = $2::text
                        AND period_kind = $3::text
                        AND period_seconds IS NOT DISTINCT FROM $4::bigint
-                       AND period_anchor IS NOT DISTINCT FROM to_timestamp($5::bigint)
+                       -- Custom periods whose starts are a whole number of lengths apart have
+                       -- the same boundaries, so they are the same period. The start is read
+                       -- in whole seconds, as the ledger reads it.
+                       AND ($4::bigint IS NULL OR mod(
+                           floor(extract(epoch FROM period_anchor))::bigint - $5::bigint,
+                           $4::bigint
+                       ) = 0)
                  )",
                 &[
                     &spec.owner_kind.stored(),
@@ -384,6 +392,17 @@ mod tests {
                     vec![
                         entry("team", Some("b"), "day", "1"),
                         entry("team", Some("b"), "day", "2"),
+                    ],
+                ),
+                "budgets.initial[1]",
+            ),
+            // Starts six hours apart, six hours long: the same periods.
+            (
+                settings(
+                    None,
+                    vec![
+                        custom(Some("6h"), Some("2026-01-01T00:00:00")),
+                        custom(Some("6h"), Some("2026-01-01T06:00:00")),
                     ],
                 ),
                 "budgets.initial[1]",

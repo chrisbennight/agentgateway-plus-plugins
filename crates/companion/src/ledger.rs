@@ -132,17 +132,27 @@ impl BudgetDefinition {
 }
 
 /// The budget read: every budget of a user (`$1`), team (`$2`), and organization (`$3`), each
-/// with its latest usage row starting no later than `$4` (seconds since the epoch).
+/// with its usage row for the period that contains `$4`, found by the period's exact start: `$5`
+/// to `$8` are the starts of the current hour, day, week, and month in the configured time zone,
+/// and a custom period's start is counted from its anchor here, all in whole seconds since the
+/// epoch. A charge adds to the row of exactly the start [`Period::start`] gives, so reads and
+/// charges always address the same row.
 pub const BUDGET_READ: &str =
     "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
         floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
         floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos
  FROM budgets b
- LEFT JOIN LATERAL (
-     SELECT period_start, spent_nanos FROM budget_usage
-     WHERE budget_id = b.id AND period_start <= to_timestamp($4)
-     ORDER BY period_start DESC LIMIT 1
- ) u ON true
+ LEFT JOIN budget_usage u
+   ON u.budget_id = b.id
+  AND u.period_start = to_timestamp(CASE b.period_kind
+          WHEN 'hour' THEN $5::bigint
+          WHEN 'day' THEN $6::bigint
+          WHEN 'week' THEN $7::bigint
+          WHEN 'month' THEN $8::bigint
+          ELSE floor(extract(epoch FROM b.period_anchor))::bigint
+               + floor((($4::bigint - floor(extract(epoch FROM b.period_anchor))::bigint)
+                        / b.period_seconds::numeric))::bigint * b.period_seconds
+      END)
  WHERE (b.owner_kind = 'user' AND b.owner_id = $1)
     OR (b.owner_kind = 'team' AND b.owner_id = $2)
     OR (b.owner_kind = 'org' AND b.owner_id = $3)";
@@ -150,11 +160,11 @@ pub const BUDGET_READ: &str =
 /// Reads every budget of the owners, with what has been spent in the period that contains `now`
 /// (seconds since the epoch) in `zone`. One query, sorted by budget id.
 ///
-/// For each budget it reads only the latest period row that starts no later than `now`. If that
-/// row is for an earlier period, the current period has had no charges yet, so its spending is
-/// zero; no period arithmetic is needed in SQL. Rows starting after `now` are ignored, so an
-/// instance whose clock runs ahead and charges the next period early cannot hide this period's
-/// spending.
+/// Each budget's usage row is looked up by the exact start of its current period, the same start
+/// a charge writes to. Any other row (an earlier period, a later one written by an instance
+/// whose clock runs ahead, or a row named by boundaries of a time zone used before) does not
+/// count, so after a change of time zone the current periods start afresh, and reads and charges
+/// still agree.
 ///
 /// A budget the code cannot read fails the whole read, so its owner's checks are refused rather
 /// than allowed without it.
@@ -164,23 +174,45 @@ pub async fn budgets_for(
     now: i64,
     zone: &Zone,
 ) -> Result<Vec<BudgetState>, Error> {
+    let starts = [Period::Hour, Period::Day, Period::Week, Period::Month]
+        .map(|period| period.start(now, zone));
+    let [hour, day, week, month] = starts;
+    let (hour, day, week, month) = (hour?, day?, week?, month?);
     let client = pool.get().await?;
     let statement = client.prepare_cached(BUDGET_READ).await?;
     let rows = client
         .query(
             &statement,
-            &[&owners.user, &owners.team, &owners.org, &(now as f64)],
+            &[
+                &owners.user,
+                &owners.team,
+                &owners.org,
+                &now,
+                &hour,
+                &day,
+                &week,
+                &month,
+            ],
         )
         .await?;
     let mut budgets = Vec::with_capacity(rows.len());
     for row in &rows {
         let definition = BudgetDefinition::from_row(row)?;
-        let latest_start: Option<i64> = row.try_get(7)?;
-        let latest_spent: Option<i64> = row.try_get(8)?;
+        let row_start: Option<i64> = row.try_get(7)?;
+        let row_spent: Option<i64> = row.try_get(8)?;
         let period_start = definition.period.start(now, zone)?;
-        let spent_nanos = match (latest_start, latest_spent) {
+        let spent_nanos = match (row_start, row_spent) {
             (Some(start), Some(spent)) if start == period_start => spent,
-            _ => 0,
+            (None, None) => 0,
+            // The query and the code disagree on where the period starts; refusing is safer
+            // than reading the budget as unspent.
+            _ => {
+                return Err(format!(
+                    "budget {} has a usage row for another period",
+                    definition.id
+                )
+                .into());
+            }
         };
         budgets.push(BudgetState {
             id: definition.id,

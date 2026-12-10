@@ -141,6 +141,21 @@ impl Period {
         }
     }
 
+    /// True when both divide time into the same periods: the same kind, and for custom periods
+    /// the same length with starts a whole number of lengths apart.
+    pub fn same_periods(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::Custom { length, anchor },
+                Self::Custom {
+                    length: other_length,
+                    anchor: other_anchor,
+                },
+            ) => length == other_length && (anchor - other_anchor).rem_euclid(length) == 0,
+            _ => self == other,
+        }
+    }
+
     /// The period as shown to callers, after "per": `hour`, `day`, `week`, `month`, or a custom
     /// length such as `6 hours` or `90 minutes`.
     pub fn describe(self) -> String {
@@ -481,6 +496,17 @@ mod tests {
         assert_eq!(Period::from_parts("custom", Some(i64::MAX), Some(0)), None);
         assert_eq!(Period::from_parts("custom", None, Some(0)), None);
         assert_eq!(Period::from_parts("fortnight", None, None), None);
+    }
+
+    #[test]
+    fn custom_periods_with_starts_whole_lengths_apart_are_the_same() {
+        let custom = |length, anchor| Period::Custom { length, anchor };
+        assert!(custom(30, 0).same_periods(custom(30, 90)));
+        assert!(custom(30, 90).same_periods(custom(30, -30)));
+        assert!(!custom(30, 0).same_periods(custom(30, 10)));
+        assert!(!custom(30, 0).same_periods(custom(60, 0)));
+        assert!(Period::Day.same_periods(Period::Day));
+        assert!(!Period::Day.same_periods(custom(86_400, 0)));
     }
 
     #[test]
