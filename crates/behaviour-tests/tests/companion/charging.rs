@@ -564,3 +564,70 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
         .get(0);
     assert_eq!(charged, 1);
 }
+
+/// A budget removed while a batch is being charged does not fail the batch: the charge waits for
+/// the removal in progress, skips the removed budget, and charges the others. Without the wait,
+/// the charge would read the budget, the removal would commit, and the charge's usage row would
+/// then break its reference to the budget and roll back every charge of the batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch() {
+    let database = Database::migrated().await;
+    let utc = Zone::utc();
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos) VALUES
+                 ('user', 'alice', 'hour', 1000000000),
+                 ('team', 'blue', 'hour', 1000000000);
+             {}",
+            allowed(1, HOUR + 10, Some("alice"), "{1,2}"),
+        ))
+        .await;
+    // An admin's removal of budget 1, in progress: it holds the budget's row.
+    let mut remover = database.pool.get().await.expect("connection");
+    let removal = remover.transaction().await.expect("transaction");
+    removal
+        .execute("SELECT id FROM budgets WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .expect("locked");
+    removal
+        .execute("DELETE FROM budgets WHERE id = 1", &[])
+        .await
+        .expect("removed");
+
+    let pool = database.pool.clone();
+    let charging = tokio::spawn(async move {
+        charge(&pool, &[report(1, 700)], &Zone::utc())
+            .await
+            .map_err(|error| error.to_string())
+    });
+    // The charge waits for the removal's lock.
+    let waiting = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let pool = database.pool.clone();
+        async move {
+            let client = pool.get().await.ok()?;
+            let row = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .ok()?;
+            (row.get::<_, i64>(0) > 0).then_some(())
+        }
+    })
+    .await;
+    assert!(waiting.is_some(), "the charge waits for the removal");
+    removal.commit().await.expect("the removal commits");
+
+    let outcome = charging
+        .await
+        .expect("task")
+        .expect("the batch is charged, not failed");
+    assert_eq!(outcome.charged, 1);
+    let start = Period::Hour.start(HOUR + 10, &utc).expect("start");
+    assert_eq!(
+        usage(&database).await,
+        [(2, start, 700)],
+        "only the remaining budget is charged"
+    );
+}

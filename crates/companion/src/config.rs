@@ -50,8 +50,76 @@ pub struct Config {
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
+    /// The admin interface. Left out, the service runs without one.
+    pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
+}
+
+/// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
+/// in with OAuth access tokens, which the service verifies itself against each issuer's published
+/// signing keys; `sign_in.admin_claims` says which tokens grant which role.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSettings {
+    /// Where the admin interface listens. On this machine only by default.
+    #[serde(default = "default_admin_listen")]
+    pub listen: SocketAddr,
+    /// The issuers whose access tokens are accepted.
+    pub issuers: Vec<AdminIssuer>,
+}
+
+fn default_admin_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9200))
+}
+
+/// One issuer of admins' access tokens.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIssuer {
+    /// The issuer, exactly as in the token's `iss` claim.
+    pub issuer: String,
+    /// Where the issuer publishes its signing keys (a JSON Web Key Set), over https.
+    pub jwks_url: String,
+    /// The audiences accepted: a token must name at least one of them in `aud`.
+    pub audiences: Vec<String>,
+    /// Allows `jwks_url` to be plain http. For a local demo only: anyone who can change the keys
+    /// on the way could sign admin tokens of their own. Off by default, and warned about at
+    /// startup when on.
+    #[serde(default)]
+    pub allow_insecure_http_for_demo: bool,
+}
+
+impl AdminIssuer {
+    /// The key set's URL, checked: https (or plain http when
+    /// `allow_insecure_http_for_demo` is set), with a host, and without a user name, password, or
+    /// fragment.
+    pub fn jwks_url(&self) -> Result<reqwest::Url, Error> {
+        // The parser's message can quote the URL, so it is not passed on.
+        let url = reqwest::Url::parse(&self.jwks_url)
+            .map_err(|_| "jwks_url is not a valid https:// URL")?;
+        if url.scheme() == "http" && !self.allow_insecure_http_for_demo {
+            return Err(
+                "jwks_url must be an https:// URL: over plain http anyone on the way could swap \
+                 the signing keys and sign admin tokens; allow_insecure_http_for_demo = true \
+                 permits http for a local demo only"
+                    .into(),
+            );
+        }
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(
+                "jwks_url must be an https:// URL with a host, and without a user name, \
+                 password, or fragment"
+                    .into(),
+            );
+        }
+        Ok(url)
+    }
 }
 
 /// Where each server listens.
@@ -64,7 +132,8 @@ pub struct Listen {
     /// The OpenTelemetry (OTLP) log receiver for cost reports, over gRPC.
     #[serde(default = "default_cost_reports")]
     pub cost_reports: SocketAddr,
-    /// HTTP: health, readiness, metrics, and the model list, budget, and admin routes.
+    /// HTTP: health, readiness, metrics, and the model list and budget routes. The admin
+    /// interface has its own address, `admin.listen`.
     #[serde(default = "default_http")]
     pub http: SocketAddr,
 }
@@ -182,7 +251,8 @@ pub struct BudgetEntry {
     /// For a custom period only: its length, such as `"6h"`, `"90m"`, or `"1h 30m"`.
     pub length: Option<String>,
     /// For a custom period only: when one of its periods starts, as a local time in
-    /// `time_zone` such as `"2026-01-01T09:00:00"`.
+    /// `time_zone` such as `"2026-01-01T09:00:00"`, or with its offset from UTC such as
+    /// `"2026-01-01T09:00:00-05:00"`.
     pub start: Option<String>,
 }
 
@@ -470,8 +540,56 @@ impl Config {
         if let Some(reconciliation) = &self.reconciliation {
             reconciliation.checked()?;
         }
+        if let Some(admin) = &self.admin {
+            self.check_admin(admin)?;
+        }
         if self.log.level.parse::<tracing::Level>().is_err() {
             return Err("log.level must be error, warn, info, debug, or trace".into());
+        }
+        Ok(())
+    }
+
+    fn check_admin(&self, admin: &AdminSettings) -> Result<(), Error> {
+        if admin.issuers.is_empty() {
+            return Err("admin.issuers lists no issuer, so no admin could sign in".into());
+        }
+        for (index, issuer) in admin.issuers.iter().enumerate() {
+            if !crate::check::identity::is_http_url(&issuer.issuer) {
+                return Err(format!(
+                    "admin.issuers[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
+                )
+                .into());
+            }
+            if admin.issuers[..index]
+                .iter()
+                .any(|other| other.issuer == issuer.issuer)
+            {
+                return Err(format!("admin.issuers[{index}]: the issuer is listed twice").into());
+            }
+            issuer
+                .jwks_url()
+                .map_err(|error| format!("admin.issuers[{index}]: {error}"))?;
+            if issuer.audiences.is_empty() || issuer.audiences.iter().any(String::is_empty) {
+                return Err(format!(
+                    "admin.issuers[{index}]: audiences must list at least one non-empty audience"
+                )
+                .into());
+            }
+        }
+        // A claim from an issuer whose tokens are never verified could grant nothing; listing one
+        // is a mistake.
+        for (index, entry) in self.sign_in.admin_claims.iter().enumerate() {
+            if !admin
+                .issuers
+                .iter()
+                .any(|issuer| issuer.issuer == entry.issuer)
+            {
+                return Err(format!(
+                    "sign_in.admin_claims[{index}]: the issuer is not in admin.issuers, so its \
+                     tokens are not accepted by the admin interface"
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -670,6 +788,54 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_interface_is_off_unless_configured_and_needs_verifiable_issuers() {
+        assert!(Config::parse(MINIMAL).expect("valid").admin.is_none());
+        let admin = |issuer: &str| {
+            format!(
+                "{MINIMAL}\n[admin]\n[[admin.issuers]]\n{issuer}\n\
+                 [[sign_in.admin_claims]]\nissuer = \"https://issuer\"\nclaim = \"roles\"\n\
+                 value = \"gateway-admin\"\nrole = \"admin\"\n"
+            )
+        };
+        let valid = "issuer = \"https://issuer\"\njwks_url = \"https://issuer/keys\"\n\
+                     audiences = [\"gateway\"]";
+        // Plain http only with the demo opt-in.
+        let http = valid.replace("https://issuer/keys", "http://issuer/keys");
+        let error = Config::parse(&admin(&http)).expect_err("http").to_string();
+        assert!(error.contains("allow_insecure_http_for_demo"), "{error}");
+        let demo = Config::parse(&admin(&format!(
+            "{http}\nallow_insecure_http_for_demo = true"
+        )))
+        .expect("http with the demo opt-in");
+        assert!(demo.admin.expect("admin").issuers[0].allow_insecure_http_for_demo);
+        let config = Config::parse(&admin(valid)).expect("valid");
+        let settings = config.admin.expect("admin settings");
+        assert_eq!(settings.listen, "127.0.0.1:9200".parse().unwrap());
+        assert_eq!(settings.issuers[0].audiences, ["gateway"]);
+        for broken in [
+            valid.replace("https://issuer/keys", "ftp://issuer/keys"),
+            valid.replace(
+                "https://issuer/keys",
+                "https://someone:FakeSecret123@issuer/keys",
+            ),
+            valid.replace("https://issuer/keys", "not a url FakeSecret123"),
+            valid.replace("[\"gateway\"]", "[]"),
+            valid.replace("[\"gateway\"]", "[\"\"]"),
+            valid.replace("issuer = \"https://issuer\"", "issuer = \"apikey:blue\""),
+            // The admin claim's issuer is then not one whose tokens are verified.
+            valid.replace("issuer = \"https://issuer\"", "issuer = \"https://other\""),
+            format!("{valid}\n[[admin.issuers]]\n{valid}"),
+        ] {
+            let error = Config::parse(&admin(&broken))
+                .expect_err(&broken)
+                .to_string();
+            assert!(!error.contains("FakeSecret123"), "{error}");
+        }
+        let no_issuers = format!("{MINIMAL}\n[admin]\nissuers = []\n");
+        assert!(Config::parse(&no_issuers).is_err());
+    }
+
+    #[test]
     fn claim_names_can_be_changed() {
         let text = format!("{MINIMAL}\n[sign_in.claims]\norganization = \"org\"\n");
         let config = Config::parse(&text).expect("valid");
@@ -805,6 +971,9 @@ mod tests {
             .expect("a reconciliation")
             .checked()
             .expect("valid");
+        let admin = config.admin.expect("the example has an admin interface");
+        assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
+        assert_eq!(config.sign_in.admin_claims.len(), 2);
     }
 
     #[test]

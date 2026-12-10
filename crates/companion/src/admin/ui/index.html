@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agentgateway-plus admin</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>agentgateway-plus admin</h1>
+  <p class="hint">Every change here is recorded with your name and applies from the next request.
+    The page keeps your token in memory only; reloading it signs you out.</p>
+</header>
+
+<section id="sign-in">
+  <h2>Sign in</h2>
+  <label>Access token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <button id="sign-in-button" type="button">Sign in</button>
+  <p id="who" class="status"></p>
+</section>
+
+<main id="signed-in" hidden>
+  <p id="message" class="status" role="status"></p>
+
+  <section>
+    <h2>Users, teams, and organizations</h2>
+    <div class="row">
+      <select id="records-kind">
+        <option value="users">Users</option>
+        <option value="teams">Teams</option>
+        <option value="organizations">Organizations</option>
+      </select>
+      <input id="records-search" placeholder="Search ids">
+      <button id="records-list" type="button">List</button>
+    </div>
+    <table id="records-table"></table>
+  </section>
+
+  <section>
+    <h2>Budgets</h2>
+    <div class="row">
+      <select id="budgets-owner">
+        <option value="">Every owner</option>
+        <option value="user">User</option>
+        <option value="team">Team</option>
+        <option value="organization">Organization</option>
+      </select>
+      <input id="budgets-owner-id" placeholder="Owner id">
+      <button id="budgets-list" type="button">List</button>
+    </div>
+    <table id="budgets-table"></table>
+    <h3 class="admin-only">Add a budget</h3>
+    <div class="row admin-only">
+      <select id="new-owner">
+        <option value="user">User</option>
+        <option value="team">Team</option>
+        <option value="organization">Organization</option>
+      </select>
+      <input id="new-owner-id" placeholder="Owner id">
+      <select id="new-period">
+        <option>hour</option><option>day</option><option>week</option><option>month</option><option>custom</option>
+      </select>
+      <input id="new-limit" placeholder="Limit in dollars, such as 5.00">
+      <input id="new-length" placeholder="Custom length, such as 6h">
+      <input id="new-start" placeholder="Custom start, such as 2026-01-01T00:00:00">
+      <button id="new-budget" type="button">Add budget</button>
+      <button id="new-default" type="button">Add as default for new owners</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Default budgets of new owners</h2>
+    <button id="defaults-list" type="button">List</button>
+    <table id="defaults-table"></table>
+  </section>
+
+  <section>
+    <h2>A caller's recent requests</h2>
+    <div class="row">
+      <select id="requests-kind"><option value="user">User</option><option value="team">Team</option></select>
+      <input id="requests-id" placeholder="User or team id">
+      <button id="requests-list" type="button">List</button>
+    </div>
+    <table id="requests-table"></table>
+  </section>
+
+  <section>
+    <h2>Audit log</h2>
+    <div class="row">
+      <select id="decisions-by">
+        <option value="request_id">Request id</option>
+        <option value="user">User's latest requests</option>
+        <option value="team">Team's latest requests</option>
+      </select>
+      <input id="decisions-request" placeholder="Request id, user id, or team id">
+      <button id="decisions-list" type="button">Look up</button>
+    </div>
+    <table id="decisions-table"></table>
+    <h3>Admin changes</h3>
+    <button id="changes-list" type="button">Latest changes</button>
+    <table id="changes-table"></table>
+  </section>
+
+  <section>
+    <h2>Export and import budgets</h2>
+    <div class="row">
+      <button id="export" type="button">Export</button>
+      <button id="import" type="button" class="admin-only">Import</button>
+    </div>
+    <textarea id="budget-file" rows="12" spellcheck="false"></textarea>
+  </section>
+</main>
+</body>
+</html>

@@ -2,6 +2,7 @@
 //! image. They run the companion service inside the test process and need Docker, like the
 //! behaviour tests. See the crate README for how to run them.
 
+mod admin;
 mod audit;
 mod budgets;
 mod callers;

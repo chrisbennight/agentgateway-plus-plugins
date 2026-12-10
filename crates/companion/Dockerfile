@@ -27,8 +27,9 @@ USER nonroot:nonroot
 # addresses to 0.0.0.0 to be reachable from outside the container; keep the container itself on a
 # private network. The database password, if any, goes in COMPANION_DATABASE_PASSWORD.
 ENV COMPANION_CONFIG=/etc/companion/companion.toml
-# ext_authz checks (gRPC), cost reports (OTLP over gRPC), and HTTP (health, readiness, metrics).
-EXPOSE 9000 4317 9100
+# ext_authz checks (gRPC), cost reports (OTLP over gRPC), HTTP (health, readiness, metrics), and
+# the admin interface, when the settings turn it on.
+EXPOSE 9000 4317 9100 9200
 # Healthy once migrations are applied and Postgres answers.
 HEALTHCHECK --interval=5s --timeout=3s --start-period=60s CMD ["/usr/local/bin/companion", "--ready"]
 ENTRYPOINT ["/usr/local/bin/companion"]

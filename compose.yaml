@@ -15,21 +15,24 @@
 #   postgres, cedar-pdp   the companion service's database and the Cedar policy service
 #   companion             the companion service (crates/companion), once both are healthy; its
 #                         settings (examples/companion/companion.toml) give the example team its
-#                         one-dollar budget
+#                         one-dollar budget and turn on the admin interface
 #   otel-collector        forwards agentgateway's cost reports to the companion service
 #   keycloak, mock-model, mock-model-fallback, kserve-model
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
 #                         signing keys, and refuses every request while the companion service is
 #                         down
 #
-# Networks: only agentgateway (port 3000) and Keycloak (port 8080, for the demo sign-in) are
-# published, and only on 127.0.0.1. Everything else is on internal networks with no route out
-# and no published port: `gateway-private` joins agentgateway to the companion service, the
-# collector, and Keycloak; `model-private` joins agentgateway to the model servers only, so a
-# model server cannot reach the companion service's unauthenticated check and cost-report ports
-# (the example model servers do not verify tokens, so they need no path to Keycloak either);
-# `companion-private` joins the companion service to Postgres and the Cedar policy service,
-# which nothing else can reach.
+# Networks: only agentgateway (port 3000), Keycloak (port 8080, for the demo sign-in), and the
+# companion service's admin interface (port 9200) are published, and only on 127.0.0.1.
+# Everything else is on internal networks with no route out and no published port:
+# `gateway-private` joins agentgateway to the companion service, the collector, and Keycloak;
+# `model-private` joins agentgateway to the model servers only, so a model server cannot reach
+# the companion service's unauthenticated check and cost-report ports (the example model servers
+# do not verify tokens, so they need no path to Keycloak either); `companion-private` joins the
+# companion service to Postgres and the Cedar policy service, which nothing else can reach.
+# `admin-edge` holds the companion service alone, because Docker publishes ports only from a
+# network that is not internal; no other container is on it. The admin interface is not reached
+# through agentgateway: it verifies admins' tokens itself, and no gateway route leads to it.
 #
 # Images: the project's services and the example servers are built from their Dockerfiles in
 # this repository, again on every `up` (`pull_policy: build`; unchanged layers come from the build
@@ -136,7 +139,10 @@ services:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
       - <<: *price-list
         target: /etc/companion/prices.toml
-    networks: [companion-private, gateway-private]
+    # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.
+    ports:
+      - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
+    networks: [companion-private, gateway-private, admin-edge]
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.
     stop_grace_period: 30s
@@ -279,6 +285,8 @@ networks:
     internal: true
   companion-private:
     internal: true
+  # Only for publishing the admin interface's port (see the top of this file).
+  admin-edge: {}
 
 volumes:
   postgres-data:

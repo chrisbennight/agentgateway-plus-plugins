@@ -63,6 +63,11 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0005_charge_recorded_budgets.sql"),
     },
     Migration {
+        version: 6,
+        name: "admin_interface",
+        sql: include_str!("migrations/0006_admin_interface.sql"),
+    },
+    Migration {
         version: 7,
         name: "prices",
         sql: include_str!("migrations/0007_prices.sql"),

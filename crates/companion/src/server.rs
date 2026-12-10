@@ -34,6 +34,8 @@ pub type ServicePipeline =
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
     pub http: SocketAddr,
+    /// The admin interface, if the settings have one.
+    pub admin: Option<SocketAddr>,
     pub checks: SocketAddr,
     pub cost_reports: SocketAddr,
     /// Resolves when the service stops: `Ok` after a requested shutdown, an error if startup or
@@ -112,6 +114,14 @@ pub async fn start(
     let readiness = Arc::new(Readiness::new(pool.clone()));
     let models = Arc::new(std::sync::OnceLock::new());
     let http_listener = TcpListener::bind(config.listen.http).await?;
+    let admin_listener = match &config.admin {
+        Some(admin) => Some(TcpListener::bind(admin.listen).await?),
+        None => None,
+    };
+    let admin = admin_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()?;
     let checks_listener = TcpListener::bind(config.listen.checks).await?;
     let cost_reports_listener = TcpListener::bind(config.listen.cost_reports).await?;
     let http = http_listener.local_addr()?;
@@ -120,6 +130,9 @@ pub async fn start(
     tracing::info!(address = %http, "HTTP server listening");
     tracing::info!(address = %checks, "check service listening");
     tracing::info!(address = %cost_reports, "cost report receiver listening");
+    if let Some(admin) = admin {
+        tracing::info!(address = %admin, "admin interface listening");
+    }
 
     let (stop_sender, stop) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -138,7 +151,26 @@ pub async fn start(
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future(),
     );
+    // The admin interface answers from the start too, refusing with 503 until migrations are
+    // applied, so it never reads a schema older than the code.
+    let admin_task = match admin_listener {
+        Some(listener) => {
+            let state = crate::admin::AdminState {
+                pool: crate::admin::pool(config.database_connection()?)?,
+                verifier: Arc::new(crate::admin::auth::Verifier::new(&config)?),
+                zone: budgets.zone.clone(),
+                readiness: readiness.clone(),
+            };
+            Some(tokio::spawn(
+                axum::serve(listener, crate::admin::router(state))
+                    .with_graceful_shutdown(stopped(stop.clone()))
+                    .into_future(),
+            ))
+        }
+        None => None,
+    };
 
+    let admin_listening = admin.is_some();
     let finished = tokio::spawn(async move {
         // Startup can wait a long time, for Postgres or for another instance's migration, so a
         // stop requested meanwhile ends it at once.
@@ -193,12 +225,20 @@ pub async fn start(
                 }
             }
         };
-        tracing::info!(
-            time_zone = budgets.zone.name(),
-            default_budgets = ?written.defaults,
-            initial_budgets_added = written.initial_added,
-            "budget settings are in place"
-        );
+        if written.written {
+            tracing::info!(
+                time_zone = budgets.zone.name(),
+                default_budgets = ?written.defaults,
+                initial_budgets_added = written.initial_added,
+                "the settings' budgets are written; from now on the database holds them"
+            );
+        } else if written.ignored_differences {
+            tracing::warn!(
+                "the settings' budgets differ from the stored ones and are ignored: they apply \
+                 only at the first start; change budgets in the admin interface, or import a \
+                 budget file"
+            );
+        }
 
         // Models the price list now prices are no longer refused; then every instance's
         // refusals are read before the first check.
@@ -268,22 +308,32 @@ pub async fn start(
         let mut http = Box::pin(served(http_task));
         let mut checks = Box::pin(served(checks_task));
         let mut cost_reports = Box::pin(served(cost_reports_task));
+        // Without an admin interface, a server that never ends stands in for it.
+        let mut admin = Box::pin(async move {
+            match admin_task {
+                Some(task) => served(task).await,
+                None => std::future::pending().await,
+            }
+        });
         // A server that ends while no stop has been requested ended early. One that ends after
         // the stop has simply stopped first, even if the select sees it before the stop: its
         // result is kept and used in the wait below.
-        let (mut http_done, mut checks_done, mut cost_reports_done) = (None, None, None);
+        let (mut http_done, mut checks_done, mut cost_reports_done, mut admin_done) =
+            (None, None, None, None);
         tokio::select! {
             biased;
             () = stopped(stop.clone()) => {}
             result = &mut http => http_done = Some(result),
             result = &mut checks => checks_done = Some(result),
             result = &mut cost_reports => cost_reports_done = Some(result),
+            result = &mut admin => admin_done = Some(result),
         }
         if !stop_requested(&stop) {
             for (server, done) in [
                 ("HTTP", http_done),
                 ("check", checks_done),
                 ("cost report", cost_reports_done),
+                ("admin", admin_done),
             ] {
                 if let Some(result) = done {
                     return Err(ended_early(server, result));
@@ -313,15 +363,24 @@ pub async fn start(
                 None => cost_reports.await,
             }
         };
+        let admin = async move {
+            match (admin_done, admin_listening) {
+                (Some(result), _) => result,
+                (None, true) => admin.await,
+                // No admin interface: nothing to wait for.
+                (None, false) => Ok(()),
+            }
+        };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports)
+            tokio::join!(http, checks, cost_reports, admin)
         })
         .await
         {
-            Ok((http, checks, cost_reports)) => {
+            Ok((http, checks, cost_reports, admin)) => {
                 http?;
                 checks?;
                 cost_reports?;
+                admin?;
             }
             Err(_) => {
                 return Err(format!(
@@ -335,6 +394,7 @@ pub async fn start(
     });
     Ok(Started {
         http,
+        admin,
         checks,
         cost_reports,
         finished,
