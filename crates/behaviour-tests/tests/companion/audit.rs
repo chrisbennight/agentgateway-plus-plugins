@@ -421,15 +421,24 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
 
     let running = Arc::new(AtomicBool::new(true));
     let answered: Arc<Mutex<Vec<Answered>>> = Arc::default();
-    let refused_unavailable = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Set from the kill until the restarted server accepts connections: only checks refused
+    // or unanswered in that window count as interrupted by the restart.
+    let restarting = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..4 {
-        let (running, answered, refused_unavailable, checks) = (
+        let (running, answered, restarting, interrupted, checks) = (
             running.clone(),
             answered.clone(),
-            refused_unavailable.clone(),
+            restarting.clone(),
+            interrupted.clone(),
             checks.clone(),
         );
+        let count_interruption = move || {
+            if restarting.load(Ordering::SeqCst) {
+                interrupted.fetch_add(1, Ordering::SeqCst);
+            }
+        };
         workers.push(tokio::spawn(async move {
             while running.load(Ordering::SeqCst) {
                 let gateway = ask(
@@ -440,7 +449,7 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
                 let id = match gateway {
                     Some((200, Some(id))) => id,
                     Some((503, _)) | None => {
-                        refused_unavailable.fetch_add(1, Ordering::SeqCst);
+                        count_interruption();
                         // Refused while the database is down; try again shortly.
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         continue;
@@ -460,7 +469,7 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
                     .await
                     {
                         Some((503, _)) | None => {
-                            refused_unavailable.fetch_add(1, Ordering::SeqCst);
+                            count_interruption();
                         }
                         Some((status, _)) => done.push(Answered {
                             request_id: id.clone(),
@@ -487,7 +496,9 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
     };
     assert!(wait_for(150).await.is_some(), "checks are answered");
     let before_restart = count(&answered);
+    restarting.store(true, Ordering::SeqCst);
     database.restart_abruptly().await;
+    restarting.store(false, Ordering::SeqCst);
     let after_restart = count(&answered);
     assert!(
         wait_for(after_restart + 150).await.is_some(),
@@ -505,13 +516,16 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
         .expect("stopped cleanly");
 
     let mut answered = answered.lock().expect("lock").clone();
-    let refused = refused_unavailable.load(Ordering::SeqCst);
+    let refused = interrupted.load(Ordering::SeqCst);
     println!(
         "{} checks answered ({before_restart} before the restart), {refused} refused with 503 \
-         or unanswered while the database was down",
+         or unanswered between the kill and the restarted server accepting connections",
         answered.len()
     );
-    assert!(refused > 0, "the restart interrupted the checks");
+    assert!(
+        refused > 0,
+        "the restart interrupted checks while the server was down"
+    );
     assert!(
         answered.iter().any(|check| check.status == 404),
         "refusals are among the answers"

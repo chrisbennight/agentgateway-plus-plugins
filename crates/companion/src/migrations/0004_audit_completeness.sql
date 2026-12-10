@@ -21,15 +21,23 @@ ALTER TABLE audit_log
     ADD COLUMN price_version text;
 CREATE UNIQUE INDEX audit_log_decision_id ON audit_log (decision_id);
 
--- 'list': the model list's decision, made when the companion service serves a model list to a
--- request the gateway check allowed. It carries that request's id.
+-- 'list': the model list's decisions, made when the companion service serves a model list to a
+-- request the gateway check allowed, under that request's id. A list served has one record per
+-- model asked about, saying whether it was shown and the policy service's reason; a list refused
+-- has one record saying why.
 ALTER TABLE audit_log DROP CONSTRAINT audit_log_point_check;
 ALTER TABLE audit_log ADD CONSTRAINT audit_log_point_check
     CHECK (point IN ('gateway', 'server', 'list'));
--- A model list request's id serves one list, so an id seen in a log cannot be used to read the
--- caller's list again.
-CREATE UNIQUE INDEX audit_log_model_list ON audit_log (request_id)
-    WHERE point = 'list' AND allowed;
+
+-- The model list request ids already used. A model list claims its request id here before it
+-- decides anything, in one statement, so an id serves at most one attempt, whatever its outcome,
+-- and an id seen in a log cannot be used to read the caller's list again. Rows are needed only
+-- for a few seconds after their gateway check (an older id is refused anyway), so a retention job
+-- may delete old ones.
+CREATE TABLE model_list_claims (
+    request_id text PRIMARY KEY,
+    claimed_at timestamptz NOT NULL DEFAULT now()
+);
 
 -- The audit log only grows: no record may be changed, and none younger than six months may be
 -- removed. Six months is the shortest time the EU AI Act (Articles 19 and 26) asks logs of

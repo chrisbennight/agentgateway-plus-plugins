@@ -213,8 +213,9 @@ enough that a lock held on the audit log refuses checks rather than letting them
 Every decision is one row of the `audit_log` table in the service's Postgres database, written
 before the decision is returned (see [The audit writer](#the-audit-writer)). A request has a
 record for its gateway check and one for each server attempt (every retry and fallback), and
-all of them carry the request id the gateway check handed out; a model list adds a record of its
-own under the same id. Each record holds:
+all of them carry the request id the gateway check handed out. A model list adds, under the same
+id, one record per model it asked about, or one record saying why the list was refused (see
+[The model list](#the-model-list)). Each record holds:
 
 | Column | What it says |
 |---|---|
@@ -226,7 +227,7 @@ own under the same id. Each record holds:
 | `action` | What the request asked to do: the policy action (`chat`, `embeddings`, `messages`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
-| `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. |
+| `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
 | `price_version` | The version of the price list that priced the request. Empty for now: agentgateway prices chat and embedding requests from its own configuration, which this service does not read, and KServe calls are not priced yet. |
 
@@ -250,7 +251,11 @@ end, run a job such as this once a day, with a longer interval to keep records l
 
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
+DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 ```
+
+`model_list_claims` holds the model list request ids already used (see
+[The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
 the same request id, so this lists every decision about a request with what it cost:
@@ -271,17 +276,35 @@ the caller may use, in OpenAI's list format (`{"object": "list", "data": [{"id":
 agentgateway sends both paths here through exact-path routes, after the gateway check has
 allowed them. The gateway has removed the caller's token by then, so the service finds the
 caller by the request id the gateway check set: that check's audit record names the caller and
-their roles. The id serves one list only, so an id read from a log cannot be used to read the
-list again; without such an id, the list is refused with 403.
+their roles. Before deciding anything, the list claims the id in the `model_list_claims` table,
+in the same statement that reads the caller, and only within 10 seconds of the gateway check
+(agentgateway sends the request on at once; the margin covers the trip and small clock
+differences between instances, whose clocks should be synchronized). So an id serves at most one
+listing attempt, whatever its outcome (a list refused because the policy service failed uses it
+up too), and an id read from a log is of no use. Of two attempts with one id at the same time,
+the second waits for the first's claim and is refused. A request without an id the gateway check
+handed out, with an id already used, or with one more than 10 seconds old is refused with 403,
+and the refusal is recorded.
 
 The service then asks the Cedar policy service about every model in one AuthZEN batch request
 (`POST /access/v1/evaluations`, action `list`, one entry per model, all evaluated), with the
 same subject as a check, and lists the models it allows. As for a check, anything but a clear
-answer for every model within `timeout_ms` refuses the list with 503, and the decision is
-written to the audit log (point `list`, with the policies' version) before the answer; a list
-whose record cannot be written is refused with 503. The policy service accepts at most 1,000
-questions in one request, so `model_groups` may list at most 1,000 models. With the
-allow-signed-in policy, every model is listed.
+answer for every model within `timeout_ms` refuses the list with 503. Before the answer, the
+audit log gets one record per model asked about (point `list`, action `list`, the model and its
+group, `allowed` true if it was shown, the policy service's reason in `policy_reason`, and the
+policies' version), so the log says which models each caller was shown or not shown, and why;
+a list whose records cannot all be written is refused with 503. To list what a request showed:
+
+```sql
+SELECT model, allowed, policy_reason FROM audit_log
+WHERE request_id = $1 AND point = 'list' ORDER BY model;
+```
+
+The policy service accepts at most 1,000 questions in one request, so `model_groups` may list at
+most 1,000 models. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
+1,000 models): the policy service's largest decision is about 9 KiB, and an ordinary one about
+150 bytes; a larger answer refuses the list with 503. With the allow-signed-in policy, every
+model is listed.
 
 A model missing from the list can still be called by name; the call is checked on its own, so
 hiding a model does not replace checking it.

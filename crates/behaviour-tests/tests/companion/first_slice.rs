@@ -446,13 +446,15 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
     let (status, body) = slice.models("/v1/models", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
-    // Each list is a gateway check and a list decision under the same request id, naming the
-    // caller, the action, and the policies' version.
+    // Each list is a gateway check and one list record per model under the same request id,
+    // naming the caller, the action, whether the model was shown, the policy service's reason,
+    // and the policies' version.
     let client = slice.database.pool.get().await.expect("connection");
     let rows = client
         .query(
-            "SELECT request_id, point, action, user_id, roles::text, allowed, status,
-                    coalesce(policy_version, '-'), decision_id IS NOT NULL
+            "SELECT request_id, point, action, user_id, roles::text, model, allowed, status,
+                    coalesce(policy_version, '-'), coalesce(policy_reason, '-'),
+                    decision_id IS NOT NULL
              FROM audit_log ORDER BY id",
             &[],
         )
@@ -469,41 +471,60 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
                 row.get::<_, Option<&str>>(2),
                 row.get::<_, Option<String>>(3),
                 row.get::<_, Option<&str>>(4),
-                row.get::<_, bool>(5),
-                row.get::<_, i16>(6),
-                row.get::<_, &str>(7),
-                row.get::<_, bool>(8),
+                row.get::<_, Option<&str>>(5),
+                row.get::<_, bool>(6),
+                row.get::<_, i16>(7),
+                row.get::<_, &str>(8),
+                row.get::<_, &str>(9),
+                row.get::<_, bool>(10),
             )
         })
         .collect();
-    let list = |user: &str, roles: &'static str| {
-        [
-            (
-                "gateway",
-                Some("list_models"),
-                Some(user.to_owned()),
-                Some(roles),
-                true,
-                200,
-                "-",
-                true,
-            ),
-            (
+    let list = |user: &str, roles: &'static str, shown: [bool; 4]| {
+        let mut records = vec![(
+            "gateway",
+            Some("list_models"),
+            Some(user.to_owned()),
+            Some(roles),
+            None,
+            true,
+            200,
+            "-",
+            "-",
+            true,
+        )];
+        for (model, shown) in [
+            "fraud-detector",
+            "frontier-large",
+            "general-chat",
+            "general-embed",
+        ]
+        .into_iter()
+        .zip(shown)
+        {
+            records.push((
                 "list",
                 Some("list"),
                 Some(user.to_owned()),
                 Some(roles),
-                true,
+                Some(model),
+                shown,
                 200,
                 version.as_str(),
+                if shown {
+                    "permitted"
+                } else {
+                    "no_permitting_policy"
+                },
                 true,
-            ),
-        ]
+            ));
+        }
+        records
     };
     let mut expected = Vec::new();
     for _ in 0..2 {
-        expected.extend(list(&alice_user, r#"["researcher"]"#));
-        expected.extend(list(&dave_user, "[]"));
+        expected.extend(list(&alice_user, r#"["researcher"]"#, [true; 4]));
+        expected.extend(list(&dave_user, "[]", [false, false, true, true]));
     }
     // The request without sign-in: refused at the gateway check, before any caller is known.
     expected.push((
@@ -511,14 +532,19 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
         Some("list_models"),
         None,
         None,
+        None,
         false,
         401,
+        "-",
         "-",
         true,
     ));
     assert_eq!(summary, expected);
-    for pair in request_ids[..8].chunks(2) {
-        assert!(pair[0].is_some() && pair[0] == pair[1], "{pair:?}");
+    for listing in request_ids[..20].chunks(5) {
+        assert!(
+            listing[0].is_some() && listing.iter().all(|id| *id == listing[0]),
+            "{listing:?}"
+        );
     }
 
     // Straight to the companion service, past the gateway: without a request id, with one no

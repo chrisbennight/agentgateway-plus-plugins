@@ -154,19 +154,38 @@ impl AuditLog {
     }
 }
 
+impl AuditLog {
+    /// Queues every record of `records` and returns once all are durable in Postgres, or with
+    /// the first error once every outcome is known. Queued together, they usually share a batch.
+    pub async fn record_all(&self, records: Vec<AuditRecord>) -> Result<(), Error> {
+        let mut outcomes = Vec::with_capacity(records.len());
+        for record in records {
+            let (waiter, done) = oneshot::channel();
+            self.sender
+                .send((record, waiter))
+                .await
+                .map_err(|_| "the audit log writers have stopped")?;
+            outcomes.push(done);
+        }
+        let mut first_error: Option<Error> = None;
+        for done in outcomes {
+            let error: Option<Error> = match done.await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.into()),
+                Err(_) => Some("an audit log writer stopped before reporting the outcome".into()),
+            };
+            if first_error.is_none() {
+                first_error = error;
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
 impl AuditStage for AuditLog {
     /// Queues `record` and returns once it is durable in Postgres.
     async fn record(&self, record: AuditRecord) -> Result<(), Error> {
-        let (waiter, done) = oneshot::channel();
-        self.sender
-            .send((record, waiter))
-            .await
-            .map_err(|_| "the audit log writers have stopped")?;
-        match done.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => Err("an audit log writer stopped before reporting the outcome".into()),
-        }
+        self.record_all(vec![record]).await
     }
 }
 

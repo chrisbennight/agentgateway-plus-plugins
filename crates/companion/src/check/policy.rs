@@ -67,6 +67,17 @@ pub const API_KEY_SUBJECT_PREFIX: &str = "apikey:";
 /// The largest answer read from the policy service. Its answers are a few hundred bytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
+/// The most bytes read per model from a batch answer. The policy service's largest decision is
+/// about 9 KiB (it lists at most 32 policy ids of at most 256 bytes each, with the version and
+/// reason), and an ordinary one about 150 bytes.
+pub const MAX_DECISION_BYTES: usize = 16 * 1024;
+
+/// The largest batch answer read for `count` models: [`MAX_DECISION_BYTES`] per model and 1 KiB
+/// for the rest. For the 1,000 models the settings allow, that is about 16 MiB.
+pub fn max_listing_bytes(count: usize) -> usize {
+    count * MAX_DECISION_BYTES + 1024
+}
+
 /// The longest policy version or reason accepted from the policy service, in bytes. Both are
 /// short fixed texts; the limit keeps audit records small.
 const MAX_POLICY_TEXT_BYTES: usize = 256;
@@ -90,6 +101,9 @@ impl PolicyStage for AllowSignedIn {
 pub struct Listing {
     /// One answer per model, in the order asked.
     pub allowed: Vec<bool>,
+    /// The policy service's reason for each answer, in the same order; empty when no policy
+    /// service decided or it gave none.
+    pub reasons: Vec<Option<String>>,
     /// The version of the policies that decided, when a policy service decided.
     pub policy_version: Option<String>,
 }
@@ -120,6 +134,7 @@ impl ConfiguredPolicy {
         match self {
             Self::AllowSignedIn(_) => Ok(Listing {
                 allowed: vec![true; models.len()],
+                reasons: vec![None; models.len()],
                 policy_version: None,
             }),
             Self::Cedar(policy) => policy.list(caller, models).await,
@@ -188,13 +203,18 @@ impl CedarAuthzen {
         if models.is_empty() {
             return Ok(Listing {
                 allowed: Vec::new(),
+                reasons: Vec::new(),
                 policy_version: None,
             });
         }
         let request = list_request(caller, models)?;
         let body = match tokio::time::timeout(
             self.timeout,
-            self.post(self.batch_endpoint.clone(), &request),
+            self.post(
+                self.batch_endpoint.clone(),
+                &request,
+                max_listing_bytes(models.len()),
+            ),
         )
         .await
         {
@@ -212,11 +232,21 @@ impl CedarAuthzen {
 
     /// Sends one evaluation request and reads the decision.
     async fn ask(&self, request: &Value) -> Result<PolicyDecision, Error> {
-        read_decision(&self.post(self.endpoint.clone(), request).await?)
+        read_decision(
+            &self
+                .post(self.endpoint.clone(), request, MAX_ANSWER_BYTES)
+                .await?,
+        )
     }
 
-    /// Posts `request` to `endpoint` and returns the body of a 200 answer.
-    async fn post(&self, endpoint: reqwest::Url, request: &Value) -> Result<Vec<u8>, Error> {
+    /// Posts `request` to `endpoint` and returns the body of a 200 answer of at most `limit`
+    /// bytes.
+    async fn post(
+        &self,
+        endpoint: reqwest::Url,
+        request: &Value,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut response = self
             .client
             .post(endpoint)
@@ -234,7 +264,7 @@ impl CedarAuthzen {
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            if body.len() + chunk.len() > limit {
                 return Err("the policy service's answer is too large".into());
             }
             body.extend_from_slice(&chunk);
@@ -415,6 +445,7 @@ pub fn read_listing(body: &[u8], count: usize) -> Result<Listing, Error> {
         return Err("the policy service's batch answer has the wrong number of decisions".into());
     }
     let mut allowed = Vec::with_capacity(count);
+    let mut reasons = Vec::with_capacity(count);
     let mut version: Option<String> = None;
     for entry in answer.evaluations {
         let decision = decision_from(entry)?;
@@ -424,9 +455,11 @@ pub fn read_listing(body: &[u8], count: usize) -> Result<Listing, Error> {
             _ => return Err("the policy service's batch answer names two policy versions".into()),
         }
         allowed.push(decision.verdict == Verdict::Allow);
+        reasons.push(decision.policy_reason);
     }
     Ok(Listing {
         allowed,
+        reasons,
         policy_version: version,
     })
 }
@@ -604,6 +637,7 @@ mod tests {
             read_listing(body.as_bytes(), 2).expect("clear"),
             Listing {
                 allowed: vec![false, true],
+                reasons: vec![None, None],
                 policy_version: Some("v1".to_owned()),
             }
         );
@@ -646,44 +680,130 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_is_one_request_to_the_batch_endpoint() {
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let app = Router::new()
-            .route(
-                EVALUATIONS_PATH,
-                post(
-                    |State(bodies): State<Arc<Mutex<Vec<Value>>>>, body: Bytes| async move {
-                        bodies
-                            .lock()
-                            .unwrap()
-                            .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-                        r#"{"evaluations": [
-                            {"decision": false, "context": {"policy_version": "sha256:v1"}},
-                            {"decision": true, "context": {"policy_version": "sha256:v1"}}
-                        ]}"#
-                    },
-                ),
-            )
-            .with_state(bodies.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
-        let _task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let listing = ConfiguredPolicy::Cedar(stage(address))
+        let service = batch_service(
+            r#"{"evaluations": [
+                {"decision": false, "context": {"policy_version": "sha256:v1",
+                                                "reason": "no_permitting_policy"}},
+                {"decision": true, "context": {"policy_version": "sha256:v1",
+                                               "reason": "permitted"}}
+            ]}"#
+            .to_owned(),
+        )
+        .await;
+        let listing = ConfiguredPolicy::Cedar(stage(service.address))
             .list(&alice(), &models())
             .await
             .expect("answered");
         assert_eq!(listing.allowed, [false, true]);
+        assert_eq!(
+            listing.reasons,
+            [
+                Some("no_permitting_policy".to_owned()),
+                Some("permitted".to_owned())
+            ]
+        );
         assert_eq!(listing.policy_version.as_deref(), Some("sha256:v1"));
-        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert_eq!(service.bodies.lock().unwrap().len(), 1);
         let everything = ConfiguredPolicy::AllowSignedIn(AllowSignedIn)
             .list(&alice(), &models())
             .await
             .expect("decided");
         assert_eq!(everything.allowed, [true, true]);
+        assert_eq!(everything.reasons, [None, None]);
         assert_eq!(everything.policy_version, None);
+    }
+
+    /// A fake policy service whose batch endpoint always gives `answer`.
+    async fn batch_service(answer: String) -> FakeService {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                EVALUATIONS_PATH,
+                post(
+                    |State((answer, bodies)): State<(String, Arc<Mutex<Vec<Value>>>)>,
+                     body: Bytes| async move {
+                        bodies
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                        answer
+                    },
+                ),
+            )
+            .with_state((answer, bodies.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeService {
+            address,
+            bodies,
+            _task: task,
+        }
+    }
+
+    /// The batch answer for `count` models, each decision with `policies` listed policy ids of
+    /// the longest length the policy service allows, and `padding` extra bytes in the answer.
+    fn batch_answer(count: usize, policies: usize, padding: usize) -> String {
+        let ids: Vec<String> = (0..policies)
+            .map(|index| format!("deny-{index:03}-{}", "x".repeat(247)))
+            .collect();
+        let decision = json!({"decision": false, "context": {
+            "policy_version": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "reason": "no_permitting_policy",
+            "policies": ids,
+            "policies_truncated": policies > 0,
+        }});
+        serde_json::to_string(&json!({
+            "evaluations": vec![decision; count],
+            "padding": "x".repeat(padding),
+        }))
+        .expect("serializes")
+    }
+
+    /// A listing of the most models the settings allow is read whole, whether its decisions are
+    /// ordinary or the largest the policy service sends; an answer above the bound is an error.
+    #[tokio::test]
+    async fn a_listing_of_every_allowed_model_is_read_within_its_bound() {
+        let count = crate::config::MAX_MODELS;
+        let models: Vec<(String, String)> = (0..count)
+            .map(|index| (format!("model-{index:04}"), "group".to_owned()))
+            .collect();
+        // Loopback transfers of several MiB need more than a check's time limit.
+        let patient = |address| {
+            CedarAuthzen::new(&CedarSettings {
+                url: format!("http://{address}"),
+                timeout_ms: 30_000,
+            })
+            .expect("stage")
+        };
+        for policies in [0, 32] {
+            let answer = batch_answer(count, policies, 0);
+            assert!(
+                answer.len() <= max_listing_bytes(count),
+                "{} bytes",
+                answer.len()
+            );
+            if policies == 0 {
+                assert!(
+                    answer.len() > MAX_ANSWER_BYTES,
+                    "larger than one answer's limit"
+                );
+            }
+            let service = batch_service(answer).await;
+            let listing = patient(service.address)
+                .list(&alice(), &models)
+                .await
+                .expect("read whole");
+            assert_eq!(listing.allowed, vec![false; count]);
+        }
+        let two = &models[..2];
+        let answer = batch_answer(2, 0, max_listing_bytes(2));
+        let service = batch_service(answer).await;
+        assert!(patient(service.address).list(&alice(), two).await.is_err());
     }
 
     #[test]

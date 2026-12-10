@@ -1096,7 +1096,7 @@ async fn model_servers_receive_tokens_issued_for_them(
 /// ml-platform, researcher) sees every model, and dave and the API key (both team support, no
 /// role) only the general ones: the example Cedar rules decide, and chat and KServe models are
 /// filtered alike. Each list leaves a
-/// gateway record and a list record with the same request id.
+/// gateway record and one list record per model, shown or hidden, with the same request id.
 ///
 /// Then no credential the test used (`credentials`: access tokens and the API key) appears,
 /// whole or as its signature, in any service's log or anywhere in the companion service's
@@ -1148,13 +1148,21 @@ async fn model_lists_are_filtered_and_no_token_is_recorded(
         }
     }
     let lists = stack.sql(
-        "SELECT count(*), count(DISTINCT gateway.request_id) FROM audit_log gateway \
+        "SELECT count(*), count(DISTINCT gateway.request_id), \
+                count(*) FILTER (WHERE NOT list.allowed) \
+         FROM audit_log gateway \
          JOIN audit_log list ON list.request_id = gateway.request_id \
          WHERE gateway.point = 'gateway' AND gateway.action = 'list_models' AND gateway.allowed \
-           AND list.point = 'list' AND list.action = 'list' AND list.allowed \
-           AND list.policy_version IS NOT NULL AND list.decision_id <> gateway.decision_id",
+           AND list.point = 'list' AND list.action = 'list' AND list.model IS NOT NULL \
+           AND list.policy_version IS NOT NULL AND list.policy_reason IS NOT NULL \
+           AND list.decision_id <> gateway.decision_id",
     );
-    assert_eq!(lists.trim(), "6|6", "each list has its two records");
+    // Six lists of the four models; dave and the API key each had two hidden, on both paths.
+    assert_eq!(
+        lists.trim(),
+        "24|6|8",
+        "each list has its gateway record and one record per model"
+    );
 
     let logs = stack.compose(&["logs", "--no-color"]);
     assert!(logs.status.success(), "docker compose logs runs");
