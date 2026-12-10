@@ -57,6 +57,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "audit_completeness",
         sql: include_str!("migrations/0004_audit_completeness.sql"),
     },
+    Migration {
+        version: 5,
+        name: "charge_recorded_budgets",
+        sql: include_str!("migrations/0005_charge_recorded_budgets.sql"),
+    },
 ];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose

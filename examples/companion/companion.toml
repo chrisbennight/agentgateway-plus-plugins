@@ -4,8 +4,8 @@
 #
 # It matches examples/agentgateway/config.yaml (the "general" chat and embedding group, the
 # "premium" chat group, and the "kserve-fraud" KServe group), the example Cedar rules in
-# examples/cedar, and the demo users of examples/keycloak. The one dollar budget is a database
-# row, in budget.sql next to this file.
+# examples/cedar, and the demo users of examples/keycloak, and gives the ml-platform team a
+# budget of one dollar a day.
 
 [listen]
 # On all interfaces of the container, so agentgateway can reach it. Keep the container on a
@@ -32,3 +32,19 @@ kserve-fraud = ["fraud-detector"]
 kind = "cedar"
 url = "http://cedar-pdp:8180"
 timeout_ms = 150
+
+# Budget periods start in this time zone: hours, days (midnight), weeks (Monday), and months
+# (the first). Every instance of the service must use the same one. If it changes, a period that
+# then starts at another moment begins again from zero; one that starts at the same moment (an
+# hour in UTC and in Europe/Berlin, say) keeps what it has spent.
+[budgets]
+time_zone = "UTC"
+
+# The ml-platform team (alice and bob in examples/keycloak) may spend $1.00 a day. Added at the
+# first start; starting again adds nothing, and changing it here does not change the stored
+# budget once it exists.
+[[budgets.initial]]
+owner = "team"
+id = "ml-platform"
+period = "day"
+limit = "1.00"

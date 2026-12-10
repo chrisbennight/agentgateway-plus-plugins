@@ -43,6 +43,8 @@ pub struct Config {
     pub model_groups: BTreeMap<String, Vec<String>>,
     pub policy: Policy,
     #[serde(default)]
+    pub budgets: BudgetSettings,
+    #[serde(default)]
     pub log: Log,
 }
 
@@ -100,6 +102,11 @@ pub struct Database {
     /// How long to wait at startup for Postgres to accept connections, in seconds.
     #[serde(default = "default_startup_wait")]
     pub startup_wait_seconds: u64,
+    /// The most connections open at once for charging cost reports. They are a pool of their
+    /// own, so a burst of checks cannot keep cost reports from being charged, and the other way
+    /// round.
+    #[serde(default = "default_charge_pool_size")]
+    pub charge_pool_size: usize,
 }
 
 fn default_pool_size() -> usize {
@@ -112,6 +119,65 @@ fn default_audit_writers() -> usize {
 
 fn default_startup_wait() -> u64 {
     60
+}
+
+fn default_charge_pool_size() -> usize {
+    4
+}
+
+/// Budgets: the time zone their periods follow, the budgets every new user, team, or
+/// organization receives, and budgets given to named owners at startup. See
+/// [`crate::budgets`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetSettings {
+    /// The IANA time zone in which hours, days, weeks, and months start, and in which custom
+    /// periods' `start` is read. Every instance must use the same one. After a change, a period
+    /// whose start moves to another moment begins again from zero; one whose start is the same
+    /// moment in both zones keeps its spending.
+    #[serde(default = "default_time_zone")]
+    pub time_zone: String,
+    /// The default budgets of new users, teams, and organizations. When given (even empty), they
+    /// replace the stored defaults at startup; when left out, the stored defaults are kept.
+    pub defaults: Option<Vec<BudgetEntry>>,
+    /// Budgets of named users, teams, and organizations, added at startup if the owner has no
+    /// budget with the same period yet. Existing budgets are never changed.
+    #[serde(default)]
+    pub initial: Vec<BudgetEntry>,
+}
+
+fn default_time_zone() -> String {
+    "UTC".to_owned()
+}
+
+impl Default for BudgetSettings {
+    fn default() -> Self {
+        Self {
+            time_zone: default_time_zone(),
+            defaults: None,
+            initial: Vec::new(),
+        }
+    }
+}
+
+/// One budget in the settings file.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetEntry {
+    /// `user`, `team`, or `organization`.
+    pub owner: String,
+    /// The owner's id: `issuer#subject` for a user, the team or organization name otherwise.
+    /// Only for initial budgets; defaults apply to every new owner of their kind.
+    pub id: Option<String>,
+    /// `hour`, `day`, `week`, `month`, or `custom`.
+    pub period: String,
+    /// The most that may be spent in each period, in dollars, as text such as `"5.00"`.
+    pub limit: String,
+    /// For a custom period only: its length, such as `"6h"`, `"90m"`, or `"1h 30m"`.
+    pub length: Option<String>,
+    /// For a custom period only: when one of its periods starts, as a local time in
+    /// `time_zone` such as `"2026-01-01T09:00:00"`.
+    pub start: Option<String>,
 }
 
 /// Which signed-in callers the gateway check accepts.
@@ -328,6 +394,9 @@ impl Config {
         if self.database.pool_size == 0 || self.database.audit_writers == 0 {
             return Err("database.pool_size and database.audit_writers must be at least 1".into());
         }
+        if self.database.charge_pool_size == 0 {
+            return Err("database.charge_pool_size must be at least 1".into());
+        }
         if self.database.audit_writers >= self.database.pool_size {
             return Err(
                 "database.audit_writers must be smaller than database.pool_size, so checks and \
@@ -391,6 +460,7 @@ impl Config {
                 .into());
             }
         }
+        crate::budgets::Budgets::from_settings(&self.budgets)?;
         if self.log.level.parse::<tracing::Level>().is_err() {
             return Err("log.level must be error, warn, info, debug, or trace".into());
         }
@@ -658,6 +728,33 @@ mod tests {
     }
 
     #[test]
+    fn budgets_default_to_utc_with_stored_defaults_kept() {
+        let config = Config::parse(MINIMAL).expect("valid");
+        assert_eq!(config.budgets.time_zone, "UTC");
+        assert_eq!(config.budgets.defaults, None);
+        assert!(config.budgets.initial.is_empty());
+        assert_eq!(config.database.charge_pool_size, 4);
+        let text = format!(
+            "{MINIMAL}\n[budgets]\ntime_zone = \"Europe/Berlin\"\ndefaults = []\n\
+             [[budgets.initial]]\nowner = \"team\"\nid = \"blue\"\nperiod = \"custom\"\n\
+             limit = \"2\"\nlength = \"6h\"\nstart = \"2026-01-01T06:00:00\"\n"
+        );
+        let config = Config::parse(&text).expect("valid");
+        assert_eq!(config.budgets.defaults, Some(Vec::new()));
+        assert_eq!(config.budgets.initial[0].length.as_deref(), Some("6h"));
+        let broken = text.replace("Europe/Berlin", "Europe/Nowhere");
+        let error = Config::parse(&broken).expect_err("refused").to_string();
+        assert!(error.starts_with("budgets.time_zone"), "{error}");
+        let misspelt = text.replace("length =", "lenght =");
+        assert!(Config::parse(&misspelt).is_err());
+        let no_pool = MINIMAL.replace(
+            "url = \"postgres://companion@db:5432/companion\"",
+            "url = \"postgres://companion@db:5432/companion\"\ncharge_pool_size = 0",
+        );
+        assert!(Config::parse(&no_pool).is_err());
+    }
+
+    #[test]
     fn no_more_models_than_one_policy_batch_holds_are_accepted() {
         let names = |count: usize| {
             (0..count)
@@ -683,6 +780,10 @@ mod tests {
     fn the_first_slice_example_settings_are_valid() {
         let config = Config::parse(include_str!("../../../examples/companion/companion.toml"))
             .expect("the example settings are valid");
+        let budgets = crate::budgets::Budgets::from_settings(&config.budgets).expect("budgets");
+        assert_eq!(budgets.initial.len(), 1);
+        assert_eq!(budgets.initial[0].limit_nanos, 1_000_000_000);
+        assert_eq!(budgets.defaults, None);
         assert!(matches!(config.policy, Policy::Cedar(_)));
         let routes = config.model_routes().expect("routes");
         assert_eq!(routes["general-chat"], "general");

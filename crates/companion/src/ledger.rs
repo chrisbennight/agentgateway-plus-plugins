@@ -1,7 +1,7 @@
 //! The spend ledger in Postgres: reading the budgets that apply to a caller, the budget stage of
 //! the check pipeline, and charging the cost of finished requests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
 
 use deadpool_postgres::Pool;
@@ -10,9 +10,9 @@ use tokio_postgres::types::ToSql;
 use crate::Error;
 use crate::check::identity::Caller;
 use crate::check::input::Point;
-use crate::check::pipeline::{BudgetStage, Refusal, Target, Verdict};
+use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
-use crate::period::{Period, rfc3339};
+use crate::period::{Period, Zone};
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub enum OwnerKind {
 impl OwnerKind {
     pub const ALL: [Self; 3] = [Self::User, Self::Team, Self::Org];
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "user" => Some(Self::User),
             "team" => Some(Self::Team),
@@ -89,6 +89,8 @@ pub struct BudgetState {
     pub limit_nanos: i64,
     /// The start of the current period, in seconds since the epoch.
     pub period_start: i64,
+    /// When the current period ends and spending starts again from zero.
+    pub period_end: i64,
     /// What has been charged so far in the current period.
     pub spent_nanos: i64,
 }
@@ -97,11 +99,6 @@ impl BudgetState {
     /// True when nothing is left to spend in the current period.
     pub fn used_up(&self) -> bool {
         self.spent_nanos >= self.limit_nanos
-    }
-
-    /// When the current period ends and spending starts again from zero.
-    pub fn resets_at(&self) -> i64 {
-        self.period.end(self.period_start)
     }
 }
 
@@ -135,29 +132,41 @@ impl BudgetDefinition {
 }
 
 /// The budget read: every budget of a user (`$1`), team (`$2`), and organization (`$3`), each
-/// with its latest usage row starting no later than `$4` (seconds since the epoch).
+/// with its usage row for the period that contains `$4`, found by the period's exact start: `$5`
+/// to `$8` are the starts of the current hour, day, week, and month in the configured time zone,
+/// and a custom period's start is counted from its anchor here, all in whole seconds since the
+/// epoch. A charge adds to the row of exactly the start [`Period::start`] gives, so reads and
+/// charges always address the same row.
 pub const BUDGET_READ: &str =
     "SELECT b.id, b.owner_kind, b.owner_id, b.period_kind, b.period_seconds,
         floor(extract(epoch FROM b.period_anchor))::bigint, b.limit_nanos,
         floor(extract(epoch FROM u.period_start))::bigint, u.spent_nanos
  FROM budgets b
- LEFT JOIN LATERAL (
-     SELECT period_start, spent_nanos FROM budget_usage
-     WHERE budget_id = b.id AND period_start <= to_timestamp($4)
-     ORDER BY period_start DESC LIMIT 1
- ) u ON true
+ LEFT JOIN budget_usage u
+   ON u.budget_id = b.id
+  AND u.period_start = to_timestamp(CASE b.period_kind
+          WHEN 'hour' THEN $5::bigint
+          WHEN 'day' THEN $6::bigint
+          WHEN 'week' THEN $7::bigint
+          WHEN 'month' THEN $8::bigint
+          ELSE floor(extract(epoch FROM b.period_anchor))::bigint
+               + floor((($4::bigint - floor(extract(epoch FROM b.period_anchor))::bigint)
+                        / b.period_seconds::numeric))::bigint * b.period_seconds
+      END)
  WHERE (b.owner_kind = 'user' AND b.owner_id = $1)
     OR (b.owner_kind = 'team' AND b.owner_id = $2)
     OR (b.owner_kind = 'org' AND b.owner_id = $3)";
 
 /// Reads every budget of the owners, with what has been spent in the period that contains `now`
-/// (seconds since the epoch). One query.
+/// (seconds since the epoch) in `zone`. One query, sorted by budget id.
 ///
-/// For each budget it reads only the latest period row that starts no later than `now`. If that
-/// row is for an earlier period, the current period has had no charges yet, so its spending is
-/// zero; no period arithmetic is needed in SQL. Rows starting after `now` are ignored, so an
-/// instance whose clock runs ahead and charges the next period early cannot hide this period's
-/// spending.
+/// Each budget's usage row is looked up by the exact start of its current period, the same start
+/// a charge writes to. Any other row (an earlier period, a later one written by an instance
+/// whose clock runs ahead, or a row named by boundaries of a time zone used before) does not
+/// count. Rows are keyed by the moment a period starts, so after a change of time zone a period
+/// whose start moves begins again from zero, one whose start is the same moment in both zones
+/// keeps its spending, and reads and charges
+/// still agree.
 ///
 /// A budget the code cannot read fails the whole read, so its owner's checks are refused rather
 /// than allowed without it.
@@ -165,24 +174,47 @@ pub async fn budgets_for(
     pool: &Pool,
     owners: &Owners,
     now: i64,
+    zone: &Zone,
 ) -> Result<Vec<BudgetState>, Error> {
+    let starts = [Period::Hour, Period::Day, Period::Week, Period::Month]
+        .map(|period| period.start(now, zone));
+    let [hour, day, week, month] = starts;
+    let (hour, day, week, month) = (hour?, day?, week?, month?);
     let client = pool.get().await?;
     let statement = client.prepare_cached(BUDGET_READ).await?;
     let rows = client
         .query(
             &statement,
-            &[&owners.user, &owners.team, &owners.org, &(now as f64)],
+            &[
+                &owners.user,
+                &owners.team,
+                &owners.org,
+                &now,
+                &hour,
+                &day,
+                &week,
+                &month,
+            ],
         )
         .await?;
     let mut budgets = Vec::with_capacity(rows.len());
     for row in &rows {
         let definition = BudgetDefinition::from_row(row)?;
-        let latest_start: Option<i64> = row.try_get(7)?;
-        let latest_spent: Option<i64> = row.try_get(8)?;
-        let period_start = definition.period.start(now);
-        let spent_nanos = match (latest_start, latest_spent) {
+        let row_start: Option<i64> = row.try_get(7)?;
+        let row_spent: Option<i64> = row.try_get(8)?;
+        let period_start = definition.period.start(now, zone)?;
+        let spent_nanos = match (row_start, row_spent) {
             (Some(start), Some(spent)) if start == period_start => spent,
-            _ => 0,
+            (None, None) => 0,
+            // The query and the code disagree on where the period starts; refusing is safer
+            // than reading the budget as unspent.
+            _ => {
+                return Err(format!(
+                    "budget {} has a usage row for another period",
+                    definition.id
+                )
+                .into());
+            }
         };
         budgets.push(BudgetState {
             id: definition.id,
@@ -191,9 +223,11 @@ pub async fn budgets_for(
             period: definition.period,
             limit_nanos: definition.limit_nanos,
             period_start,
+            period_end: definition.period.end(period_start, zone)?,
             spent_nanos,
         });
     }
+    budgets.sort_by_key(|budget| budget.id);
     Ok(budgets)
 }
 
@@ -202,10 +236,13 @@ pub async fn budgets_for(
 /// request goes, and each attempt is checked on its own.
 ///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
-/// go over by the cost of requests not yet charged when the budget ran out.
+/// go over by the cost of requests not yet charged when the budget ran out. The ids of the
+/// budgets read are recorded with the server check's decision, and a charge goes to exactly
+/// those budgets.
 #[derive(Clone)]
 pub struct LedgerBudgets {
     pub pool: Pool,
+    pub zone: Zone,
 }
 
 impl BudgetStage for LedgerBudgets {
@@ -214,42 +251,52 @@ impl BudgetStage for LedgerBudgets {
         caller: &Caller,
         target: &Target<'_>,
         now: SystemTime,
-    ) -> Result<Verdict, Error> {
+    ) -> Result<BudgetDecision, Error> {
         if *target.point == Point::Gateway {
-            return Ok(Verdict::Allow);
+            return Ok(BudgetDecision {
+                verdict: Verdict::Allow,
+                budget_ids: None,
+            });
         }
         let now = epoch_seconds(now);
-        let budgets = budgets_for(&self.pool, &Owners::of(caller), now).await?;
+        let budgets = budgets_for(&self.pool, &Owners::of(caller), now, &self.zone).await?;
         // When several budgets are used up, the caller must wait for the last of them to reset.
         let blocking = budgets
             .iter()
             .filter(|budget| budget.used_up())
-            .max_by_key(|budget| budget.resets_at());
-        Ok(match blocking {
-            None => Verdict::Allow,
-            Some(budget) => Verdict::Refuse(used_up(budget, now)),
+            .max_by_key(|budget| budget.period_end);
+        Ok(BudgetDecision {
+            verdict: match blocking {
+                None => Verdict::Allow,
+                Some(budget) => Verdict::Refuse(used_up(budget, now, &self.zone)),
+            },
+            budget_ids: Some(budgets.iter().map(|budget| budget.id).collect()),
         })
     }
 }
 
-/// The 429 refusal naming the budget that is used up, its period, and when it resets.
-pub fn used_up(budget: &BudgetState, now: i64) -> Refusal {
-    let resets_at = budget.resets_at();
-    let wait = (resets_at - now).max(1);
+/// The 429 refusal naming the budget that is used up, its period, and when it resets, in the
+/// configured time zone. The owner's id is not shown: an API key's caller may not know their
+/// team's name, and an organization's may be private.
+pub fn used_up(budget: &BudgetState, now: i64, zone: &Zone) -> Refusal {
+    let wait = (budget.period_end - now).max(1);
+    let resets_at = zone.show(budget.period_end);
     let message = format!(
-        "The {} budget of {} per {} is used up. It resets at {}.",
+        "The {} budget of {} per {} is used up. It resets at {resets_at}.",
         budget.owner_kind.shown(),
         format_dollars(budget.limit_nanos),
-        budget.period.name(),
-        rfc3339(resets_at),
+        budget.period.describe(),
     );
     let mut refusal = Refusal::new(429, "budget_exceeded", &message, "");
     refusal.body["error"]["budget"] = serde_json::json!({
         "owner": budget.owner_kind.shown(),
         "period": budget.period.name(),
         "limit": format_dollars(budget.limit_nanos),
-        "resets_at": rfc3339(resets_at),
+        "resets_at": resets_at,
     });
+    if let (Some(length), _) = budget.period.custom_parts() {
+        refusal.body["error"]["budget"]["period_seconds"] = length.into();
+    }
     refusal.reason = format!("budget {} is used up", budget.id);
     refusal
         .headers
@@ -258,43 +305,69 @@ pub fn used_up(budget: &BudgetState, now: i64) -> Refusal {
 }
 
 /// A cost report for one request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub request_id: String,
     pub cost_nanos: i64,
+    /// The token counts the report gives, if any.
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
 }
 
 /// What happened to a batch of cost reports.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChargeOutcome {
     /// Reports charged now.
     pub charged: u64,
     /// Reports for requests already charged, by an earlier batch or earlier in this one.
     pub duplicates: u64,
-    /// Reports whose request id has no gateway allow in the audit log, or whose allow names
-    /// nobody to charge. They are charged to no one and counted for an alert.
+    /// Reports that cannot be charged to anyone: no gateway allow in the audit log for their
+    /// request id, no server allow (no server attempt was allowed, so no model could have
+    /// answered), or a gateway allow that names nobody. They are counted for an alert.
     pub unmatched: u64,
+    /// The requests charged now, for the spending metrics.
+    pub requests: Vec<ChargedRequest>,
 }
 
-/// A charge for one request that was new in this batch, with whom it is charged to.
+/// A request charged now: whom it is charged to, its model, its cost, and its token counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChargedRequest {
+    pub owners: Owners,
+    pub model: Option<String>,
+    pub cost_nanos: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+/// A charge for one request that was new in this batch: its cost, when it started, and the
+/// budgets its last allowed server check recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NewCharge {
     cost_nanos: i64,
     started_at: i64,
-    owners: Owners,
+    budget_ids: Vec<i64>,
 }
 
 /// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
-/// gateway allow, insert a `charges` row for those not yet charged, and return every matched
-/// request with whom it is charged to and whether it was charged now.
+/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, and
+/// return every matched request with whom it is charged to, its model, the budgets its server
+/// check recorded, and whether it was charged now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
                  SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id, a.org_id
+                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id,
+                        a.org_id, a.model, s.budget_ids
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+                 -- The last attempt allowed is the one whose answer was reported. No allowed
+                 -- attempt means no model answered, so nothing can be charged.
+                 JOIN LATERAL (
+                     SELECT budget_ids FROM audit_log
+                     WHERE request_id = i.request_id AND point = 'server' AND allowed
+                     ORDER BY id DESC LIMIT 1
+                 ) s ON true
              ),
              inserted AS (
                  INSERT INTO charges (request_id, cost_nanos, started_at)
@@ -305,38 +378,41 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                  RETURNING request_id
              )
              SELECT m.cost_nanos, floor(extract(epoch FROM m.recorded_at))::bigint,
-                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL
+                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL, m.model,
+                    m.budget_ids, m.request_id
              FROM matched m LEFT JOIN inserted ins USING (request_id)";
 
 /// Charges a batch of cost reports in one transaction.
 ///
 /// Each request is charged once: its row in `charges` is inserted only if absent, and only
-/// requests inserted now add to the budgets. Each new charge adds its cost to every budget of its
-/// user, team, and organization, in the period in which the request started (the time of its
-/// gateway allow in the audit log). If the transaction fails, nothing is charged and the whole
-/// batch can be sent again.
+/// requests inserted now add to the budgets. A request is charged only if the gateway check and
+/// at least one server check allowed it. Its cost is added to exactly the budgets its last
+/// allowed server check read, recorded with that check's decision, in the period (in `zone`) in
+/// which the request started (the time of its gateway allow). A budget added after the check is
+/// not charged, and a budget removed since is skipped. If the transaction fails, nothing is
+/// charged and the whole batch can be sent again.
 ///
 /// Nothing in one report can make the whole batch fail: costs are capped per request when they
 /// are parsed, running totals stop at the largest count rather than overflowing, a budget the
 /// code cannot read is skipped (its owner's checks are refused on the same budget), and a report
 /// whose request cannot be charged to anyone is counted as unmatched.
-///
-/// Two questions are left to the budget work: whether a charge should go to the budgets that
-/// applied when the request was checked rather than those that exist when the report arrives,
-/// and whether a charge should require a server allow and not only a gateway allow. This function
-/// is where either rule would be applied.
-pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Error> {
-    let (request_ids, costs, within_batch_duplicates) = distinct_reports(reports);
+pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<ChargeOutcome, Error> {
+    let (distinct, within_batch_duplicates) = distinct_reports(reports);
+    let request_ids: Vec<&str> = distinct.keys().copied().collect();
+    let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
     let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
     let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
     let mut new_charges = Vec::new();
-    let mut duplicates = within_batch_duplicates;
-    let mut without_owner = 0_u64;
+    let mut outcome = ChargeOutcome {
+        duplicates: within_batch_duplicates,
+        unmatched: (request_ids.len() - rows.len()) as u64,
+        ..ChargeOutcome::default()
+    };
     for row in &rows {
         if !row.try_get::<_, bool>(5)? {
-            duplicates += 1;
+            outcome.duplicates += 1;
             continue;
         }
         let owners = Owners {
@@ -348,48 +424,55 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
             // Checks never allow a request without an identity, so this is a fault in the audit
             // log. The request is recorded as charged, so it is not retried forever, but it adds
             // to no budget; it is counted as unmatched for the alert.
-            without_owner += 1;
+            outcome.unmatched += 1;
             continue;
         }
-        new_charges.push(NewCharge {
-            cost_nanos: row.try_get(0)?,
-            started_at: row.try_get(1)?,
+        let cost_nanos: i64 = row.try_get(0)?;
+        let request_id: &str = row.try_get(8)?;
+        let report = distinct.get(request_id);
+        outcome.requests.push(ChargedRequest {
             owners,
+            model: row.try_get(6)?,
+            cost_nanos,
+            input_tokens: report.and_then(|report| report.input_tokens),
+            output_tokens: report.and_then(|report| report.output_tokens),
+        });
+        // A server check recorded before budgets were recorded with decisions has none.
+        let budget_ids: Option<Vec<i64>> = row.try_get(7)?;
+        new_charges.push(NewCharge {
+            cost_nanos,
+            started_at: row.try_get(1)?,
+            budget_ids: budget_ids.unwrap_or_default(),
         });
     }
-    let outcome = ChargeOutcome {
-        charged: new_charges.len() as u64,
-        duplicates,
-        unmatched: (request_ids.len() - rows.len()) as u64 + without_owner,
-    };
-    if new_charges.is_empty() {
+    outcome.charged = new_charges.len() as u64;
+    let budget_ids: Vec<i64> = new_charges
+        .iter()
+        .flat_map(|charge| charge.budget_ids.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if budget_ids.is_empty() {
         transaction.commit().await?;
         return Ok(outcome);
     }
 
-    let mut owner_kinds = Vec::new();
-    let mut owner_ids = Vec::new();
-    for charge in &new_charges {
-        for (kind, id) in charge.owners.each() {
-            owner_kinds.push(kind.stored());
-            owner_ids.push(id);
-        }
-    }
     let budgets_statement = transaction
         .prepare_cached(
             "SELECT id, owner_kind, owner_id, period_kind, period_seconds,
                     floor(extract(epoch FROM period_anchor))::bigint, limit_nanos
-             FROM budgets
-             WHERE (owner_kind, owner_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+             FROM budgets WHERE id = ANY($1::bigint[])",
         )
         .await?;
     let budget_rows = transaction
-        .query(&budgets_statement, &[&owner_kinds, &owner_ids])
+        .query(&budgets_statement, &[&budget_ids])
         .await?;
-    let mut budgets = Vec::with_capacity(budget_rows.len());
+    let mut budgets = HashMap::with_capacity(budget_rows.len());
     for row in &budget_rows {
         match BudgetDefinition::from_row(row) {
-            Ok(definition) => budgets.push(definition),
+            Ok(definition) => {
+                budgets.insert(definition.id, definition);
+            }
             // A budget the code cannot read is not charged, so it cannot hold up the charges of
             // everyone else in the batch. Its owner's checks fail on the same budget and refuse,
             // so the owner cannot spend while it is broken.
@@ -397,12 +480,12 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
         }
     }
 
-    let additions = usage_additions(&budgets, &new_charges);
-    let mut budget_ids = Vec::with_capacity(additions.len());
+    let additions = usage_additions(&budgets, &new_charges, zone)?;
+    let mut ids = Vec::with_capacity(additions.len());
     let mut period_starts = Vec::with_capacity(additions.len());
     let mut amounts = Vec::with_capacity(additions.len());
     for ((id, start), amount) in additions {
-        budget_ids.push(id);
+        ids.push(id);
         period_starts.push(start);
         amounts.push(amount);
     }
@@ -422,57 +505,80 @@ pub async fn charge(pool: &Pool, reports: &[Report]) -> Result<ChargeOutcome, Er
              )::bigint",
         )
         .await?;
-    let parameters: [&(dyn ToSql + Sync); 3] = [&budget_ids, &period_starts, &amounts];
+    let parameters: [&(dyn ToSql + Sync); 3] = [&ids, &period_starts, &amounts];
     transaction.execute(&upsert, &parameters).await?;
     transaction.commit().await?;
     Ok(outcome)
 }
 
-/// The distinct request ids of a batch, sorted, with their costs, and how many reports repeated
-/// an id already in the batch. The first report of an id wins; a repeat is a duplicate delivery of
-/// the same report. Sorting makes overlapping batches lock their `charges` rows in the same order.
-fn distinct_reports(reports: &[Report]) -> (Vec<String>, Vec<i64>, u64) {
-    let mut first: BTreeMap<&str, i64> = BTreeMap::new();
+/// The distinct reports of a batch by request id, sorted, and how many reports repeated an id
+/// already in the batch. The first report of an id wins; a repeat is a duplicate delivery of the
+/// same report. Sorting makes overlapping batches lock their `charges` rows in the same order.
+fn distinct_reports(reports: &[Report]) -> (BTreeMap<&str, &Report>, u64) {
+    let mut first: BTreeMap<&str, &Report> = BTreeMap::new();
     let mut duplicates = 0;
     for report in reports {
         if first.contains_key(report.request_id.as_str()) {
             duplicates += 1;
         } else {
-            first.insert(&report.request_id, report.cost_nanos);
+            first.insert(&report.request_id, report);
         }
     }
-    let ids = first.keys().map(|id| (*id).to_owned()).collect();
-    let costs = first.into_values().collect();
-    (ids, costs, duplicates)
+    (first, duplicates)
 }
 
 /// How much to add to each (budget, period start) row: each charge counts toward every budget
-/// that applies to its owners, in the period in which its request started. Sorted by key.
+/// its server check recorded that still exists, in the period in which its request started.
+/// Sorted by key.
 fn usage_additions(
-    budgets: &[BudgetDefinition],
+    budgets: &HashMap<i64, BudgetDefinition>,
     charges: &[NewCharge],
-) -> BTreeMap<(i64, i64), i64> {
-    let mut by_owner: HashMap<(OwnerKind, &str), Vec<&BudgetDefinition>> = HashMap::new();
-    for budget in budgets {
-        by_owner
-            .entry((budget.owner_kind, budget.owner_id.as_str()))
-            .or_default()
-            .push(budget);
-    }
+    zone: &Zone,
+) -> Result<BTreeMap<(i64, i64), i64>, Error> {
     let mut additions = BTreeMap::new();
     for charge in charges {
-        for owner in charge.owners.each() {
-            for budget in by_owner.get(&owner).into_iter().flatten() {
-                let total = additions
-                    .entry((budget.id, budget.period.start(charge.started_at)))
-                    .or_insert(0_i64);
-                // Stops at the largest count rather than wrapping around to a negative total; a
-                // budget there is used up either way.
-                *total = total.checked_add(charge.cost_nanos).unwrap_or(i64::MAX);
-            }
+        for id in &charge.budget_ids {
+            let Some(budget) = budgets.get(id) else {
+                continue;
+            };
+            let total = additions
+                .entry((budget.id, budget.period.start(charge.started_at, zone)?))
+                .or_insert(0_i64);
+            // Stops at the largest count rather than wrapping around to a negative total; a
+            // budget there is used up either way.
+            *total = total.checked_add(charge.cost_nanos).unwrap_or(i64::MAX);
         }
     }
-    additions
+    Ok(additions)
+}
+
+/// The caller and model of each request id in `$1` that the gateway check and a server check
+/// allowed.
+pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model
+     FROM audit_log a
+     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
+       AND EXISTS (SELECT 1 FROM audit_log s
+                   WHERE s.request_id = a.request_id AND s.point = 'server' AND s.allowed)";
+
+/// Whom each request was made by, and for which model, by request id, as the gateway allow
+/// recorded them; only for requests a server check allowed, as for charges.
+pub async fn callers_of(
+    pool: &Pool,
+    request_ids: &[&str],
+) -> Result<HashMap<String, (Owners, Option<String>)>, Error> {
+    let client = pool.get().await?;
+    let statement = client.prepare_cached(CALLERS_OF).await?;
+    let rows = client.query(&statement, &[&request_ids]).await?;
+    let mut callers = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let owners = Owners {
+            user: row.try_get(1)?,
+            team: row.try_get(2)?,
+            org: row.try_get(3)?,
+        };
+        callers.insert(row.try_get::<_, String>(0)?, (owners, row.try_get(4)?));
+    }
+    Ok(callers)
 }
 
 /// Seconds since the epoch, rounded down.
@@ -512,20 +618,20 @@ mod tests {
             period: Period::Hour,
             limit_nanos: 100,
             period_start: 3_600,
+            period_end: 7_200,
             spent_nanos: spent,
         }
     }
 
     #[test]
-    fn used_up_means_nothing_left_and_reset_is_the_period_end() {
+    fn used_up_means_nothing_left() {
         assert!(state(100).used_up());
         assert!(!state(99).used_up());
-        assert_eq!(state(100).resets_at(), 7_200);
     }
 
     #[test]
     fn the_refusal_names_the_budget_and_when_it_resets_without_the_owner() {
-        let refusal = used_up(&state(100), 7_000);
+        let refusal = used_up(&state(100), 7_000, &Zone::utc());
         assert_eq!(refusal.status, 429);
         assert_eq!(
             refusal.headers,
@@ -537,10 +643,38 @@ mod tests {
             refusal.body["error"]["budget"]["resets_at"],
             "1970-01-01T02:00:00Z"
         );
+        assert_eq!(
+            refusal.body["error"]["message"],
+            "The team budget of $0.0000001 per hour is used up. It resets at \
+             1970-01-01T02:00:00Z."
+        );
         assert!(!refusal.body.to_string().contains("blue"));
         assert_eq!(refusal.reason, "budget 7 is used up");
         // At the very end of a period the caller still waits at least a second.
-        assert_eq!(used_up(&state(100), 7_200).headers[0].1, "1");
+        assert_eq!(used_up(&state(100), 7_200, &Zone::utc()).headers[0].1, "1");
+    }
+
+    #[test]
+    fn the_refusal_shows_the_reset_in_the_zone_and_a_custom_length() {
+        let custom = BudgetState {
+            owner_kind: OwnerKind::Org,
+            period: Period::Custom {
+                length: 6 * 3_600,
+                anchor: 0,
+            },
+            limit_nanos: 2_000_000_000,
+            period_end: 1_796_668_200,
+            ..state(2_000_000_000)
+        };
+        let india = Zone::named("Asia/Kolkata").expect("zone");
+        let refusal = used_up(&custom, 1_796_660_000, &india);
+        assert_eq!(
+            refusal.body["error"]["message"],
+            "The organization budget of $2.00 per 6 hours is used up. It resets at \
+             2026-12-08T00:00:00+05:30."
+        );
+        assert_eq!(refusal.body["error"]["budget"]["period"], "custom");
+        assert_eq!(refusal.body["error"]["budget"]["period_seconds"], 21_600);
     }
 
     #[test]
@@ -556,95 +690,106 @@ mod tests {
         );
     }
 
-    fn owners(user: Option<&str>, team: &str, org: &str) -> Owners {
-        Owners {
-            user: user.map(str::to_owned),
-            team: Some(team.to_owned()),
-            org: Some(org.to_owned()),
-        }
-    }
-
-    fn budget(id: i64, owner_kind: OwnerKind, owner_id: &str, period: Period) -> BudgetDefinition {
-        BudgetDefinition {
+    fn budget(id: i64, period: Period) -> (i64, BudgetDefinition) {
+        (
             id,
-            owner_kind,
-            owner_id: owner_id.to_owned(),
-            period,
-            limit_nanos: 1_000,
-        }
+            BudgetDefinition {
+                id,
+                owner_kind: OwnerKind::User,
+                owner_id: "alice".to_owned(),
+                period,
+                limit_nanos: 1_000,
+            },
+        )
     }
 
     fn report(id: &str, cost: i64) -> Report {
         Report {
             request_id: id.to_owned(),
             cost_nanos: cost,
+            ..Report::default()
         }
     }
 
     #[test]
     fn a_repeated_report_in_one_batch_is_counted_once_and_ids_are_sorted() {
-        let (ids, costs, duplicates) = distinct_reports(&[
+        let reports = [
             report("c", 3),
             report("a", 5),
             report("b", 7),
             report("a", 5),
             report("a", 9),
-        ]);
-        assert_eq!(ids, vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
-        assert_eq!(costs, vec![5, 7, 3]);
+        ];
+        let (distinct, duplicates) = distinct_reports(&reports);
+        assert_eq!(
+            distinct.keys().copied().collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            distinct
+                .values()
+                .map(|report| report.cost_nanos)
+                .collect::<Vec<_>>(),
+            [5, 7, 3]
+        );
         assert_eq!(duplicates, 2);
     }
 
     #[test]
     fn running_additions_stop_at_the_largest_count_instead_of_wrapping() {
-        let budgets = [budget(1, OwnerKind::User, "alice", Period::Hour)];
+        let budgets = HashMap::from([budget(1, Period::Hour)]);
         let huge = NewCharge {
             cost_nanos: i64::MAX - 10,
             started_at: 0,
-            owners: owners(Some("alice"), "blue", "acme"),
+            budget_ids: vec![1],
         };
         let small = NewCharge {
             cost_nanos: 100,
             ..huge.clone()
         };
-        let additions = usage_additions(&budgets, &[huge, small]);
+        let additions = usage_additions(&budgets, &[huge, small], &Zone::utc()).expect("adds");
         assert_eq!(additions, BTreeMap::from([((1, 0), i64::MAX)]));
     }
 
     #[test]
-    fn each_charge_counts_toward_every_budget_of_its_owners_in_its_starting_period() {
+    fn each_charge_counts_toward_its_recorded_budgets_in_its_starting_period() {
+        let utc = Zone::utc();
         let hour = 1_765_148_400; // The top of an hour.
-        let budgets = [
-            budget(1, OwnerKind::User, "alice", Period::Hour),
-            budget(2, OwnerKind::User, "alice", Period::Week),
-            budget(3, OwnerKind::Team, "blue", Period::Hour),
-            budget(4, OwnerKind::Org, "acme", Period::Month),
-            budget(5, OwnerKind::User, "bob", Period::Hour),
-            // A team named like a user is not charged for that user.
-            budget(6, OwnerKind::Team, "alice", Period::Hour),
-        ];
+        let budgets = HashMap::from([
+            budget(1, Period::Hour),
+            budget(2, Period::Week),
+            budget(3, Period::Hour),
+            budget(4, Period::Month),
+        ]);
         let charges = [
             NewCharge {
                 cost_nanos: 100,
                 started_at: hour + 10,
-                owners: owners(Some("alice"), "blue", "acme"),
+                budget_ids: vec![1, 2, 3, 4],
             },
-            // An API key: a team and an organization, no user.
+            // Its check read only two of the budgets.
             NewCharge {
                 cost_nanos: 30,
                 started_at: hour + 20,
-                owners: owners(None, "blue", "acme"),
+                budget_ids: vec![3, 4],
             },
-            // Started in the previous hour; it counts there even though it is charged now.
+            // Started in the previous hour; it counts there even though it is charged now. Its
+            // check also read a budget removed since, which is skipped.
             NewCharge {
                 cost_nanos: 1,
                 started_at: hour - 1,
-                owners: owners(Some("alice"), "blue", "acme"),
+                budget_ids: vec![1, 2, 3, 4, 99],
+            },
+            // Its check read no budgets.
+            NewCharge {
+                cost_nanos: 5,
+                started_at: hour,
+                budget_ids: Vec::new(),
             },
         ];
-        let additions = usage_additions(&budgets, &charges);
-        let week = Period::Week.start(hour);
-        let month = Period::Month.start(hour);
+        let additions = usage_additions(&budgets, &charges, &utc).expect("adds");
+        let week = Period::Week.start(hour, &utc).expect("week");
+        let month = Period::Month.start(hour, &utc).expect("month");
         let expected = BTreeMap::from([
             ((1, hour), 100),
             ((1, hour - 3_600), 1),

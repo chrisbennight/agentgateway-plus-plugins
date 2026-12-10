@@ -15,6 +15,10 @@ deadpool-postgres = "0.15.0"
 envoy-types = "0.8.0"
 # Request ids, from the operating system's secure random number generator.
 getrandom = "0.4.4"
+# Budget periods in a configured time zone. The time zone database is built in, so every instance
+# of one build agrees on period boundaries whatever the host has installed. Already in the
+# lockfile through serde_with.
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs"] }
 # Asks the Cedar policy service over plain HTTP on the private network, so no TLS backend is
 # compiled in. Already in the lockfile through the behaviour tests.

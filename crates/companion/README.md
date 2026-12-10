@@ -39,6 +39,7 @@ url = "postgres://companion@postgres:5432/companion"   # no password here
 pool_size = 48                # optional
 audit_writers = 4             # optional; must be smaller than pool_size
 startup_wait_seconds = 60     # optional: how long to wait for Postgres at startup
+charge_pool_size = 4          # optional: connections of their own for charging cost reports
 
 # Each server group and the models it serves. A model belongs to at most one group. Group names
 # become the value of the x-agw-plus-model-group header, so they are printable ASCII without spaces.
@@ -72,6 +73,22 @@ role = "admin"                # "admin" may make changes, "viewer" may only read
 issuer = "https://legacy.example"
 token_types = ["JWT"]
 accept_untyped = false
+
+[budgets]                     # optional; see "Budgets" below
+time_zone = "UTC"             # optional: the IANA time zone periods start in; the same on every instance
+
+[[budgets.defaults]]          # optional: what each new user, team, or organization receives
+owner = "user"                # user, team, or organization
+period = "hour"               # hour, day, week, month, or custom
+limit = "0.50"                # dollars, as text
+
+[[budgets.initial]]           # optional: budgets of named owners, added once
+owner = "team"
+id = "ml-platform"            # issuer#subject for a user
+period = "custom"
+length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
+start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
+limit = "2.00"
 
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
@@ -108,7 +125,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
 | Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it); any other request naming no model gets 400. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
-| Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query; a used-up one refuses with 429, a body naming the budget and its reset time, and `retry-after`. | budget charging and limits |
+| Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
 
 The first step that refuses decides, and later steps do not run; the decision is always
@@ -131,8 +148,8 @@ already use:
   then skips, so many first requests at the same time create each record exactly once;
 - copies each default budget of the record's kind from `default_budgets` into `budgets` for each
   record it created, so every new record gets the defaults exactly once. Defaults changed later
-  apply only to records created afterwards; there are no default budgets until rows are added to
-  `default_budgets`;
+  apply only to records created afterwards. The settings file's `budgets.defaults` fill
+  `default_budgets` at startup (see [Budgets](#budgets));
 - reads whether the user or the team is blocked. A blocked caller is refused with 403 and an
   error of type `blocked`, and the audit record names them. Nothing is cached, so a block (setting
   `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
@@ -346,6 +363,61 @@ Each server of a group's `ai` backend has the same policy with `context: {server
 [`crates/behaviour-tests/tests/companion/gateway.rs`](../behaviour-tests/tests/companion/gateway.rs)
 and, with every group and path rule, in the behaviour tests' `model_groups`.
 
+## Budgets
+
+Each budget belongs to a user, a team, or an organization, and has a dollar limit and a period:
+an hour, a day, a week (from Monday), a month, or a custom length counted from a chosen start
+([`src/ledger.rs`](src/ledger.rs), [`src/period.rs`](src/period.rs)).
+
+- **Several budgets apply at once.** At each server check, every budget of the caller's user,
+  team, and organization is read (an API key has a team and maybe an organization, but no user),
+  and one owner may have several, for example $5 an hour and $100 a week. If any is used up the
+  attempt is refused with 429 before it reaches a model. When several are used up, the refusal
+  names the one that resets last. Every charge counts toward every budget the check read, and each
+  budget resets on its own schedule.
+- **Check first, charge after.** Nothing is reserved and no request body is read: the cost is
+  charged when agentgateway's cost report arrives (see [Cost reports](#cost-reports)). A caller can
+  therefore go over a limit by the cost of their requests not yet charged when it ran out.
+- **Periods start in one time zone.** `budgets.time_zone` (an IANA name, UTC by default) decides
+  where hours, days, weeks, and months start, so a daily budget in `Europe/Berlin` resets at
+  midnight in Berlin, and the hours of `Asia/Kolkata` start at half past in UTC. On the days the
+  clocks change, a local day is 23 or 25 hours long. Custom periods count real seconds from their
+  `start` (read as a local time in that zone), whatever the clocks do. The time zone database is
+  built into the service, so every instance of one build agrees. Every instance must use the same
+  time zone: a charge is added to the period its boundaries name. Spending is kept per budget and per period start, as a moment in time. After a change of time
+  zone, a period whose start moves (a day in UTC and a day in India start at different moments)
+  begins again from zero; a period whose start is the same moment in both zones (an hour in UTC and
+  in `Europe/Berlin`, for example) keeps what it has spent.
+  Stored custom periods are not affected, since their boundaries do not depend on the zone; but
+  an initial custom budget's `start` is read in the new zone at the next start, and if that moves
+  its boundaries, a second budget is added beside the old one, which should then be removed.
+- **The refusal says which budget and when it resets**, without naming the owner (an API key's
+  caller may not know its team's name):
+
+  ```json
+  {"error": {"type": "budget_exceeded",
+             "message": "The team budget of $2.00 per 6 hours is used up. It resets at 2026-12-08T00:00:00+05:30.",
+             "budget": {"owner": "team", "period": "custom", "period_seconds": 21600,
+                        "limit": "$2.00", "resets_at": "2026-12-08T00:00:00+05:30"}}}
+  ```
+
+  with a `retry-after` header giving the seconds until then. `owner` is `user`, `team`, or
+  `organization`; `period` is `hour`, `day`, `week`, `month`, or `custom` (with
+  `period_seconds`).
+- **The settings file provides budgets at startup** ([`src/budgets.rs`](src/budgets.rs)), in one
+  transaction that instances starting together take turns at:
+  - `budgets.defaults`, when given (even empty), replace the stored default budgets, which each
+    user, team, or organization receives when first seen. When left out, the stored defaults are
+    kept. Owners seen earlier keep the budgets they have.
+  - `budgets.initial` adds each listed budget of a named owner only if that owner has no budget
+    with the same period yet, so starting again adds nothing and a budget changed in the database
+    is never overwritten. The owner's record is created too, so an owner named here does not also
+    receive the defaults: it has exactly the budgets listed for it (plus any added in the
+    database), never the defaults of its kind, even when its first request comes later.
+
+  Budgets are rows of the `budgets` table (limits in nano-dollars); the admin interface will
+  manage them. Until then, change them in the database.
+
 ## Cost reports
 
 The receiver is an OpenTelemetry (OTLP) log receiver over gRPC ([`src/charging.rs`](src/charging.rs))
@@ -367,14 +439,21 @@ frontendPolicies:
   If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
   a code the collector treats as permanent. Exports compressed with gzip, the collector's default,
   are accepted.
-- Each request is charged once, keyed by its request id, however often its report arrives. The
-  charge is added to every budget of the user, team, and organization recorded with the request's
-  gateway allow, in the period in which the request started; charges are inserted in request id
-  order and running totals updated in key order, so overlapping exports cannot deadlock.
+- Each request is charged once, keyed by its request id, however often its report arrives. A
+  request is charged only if its gateway check and at least one server check allowed it (without
+  an allowed server attempt no model answered). The cost is added to exactly the budgets its last
+  allowed server check read, recorded with that decision in the audit log (`budget_ids`), so a
+  budget added after the check is not charged for it and one removed since is skipped; it counts
+  in the period in which the request started (its gateway allow). Charges are inserted in request
+  id order and running totals updated in key order, so overlapping exports cannot deadlock.
+- Charging uses a connection pool of its own (`database.charge_pool_size`), so a burst of checks
+  cannot keep cost reports from being charged, nor a burst of reports keep checks waiting.
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
   a cost that is not a plain decimal or is above $10,000, is refused and counted; running totals
-  stop at the largest 64-bit count; a report whose request id has no gateway allow is counted as
-  unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+  stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+- Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
+  report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
 
 ## Database migrations
 
@@ -402,8 +481,9 @@ dependency beyond the database client the service already uses.
 
 ## Metrics
 
-`GET /metrics` serves, in the Prometheus text format (labels carry only fixed words, never a
-request value):
+`GET /metrics` serves, in the Prometheus text format. Labels carry only fixed words, except the
+three spending metrics at the end, which carry the user, team, organization, and model each charge
+was recorded under:
 
 | Metric | Labels | Meaning |
 |---|---|---|
@@ -416,6 +496,23 @@ request value):
 | `companion_cost_report_records_total` | `outcome` (`charged`, `duplicate`, `unmatched`, `without_id`, `without_cost`, `rejected`) | Cost report records received. |
 | `companion_cost_report_exports_failed_total` | | Exports answered with `UNAVAILABLE`. |
 | `companion_ready` | | 1 once migrations are applied. |
+| `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
+| `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of requests a server check allowed, when their report gives them, whether or not the report has a cost. |
+
+In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
+`organization` are empty when the caller has none; `model` is the configured model name. Each
+instance counts the charges it made, from when it started, so sum them across instances
+(`sum by (team) (rate(companion_spend_dollars_total[1h]))`, for example). They have one series for
+every combination that has spent money, so with many users they are large. Do not drop the `user`
+label while scraping: series that then share their labels overwrite each other and counts are
+lost. To keep fewer series for long, add up with a recording rule instead, such as
+`sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result.
+
+A report without a cost (a model without a price, or a KServe call) is not charged and adds
+nothing to the dollar and charged-request counters, but the tokens it reports are counted, under
+the caller and model of its gateway allow. Nothing records such a report as seen, so one the
+collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, and failed exports.
 
@@ -585,12 +682,10 @@ model `general-chat` and the embedding model `general-embed`, the `premium` grou
 model `frontier-large`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
 groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); a model in none of them
 gets 404), the Cedar policy service at `cedar-pdp:8180` loaded with
-[`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. The one
-dollar budget is a database row, because budgets have no settings or admin interface yet:
-[`examples/companion/budget.sql`](../../examples/companion/budget.sql) gives the `ml-platform`
-team (alice and bob in [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day; run
-it once the service has created its tables. Running it again adds nothing, so the Compose stack
-([`compose.yaml`](../../compose.yaml)) runs it on every start.
+[`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. Its
+`budgets.initial` gives the `ml-platform` team (alice and bob in
+[`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day, in UTC; it is added at the
+first start, and starting again adds nothing.
 
 With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no
 role) may chat but is refused the KServe model with 403 at the gateway check, and once
@@ -602,13 +697,12 @@ exactly this behind agentgateway.
 
 These belong to later work; the places they plug in are in place:
 
-- **Managing users, teams, and default budgets**: blocking and unblocking, and setting the
-  default budgets, are done in the database until the admin interface is built; the
-  configuration file does not set default budgets yet.
-- **Budget rules**: whether a charge goes to the budgets recorded when the request was checked
-  rather than those that exist when its report arrives, and whether a charge needs a server
-  allow and not only a gateway allow, are decided in `ledger::charge`. KServe calls carry no cost
-  in their reports and are not charged yet.
+- **Managing users, teams, and budgets**: blocking and unblocking, and changing budgets after
+  startup, are done in the database until the admin interface is built.
+- **Prices**: our own price list file, the price version recorded with each charge, refusing
+  models without a price (and a strict mode refusing every model not in the list), and comparing
+  the ledger with agentgateway's cost metric are not built yet. KServe calls carry no cost in
+  their reports and are not charged yet.
 - **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
   id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.

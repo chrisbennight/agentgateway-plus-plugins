@@ -20,6 +20,8 @@
 //! volumes when it ends, also when it fails. A failing test prints the last lines of every
 //! service's log first.
 
+mod budgets;
+
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
@@ -1424,7 +1426,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
          \x20 unclear-policy-service:\n\
          \x20   image: {BUSYBOX}\n\
          \x20   profiles: [unclear-policy-service]\n\
-         \x20   command: [\"sh\", \"-c\", \"while true; do printf '{unclear}' | nc -l -p 8180 > /dev/null; done\"]\n\
+         \x20   command: [\"nc\", \"-lk\", \"-p\", \"8180\", \"-e\", \"printf\", \"{unclear}\"]\n\
          \x20   networks:\n\
          \x20     companion-private:\n\
          \x20       aliases: [cedar-pdp]\n",
@@ -1739,8 +1741,11 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
         assert!(!failure.contains(UNCLEAR), "no answer at all: {failure}");
     }
 
-    // The stand-in that answers unclearly. Until it listens, checks fail as above, so the test
-    // waits until a check has been refused for its answer.
+    // The stand-in that answers unclearly. It keeps listening between connections (`nc -lk`
+    // forks the answer for each one), so once it answers it answers every check. Until it
+    // listens, checks fail as above, so the test waits until a check has been refused for its
+    // answer: the companion service logged a failure, and every failure logged was the unclear
+    // answer (no logged failure yet proves nothing).
     stack.compose_ok(&[
         "--profile",
         "unclear-policy-service",
@@ -1753,11 +1758,8 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     for _ in 0..40 {
         let cutoff = last_audit_id(&stack);
         post(&gateway, chat_path, &alice, chat.clone()).await;
-        if policy_failures(&stack, cutoff)
-            .await
-            .iter()
-            .all(|failure| failure.contains(UNCLEAR))
-        {
+        let failures = policy_failures(&stack, cutoff).await;
+        if !failures.is_empty() && failures.iter().all(|failure| failure.contains(UNCLEAR)) {
             answered = true;
             break;
         }

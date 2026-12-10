@@ -56,6 +56,7 @@ pub fn pipeline(
     metrics: &Arc<Metrics>,
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
+    let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     Ok(Pipeline {
         identity: CallerRecords {
             sign_in: SignInRule::new(&config.sign_in),
@@ -63,7 +64,10 @@ pub fn pipeline(
         },
         routing: ModelRouting::new(config.model_routes()?),
         policy,
-        budget: LedgerBudgets { pool: pool.clone() },
+        budget: LedgerBudgets {
+            pool: pool.clone(),
+            zone: budgets.zone,
+        },
         audit: AuditLog::start(
             crate::audit::writer_pool(
                 config.database_connection()?,
@@ -86,7 +90,14 @@ pub async fn start(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Started, Error> {
     let metrics = Arc::new(Metrics::default());
+    let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let pool = crate::db::pool(config.database_connection()?, config.database.pool_size)?;
+    // Cost reports are charged on connections of their own, so a burst of checks cannot keep
+    // them waiting, nor a burst of reports keep checks waiting.
+    let charge_pool = crate::db::pool(
+        config.database_connection()?,
+        config.database.charge_pool_size,
+    )?;
     let readiness = Arc::new(Readiness::new(pool.clone()));
     let models = Arc::new(std::sync::OnceLock::new());
     let http_listener = TcpListener::bind(config.listen.http).await?;
@@ -146,14 +157,7 @@ pub async fn start(
             {
                 Some(result) => result?,
                 None => {
-                    // The migration may be waiting for another instance's lock inside Postgres;
-                    // cancel it there, so its transaction ends and holds nothing.
-                    if let Err(error) = cancel.cancel_query(tokio_postgres::NoTls).await {
-                        tracing::warn!(
-                            error = %crate::db::describe(&error),
-                            "could not cancel the migration in progress"
-                        );
-                    }
+                    cancel_in_postgres(cancel, "the migration").await;
                     drop(client);
                     stopped_during_startup(&pool, "applying migrations");
                     return Ok(());
@@ -164,6 +168,25 @@ pub async fn start(
             applied = ?applied.applied,
             already_applied = ?applied.already_applied,
             "database migrations are up to date"
+        );
+        let written = {
+            let mut client = pool.get().await?;
+            let cancel = client.cancel_token();
+            match until_stopped(&stop, crate::budgets::apply(&mut client, &budgets)).await {
+                Some(result) => result?,
+                None => {
+                    cancel_in_postgres(cancel, "the budget settings").await;
+                    drop(client);
+                    stopped_during_startup(&pool, "applying the budget settings");
+                    return Ok(());
+                }
+            }
+        };
+        tracing::info!(
+            time_zone = budgets.zone.name(),
+            default_budgets = ?written.defaults,
+            initial_budgets_added = written.initial_added,
+            "budget settings are in place"
         );
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
@@ -183,8 +206,9 @@ pub async fn start(
                 ),
         );
         let receiver = Receiver {
-            pool: pool.clone(),
+            pool: charge_pool.clone(),
             metrics: metrics.clone(),
+            zone: budgets.zone.clone(),
         };
         let cost_reports_task = tokio::spawn(
             Server::builder()
@@ -307,6 +331,19 @@ async fn until_stopped<T>(
         biased;
         () = stopped(stop.clone()) => None,
         result = work => Some(result),
+    }
+}
+
+/// Cancels the statement a startup step left running inside Postgres when a stop abandoned it,
+/// such as a wait for another instance's advisory lock, so its transaction ends and holds
+/// nothing. A failure to cancel is logged; the connection is dropped either way.
+async fn cancel_in_postgres(cancel: tokio_postgres::CancelToken, step: &str) {
+    if let Err(error) = cancel.cancel_query(tokio_postgres::NoTls).await {
+        tracing::warn!(
+            error = %crate::db::describe(&error),
+            step,
+            "could not cancel a startup step in progress"
+        );
     }
 }
 

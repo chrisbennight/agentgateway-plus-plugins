@@ -148,6 +148,15 @@ pub trait PolicyStage: Send + Sync + 'static {
     ) -> impl Future<Output = Result<PolicyDecision, Error>> + Send;
 }
 
+/// What the budget stage decided, and which budgets it read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetDecision {
+    pub verdict: Verdict,
+    /// The ids of every budget that applied, when budgets were read. They are recorded with the
+    /// decision, and a request's cost is charged to those of its last allowed server check.
+    pub budget_ids: Option<Vec<i64>>,
+}
+
 /// Decides whether every budget that applies to the caller has money left at `now`.
 pub trait BudgetStage: Send + Sync + 'static {
     fn check(
@@ -155,7 +164,7 @@ pub trait BudgetStage: Send + Sync + 'static {
         caller: &Caller,
         target: &Target<'_>,
         now: SystemTime,
-    ) -> impl Future<Output = Result<Verdict, Error>> + Send;
+    ) -> impl Future<Output = Result<BudgetDecision, Error>> + Send;
 }
 
 /// Writes a decision durably. Must return only once the record is durable; an error means the
@@ -194,6 +203,9 @@ pub struct AuditRecord {
     /// The version of the price list that priced the request. Always empty for now: this
     /// service has no price list of its own yet.
     pub price_version: Option<String>,
+    /// The budgets the budget stage read, when it ran: the budgets a charge for the request
+    /// goes to.
+    pub budget_ids: Option<Vec<i64>>,
 }
 
 impl AuditRecord {
@@ -218,6 +230,7 @@ impl AuditRecord {
             policy_version: None,
             policy_reason: None,
             price_version: None,
+            budget_ids: None,
         }
     }
 
@@ -416,12 +429,13 @@ where
         if let Verdict::Refuse(refusal) = decision.verdict {
             return Ok(Answer::Refuse(refusal));
         }
-        if let Verdict::Refuse(refusal) = self
+        let budgets = self
             .budget
             .check(&caller, &target, now)
             .await
-            .map_err(failure(Stage::Budget))?
-        {
+            .map_err(failure(Stage::Budget))?;
+        record.budget_ids = budgets.budget_ids;
+        if let Verdict::Refuse(refusal) = budgets.verdict {
             return Ok(Answer::Refuse(refusal));
         }
 
@@ -567,8 +581,11 @@ mod tests {
             _caller: &Caller,
             _target: &Target<'_>,
             _now: SystemTime,
-        ) -> Result<Verdict, Error> {
-            self.verdict()
+        ) -> Result<BudgetDecision, Error> {
+            Ok(BudgetDecision {
+                verdict: self.verdict()?,
+                budget_ids: Some(vec![3, 5]),
+            })
         }
     }
 
@@ -672,6 +689,7 @@ mod tests {
         assert_eq!(record.action, Some("chat"));
         assert_eq!(record.roles.as_deref(), Some(&[][..]));
         assert_eq!(record.price_version, None);
+        assert_eq!(record.budget_ids.as_deref(), Some(&[3, 5][..]));
     }
 
     #[tokio::test]
