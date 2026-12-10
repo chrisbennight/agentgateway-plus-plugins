@@ -227,7 +227,7 @@ impl ExtAuthzServer {
         answer: impl Fn(&CheckRequest) -> Decision + Send + Sync + 'static,
     ) -> Result<Self> {
         let server = Self::start().await?;
-        server.update(|behaviour| behaviour.computed = Some(Arc::new(answer)));
+        server.answer_with(answer);
         Ok(server)
     }
 
@@ -275,6 +275,12 @@ impl ExtAuthzServer {
             behaviour.decision = decision;
             behaviour.computed = None;
         });
+    }
+
+    /// Answers each later check with what `answer` returns for that check request, replacing the
+    /// decision set with [`Self::set_decision`]. Queued answers still come first.
+    pub fn answer_with(&self, answer: impl Fn(&CheckRequest) -> Decision + Send + Sync + 'static) {
+        self.update(|behaviour| behaviour.computed = Some(Arc::new(answer)));
     }
 
     /// Answers the next checks with `decisions`, one each in order, then goes back to the

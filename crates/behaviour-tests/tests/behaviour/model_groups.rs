@@ -26,14 +26,14 @@ use std::time::Duration;
 use behaviour_tests::ext_authz::{
     Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
-use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
+use behaviour_tests::gateway::{ADMIN_PORT, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{
     ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret,
 };
 use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, REPLY_TEXT};
 use behaviour_tests::otlp::{OtlpLogsReceiver, int_attribute, string_attribute};
-use behaviour_tests::wait::poll_until;
+use behaviour_tests::wait::{Gate, poll_until};
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use reqwest::{RequestBuilder, StatusCode};
@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use crate::api_key_metadata::sha256_reference;
 use crate::kserve::{INFER_PATH, JSON_BODY, assert_inference_reply, binary_body};
 use crate::report_support::{COST_FIELD, assert_cost, parse_cost, wait_for_otlp_records};
-use crate::support::send;
+use crate::support::{open_once_out_of_rotation, send, with_long_eviction};
 
 /// The header the gateway check sets to name the requested model's server group.
 const GROUP_HEADER: &str = "x-agw-plus-model-group";
@@ -316,7 +316,7 @@ fn group_route(group: &str, priorities: Vec<Vec<Value>>) -> Value {
             "path": {"pathPrefix": "/v1/"},
             "headers": [{"name": GROUP_HEADER, "value": {"exact": group}}],
         }],
-        // Two retries, because a failed server is still chosen for the first retry; see
+        // Two retries, because a failed server can still be chosen for the first retry; see
         // `server_check_runs_before_every_attempt_including_retries_and_failover`.
         "policies": {
             "retry": {"attempts": 2, "codes": [500, 502, 503, 504]},
@@ -423,6 +423,8 @@ impl Setup {
         });
         let gateway = Gateway::start(json!({
             "config": {
+                // Open to the test, so it can see when a failing server is out of rotation.
+                "adminAddr": format!("0.0.0.0:{ADMIN_PORT}"),
                 // Prices are per million tokens, as decimal text, under `custom`, the provider
                 // name agentgateway reports for `custom` providers.
                 "modelCatalog": [{"inline": {"providers": {"custom": {"models": {
@@ -471,7 +473,7 @@ impl Setup {
                     "backends": [{"host": model_list.address_from_gateway()}],
                 },
                 group_route(GROUP_A, vec![
-                    vec![provider(A_PRIMARY, &a_primary, &server_checks)],
+                    vec![with_long_eviction(provider(A_PRIMARY, &a_primary, &server_checks))],
                     vec![provider(A_FALLBACK, &a_fallback, &server_checks)],
                 ]),
                 group_route(GROUP_B, vec![
@@ -814,9 +816,14 @@ async fn requests_without_a_model_cannot_reach_a_server_group() {
 /// gives the request reaches every attempt's check and the request's log record, so the cost
 /// charged after a failover links to the audit records of all its attempts.
 ///
-/// After an attempt fails, the server is out of rotation for the second and later retries and
-/// for later requests, but the first retry of the same request still goes to it. This held in
-/// every run, with or without a retry backoff, which is why the group routes allow two retries.
+/// A failed attempt does not take its server out of rotation at once: agentgateway does that in
+/// background tasks after the attempt fails. A retry chosen before then still goes to the failed
+/// server, so the first retry may go to a-primary again or to a-fallback, depending on timing;
+/// on a heavily loaded machine every retry could be chosen that early. The test therefore holds
+/// a-primary's answers after its first until the gateway reports it out of rotation (see
+/// `open_once_out_of_rotation`), so a-primary gets one or two attempts and the request's last
+/// attempt always goes to a-fallback. That is also why the group routes allow two retries. Once
+/// out of rotation, a-primary gets no attempts from later requests.
 #[tokio::test(flavor = "multi_thread")]
 async fn server_check_runs_before_every_attempt_including_retries_and_failover() {
     let setup = Setup::start().await;
@@ -832,27 +839,39 @@ async fn server_check_runs_before_every_attempt_including_retries_and_failover()
         "the retry was not checked"
     );
 
-    // A failover within one request: a-primary fails twice, then the second retry goes to
+    // A failover within one request: a-primary fails once or twice, depending on whether the
+    // first retry is chosen before it is out of rotation, then the next attempt goes to
     // a-fallback in the next priority group.
     setup.a_primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
-    let (status, body) = setup.chat(MODEL_A, None).await;
+    let out_of_rotation = Gate::default();
+    setup.a_primary.hold_after_first(out_of_rotation.clone());
+    let ((status, body), ()) = tokio::join!(
+        setup.chat(MODEL_A, None),
+        open_once_out_of_rotation(&setup.gateway, A_PRIMARY, &out_of_rotation),
+    );
     assert_reply(status, &body, "model A after failover");
-    assert_eq!(setup.server_requests(), [2, 1, 2, 0]);
+    let primary_attempts = setup.a_primary.request_count();
+    assert!(
+        (1..=2).contains(&primary_attempts),
+        "a-primary should be tried once or twice before failover, not {primary_attempts} times"
+    );
+    assert_eq!(setup.server_requests(), [primary_attempts, 1, 2, 0]);
+    let mut expected = vec![pair(A_PRIMARY, MODEL_A); primary_attempts];
+    expected.push(pair(A_FALLBACK, MODEL_A));
     assert_eq!(
         setup.server_checks()[2..],
-        [
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_FALLBACK, MODEL_A)
-        ],
+        expected[..],
         "an attempt was not checked with its server's label"
     );
 
     // a-primary is now out of rotation, so the next request goes straight to a-fallback.
     let (status, body) = setup.chat(MODEL_A, None).await;
     assert_reply(status, &body, "model A while a-primary is out of rotation");
-    assert_eq!(setup.server_requests(), [2, 2, 2, 0]);
-    assert_eq!(setup.server_checks()[5..], [pair(A_FALLBACK, MODEL_A)]);
+    assert_eq!(setup.server_requests(), [primary_attempts, 2, 2, 0]);
+    assert_eq!(
+        setup.server_checks()[3 + primary_attempts..],
+        [pair(A_FALLBACK, MODEL_A)]
+    );
 
     assert_eq!(
         setup.gateway_checks.check_count(),
@@ -864,7 +883,7 @@ async fn server_check_runs_before_every_attempt_including_retries_and_failover()
     // request's one log record.
     let ids = setup.gateway_checks.issued_ids();
     assert_eq!(ids.len(), 3, "one id per request: {ids:?}");
-    let attempts_per_request = [2, 3, 1];
+    let attempts_per_request = [2, primary_attempts + 1, 1];
     let expected_check_ids: Vec<String> = ids
         .iter()
         .zip(attempts_per_request)
@@ -892,9 +911,10 @@ async fn server_check_runs_before_every_attempt_including_retries_and_failover()
         Some(200),
         "the failover request's record should show its final answer: {failover:?}"
     );
+    // Attempts are counted from 0, so the last one's number is the count of a-primary attempts.
     assert_eq!(
         int_attribute(failover, "retry.attempt"),
-        Some(2),
+        i64::try_from(primary_attempts).ok(),
         "the failover request's record should show its last attempt: {failover:?}"
     );
 
@@ -1373,33 +1393,46 @@ async fn kserve_requests_reach_their_group_by_the_model_in_the_path() {
 /// The server check decides before the server is called: when it refuses an attempt, that server
 /// receives nothing and the caller gets the check's answer. Here the fallback's check refuses the
 /// failover attempt.
+///
+/// a-primary gets one or two attempts before failover, depending on whether the first retry is
+/// chosen before agentgateway takes it out of rotation (see
+/// `server_check_runs_before_every_attempt_including_retries_and_failover`), so the check refuses
+/// by server label rather than by the order of attempts, and the test waits until a-primary is out
+/// of rotation before the attempt that must fail over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_server_check_keeps_the_request_from_that_server() {
     let setup = Setup::start().await;
     setup.a_primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
-    setup.server_checks.queue_decisions([
-        Decision::Allow,
-        Decision::Allow,
-        Decision::Deny {
-            status: 429,
-            body: "budget used up".to_owned(),
-        },
-    ]);
+    let out_of_rotation = Gate::default();
+    setup.a_primary.hold_after_first(out_of_rotation.clone());
+    setup.server_checks.answer_with(|check| {
+        if context_value(check, "server") == Some(A_FALLBACK) {
+            Decision::Deny {
+                status: 429,
+                body: "budget used up".to_owned(),
+            }
+        } else {
+            Decision::Allow
+        }
+    });
 
-    let (status, body) = setup.chat(MODEL_A, None).await;
+    let ((status, body), ()) = tokio::join!(
+        setup.chat(MODEL_A, None),
+        open_once_out_of_rotation(&setup.gateway, A_PRIMARY, &out_of_rotation),
+    );
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
     assert_eq!(body, "budget used up");
-    assert_eq!(
-        setup.server_checks(),
-        vec![
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_PRIMARY, MODEL_A),
-            pair(A_FALLBACK, MODEL_A),
-        ]
+    let primary_attempts = setup.a_primary.request_count();
+    assert!(
+        (1..=2).contains(&primary_attempts),
+        "a-primary should be tried once or twice before failover, not {primary_attempts} times"
     );
+    let mut expected = vec![pair(A_PRIMARY, MODEL_A); primary_attempts];
+    expected.push(pair(A_FALLBACK, MODEL_A));
+    assert_eq!(setup.server_checks(), expected);
     assert_eq!(
         setup.server_requests(),
-        [2, 0, 0, 0],
+        [primary_attempts, 0, 0, 0],
         "the fallback server was called although its check refused the attempt"
     );
 }
