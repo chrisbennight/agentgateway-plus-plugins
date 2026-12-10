@@ -92,14 +92,16 @@ frontendPolicies:
     # agentgateway already writes, for every model request, the cost in our prices
     # (`agw.ai.usage.cost.total`), the token counts (`gen_ai.usage.input_tokens` and
     # `gen_ai.usage.output_tokens`), the token's subject (`jwt.sub`), and the user chosen by
-    # `config.standardAttributes.user` above. The fields below add what the checks decided.
+    # `config.standardAttributes.user` above. The model group the gateway check chose shows as
+    # the route (`group-<group>`): only an allowed request reaches a group route, because the
+    # check runs before a route is chosen. The group header itself is not logged, because on a
+    # refused request it still holds whatever the caller sent; the companion service's audit log
+    # records every decision.
     add:
-      # The gateway check gives every request a new id in this header, replacing any value the
-      # caller sent. Copying it into every access log entry lets the companion service match
-      # each cost report to its checks and audit records.
+      # The gateway check gives every request it allows a new id in this header, replacing any
+      # value the caller sent. Copying it into every access log entry lets the companion service
+      # match each cost report to its checks and audit records.
       agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
-      # The server group the gateway check chose for the model, which only the check sets.
-      agw_plus.model_group: 'request.headers["x-agw-plus-model-group"]'
       # For a request made with an API key, the key's name and team from its metadata (never
       # the key itself). A request with a token has no key, and these fields are left out.
       agw_plus.api_key.name: 'apiKey.name'

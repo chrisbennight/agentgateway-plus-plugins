@@ -46,8 +46,8 @@ server group"), and every setting the project relies on is explained by a commen
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
   model in every accepted body; access log export over OpenTelemetry, which carries the cost,
-  token counts, and `jwt.sub` by default, plus what the checks decided: `agw_plus.request_id`,
-  `agw_plus.model_group`, and an API key's name and team (`agw_plus.api_key.name`,
+  token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
+  default, plus `agw_plus.request_id` and an API key's name and team (`agw_plus.api_key.name`,
   `agw_plus.api_key.team`);
   `config.standardAttributes.user`; our price list's token prices in `config.modelCatalog`, keyed
   by provider and model, exactly as in [`examples/companion/prices.toml`](../companion/prices.toml), each with tiers
