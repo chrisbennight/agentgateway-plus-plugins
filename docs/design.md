@@ -202,11 +202,17 @@ the other items, such as token exchange and custom prices.
     `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
     then on; every instance reads the record within a second. A late report of a request checked
     under an earlier list is only counted. Its first request is answered and
-    not charged. Adding its price to the list (and to agentgateway's configuration) and
-    restarting the companion service lifts the refusal (tested end to end); a refusal recorded
-    under the list version still in force stays, because that list already named the model.
-  - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name, by
-    tokens or per request, from its first request (tested end to end).
+    not charged. Adding its price to the list and restarting the companion service lifts the
+    refusal (tested end to end); a token price goes in agentgateway's configuration too, a price
+    per request (KServe) in the list only, since the configuration check refuses a catalog entry
+    the list has no token price for. A refusal recorded under the list version still in force
+    stays, because that list already named the model. Each refusal is for the kind of price the
+    model lacked (by tokens, or per request), and refuses only the requests that need that kind.
+  - **Strict mode** (`[prices] strict = true`) refuses, from its first request, every request
+    whose model the list does not price the way the request needs: a KServe path needs a price
+    per request, the other model APIs a token price, so a KServe model listed only with token
+    prices is refused rather than run uncharged (tested end to end for token prices; both kinds
+    in `companion::prices`).
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does
     not copy into agentgateway. A model is priced by tokens or per request, never both.
@@ -225,7 +231,11 @@ the other items, such as token exchange and custom prices.
     just before a restart with a new price is charged the new one. Each charge records where its
     cost came from (`charges.price_source`: `cost_report` or `price_list`); agentgateway's cost
     metric does not count KServe calls, so the reconciliation below compares only `cost_report`
-    charges (tested end to end, and in `companion::charging`).
+    charges (tested end to end, and in `companion::charging`). agentgateway exposes no counter
+    of KServe calls or their cost at all, so KServe charges are outside the reconciliation: a
+    KServe call whose access log record is lost is neither charged nor detected. The collector's
+    disk-backed queue, which keeps records through restarts and retries them until the companion
+    service accepts them, is the guard against such losses.
 - **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
   from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
   interval and records how much it grew in each interval. Both sides are dated by completion: the

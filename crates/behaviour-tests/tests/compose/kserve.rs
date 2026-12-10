@@ -410,10 +410,15 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
     }
 
     // The primary KServe server fails: it answers inference with 503 while its fail file exists.
-    // carol's request fails over to the fallback group and succeeds, answered by the fallback
-    // with a token exchanged for it. The route retries failed attempts twice, so the first
-    // request normally fails over within itself; the first requests after the failure may still
-    // fail until agentgateway has taken the primary out of rotation.
+    // carol's request fails over to the fallback group within itself and succeeds, answered by
+    // the fallback with a token exchanged for it: its own records show an attempt allowed on the
+    // primary (which answered 503) and then one on the fallback. The route retries failed
+    // attempts twice, so the first request normally fails over within itself; on a heavily
+    // loaded gateway every attempt can still be chosen for the primary and the caller gets its
+    // error. The failure then takes the primary out of rotation for a few seconds, and a request
+    // sent meanwhile would go straight to the fallback, which shows no failover; so a request
+    // that did not fail over within itself is followed by another only once the primary is back
+    // in rotation.
     stack.compose_ok(&[
         "exec",
         "-T",
@@ -423,35 +428,39 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
         "-c",
         "open('/tmp/fail', 'w').close()",
     ]);
-    let cutoff = last_audit_id(&stack);
-    let mut statuses = Vec::new();
-    let mut reply = infer(&gateway, Some(&carol), &json_inference()).await;
-    statuses.push(reply.status);
-    while reply.status != StatusCode::OK && statuses.len() < 5 {
-        reply = infer(&gateway, Some(&carol), &json_inference()).await;
-        statuses.push(reply.status);
-    }
-    eprintln!("carol's requests while the primary fails: {statuses:?}");
-    assert_scored(&reply, "carol's request on the fallback");
-    carol_calls += 1;
-    assert_eq!(reply.answered_by(), "kserve-fraud-fallback");
-    let records = audit_since(&stack, cutoff);
-    let last = records.last().expect("records");
-    let attempts: Vec<String> = records
-        .iter()
-        .filter(|record| record[0] == last[0])
-        .map(|record| record[1..8].join(" "))
-        .collect();
-    assert_eq!(
-        attempts.first().map(String::as_str),
-        Some("gateway - support fraud-detector t 200 permitted"),
-        "{records:?}"
-    );
-    assert_eq!(
-        attempts.last().map(String::as_str),
-        Some("server kserve-fraud-fallback support fraud-detector t 200 permitted"),
-        "{records:?}"
-    );
+    let primary_attempt = "server kserve-fraud-primary support fraud-detector t 200 permitted";
+    let fallback_attempt = "server kserve-fraud-fallback support fraud-detector t 200 permitted";
+    let mut tries = Vec::new();
+    let failed_over = loop {
+        let cutoff = last_audit_id(&stack);
+        let reply = infer(&gateway, Some(&carol), &json_inference()).await;
+        if reply.status == StatusCode::OK {
+            carol_calls += 1;
+        }
+        // Only this request was sent since the cutoff, so these are its records.
+        let attempts = summary(&audit_since(&stack, cutoff));
+        let within_itself = reply.status == StatusCode::OK
+            && attempts.first().map(String::as_str)
+                == Some("gateway - support fraud-detector t 200 permitted")
+            && attempts.last().map(String::as_str) == Some(fallback_attempt)
+            && attempts[1..attempts.len() - 1]
+                .iter()
+                .all(|attempt| attempt == primary_attempt)
+            && attempts.len() >= 3;
+        tries.push((reply.status, attempts.clone()));
+        if within_itself {
+            break reply;
+        }
+        assert!(
+            tries.len() < 3,
+            "no request failed over within itself: {tries:?}"
+        );
+        // agentgateway keeps a failed server out of rotation for 3 seconds by default.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    eprintln!("carol's requests while the primary fails: {tries:?}");
+    assert_scored(&failed_over, "carol's request that failed over");
+    assert_eq!(failed_over.answered_by(), "kserve-fraud-fallback");
 
     // alice's team may not use the fallback server: while the primary fails she gets no answer,
     // every attempt on the fallback is refused at its server check, and the fallback server

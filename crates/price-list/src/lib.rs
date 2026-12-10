@@ -423,6 +423,11 @@ impl PriceList {
         self.inference.get(model).copied()
     }
 
+    /// True if the list has token prices for `model`, for any provider.
+    pub fn prices_tokens(&self, model: &str) -> bool {
+        self.tokens.keys().any(|key| key.model == model)
+    }
+
     /// True if the list prices `model`: by tokens for any provider, or per request.
     pub fn prices_model(&self, model: &str) -> bool {
         self.inference.contains_key(model) || self.tokens.keys().any(|key| key.model == model)

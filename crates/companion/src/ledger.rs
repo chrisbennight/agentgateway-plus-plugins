@@ -14,7 +14,7 @@ use crate::check::input::Point;
 use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
-use crate::prices::Prices;
+use crate::prices::{PriceKind, Prices};
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,8 +281,10 @@ pub async fn budgets_for(
 /// organization must have money left. The gateway check reads no budgets; it chooses where the
 /// request goes, and each attempt is checked on its own.
 ///
-/// Both checks first refuse a model whose use cannot be charged: one a cost report showed has no
-/// price, and, in strict mode, one the price list does not name (see [`crate::prices`]).
+/// Both checks first refuse a model whose use cannot be charged with the kind of price the
+/// request needs (per request for KServe paths, by tokens otherwise): one a report showed has no
+/// such price, and, in strict mode, one the price list does not price that way (see
+/// [`crate::prices`]).
 ///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
 /// go over by the cost of requests not yet charged when the budget ran out. The ids of the
@@ -302,7 +304,11 @@ impl BudgetStage for LedgerBudgets {
         target: &Target<'_>,
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
-        if let Some(refusal) = target.model.and_then(|model| self.prices.refusal(model)) {
+        let kind = PriceKind::for_path(target.path);
+        if let Some(refusal) = target
+            .model
+            .and_then(|model| self.prices.refusal(model, kind))
+        {
             return Ok(BudgetDecision {
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,

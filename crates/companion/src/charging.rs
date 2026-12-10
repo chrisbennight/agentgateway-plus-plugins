@@ -46,7 +46,7 @@ use crate::ledger::{self, PriceSource, Report, RequestCaller};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
 use crate::period::Zone;
-use crate::prices::{Prices, UnpricedReport};
+use crate::prices::{PriceKind, Prices, UnpricedReport};
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -189,6 +189,7 @@ impl Receiver {
                 let caller = callers.get(report.request_id.as_str())?;
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
+                    kind: PriceKind::Tokens,
                     request_id: report.request_id.clone(),
                     price_version: caller.price_version.clone(),
                 })
@@ -240,6 +241,7 @@ impl Receiver {
                 } => {
                     priced.unpriced.push(UnpricedReport {
                         model,
+                        kind: PriceKind::PerRequest,
                         request_id: request_id.clone(),
                         price_version,
                     });

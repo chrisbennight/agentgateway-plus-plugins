@@ -524,16 +524,26 @@ startup ([`src/prices.rs`](src/prices.rs)):
   the price list now in force refuses its model: a report of a request checked under another
   version (queued before the model was priced, delivered after the refusal was lifted) is logged
   and counted, and refuses nothing.
-- **Lifting a refusal.** Add the model's price to the price list and to agentgateway's
-  `modelCatalog`, run the configuration check, and restart the service: at startup it removes
-  from `unpriced_models` every model the price list now prices whose refusal was recorded under
-  an earlier version of the list, and logs them. A refusal recorded under the version in force
+- **Each refusal is for one kind of price** (`unpriced_models.price_kind`): `tokens` from a report
+  with token counts and no cost, `per_request` from a successful KServe inference call of a model
+  the list has no price per request for. A model is refused only for requests that need the price
+  it lacks: KServe paths (under `/v2/`) need a price per request, the other model APIs a token
+  price.
+- **Lifting a refusal.** Add the model's price to the price list and restart the service. A
+  token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
+  `modelCatalog`, and the configuration check must pass; a KServe model priced per request goes
+  in the price list only (`[inference.<model>]`), because the configuration check refuses a
+  `modelCatalog` entry the list does not have as a token price. At startup the service removes
+  from `unpriced_models` every refusal whose kind of price the list now gives the model, if it
+  was recorded under an earlier version of the list, and logs them. A refusal recorded under the version in force
   stays: that list already named the model, yet agentgateway had no price for it (for example,
   the list names it under another provider than agentgateway looks it up under). Deleting a model's
-  row (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts it, once each instance has
+  rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
   restarted; until then the instances that had read it keep refusing it.
-- **Strict mode** (`strict = true`) refuses every model the price list does not name, by tokens
-  or per request, from its first request, at both checks.
+- **Strict mode** (`strict = true`) refuses, from its first request and at both checks, every
+  request whose model the price list does not price the way the request needs: KServe paths need
+  a price per request, the other model APIs a token price. A KServe model listed only with token
+  prices is refused, since its inference could never be charged.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
 - To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
@@ -543,9 +553,15 @@ startup ([`src/prices.rs`](src/prices.rs)):
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
 metrics port (15020) of every gateway in `[reconciliation] gateways`. Both sides are dated by
 completion: the counter grows when a request finishes, and a charge is recorded
-(`charges.charged_at`) when its report arrives a moment later. Only charges of reported costs are compared
-(`charges.price_source = 'cost_report'`): agentgateway's counter does not count KServe inference
-calls, which are charged from the price list.
+(`charges.charged_at`) when its report arrives a moment later. Only charges of reported costs are
+compared (`charges.price_source = 'cost_report'`): agentgateway's counter does not count KServe
+inference calls, which are charged from the price list.
+
+**KServe charges are outside the reconciliation.** agentgateway exposes no counter of KServe calls
+or their cost, so there is nothing to compare them with: a KServe call whose access log record is
+lost is neither charged nor detected. The OpenTelemetry Collector's disk-backed queue, which keeps
+records through a collector or companion restart and retries them until the companion service
+accepts them, is what guards against such losses.
 
 - Every `interval_seconds` it reads every gateway's counter series and records the interval since
   the last reading with how much the counters grew in it (a reading that fails makes the next

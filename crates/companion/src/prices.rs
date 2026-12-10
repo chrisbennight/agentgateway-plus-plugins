@@ -11,21 +11,22 @@
 //!   [`crate::charging`]).
 //! - **Models without a price.** agentgateway charges nothing for a model it has no price for: it
 //!   reports the request's token counts but no cost. A successful KServe inference call of a model
-//!   the list has no price per request for cannot be charged either. When a cost report shows
-//!   either, the model is
-//!   recorded in the `unpriced_models` table, an error is logged and counted
-//!   (`companion_unpriced_model_reports_total`), and every check refuses the model from then on.
+//!   the list has no price per request for cannot be charged either. When a report shows either,
+//!   the model is recorded in the `unpriced_models` table with the kind of price it lacks
+//!   ([`PriceKind`]), an error is logged and counted (`companion_unpriced_model_reports_total`),
+//!   and every check refuses the model, for requests that need that kind of price, from then on.
 //!   Only a request checked under the price list now in force can do this: a report of a request
 //!   checked under an earlier list (delivered late, after the model was priced) is only logged
-//!   and counted.
-//!   Each instance reads the table every second, so all of them refuse it. The refusal is lifted
-//!   by adding the model's price to the price list (and to agentgateway's configuration, which
-//!   the configuration check enforces) and restarting the service: at startup, every model the
-//!   price list prices is removed from the table, unless its refusal was recorded under this same
-//!   version of the list, which already named it and still left agentgateway without a price. An administrator can also delete a model's row;
-//!   each instance stops refusing it once restarted.
-//! - **Strict mode** (`strict = true`) refuses every model the price list does not name, by tokens
-//!   or per request, from its first request.
+//!   and counted. Each instance reads the table every second, so all of them refuse it. The
+//!   refusal is lifted by adding the missing price to the price list (a token price also to
+//!   agentgateway's configuration, which the configuration check enforces; a price per request
+//!   to the list only) and restarting the service: at startup, every refusal whose kind of price
+//!   the list now gives the model is removed, unless it was recorded under this same version of
+//!   the list, which already priced the model and still left it without a price. An administrator
+//!   can also delete a model's rows; each instance stops refusing it once restarted.
+//! - **Strict mode** (`strict = true`) refuses, from its first request, every request whose model
+//!   the price list does not price the way the request needs: a KServe path (under `/v2/`) needs
+//!   a price per request, the other model APIs a token price.
 //!
 //! A model is matched by name alone, whatever its provider: the companion service sees the model
 //! a request names, not the provider agentgateway prices it under.
@@ -54,6 +55,43 @@ pub struct PriceSettings {
     pub strict: bool,
 }
 
+/// The kind of price a request needs: KServe calls (any path under `/v2/` naming a model) are
+/// charged a price per request, and every other model API by tokens. A model the price list
+/// prices one way only is refused for requests that need the other: a KServe model listed only
+/// with token prices would otherwise be accepted and its inference never charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PriceKind {
+    Tokens,
+    PerRequest,
+}
+
+impl PriceKind {
+    /// The kind of price a request to `path` needs.
+    pub fn for_path(path: &str) -> Self {
+        if path.starts_with("/v2/") {
+            Self::PerRequest
+        } else {
+            Self::Tokens
+        }
+    }
+
+    /// The name stored in `unpriced_models.price_kind`.
+    pub fn stored(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::PerRequest => "per_request",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Self> {
+        match text {
+            "tokens" => Some(Self::Tokens),
+            "per_request" => Some(Self::PerRequest),
+            _ => None,
+        }
+    }
+}
+
 /// How often each instance reads the models refused for having no price.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
 
@@ -62,9 +100,9 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
 pub struct Prices {
     list: Option<PriceList>,
     strict: bool,
-    /// Models a cost report showed have no price. Only ever grows while the service runs: a
-    /// refusal is lifted at startup.
-    unpriced: RwLock<BTreeSet<String>>,
+    /// Models a cost report showed have no price of a kind. Only ever grows while the service
+    /// runs: a refusal is lifted at startup.
+    unpriced: RwLock<BTreeSet<(String, PriceKind)>>,
 }
 
 impl Prices {
@@ -101,69 +139,91 @@ impl Prices {
         i64::try_from(price.nanos()).ok()
     }
 
-    /// The refusal of `model`, if it may not be used: it is known to have no price, or strict
-    /// mode is on and the price list does not name it.
-    pub fn refusal(&self, model: &str) -> Option<Refusal> {
-        if self.is_unpriced(model) {
+    /// The refusal of `model` for a request that needs a price of `kind`, if it may not be used:
+    /// a report showed it has no such price, or strict mode is on and the price list does not
+    /// price it that way.
+    pub fn refusal(&self, model: &str, kind: PriceKind) -> Option<Refusal> {
+        if self.is_unpriced(model, kind) {
             return Some(Refusal::new(
                 403,
                 "model_not_priced",
                 "This model has no price, so its use cannot be charged to a budget. It is \
                  refused until an administrator adds its price.",
-                "a cost report showed the model has no price",
+                match kind {
+                    PriceKind::Tokens => "a cost report showed the model has no price",
+                    PriceKind::PerRequest => {
+                        "a successful inference call showed the model has no price per request"
+                    }
+                },
             ));
         }
-        let listed = self
-            .list
-            .as_ref()
-            .is_some_and(|list| list.prices_model(model));
+        let listed = self.list.as_ref().is_some_and(|list| match kind {
+            PriceKind::Tokens => list.prices_tokens(model),
+            PriceKind::PerRequest => list.per_request(model).is_some(),
+        });
         if self.strict && !listed {
             return Some(Refusal::new(
                 403,
                 "model_not_priced",
                 "This model is not in the price list, so its use cannot be charged to a budget. \
                  It is refused until an administrator adds its price.",
-                "the model is not in the price list, and the settings refuse such models",
+                match kind {
+                    PriceKind::Tokens => {
+                        "the model is not in the price list, and the settings refuse such models"
+                    }
+                    PriceKind::PerRequest => {
+                        "the model has no price per request in the price list (it is not in \
+                         the price list), and the settings refuse such models"
+                    }
+                },
             ));
         }
         None
     }
 
-    fn is_unpriced(&self, model: &str) -> bool {
+    fn is_unpriced(&self, model: &str, kind: PriceKind) -> bool {
         // A poisoned lock means a panic while adding names; the set is still a valid set.
         self.unpriced
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(model)
+            .contains(&(model.to_owned(), kind))
     }
 
-    fn add_unpriced<'a>(&self, models: impl IntoIterator<Item = &'a str>, metrics: &Metrics) {
+    fn add_unpriced(
+        &self,
+        models: impl IntoIterator<Item = (String, PriceKind)>,
+        metrics: &Metrics,
+    ) {
         let mut unpriced = self
             .unpriced
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unpriced.extend(models.into_iter().map(str::to_owned));
+        unpriced.extend(models);
         metrics
             .unpriced_models
             .set(i64::try_from(unpriced.len()).unwrap_or(i64::MAX));
     }
 
-    /// At startup: lifts the refusal of every model the price list now prices, if the refusal
-    /// was recorded under another version of the list, and returns them. A refusal recorded
+    /// At startup: lifts the refusal of every model the price list now prices in the kind its
+    /// refusal was for, if the refusal was recorded under another version of the list, and
+    /// returns them. A refusal recorded
     /// under this very version stays: agentgateway had no price for the model even with this
     /// list (for example, the list names it under another provider than agentgateway uses).
     pub async fn lift_priced(&self, pool: &Pool) -> Result<Vec<String>, Error> {
         let Some(list) = &self.list else {
             return Ok(Vec::new());
         };
-        let models: Vec<&str> = list.models().collect();
+        let token_models: Vec<&str> = list.tokens().keys().map(|key| key.model.as_str()).collect();
+        let request_models: Vec<&str> = list.inference().keys().map(String::as_str).collect();
         let client = pool.get().await?;
         let rows = client
             .query(
                 "DELETE FROM unpriced_models
-                 WHERE model = ANY($1::text[]) AND price_version IS DISTINCT FROM $2
+                 WHERE ((price_kind = 'tokens' AND model = ANY($1::text[]))
+                        OR (price_kind = 'per_request' AND model = ANY($3::text[])))
+                   AND price_version IS DISTINCT FROM $2
                  RETURNING model",
-                &[&models, &list.version()],
+                &[&token_models, &list.version(), &request_models],
             )
             .await?;
         let mut lifted = rows
@@ -178,13 +238,16 @@ impl Prices {
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
         let client = pool.get().await?;
         let rows = client
-            .query("SELECT model FROM unpriced_models", &[])
+            .query("SELECT model, price_kind FROM unpriced_models", &[])
             .await?;
-        let models = rows
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<Vec<String>, _>>()?;
-        self.add_unpriced(models.iter().map(String::as_str), metrics);
+        let mut models = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let kind: &str = row.try_get(1)?;
+            let kind = PriceKind::from_stored(kind)
+                .ok_or("an unpriced model has an unknown price kind")?;
+            models.push((row.try_get::<_, String>(0)?, kind));
+        }
+        self.add_unpriced(models, metrics);
         Ok(())
     }
 
@@ -240,8 +303,9 @@ impl Prices {
         metrics: &Metrics,
     ) -> Result<(), Error> {
         let current = self.version();
-        // The first request of each model checked under the current list, in a fixed order.
-        let mut first: BTreeMap<&str, &str> = BTreeMap::new();
+        // The first request of each model and kind checked under the current list, in a fixed
+        // order.
+        let mut first: BTreeMap<(&str, PriceKind), &str> = BTreeMap::new();
         for report in reports {
             metrics
                 .unpriced_reports
@@ -250,7 +314,9 @@ impl Prices {
                 })
                 .inc();
             if report.price_version.as_deref() == current {
-                first.entry(&report.model).or_insert(&report.request_id);
+                first
+                    .entry((&report.model, report.kind))
+                    .or_insert(&report.request_id);
             } else {
                 tracing::warn!(
                     model = report.model,
@@ -265,27 +331,30 @@ impl Prices {
         if first.is_empty() {
             return Ok(());
         }
-        let models: Vec<&str> = first.keys().copied().collect();
+        let models: Vec<&str> = first.keys().map(|(model, _)| *model).collect();
+        let kinds: Vec<&str> = first.keys().map(|(_, kind)| kind.stored()).collect();
         let request_ids: Vec<&str> = first.values().copied().collect();
         let client = pool.get().await?;
         let rows = client
             .query(
-                "INSERT INTO unpriced_models (model, request_id, price_version)
-                 SELECT model, request_id, $3 FROM unnest($1::text[], $2::text[])
-                     AS t(model, request_id)
-                 ON CONFLICT (model) DO NOTHING
-                 RETURNING model",
-                &[&models, &request_ids, &current],
+                "INSERT INTO unpriced_models (model, price_kind, request_id, price_version)
+                 SELECT model, price_kind, request_id, $4
+                 FROM unnest($1::text[], $2::text[], $3::text[]) AS t(model, price_kind, request_id)
+                 ON CONFLICT (model, price_kind) DO NOTHING
+                 RETURNING model, price_kind",
+                &[&models, &kinds, &request_ids, &current],
             )
             .await?;
-        let added: BTreeSet<String> = rows
+        let added: BTreeSet<(String, String)> = rows
             .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<_, _>>()?;
-        for (model, request_id) in &first {
-            if added.contains(*model) {
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<_, tokio_postgres::Error>>()?;
+        for ((model, kind), request_id) in &first {
+            let kind = kind.stored();
+            if added.contains(&((*model).to_owned(), kind.to_owned())) {
                 tracing::error!(
                     model,
+                    price_kind = kind,
                     request_id,
                     price_version = current.unwrap_or("none"),
                     "agentgateway has no price for this model, so it charged nothing for the \
@@ -300,16 +369,24 @@ impl Prices {
                 );
             }
         }
-        self.add_unpriced(models, metrics);
+        self.add_unpriced(
+            first
+                .keys()
+                .map(|(model, kind)| ((*model).to_owned(), *kind)),
+            metrics,
+        );
         Ok(())
     }
 }
 
-/// A report with token counts but no cost: the model its gateway check recorded, the request,
-/// and the price list version its last allowed server check recorded.
+/// A report showing a model has no price of a kind: one with token counts but no cost, or a
+/// successful KServe inference call of a model without a price per request. It names the model
+/// its gateway check recorded, the kind of price missing, the request, and the price list version
+/// its last allowed server check recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnpricedReport {
     pub model: String,
+    pub kind: PriceKind,
     pub request_id: String,
     pub price_version: Option<String>,
 }
@@ -326,27 +403,37 @@ mod tests {
         )
     }
 
+    use PriceKind::{PerRequest, Tokens};
+
     #[test]
     fn without_strict_mode_only_models_found_without_a_price_are_refused() {
         let prices = prices(false);
-        assert_eq!(prices.refusal("priced"), None);
-        assert_eq!(prices.refusal("other"), None);
-        prices.add_unpriced(["other"], &Metrics::default());
-        let refusal = prices.refusal("other").expect("refused");
+        assert_eq!(prices.refusal("priced", Tokens), None);
+        assert_eq!(prices.refusal("other", Tokens), None);
+        prices.add_unpriced([("other".to_owned(), Tokens)], &Metrics::default());
+        let refusal = prices.refusal("other", Tokens).expect("refused");
         assert_eq!(refusal.status, 403);
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");
         assert_eq!(
             refusal.reason,
             "a cost report showed the model has no price"
         );
-        assert_eq!(prices.refusal("priced"), None);
+        assert_eq!(prices.refusal("priced", Tokens), None);
+        // Found without a token price, it is not refused for a request priced per request.
+        assert_eq!(prices.refusal("other", PerRequest), None);
+        prices.add_unpriced([("other".to_owned(), PerRequest)], &Metrics::default());
+        let refusal = prices.refusal("other", PerRequest).expect("refused");
+        assert!(
+            refusal.reason.contains("no price per request"),
+            "{refusal:?}"
+        );
     }
 
     #[test]
     fn strict_mode_refuses_every_model_the_list_does_not_name() {
         let prices = prices(true);
-        assert_eq!(prices.refusal("priced"), None);
-        let refusal = prices.refusal("other").expect("refused");
+        assert_eq!(prices.refusal("priced", Tokens), None);
+        let refusal = prices.refusal("other", Tokens).expect("refused");
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");
         assert!(refusal.reason.contains("not in the price list"));
         // Strict mode needs a price list: without one, nothing is listed.
@@ -354,20 +441,49 @@ mod tests {
             strict: true,
             ..Prices::none()
         };
-        assert!(none.refusal("priced").is_some());
+        assert!(none.refusal("priced", Tokens).is_some());
     }
 
     #[test]
-    fn prices_per_request_count_as_listed() {
+    fn strict_mode_needs_the_kind_of_price_the_request_needs() {
         let prices = Prices::new(
-            PriceList::parse(b"[inference.model-k]\nper_request = \"0.0001\"\n").expect("valid"),
+            PriceList::parse(
+                b"[tokens.custom.chat]\ninput = \"1\"\noutput = \"2\"\n\
+                  [inference.model-k]\nper_request = \"0.0001\"\n",
+            )
+            .expect("valid"),
             true,
         );
         assert_eq!(prices.per_request_nanos("model-k"), Some(100_000));
-        assert_eq!(prices.per_request_nanos("other"), None);
-        assert_eq!(prices.refusal("model-k"), None, "strict mode allows it");
-        assert!(prices.refusal("other").is_some());
+        assert_eq!(prices.per_request_nanos("chat"), None);
+        assert_eq!(prices.refusal("model-k", PerRequest), None);
+        assert_eq!(prices.refusal("chat", Tokens), None);
+        // A model priced per request only is refused for token APIs, and one priced by tokens
+        // only for KServe calls, whose inference would otherwise never be charged.
+        let refusal = prices.refusal("model-k", Tokens).expect("refused");
+        assert!(
+            refusal.reason.contains("not in the price list"),
+            "{refusal:?}"
+        );
+        let refusal = prices.refusal("chat", PerRequest).expect("refused");
+        assert!(
+            refusal.reason.contains("no price per request"),
+            "{refusal:?}"
+        );
         assert_eq!(Prices::none().per_request_nanos("model-k"), None);
+    }
+
+    #[test]
+    fn the_price_kind_follows_the_path() {
+        assert_eq!(PriceKind::for_path("/v2/models/m/infer"), PerRequest);
+        assert_eq!(PriceKind::for_path("/v2/models/m/ready"), PerRequest);
+        assert_eq!(PriceKind::for_path("/v1/chat/completions"), Tokens);
+        assert_eq!(PriceKind::for_path("/v1/embeddings"), Tokens);
+        assert_eq!(PriceKind::from_stored(Tokens.stored()), Some(Tokens));
+        assert_eq!(
+            PriceKind::from_stored(PerRequest.stored()),
+            Some(PerRequest)
+        );
     }
 
     #[test]

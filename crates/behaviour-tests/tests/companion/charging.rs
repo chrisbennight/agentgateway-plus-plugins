@@ -11,6 +11,7 @@ use companion::charging::{
 use companion::ledger::{Owners, Report, budgets_for, charge};
 use companion::metrics::Metrics;
 use companion::period::{Period, Zone};
+use companion::prices::PriceKind;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
@@ -723,16 +724,34 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
         .collect();
     assert_eq!(charges, [(id(1), 100_000, "price_list".to_owned())]);
     assert_eq!(usage(&database).await, [(1, HOUR, 100_000)]);
-    let unpriced: Vec<String> = client
-        .query("SELECT model FROM unpriced_models", &[])
+    let unpriced: Vec<(String, String)> = client
+        .query("SELECT model, price_kind FROM unpriced_models", &[])
         .await
         .expect("unpriced")
         .iter()
-        .map(|row| row.get(0))
+        .map(|row| (row.get(0), row.get(1)))
         .collect();
-    assert_eq!(unpriced, ["model-x"]);
-    assert!(receiver.prices.refusal("model-x").is_some());
-    assert!(receiver.prices.refusal("model-k").is_none());
+    assert_eq!(unpriced, [("model-x".to_owned(), "per_request".to_owned())]);
+    // model-x is refused for inference, which needs a price per request, and not for the token
+    // APIs, whose price it was not found to lack.
+    assert!(
+        receiver
+            .prices
+            .refusal("model-x", PriceKind::PerRequest)
+            .is_some()
+    );
+    assert!(
+        receiver
+            .prices
+            .refusal("model-x", PriceKind::Tokens)
+            .is_none()
+    );
+    assert!(
+        receiver
+            .prices
+            .refusal("model-k", PriceKind::PerRequest)
+            .is_none()
+    );
 
     let metrics = receiver.metrics.encode().expect("metrics");
     for line in [
