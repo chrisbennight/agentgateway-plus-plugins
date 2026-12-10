@@ -1,6 +1,8 @@
-//! Budget settings against Postgres: the settings' defaults replace the stored ones and go to
-//! callers first seen afterwards; initial budgets are added once, even by instances starting at
-//! the same time, and their owners do not also receive the defaults.
+//! Budget settings against Postgres: the settings' defaults replace the stored ones at the first
+//! start that lists them and go to callers first seen afterwards; initial budgets are added once,
+//! even by instances starting at the same time, and their owners do not also receive the
+//! defaults. After that the database holds the budgets: later starts change nothing, and a
+//! budget removed is not added again.
 
 use std::time::Duration;
 
@@ -127,11 +129,17 @@ async fn settings_budgets_are_written_once_and_defaults_go_to_new_callers() {
         })
         .collect();
     let mut added = 0;
+    let mut replaced = Vec::new();
     for task in tasks {
         let applied = task.await.expect("task").expect("applied");
-        assert_eq!(applied.defaults, Some(2));
+        replaced.extend(applied.defaults);
         added += applied.initial_added;
     }
+    assert_eq!(
+        replaced,
+        [2],
+        "the defaults are replaced once, by one instance"
+    );
     assert_eq!(added, 2, "each initial budget added once");
     assert_eq!(
         stored_defaults(&database).await,
@@ -176,7 +184,8 @@ async fn settings_budgets_are_written_once_and_defaults_go_to_new_callers() {
     );
     assert_eq!(budgets.len(), 4, "{budgets:?}");
 
-    // Settings without defaults keep the stored ones; an empty list removes them.
+    // Later starts keep the stored defaults, whether the settings leave them out or list others
+    // (here, none at all).
     let without = budgets_text_without_defaults();
     apply_on(&database.pool, &budgets_of(&without))
         .await
@@ -188,10 +197,25 @@ async fn settings_budgets_are_written_once_and_defaults_go_to_new_callers() {
         1,
     );
     assert_ne!(emptied, without);
-    apply_on(&database.pool, &budgets_of(&emptied))
+    let again = apply_on(&database.pool, &budgets_of(&emptied))
         .await
         .expect("applied");
-    assert!(stored_defaults(&database).await.is_empty());
+    assert_eq!(again.defaults, None);
+    assert_eq!(stored_defaults(&database).await.len(), 2);
+
+    // An initial budget removed (as in the admin interface) is not added again by a later start.
+    database
+        .execute("DELETE FROM budgets WHERE owner_id = 'acme'")
+        .await;
+    let again = apply_on(&database.pool, &settings).await.expect("applied");
+    assert_eq!(again.initial_added, 0);
+    assert!(
+        !stored_budgets(&database)
+            .await
+            .iter()
+            .any(|budget| budget.contains("acme")),
+        "the removed budget stays removed"
+    );
 }
 
 /// The settings with their default budgets left out.

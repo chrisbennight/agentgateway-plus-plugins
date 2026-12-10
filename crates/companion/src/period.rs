@@ -77,6 +77,13 @@ impl Zone {
         }
     }
 
+    /// `time` as a local date and time in this time zone without an offset, such as
+    /// `2026-01-01T09:00:00`, the form [`Zone::local_to_epoch`] reads.
+    pub fn local_text(&self, time: i64) -> Option<String> {
+        let local = self.local(time).ok()?.datetime();
+        Some(local.strftime("%Y-%m-%dT%H:%M:%S").to_string())
+    }
+
     /// Seconds since the epoch of a local date and time in this time zone, such as
     /// `2026-01-01T09:00:00`. A time the clocks skip is moved forward by the gap; a time they
     /// repeat is the earlier of the two.

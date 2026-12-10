@@ -8,10 +8,10 @@
 //! | `GET /v1/models`, `GET /models` | The model list, showing only the models the caller may use (see [`crate::models`]). |
 //! | `/v2`, `/v2/health/live`, `/v2/health/ready` | KServe's server-level paths. Not built yet: 501. |
 //! | `/budgets`, `/budgets/...` | Reading budgets. Not built yet: 501. |
-//! | `/admin`, `/admin/...` | The admin interface. Not built yet: 501. |
 //!
 //! The routes not built yet answer 501 with a JSON error, so a deployment wired to them fails
-//! visibly instead of getting an empty answer.
+//! visibly instead of getting an empty answer. The admin interface has a port of its own (see
+//! [`crate::admin`]); nothing of it is served here.
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -69,6 +69,11 @@ impl Readiness {
         self.migrated.store(true, Ordering::SeqCst);
     }
 
+    /// Whether every migration is applied and the service has started taking checks.
+    pub fn is_migrated(&self) -> bool {
+        self.migrated.load(Ordering::SeqCst)
+    }
+
     /// `Ok` when migrations are applied, Postgres answers a query within a second, and audit
     /// records can be written; otherwise why not.
     pub async fn check(&self) -> Result<(), &'static str> {
@@ -107,9 +112,6 @@ pub fn router(state: HttpState) -> Router {
         // Reading budgets.
         .route("/budgets", any(not_built_yet))
         .route("/budgets/{*rest}", any(not_built_yet))
-        // The admin API and web interface.
-        .route("/admin", any(not_built_yet))
-        .route("/admin/{*rest}", any(not_built_yet))
         .with_state(state)
 }
 
@@ -241,17 +243,18 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert!(body.contains("check_unavailable"), "{path}: {body}");
         }
-        for path in [
-            "/v2",
-            "/v2/health/ready",
-            "/budgets",
-            "/budgets/team/blue",
-            "/admin",
-            "/admin/users",
-        ] {
+        for path in ["/v2", "/v2/health/ready", "/budgets", "/budgets/team/blue"] {
             let (status, body) = get(router(state.clone()), path).await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
             assert!(body.contains("not_implemented"), "{path}: {body}");
+        }
+        // The admin interface is on its own port only.
+        for path in ["/admin", "/admin/users", "/api/v1/me", "/api/v1/budgets"] {
+            assert_eq!(
+                get(router(state.clone()), path).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
         }
         assert_eq!(
             get(router(state), "/elsewhere").await.0,

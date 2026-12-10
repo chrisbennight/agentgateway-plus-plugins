@@ -50,10 +50,14 @@ curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
 | bob | `bob-demo-password` | ml-platform | acme | (none) |
 | carol | `carol-demo-password` | support | globex | researcher |
 | dave | `dave-demo-password` | support | globex | (none) |
+| erin | `erin-demo-password` | (none) | (none) | gateway-admin |
+| frank | `frank-demo-password` | (none) | (none) | gateway-viewer |
 
 Team and organization are user attributes that only administrators can see or change, so users
-cannot move themselves to another team. The `researcher` role is a client role of
-`agw-plus-gateway`. With the example Cedar policies, everyone may use the general models, only
+cannot move themselves to another team. The `researcher`, `gateway-admin`, and `gateway-viewer`
+roles are client roles of `agw-plus-gateway`. In the companion service's example settings,
+`gateway-admin` grants the admin role in its admin interface and `gateway-viewer` the viewer role
+(read only); erin and frank are admins only, with no team. With the example Cedar policies, everyone may use the general models, only
 alice and bob (team ml-platform) may use the expensive model, and only alice and carol
 (researchers) may run the KServe model.
 

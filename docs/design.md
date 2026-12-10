@@ -77,7 +77,7 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
 | Price overrides | Our price list, keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry becomes a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. |
-| Admin interface | The companion service serves an admin API and web interface for budgets, users, teams, and organizations, and records every change in the audit log. Admins sign in with OAuth access tokens; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#the-admin-interface). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is still answered by agentgateway's own list. |
@@ -156,10 +156,13 @@ the other items, such as token exchange and custom prices.
   period in which the request started, even if the response arrives after that period ends, and
   goes to the budgets the request's last allowed server check read and recorded; a request no
   server check allowed reached no model and is not charged.
-- **Budgets come from the settings file, and later the admin interface.** The companion
-  service's settings give the time zone, the default budgets of new users, teams, and
-  organizations, and initial budgets of named owners, written to Postgres at startup (tested end
-  to end).
+- **Budgets come from the settings file at the first start, then from the admin interface.**
+  The companion service's settings give the time zone, the default budgets of new users, teams,
+  and organizations, and initial budgets of named owners, written to Postgres the first time
+  they are listed (tested end to end). After that the database holds the budgets: admins change
+  them in [the admin interface](#the-admin-interface), and a later start neither overwrites a
+  change nor adds back a budget an admin removed. Budgets can be exported to a file and imported
+  again. Prices are not managed there; they stay a reviewed file.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
   does not depend on the request's content (the gateway check reads only the model name, to choose
@@ -374,6 +377,34 @@ agentgateway generates for an `llm` model (`llm:model:<id>`) does run an `extAut
 that model's server is called, but it depends on an internal name, and the check is silently
 skipped when the model is reached through `llm.virtualModels`, which is how the `llm` section
 fails over (both checked by hand). Route matches accept no CEL expression.
+
+## The admin interface
+
+The companion service's admin interface changes budgets and blocks users and teams, so it is a
+path around the checks unless it is closed to everyone but admins:
+
+- **Its own port.** It listens on `admin.listen` (127.0.0.1:9200 by default), not on the gateway's
+  listener or agentgateway's admin port, and the gateway has no route to it; a request for it
+  through the gateway gets no answer from it (`compose::admin` stack test). The example stack
+  publishes the port on 127.0.0.1 only, from a network of its own that holds only the companion
+  service.
+- **Its own sign-in.** The gateway is not in front of it, so the companion service verifies each
+  admin's access token itself: a signature by a key the issuer publishes, used only with the
+  algorithms that key is for; the issuer, audience, expiry, and start of validity; and the
+  accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
+  minutes or for an unknown key (at most once a minute); when they cannot be had, it refuses with
+  503 rather than guess. Only a claim value on the allow list (`sign_in.admin_claims`) grants a
+  role: admin (changes) or viewer (reads only). Every API endpoint refuses a request without a
+  valid token with 401, a valid token without a listed claim with 403, and a viewer on every
+  changing endpoint with 403 (tested for every endpoint the OpenAPI document lists, against
+  Postgres with a fake identity provider and end to end with Keycloak).
+- **Every change is recorded** in an append-only table next to the audit log, in the same
+  transaction as the change, with the admin, the time, and the target before and after. A change
+  is made only at the version of the target the admin read, so the record says exactly what it
+  replaced.
+- **Changes apply from the next request.** Nothing the checks read is cached: blocked flags are
+  read at every gateway check and budgets at every server check, so a change applies at every
+  instance from the first check that starts after the API answers.
 
 ## Open-source and paid features
 

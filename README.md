@@ -49,8 +49,9 @@ cp .env.example .env            # placeholder passwords that work for a local de
 docker compose up --wait        # builds the images on the first run; takes a few minutes
 ```
 
-Only the gateway (`127.0.0.1:3000`) and Keycloak (`127.0.0.1:8080`) are published. Sign in as a
-demo user (see [`examples/keycloak`](examples/keycloak/README.md)) and send a request:
+Only the gateway (`127.0.0.1:3000`), Keycloak (`127.0.0.1:8080`), and the companion service's
+admin interface (`127.0.0.1:9200`) are published. Sign in as a demo user (see
+[`examples/keycloak`](examples/keycloak/README.md)) and send a request:
 
 ```sh
 token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
@@ -59,6 +60,18 @@ token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/t
 curl -s http://127.0.0.1:3000/v1/chat/completions -H "authorization: Bearer $token" \
   -H 'content-type: application/json' \
   -d '{"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+To manage budgets and block users or teams, open the admin interface at
+`http://127.0.0.1:9200/` and paste an access token of erin (who may make changes) or frank (who
+may only read). The same token works with the JSON API the page uses, described in
+[the companion service's README](crates/companion/README.md#the-admin-interface):
+
+```sh
+admin_token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=agw-plus-demo-cli \
+  -d username=erin -d password=erin-demo-password | jq -r .access_token)"
+curl -s http://127.0.0.1:9200/api/v1/budgets -H "authorization: Bearer $admin_token"
 ```
 
 Before agentgateway starts, a configuration check

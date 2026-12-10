@@ -44,8 +44,62 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
+    /// The admin interface. Left out, the service runs without one.
+    pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
+}
+
+/// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
+/// in with OAuth access tokens, which the service verifies itself against each issuer's published
+/// signing keys; `sign_in.admin_claims` says which tokens grant which role.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSettings {
+    /// Where the admin interface listens. On this machine only by default.
+    #[serde(default = "default_admin_listen")]
+    pub listen: SocketAddr,
+    /// The issuers whose access tokens are accepted.
+    pub issuers: Vec<AdminIssuer>,
+}
+
+fn default_admin_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9200))
+}
+
+/// One issuer of admins' access tokens.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIssuer {
+    /// The issuer, exactly as in the token's `iss` claim.
+    pub issuer: String,
+    /// Where the issuer publishes its signing keys (a JSON Web Key Set), over http or https.
+    pub jwks_url: String,
+    /// The audiences accepted: a token must name at least one of them in `aud`.
+    pub audiences: Vec<String>,
+}
+
+impl AdminIssuer {
+    /// The key set's URL, checked: http or https, with a host, and without a user name, password,
+    /// or fragment.
+    pub fn jwks_url(&self) -> Result<reqwest::Url, Error> {
+        // The parser's message can quote the URL, so it is not passed on.
+        let url = reqwest::Url::parse(&self.jwks_url)
+            .map_err(|_| "jwks_url is not a valid http:// or https:// URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(
+                "jwks_url must be an http:// or https:// URL with a host, and without a user \
+                 name, password, or fragment"
+                    .into(),
+            );
+        }
+        Ok(url)
+    }
 }
 
 /// Where each server listens.
@@ -58,7 +112,8 @@ pub struct Listen {
     /// The OpenTelemetry (OTLP) log receiver for cost reports, over gRPC.
     #[serde(default = "default_cost_reports")]
     pub cost_reports: SocketAddr,
-    /// HTTP: health, readiness, metrics, and the model list, budget, and admin routes.
+    /// HTTP: health, readiness, metrics, and the model list and budget routes. The admin
+    /// interface has its own address, `admin.listen`.
     #[serde(default = "default_http")]
     pub http: SocketAddr,
 }
@@ -461,8 +516,56 @@ impl Config {
             }
         }
         crate::budgets::Budgets::from_settings(&self.budgets)?;
+        if let Some(admin) = &self.admin {
+            self.check_admin(admin)?;
+        }
         if self.log.level.parse::<tracing::Level>().is_err() {
             return Err("log.level must be error, warn, info, debug, or trace".into());
+        }
+        Ok(())
+    }
+
+    fn check_admin(&self, admin: &AdminSettings) -> Result<(), Error> {
+        if admin.issuers.is_empty() {
+            return Err("admin.issuers lists no issuer, so no admin could sign in".into());
+        }
+        for (index, issuer) in admin.issuers.iter().enumerate() {
+            if !crate::check::identity::is_http_url(&issuer.issuer) {
+                return Err(format!(
+                    "admin.issuers[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
+                )
+                .into());
+            }
+            if admin.issuers[..index]
+                .iter()
+                .any(|other| other.issuer == issuer.issuer)
+            {
+                return Err(format!("admin.issuers[{index}]: the issuer is listed twice").into());
+            }
+            issuer
+                .jwks_url()
+                .map_err(|error| format!("admin.issuers[{index}]: {error}"))?;
+            if issuer.audiences.is_empty() || issuer.audiences.iter().any(String::is_empty) {
+                return Err(format!(
+                    "admin.issuers[{index}]: audiences must list at least one non-empty audience"
+                )
+                .into());
+            }
+        }
+        // A claim from an issuer whose tokens are never verified could grant nothing; listing one
+        // is a mistake.
+        for (index, entry) in self.sign_in.admin_claims.iter().enumerate() {
+            if !admin
+                .issuers
+                .iter()
+                .any(|issuer| issuer.issuer == entry.issuer)
+            {
+                return Err(format!(
+                    "sign_in.admin_claims[{index}]: the issuer is not in admin.issuers, so its \
+                     tokens are not accepted by the admin interface"
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -661,6 +764,45 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_interface_is_off_unless_configured_and_needs_verifiable_issuers() {
+        assert!(Config::parse(MINIMAL).expect("valid").admin.is_none());
+        let admin = |issuer: &str| {
+            format!(
+                "{MINIMAL}\n[admin]\n[[admin.issuers]]\n{issuer}\n\
+                 [[sign_in.admin_claims]]\nissuer = \"https://issuer\"\nclaim = \"roles\"\n\
+                 value = \"gateway-admin\"\nrole = \"admin\"\n"
+            )
+        };
+        let valid = "issuer = \"https://issuer\"\njwks_url = \"https://issuer/keys\"\n\
+                     audiences = [\"gateway\"]";
+        let config = Config::parse(&admin(valid)).expect("valid");
+        let settings = config.admin.expect("admin settings");
+        assert_eq!(settings.listen, "127.0.0.1:9200".parse().unwrap());
+        assert_eq!(settings.issuers[0].audiences, ["gateway"]);
+        for broken in [
+            valid.replace("https://issuer/keys", "ftp://issuer/keys"),
+            valid.replace(
+                "https://issuer/keys",
+                "https://someone:FakeSecret123@issuer/keys",
+            ),
+            valid.replace("https://issuer/keys", "not a url FakeSecret123"),
+            valid.replace("[\"gateway\"]", "[]"),
+            valid.replace("[\"gateway\"]", "[\"\"]"),
+            valid.replace("issuer = \"https://issuer\"", "issuer = \"apikey:blue\""),
+            // The admin claim's issuer is then not one whose tokens are verified.
+            valid.replace("issuer = \"https://issuer\"", "issuer = \"https://other\""),
+            format!("{valid}\n[[admin.issuers]]\n{valid}"),
+        ] {
+            let error = Config::parse(&admin(&broken))
+                .expect_err(&broken)
+                .to_string();
+            assert!(!error.contains("FakeSecret123"), "{error}");
+        }
+        let no_issuers = format!("{MINIMAL}\n[admin]\nissuers = []\n");
+        assert!(Config::parse(&no_issuers).is_err());
+    }
+
+    #[test]
     fn claim_names_can_be_changed() {
         let text = format!("{MINIMAL}\n[sign_in.claims]\norganization = \"org\"\n");
         let config = Config::parse(&text).expect("valid");
@@ -789,6 +931,9 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
+        let admin = config.admin.expect("the example has an admin interface");
+        assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
+        assert_eq!(config.sign_in.admin_claims.len(), 2);
     }
 
     #[test]

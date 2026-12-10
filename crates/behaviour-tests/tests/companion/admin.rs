@@ -1,0 +1,911 @@
+//! The admin interface against Postgres, with a fake identity provider: sign-in with access tokens
+//! verified against the provider's published keys, the role every endpoint needs, budget and
+//! default budget changes made only at the version read, blocking, the record of every change
+//! with who made it and the target before and after, the spending, requests, and decisions views,
+//! and export and import.
+
+use std::time::Duration;
+
+use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret};
+use companion::admin::{API, ROUTES};
+use companion::callers::record_caller;
+use companion::check::identity::{Caller, CallerKind};
+use companion::config::AdminRole;
+use companion::ledger::{Owners, budgets_for};
+use companion::period::Zone;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::support::{Database, config_with};
+
+/// The issuer of a second identity provider whose key set cannot be fetched: nothing listens on
+/// port 1 of the loopback interface, so connections are refused at once.
+const UNREACHABLE_ISSUER: &str = "http://127.0.0.1:1";
+
+/// The admin interface's settings for `issuer`: its tokens are accepted, `gateway-admin` in their
+/// `roles` grants the admin role and `gateway-viewer` the viewer role. A second issuer's keys
+/// cannot be fetched.
+fn admin_settings(issuer: &TokenIssuer) -> String {
+    let name = issuer.issuer();
+    let port = issuer.port();
+    format!(
+        r#"
+        [admin]
+        listen = "127.0.0.1:0"
+
+        [[admin.issuers]]
+        issuer = "{name}"
+        jwks_url = "http://127.0.0.1:{port}/.well-known/jwks.json"
+        audiences = ["{DEFAULT_AUDIENCE}"]
+
+        [[admin.issuers]]
+        issuer = "{UNREACHABLE_ISSUER}"
+        jwks_url = "{UNREACHABLE_ISSUER}/keys"
+        audiences = ["{DEFAULT_AUDIENCE}"]
+
+        [[sign_in.admin_claims]]
+        issuer = "{name}"
+        claim = "roles"
+        value = "gateway-admin"
+        role = "admin"
+
+        [[sign_in.admin_claims]]
+        issuer = "{name}"
+        claim = "roles"
+        value = "gateway-viewer"
+        role = "viewer"
+        "#
+    )
+}
+
+/// A running companion service with an admin interface, its database, and the identity provider.
+struct Admin {
+    database: Database,
+    issuer: TokenIssuer,
+    base: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for Admin {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Admin {
+    async fn start() -> Self {
+        let database = Database::migrated().await;
+        let issuer = TokenIssuer::start().await.expect("issuer");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let started = companion::server::start(
+            config_with(&database.url, &admin_settings(&issuer)),
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await
+        .expect("starts");
+        let admin = started.admin.expect("an admin interface");
+        let http = started.http.port();
+        let ready = behaviour_tests::wait::poll_until(
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || async move {
+                let answer = reqwest::get(format!("http://127.0.0.1:{http}/readyz"))
+                    .await
+                    .ok()?;
+                (answer.status() == StatusCode::OK).then_some(())
+            },
+        )
+        .await;
+        assert!(ready.is_some(), "the service became ready");
+        Self {
+            database,
+            issuer,
+            base: format!("http://127.0.0.1:{}", admin.port()),
+            stop: Some(stop),
+        }
+    }
+
+    /// An access token of `subject` with `roles`.
+    fn token(&self, subject: &str, roles: &[&str]) -> String {
+        let mut claims = self.issuer.standard_claims(subject);
+        claims["roles"] = json!(roles);
+        self.issuer.mint(Some("at+jwt"), &claims).expect("token")
+    }
+
+    /// `issuer#subject` of a token of this issuer.
+    fn admin_id(&self, subject: &str) -> String {
+        format!("{}#{subject}", self.issuer.issuer())
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value, reqwest::header::HeaderMap) {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).expect("a method");
+        let mut request = reqwest::Client::new().request(method, format!("{}{path}", self.base));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("the admin interface answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = response.text().await.expect("body");
+        let body = if text.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        (status, body, headers)
+    }
+
+    /// Sends an API request that must succeed with `expected`, and returns the answer.
+    async fn api(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let (status, answer, _) = self
+            .send(method, &format!("{API}{path}"), Some(token), body)
+            .await;
+        assert_eq!(status, expected, "{method} {path}: {answer}");
+        answer
+    }
+}
+
+/// Every API operation the OpenAPI document lists, with its path filled in: a user or team id
+/// that does not exist, and a budget id that does not exist.
+fn every_operation() -> Vec<(&'static str, String, AdminRole)> {
+    ROUTES
+        .iter()
+        .map(|(method, path, role)| {
+            let id = if path.contains("budgets") {
+                "987654"
+            } else {
+                "nobody"
+            };
+            (*method, format!("{API}{}", path.replace("{id}", id)), *role)
+        })
+        .collect()
+}
+
+/// A body for a changing request: empty, so a request that got past sign-in is refused as
+/// invalid, never carried out.
+fn body_for(method: &str) -> Option<Value> {
+    matches!(method, "POST" | "PATCH").then(|| json!({}))
+}
+
+/// Every endpoint refuses a request without a valid access token with 401, a valid token without
+/// a listed claim with 403, and a viewer's token with 403 on every changing endpoint; the viewer
+/// may read and the admin may do everything. Each way a token can be invalid is refused with 401,
+/// and a token whose issuer's keys cannot be fetched with 503. The page, its script and style,
+/// and the OpenAPI document are served without a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
+    let admin = Admin::start().await;
+    let admin_token = admin.token("ada", &["gateway-admin"]);
+    let viewer_token = admin.token("vic", &["gateway-viewer", "other"]);
+    let plain_token = admin.token("pat", &["researcher"]);
+    let operations = every_operation();
+    assert!(operations.len() >= 20, "{operations:?}");
+    for (method, path, role) in &operations {
+        let body = body_for(method);
+        let (status, answer, headers) = admin.send(method, path, None, body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {answer}"
+        );
+        assert_eq!(
+            headers
+                .get("www-authenticate")
+                .map(|value| value.as_bytes()),
+            Some(&b"Bearer"[..]),
+            "{method} {path}"
+        );
+        let (status, answer, _) = admin
+            .send(method, path, Some(&plain_token), body.clone())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+        assert_eq!(answer["error"]["type"], "forbidden", "{method} {path}");
+        let (status, answer, _) = admin
+            .send(method, path, Some(&viewer_token), body.clone())
+            .await;
+        match role {
+            AdminRole::Admin => {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+            }
+            AdminRole::Viewer => assert!(
+                ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
+                "the viewer may {method} {path}: {status} {answer}"
+            ),
+        }
+        let (status, answer, _) = admin.send(method, path, Some(&admin_token), body).await;
+        assert!(
+            ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
+            "the admin may {method} {path}: {status} {answer}"
+        );
+    }
+    // Nothing was changed by any of those requests.
+    let changes = admin
+        .api(&viewer_token, "GET", "/changes", None, StatusCode::OK)
+        .await;
+    assert_eq!(changes["items"], json!([]));
+
+    // Each way a token can be invalid, on a read the viewer may make.
+    let issuer = &admin.issuer;
+    let claims = |subject: &str| {
+        let mut claims = issuer.standard_claims(subject);
+        claims["roles"] = json!(["gateway-admin"]);
+        claims
+    };
+    let with = |changes: Value| {
+        let mut changed = claims("ada");
+        for (name, value) in changes.as_object().expect("changes") {
+            changed[name] = value.clone();
+        }
+        issuer.mint(Some("at+jwt"), &changed).expect("token")
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    // Another provider's key, named as this provider's key.
+    let other = TokenIssuer::start().await.expect("issuer");
+    let other_key = other.mint(Some("at+jwt"), &claims("ada")).expect("token");
+    // A key this provider does not publish.
+    other.rotate().expect("rotated");
+    let unknown_key = other.mint(Some("at+jwt"), &claims("ada")).expect("token");
+    let public_key_as_secret =
+        mint_with_public_key_as_secret(&issuer.current_public_key(), "at+jwt", &claims("ada"))
+            .expect("token");
+    let mut no_subject = claims("ada");
+    no_subject.as_object_mut().expect("claims").remove("sub");
+    let mut no_expiry = claims("ada");
+    no_expiry.as_object_mut().expect("claims").remove("exp");
+    let invalid = [
+        ("garbage", "not-a-token".to_owned()),
+        (
+            "expired",
+            with(json!({"iat": now - 3900, "exp": now - 3600})),
+        ),
+        (
+            "not yet valid",
+            with(json!({"nbf": now + 600, "exp": now + 900})),
+        ),
+        ("another audience", with(json!({"aud": "someone-else"}))),
+        (
+            "an issuer not accepted",
+            with(json!({"iss": "http://elsewhere"})),
+        ),
+        (
+            "the type JWT",
+            issuer.mint(Some("JWT"), &claims("ada")).expect("token"),
+        ),
+        ("no type", issuer.mint(None, &claims("ada")).expect("token")),
+        ("another provider's key", other_key),
+        ("an unknown key", unknown_key),
+        ("HS256 with the public key as secret", public_key_as_secret),
+        (
+            "no subject",
+            issuer.mint(Some("at+jwt"), &no_subject).expect("token"),
+        ),
+        (
+            "no expiry",
+            issuer.mint(Some("at+jwt"), &no_expiry).expect("token"),
+        ),
+    ];
+    for (what, token) in &invalid {
+        let (status, answer, _) = admin
+            .send("GET", &format!("{API}/me"), Some(token), None)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {answer}");
+    }
+    // A token from an issuer whose keys cannot be fetched cannot be checked.
+    let unreachable = with(json!({"iss": UNREACHABLE_ISSUER}));
+    let (status, answer, _) = admin
+        .send("GET", &format!("{API}/me"), Some(&unreachable), None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+
+    let me = admin
+        .api(&admin_token, "GET", "/me", None, StatusCode::OK)
+        .await;
+    assert_eq!(me, json!({"admin": admin.admin_id("ada"), "role": "admin"}));
+    let me = admin
+        .api(&viewer_token, "GET", "/me", None, StatusCode::OK)
+        .await;
+    assert_eq!(me["role"], "viewer");
+
+    // The page, its script and style, and the API description need no token, and the page may
+    // load nothing from elsewhere.
+    for (path, kind) in [
+        ("/", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/app.css", "text/css"),
+        ("/api/v1/openapi.json", "application/json"),
+    ] {
+        let (status, _, headers) = admin.send("GET", path, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let content_type = headers["content-type"].to_str().expect("text");
+        assert!(content_type.starts_with(kind), "{path}: {content_type}");
+        let policy = headers["content-security-policy"].to_str().expect("text");
+        assert!(policy.contains("default-src 'none'"), "{policy}");
+        assert!(policy.contains("script-src 'self'"), "{policy}");
+    }
+}
+
+/// Every budget of a user, as the budget check reads it: (period, limit in nano-dollars).
+async fn checked_budgets(database: &Database, user: &str) -> Vec<(String, i64)> {
+    let owners = Owners {
+        user: Some(user.to_owned()),
+        ..Owners::default()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    budgets_for(
+        &database.pool,
+        &owners,
+        i64::try_from(now).expect("time"),
+        &Zone::utc(),
+    )
+    .await
+    .expect("budgets")
+    .into_iter()
+    .map(|budget| (budget.period.name().to_owned(), budget.limit_nanos))
+    .collect()
+}
+
+/// Budgets: an admin sets an hourly and a weekly budget for a user, and the budget check reads
+/// both at once; changes and removals are made only at the version read; a second budget with
+/// the same periods is refused; default budgets go to records created afterwards; blocking and
+/// unblocking a user or team is what the next gateway check reads; every change is recorded with
+/// who made it and the target before and after; export and import give the budgets back; and the
+/// record of changes cannot be altered.
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
+    let admin = Admin::start().await;
+    let ada = admin.token("ada", &["gateway-admin"]);
+    let ada_id = admin.admin_id("ada");
+    let user = "https://issuer#alice";
+    let encoded = "https%3A%2F%2Fissuer%23alice";
+
+    // An hourly and a weekly budget for alice, who has not made a request yet.
+    let hourly = admin
+        .api(
+            &ada,
+            "POST",
+            "/budgets",
+            Some(json!({"owner": "user", "id": user, "period": "hour", "limit": "0.50"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    assert_eq!(hourly["owner_id"], user);
+    assert_eq!(hourly["limit"], "0.50");
+    assert_eq!(hourly["spent"], "0.00");
+    assert_eq!(hourly["remaining"], "0.50");
+    assert_eq!(hourly["version"], 1);
+    let weekly = admin
+        .api(
+            &ada,
+            "POST",
+            "/budgets",
+            Some(json!({"owner": "user", "id": user, "period": "week", "limit": "10"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut checked = checked_budgets(&admin.database, user).await;
+    checked.sort();
+    assert_eq!(
+        checked,
+        [
+            ("hour".to_owned(), 500_000_000),
+            ("week".to_owned(), 10_000_000_000)
+        ],
+        "the next check reads both budgets"
+    );
+    // A second hourly budget is refused; change the first instead.
+    let (status, answer, _) = admin
+        .send(
+            "POST",
+            &format!("{API}/budgets"),
+            Some(&ada),
+            Some(json!({"owner": "user", "id": user, "period": "hour", "limit": "1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    // Invalid budgets are refused without repeating the value.
+    for broken in [
+        json!({"owner": "user", "id": user, "period": "fortnight", "limit": "1"}),
+        json!({"owner": "group", "id": user, "period": "day", "limit": "1"}),
+        json!({"owner": "user", "id": user, "period": "day", "limit": "SecretValue9"}),
+        json!({"owner": "user", "period": "day", "limit": "1"}),
+        json!({"owner": "user", "id": user, "period": "day", "limit": "1", "extra": 1}),
+    ] {
+        let (status, answer, _) = admin
+            .send(
+                "POST",
+                &format!("{API}/budgets"),
+                Some(&ada),
+                Some(broken.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{broken}: {answer}");
+        assert!(!answer.to_string().contains("SecretValue9"), "{answer}");
+    }
+
+    // alice's record shows both budgets with their spending and reset times.
+    let record = admin
+        .api(
+            &ada,
+            "GET",
+            &format!("/users/{encoded}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(record["id"], user);
+    assert_eq!(record["blocked"], false);
+    let budgets = record["budgets"].as_array().expect("budgets");
+    assert_eq!(budgets.len(), 2);
+    assert!(budgets.iter().all(|budget| budget["resets_at"].is_string()));
+
+    // A change at a stale version is refused and shows the budget as it is.
+    let path = format!("/budgets/{}", hourly["id"]);
+    let changed = admin
+        .api(
+            &ada,
+            "PATCH",
+            &path,
+            Some(json!({"version": 1, "limit": "0.75"})),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(changed["limit"], "0.75");
+    assert_eq!(changed["version"], 2);
+    assert_eq!(changed["changed"], true);
+    let (status, answer, _) = admin
+        .send(
+            "PATCH",
+            &format!("{API}{path}"),
+            Some(&ada),
+            Some(json!({"version": 1, "limit": "9"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["current"]["limit"], "0.75");
+    let (status, _, _) = admin
+        .send(
+            "DELETE",
+            &format!("{API}{path}?version=1"),
+            Some(&ada),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = admin
+        .send(
+            "DELETE",
+            &format!("{API}{path}?version=2"),
+            Some(&ada),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        checked_budgets(&admin.database, user).await,
+        [("week".to_owned(), 10_000_000_000)]
+    );
+
+    // A default budget goes to users created from now on.
+    let default = admin
+        .api(
+            &ada,
+            "POST",
+            "/default-budgets",
+            Some(json!({"owner": "user", "period": "day", "limit": "2"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let standing = record_caller(
+        &admin.database.pool,
+        &Caller {
+            kind: CallerKind::Token,
+            user: Some("https://issuer#bob".to_owned()),
+            team: Some("blue".to_owned()),
+            org: None,
+            roles: Vec::new(),
+        },
+    )
+    .await
+    .expect("recorded");
+    assert_eq!(standing.created, 2);
+    assert_eq!(
+        checked_budgets(&admin.database, "https://issuer#bob").await,
+        [("day".to_owned(), 2_000_000_000)]
+    );
+    admin
+        .api(
+            &ada,
+            "PATCH",
+            &format!("/default-budgets/{}", default["id"]),
+            Some(json!({"version": 1, "limit": "3"})),
+            StatusCode::OK,
+        )
+        .await;
+
+    // Blocking bob and his team is what the next gateway check reads; unblocking undoes it.
+    let bob = Caller {
+        kind: CallerKind::Token,
+        user: Some("https://issuer#bob".to_owned()),
+        team: Some("blue".to_owned()),
+        org: None,
+        roles: Vec::new(),
+    };
+    let blocked = admin
+        .api(
+            &ada,
+            "POST",
+            "/users/https%3A%2F%2Fissuer%23bob/block",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(blocked["changed"], true);
+    let standing = record_caller(&admin.database.pool, &bob)
+        .await
+        .expect("read");
+    assert!(standing.user_blocked && !standing.team_blocked);
+    // Blocking again changes nothing and records nothing.
+    let again = admin
+        .api(
+            &ada,
+            "POST",
+            "/users/https%3A%2F%2Fissuer%23bob/block",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(again["changed"], false);
+    admin
+        .api(
+            &ada,
+            "POST",
+            "/users/https%3A%2F%2Fissuer%23bob/unblock",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .api(&ada, "POST", "/teams/blue/block", None, StatusCode::OK)
+        .await;
+    let standing = record_caller(&admin.database.pool, &bob)
+        .await
+        .expect("read");
+    assert!(!standing.user_blocked && standing.team_blocked);
+    admin
+        .api(&ada, "POST", "/teams/blue/unblock", None, StatusCode::OK)
+        .await;
+    let (status, _, _) = admin
+        .send(
+            "POST",
+            &format!("{API}/teams/nobody/block"),
+            Some(&ada),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "only a team seen can be blocked"
+    );
+    let teams = admin
+        .api(&ada, "GET", "/teams?search=BLU", None, StatusCode::OK)
+        .await;
+    assert_eq!(
+        teams["items"],
+        json!([{"id": "blue", "blocked": false,
+                                        "created_at": teams["items"][0]["created_at"]}])
+    );
+
+    // Every change is recorded, newest first, by ada, with the target before and after.
+    let changes = admin
+        .api(&ada, "GET", "/changes", None, StatusCode::OK)
+        .await;
+    let summary: Vec<String> = changes["items"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .map(|change| {
+            assert_eq!(change["admin"], ada_id, "{change}");
+            format!(
+                "{} {} {}",
+                change["action"].as_str().expect("action"),
+                change["target_kind"].as_str().expect("kind"),
+                change["target_id"].as_str().expect("id"),
+            )
+        })
+        .collect();
+    let hourly_id = hourly["id"].to_string();
+    let weekly_id = weekly["id"].to_string();
+    let default_id = default["id"].to_string();
+    assert_eq!(
+        summary,
+        [
+            "team.unblock team blue".to_owned(),
+            "team.block team blue".to_owned(),
+            "user.unblock user https://issuer#bob".to_owned(),
+            "user.block user https://issuer#bob".to_owned(),
+            format!("default_budget.change default_budget {default_id}"),
+            format!("default_budget.create default_budget {default_id}"),
+            format!("budget.remove budget {hourly_id}"),
+            format!("budget.change budget {hourly_id}"),
+            format!("budget.create budget {weekly_id}"),
+            format!("budget.create budget {hourly_id}"),
+        ]
+    );
+    let items = changes["items"].as_array().expect("changes");
+    let change = &items[7];
+    assert_eq!(change["before"]["limit"], "0.50");
+    assert_eq!(change["before"]["version"], 1);
+    assert_eq!(change["after"]["limit"], "0.75");
+    assert_eq!(change["after"]["version"], 2);
+    assert_eq!(items[6]["after"], Value::Null, "a removal has no after");
+    assert_eq!(items[9]["before"], Value::Null, "a creation has no before");
+    assert_eq!(items[3]["before"]["blocked"], false);
+    assert_eq!(items[3]["after"]["blocked"], true);
+    let filtered = admin
+        .api(
+            &ada,
+            "GET",
+            &format!("/changes?target_kind=budget&target_id={hourly_id}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(filtered["items"].as_array().expect("changes").len(), 3);
+
+    // The record of changes only grows.
+    let client = admin.database.pool.get().await.expect("connection");
+    for statement in [
+        "UPDATE admin_changes SET admin = 'someone else'",
+        "DELETE FROM admin_changes",
+        "TRUNCATE admin_changes",
+    ] {
+        let error = client.batch_execute(statement).await.expect_err(statement);
+        assert_eq!(
+            error.as_db_error().map(|error| error.code().code()),
+            Some("42501"),
+            "{statement}"
+        );
+    }
+
+    // Export, remove a budget, change another, and import the file again: the removed one is
+    // back, the changed one has the file's limit again, and each is recorded.
+    let file = admin
+        .api(&ada, "GET", "/export", None, StatusCode::OK)
+        .await;
+    assert_eq!(file["format"], "agentgateway-plus budgets 1");
+    assert_eq!(file["time_zone"], "UTC");
+    assert_eq!(
+        file["defaults"],
+        json!([{"owner": "user", "period": "day", "limit": "3.00"}])
+    );
+    let budgets = file["budgets"].as_array().expect("budgets");
+    assert!(
+        budgets.contains(&json!({"owner": "user", "id": user, "period": "week", "limit": "10.00"})),
+        "{file}"
+    );
+    let weekly_path = format!("/budgets/{weekly_id}");
+    admin
+        .api(
+            &ada,
+            "PATCH",
+            &weekly_path,
+            Some(json!({"version": 1, "limit": "20"})),
+            StatusCode::OK,
+        )
+        .await;
+    let bob_budget = admin
+        .api(
+            &ada,
+            "GET",
+            "/budgets?owner=user&owner_id=https%3A%2F%2Fissuer%23bob",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let bob_budget = &bob_budget["items"][0];
+    admin
+        .api(
+            &ada,
+            "DELETE",
+            &format!(
+                "/budgets/{}?version={}",
+                bob_budget["id"], bob_budget["version"]
+            ),
+            None,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    let imported = admin
+        .api(&ada, "POST", "/import", Some(file.clone()), StatusCode::OK)
+        .await;
+    assert_eq!(
+        imported,
+        json!({"budgets_created": 1, "budgets_changed": 1, "budgets_unchanged": 0,
+               "defaults_replaced": false})
+    );
+    assert_eq!(
+        admin
+            .api(&ada, "GET", "/export", None, StatusCode::OK)
+            .await,
+        file,
+        "the import gives back what was exported"
+    );
+    let again = admin
+        .api(&ada, "POST", "/import", Some(file), StatusCode::OK)
+        .await;
+    assert_eq!(again["budgets_unchanged"], 2);
+    let imports = admin
+        .api(&ada, "GET", "/changes?limit=2", None, StatusCode::OK)
+        .await;
+    assert!(
+        imports["items"]
+            .as_array()
+            .expect("changes")
+            .iter()
+            .all(|change| change["action"] == "budget.import"),
+        "{imports}"
+    );
+    // A file in another format or with two budgets of one owner and period is refused whole.
+    let (status, _, _) = admin
+        .send(
+            "POST",
+            &format!("{API}/import"),
+            Some(&ada),
+            Some(json!({"format": "something else", "time_zone": "UTC", "budgets": []})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let twice = json!({"owner": "team", "id": "blue", "period": "day", "limit": "1"});
+    let (status, answer, _) = admin
+        .send(
+            "POST",
+            &format!("{API}/import"),
+            Some(&ada),
+            Some(
+                json!({"format": "agentgateway-plus budgets 1", "time_zone": "UTC",
+                        "budgets": [twice, twice]}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let teams_budgets = admin
+        .api(
+            &ada,
+            "GET",
+            "/budgets?owner=team&owner_id=blue",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        teams_budgets["items"],
+        json!([]),
+        "nothing of it was imported"
+    );
+}
+
+/// A caller's recent requests show each request's decisions and its cost once charged, and the
+/// audit log can be looked up by request id or by caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_callers_requests_and_decisions_can_be_looked_up() {
+    let admin = Admin::start().await;
+    let viewer = admin.token("vic", &["gateway-viewer"]);
+    let (charged, refused, other) = (
+        "0123456789abcdef0123456789abcdef",
+        "fedcba9876543210fedcba9876543210",
+        "00000000000000000000000000000001",
+    );
+    admin
+        .database
+        .execute(&format!(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, user_id, team_id,
+                                    model, allowed, status, reason)
+             VALUES (now(), '{charged}', 'gateway', NULL, 'https://issuer#alice', 'blue',
+                     'model-a', true, 200, 'allowed'),
+                    (now(), '{charged}', 'server', 'a-primary', 'https://issuer#alice', 'blue',
+                     'model-a', true, 200, 'allowed'),
+                    (now(), '{refused}', 'gateway', NULL, 'https://issuer#alice', 'blue',
+                     'model-a', true, 200, 'allowed'),
+                    (now(), '{refused}', 'server', 'a-primary', 'https://issuer#alice', 'blue',
+                     'model-a', false, 429, 'budget 1 is used up'),
+                    (now(), '{other}', 'gateway', NULL, 'https://issuer#bob', 'blue',
+                     'model-a', true, 200, 'allowed');
+             INSERT INTO charges (request_id, cost_nanos, started_at)
+             VALUES ('{charged}', 5850, now());"
+        ))
+        .await;
+    let requests = admin
+        .api(
+            &viewer,
+            "GET",
+            "/requests?user=https%3A%2F%2Fissuer%23alice",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let items = requests["items"].as_array().expect("requests");
+    assert_eq!(items.len(), 2, "{requests}");
+    assert_eq!(items[0]["request_id"], refused);
+    assert_eq!(items[0]["outcome"], "refused");
+    assert_eq!(items[0]["last_server"]["status"], 429);
+    assert_eq!(items[0]["cost"], Value::Null);
+    assert_eq!(items[1]["request_id"], charged);
+    assert_eq!(items[1]["outcome"], "allowed");
+    assert_eq!(items[1]["cost"], "0.00000585");
+    let team = admin
+        .api(&viewer, "GET", "/requests?team=blue", None, StatusCode::OK)
+        .await;
+    assert_eq!(team["items"].as_array().expect("requests").len(), 3);
+
+    let decisions = admin
+        .api(
+            &viewer,
+            "GET",
+            &format!("/decisions?request_id={refused}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let points: Vec<(&str, i64)> = decisions["items"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .map(|item| {
+            (
+                item["point"].as_str().expect("point"),
+                item["status"].as_i64().expect("status"),
+            )
+        })
+        .collect();
+    assert_eq!(points, [("gateway", 200), ("server", 429)]);
+    let by_caller = admin
+        .api(
+            &viewer,
+            "GET",
+            "/decisions?user=https%3A%2F%2Fissuer%23alice&limit=1",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        by_caller["items"].as_array().expect("decisions").len(),
+        2,
+        "the latest request's two decisions"
+    );
+    let (status, _, _) = admin
+        .send(
+            "GET",
+            &format!("{API}/requests?user=a&team=b"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

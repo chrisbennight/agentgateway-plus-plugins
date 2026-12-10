@@ -159,6 +159,9 @@ impl Slice {
         settings.listen.checks = "0.0.0.0:0".parse().expect("address");
         settings.listen.cost_reports = "0.0.0.0:0".parse().expect("address");
         settings.listen.http = "0.0.0.0:0".parse().expect("address");
+        if let Some(admin) = settings.admin.as_mut() {
+            admin.listen = "127.0.0.1:0".parse().expect("address");
+        }
         settings.database.url = database.url.clone();
         settings.database.pool_size = 16;
         settings.database.audit_writers = 2;

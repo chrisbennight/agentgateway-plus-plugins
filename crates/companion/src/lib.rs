@@ -2,6 +2,7 @@
 //!
 //! See `README.md` in this crate and `docs/design.md` in the repository.
 //!
+//! - [`admin`]: the admin interface, an HTTP JSON API and web page on a port of its own.
 //! - [`check`]: the checks agentgateway calls, and the pipeline they run.
 //! - [`audit`]: the audit log, written with group commit.
 //! - [`budgets`]: the budget settings: time zone, default budgets, and initial budgets.
@@ -16,6 +17,7 @@
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
 //! - [`server`]: starts everything.
 
+pub mod admin;
 pub mod audit;
 pub mod budgets;
 pub mod callers;
