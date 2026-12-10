@@ -35,6 +35,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Run the scanner only if Trivy's own release workflow signed it.
+      - run: deploy/verify-trivy-image.sh
       - name: Scan the latest release's images
         id: scan
         env:
@@ -50,20 +53,25 @@ jobs:
             cat release-error.txt >&2
             exit 1
           fi
-          version="${tag#v}"
+          # The digests the release published, from the file the release workflow attached. A
+          # version tag could have been moved since; these digests cannot.
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern images.json --dir release
           prefix="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           blocked=0
           for service in companion cedar-pdp; do
-            image="${prefix}/${service}:${version}"
+            image="$(jq --raw-output --arg service "$service" '.images[$service] // empty' release/images.json)"
+            case "$image" in
+              "${prefix}/${service}@sha256:"*) ;;
+              *) echo "images.json of ${tag} names no ${service} image of this repository by digest" >&2; exit 1 ;;
+            esac
             docker pull --quiet "$image"
-            # Scan the digest the tag points to, and name it in the report.
-            pinned="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+            # 1 means blocking findings; anything else means the scan could not run.
             status=0
-            deploy/scan-image.sh "$pinned" "scan/${service}" || status=$?
+            deploy/scan-image.sh "$image" "scan/${service}" || status=$?
             case "$status" in
               0) ;;
               1) blocked=1 ;;
-              *) echo "the scan of ${pinned} could not run" >&2; exit 1 ;;
+              *) echo "the scan of ${image} could not run" >&2; exit 1 ;;
             esac
           done
           {

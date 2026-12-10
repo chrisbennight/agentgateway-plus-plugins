@@ -15,10 +15,49 @@ signed release image, pinned in [`deploy/agentgateway.image`](deploy/agentgatewa
 The release workflow is [`.github/workflows/release.yml`](.github/workflows/release.yml). Pushing
 a tag that starts with `v` starts it.
 
+## Before the first release: protect release tags
+
+A pushed tag runs the release workflow as it is written in the tagged commit. Anyone who can push
+a `v*` tag could therefore tag a commit that is not on `main`, with a workflow edited to skip the
+workflow's own check that the commit is on `main`, and get a signed release. The workflow's check
+only guards against mistakes. Two things close the gap, and both are required:
+
+- **Only release maintainers can create, move, or delete `v*` tags.** This needs a repository
+  ruleset, which a repository admin sets up once (below). `main` must also only change through
+  reviewed pull requests, as it already does.
+- **Verification does not trust the workflow.** [`deploy/verify-release-image.sh`](deploy/verify-release-image.sh)
+  (see [Verify a release](#verify-a-release)) reads the commit each image was built from out of
+  its signed provenance, and fails unless that commit is on `main`.
+
+To create the ruleset in the web interface: the repository's Settings, Rules, Rulesets, New
+ruleset, New tag ruleset. Name it "Release tags", set Enforcement status to Active, add the target
+pattern `v*` under Target tags, tick Restrict creations, Restrict updates, Restrict deletions,
+and Block force pushes, and add only the people or role allowed to release (such as Repository
+admin) to the Bypass list. Or, as a repository admin, with the GitHub CLI (`actor_id` 5 is the
+Repository admin role):
+
+```sh
+gh api --method POST repos/chrisbennight/agentgateway-plus-plugins/rulesets --input - <<'EOF'
+{
+  "name": "Release tags",
+  "target": "tag",
+  "enforcement": "active",
+  "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+  "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"},
+            {"type": "non_fast_forward"}],
+  "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+}
+EOF
+```
+
+Check it under Settings, Rules, Rulesets: a person without bypass must be refused when pushing a
+`v*` tag.
+
 ## Make a release
 
 1. **Start from a green main.** Every check of the CI workflow must pass on the commit you will
-   release. Only commits on `main` can be released.
+   release. Only commits on `main` can be released, and only by someone the "Release tags"
+   ruleset allows to create `v*` tags (see above; do not release before it exists).
 2. **Set the version.** In a pull request, change `version` under `[workspace.package]` in
    [`Cargo.toml`](Cargo.toml) to the new version, such as `0.2.0` (or `0.2.0-rc.1` for a
    pre-release), run `cargo check --workspace` so `Cargo.lock` records it, and merge. The release
@@ -32,7 +71,8 @@ a tag that starts with `v` starts it.
    ```
 
 4. **Watch the workflow** under Actions, "Release". When it succeeds, the GitHub release exists
-   with the image digests and the agentgateway image in its notes.
+   with the image digests and the agentgateway image in its notes, and `images.json`, which
+   records the released digests, attached.
 5. **First release only:** GHCR makes new packages private. In each package's settings
    (your profile, Packages), change its visibility to public, so anyone can pull it.
 
@@ -44,14 +84,17 @@ looks at full releases.
 Nothing becomes the release until every check has passed:
 
 1. **The tag.** It must be a version (`v0.2.0` or `v0.2.0-rc.1`), match `Cargo.toml`, and point
-   to a commit on `main`.
+   to a commit on `main`. (A guard against mistakes only; see
+   [Before the first release](#before-the-first-release-protect-release-tags).)
 2. **agentgateway's signature.** The image in `deploy/agentgateway.image` must carry a cosign
    signature from agentgateway's own release workflow for that exact version (identity
    `https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/<version>`,
    issuer `https://token.actions.githubusercontent.com`).
 3. **Build once.** Both images are built and pushed to GHCR by digest only, without a tag, so
    nobody can find them by version yet. Every later step uses these exact digests.
-4. **Vulnerability scan** ([`deploy/scan-image.sh`](deploy/scan-image.sh)). It writes each image's
+4. **Vulnerability scan** ([`deploy/scan-image.sh`](deploy/scan-image.sh)), after
+   [`deploy/verify-trivy-image.sh`](deploy/verify-trivy-image.sh) has checked that the pinned
+   Trivy image carries the signature of Trivy's own release workflow. It writes each image's
    SBOM (a list of everything inside the image, in CycloneDX format) and scans it with Trivy. Any
    critical finding, or any high finding that has a fix, fails the release unless
    [`.github/vulnerability-exceptions.trivyignore`](.github/vulnerability-exceptions.trivyignore)
@@ -65,11 +108,12 @@ Nothing becomes the release until every check has passed:
    agentgateway image.
 6. **Sign and attest.** Only after steps 4 and 5 pass: each image is signed with keyless cosign,
    and gets a signed SLSA build provenance attestation and a signed SBOM attestation (GitHub
-   artifact attestations, also stored next to the image in GHCR). The workflow then runs the
-   verification commands below and stops if any fails.
+   artifact attestations, also stored next to the image in GHCR). The workflow then runs
+   `deploy/verify-release-image.sh` on each image, as described below, and stops if it fails.
 7. **Tag.** The images get their version tags; the workflow checks that each tag points to the
    tested digest.
-8. **GitHub release**, with notes listing the image digests, the agentgateway image and its
+8. **GitHub release**, with `images.json` attached (the tag, the commit, and both image
+   references by digest), and notes listing the image digests, the agentgateway image and its
    digest, and the fact that agentgateway publishes no SBOM
    ([agentgateway issue 4287](https://github.com/agentgateway/agentgateway/issues/4287)).
 
@@ -95,7 +139,7 @@ CVE-2026-12345 exp:2027-01-31
 ```
 
 Keep the expiry close (weeks, not months). After it, the finding blocks releases again. The scan
-refuses an entry without a reason or an expiry date.
+refuses an entry without a reason, or without an expiry date that exists on the calendar.
 
 To run the scan on your machine, build or pull the image, then:
 
@@ -104,61 +148,52 @@ docker build --file crates/companion/Dockerfile --tag companion:scan .
 deploy/scan-image.sh companion:scan target/scan/companion
 ```
 
-It exits 0 when nothing blocks the image and 1 when something does, and writes the SBOM, the
-findings, and a table of the blocking ones to the directory given.
+It exits 0 when nothing blocks the image, 1 when something does, and 2 when the scan could not
+run, and writes the SBOM, the findings, and a table of the blocking ones to the directory given.
 
 ## Weekly scan
 
 [`.github/workflows/rescan.yml`](.github/workflows/rescan.yml) scans the images of the latest full
-release every Monday with the same rules and the current exceptions on `main`. When something
-blocks, it opens an issue titled "Vulnerabilities found in the images of the latest release", or,
+release every Monday with the same rules and the current exceptions on `main`. It scans the
+digests recorded in the release's `images.json`, not whatever the version tags point to now, and
+checks Trivy's signature first. When something blocks, it opens an issue titled "Vulnerabilities found in the images of the latest release", or,
 if that issue is open, updates its description and comments when the findings change. Fix the
-findings with a new release, or add an exception, and close the issue. Run it at any time from
-Actions, "Weekly scan of the latest release", "Run workflow".
+findings with a new release, or add an exception, and close the issue. If the scan cannot run at
+all, the job fails instead of opening an issue. Run it at any time from Actions, "Weekly scan of
+the latest release", "Run workflow".
 
 ## Verify a release
 
-These commands need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or
-later, the [GitHub CLI](https://cli.github.com/), Docker, and jq. Set the version and the image,
-and look up the digest the version tag points to (or copy it from the release notes):
+[`deploy/verify-release-image.sh`](deploy/verify-release-image.sh) checks one image. It needs
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or later, the
+[GitHub CLI](https://cli.github.com/) (signed in), git, and jq. Take the image references from the
+release's `images.json` (or its notes), which name each image by digest, and pass the release tag:
 
 ```sh
-version=0.2.0
-image=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion   # or .../cedar-pdp
-digest="$(docker buildx imagetools inspect "${image}:${version}" --format '{{json .Manifest}}' | jq --raw-output .digest)"
+tag=v0.2.0
+gh release download "$tag" --repo chrisbennight/agentgateway-plus-plugins --pattern images.json
+deploy/verify-release-image.sh "$(jq --raw-output '.images.companion' images.json)" "$tag"
+deploy/verify-release-image.sh "$(jq --raw-output '.images["cedar-pdp"]' images.json)" "$tag"
 ```
 
-**Signature.** The image was signed by this repository's release workflow for this tag:
+Each run exits 0 only when every check passes:
 
-```sh
-cosign verify "${image}@${digest}" \
-  --certificate-identity "https://github.com/chrisbennight/agentgateway-plus-plugins/.github/workflows/release.yml@refs/tags/v${version}" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-```
+1. **Provenance.** `gh attestation verify` with `--signer-workflow` set to this repository's
+   `.github/workflows/release.yml`, `--source-ref refs/tags/<tag>`, and `--predicate-type
+   https://slsa.dev/provenance/v1`. The commit the image was built from is read from the verified
+   attestation's certificate (`sourceRepositoryDigest`).
+2. **Built from `main`.** `git merge-base --is-ancestor <commit> main`, in a throwaway copy of the
+   repository's history. An image built from any other commit fails here, whatever its workflow
+   did.
+3. **Signature.** `cosign verify` with `--certificate-identity
+   https://github.com/chrisbennight/agentgateway-plus-plugins/.github/workflows/release.yml@refs/tags/<tag>`,
+   `--certificate-oidc-issuer https://token.actions.githubusercontent.com`, and
+   `--certificate-github-workflow-sha <commit>`.
+4. **SBOM.** `gh attestation verify` as in step 1, with `--source-digest <commit>` and
+   `--predicate-type https://cyclonedx.org/bom`. To save the SBOM itself, run that command with
+   `--format json --jq '.[0].verificationResult.statement.predicate' > sbom.cdx.json`.
 
-**Provenance.** The image was built by that workflow from that tag:
-
-```sh
-gh attestation verify "oci://${image}@${digest}" \
-  --repo chrisbennight/agentgateway-plus-plugins \
-  --signer-workflow chrisbennight/agentgateway-plus-plugins/.github/workflows/release.yml \
-  --source-ref "refs/tags/v${version}" \
-  --predicate-type https://slsa.dev/provenance/v1
-```
-
-**SBOM.** The SBOM was attested by the same workflow; this also saves it to `sbom.cdx.json`:
-
-```sh
-gh attestation verify "oci://${image}@${digest}" \
-  --repo chrisbennight/agentgateway-plus-plugins \
-  --signer-workflow chrisbennight/agentgateway-plus-plugins/.github/workflows/release.yml \
-  --source-ref "refs/tags/v${version}" \
-  --predicate-type https://cyclonedx.org/bom \
-  --format json --jq '.[0].verificationResult.statement.predicate' > sbom.cdx.json
-```
-
-Each command exits 0 only when the check passes. Always pull and run the image by the verified
-digest (`${image}@${digest}`), not by tag.
+Always pull and run an image by its verified digest, not by tag.
 
 **agentgateway.** The release notes name the agentgateway image, with its digest, that the
 release was tested with. Verify it the same way the release did, with `<version>` its tag, such as

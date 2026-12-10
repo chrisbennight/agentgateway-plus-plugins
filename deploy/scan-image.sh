@@ -19,8 +19,25 @@
 #   blocking.md           a Markdown table of the findings that block the image
 #
 # Exits 0 when nothing blocks the image, 1 when something does, and 2 when the scan could not
-# run (including an exceptions file with an entry lacking a reason or an expiry date).
+# run for any other reason (a Docker or Trivy failure, or an exceptions file with an entry that
+# lacks a reason or a valid expiry date). Only 1 means vulnerabilities were found.
 set -eu
+
+# Any exit other than 0, or 1 for blocking findings, becomes 2, so a failure of Docker, Trivy, or
+# this script under `set -e` is never mistaken for a finding. Also removes the work directory.
+found_blocking=no
+work=""
+# shellcheck disable=SC2329 # called from the EXIT trap below
+finish() {
+  if [ -n "$work" ]; then
+    rm -rf "$work"
+  fi
+  if [ "$1" -ne 0 ] && [ "$found_blocking" = no ]; then
+    exit 2
+  fi
+  exit "$1"
+}
+trap 'finish "$?"' EXIT
 
 if [ "$#" -ne 2 ]; then
   echo "usage: $0 IMAGE OUTPUT_DIRECTORY" >&2
@@ -33,15 +50,27 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 scanner="$(tr -d '[:space:]' < "$root/deploy/trivy.image")"
 exceptions="$root/.github/vulnerability-exceptions.trivyignore"
 
-# Every exception is "ID exp:YYYY-MM-DD", directly below a "# Reason: ..." comment.
+# Every exception is "ID exp:YYYY-MM-DD" with a real calendar date, directly below a
+# "# Reason: ..." comment that says something.
 if ! awk '
+  # Whether year-month-day is a date that exists, such as 2028-02-29 but not 2027-02-29.
+  function real_date(year, month, day,    length_of) {
+    if (month < 1 || month > 12 || day < 1) return 0
+    length_of = substr("312831303130313130313031", 2 * month - 1, 2) + 0
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) length_of = 29
+    return day <= length_of
+  }
   /^[[:space:]]*$/ { previous = ""; next }
   /^#/ { previous = $0; next }
   {
-    if ($0 !~ /^[A-Za-z0-9][A-Za-z0-9_.:-]* exp:[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]$/) {
+    if ($0 !~ /^[A-Za-z0-9][A-Za-z0-9_.:-]* exp:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) {
       printf "line %d must be an ID and an expiry date, such as CVE-2026-12345 exp:2027-03-31: %s\n", NR, $0
       bad = 1
-    } else if (previous !~ /^# Reason: ./) {
+    } else if (!real_date(substr($0, length($0) - 9, 4) + 0, substr($0, length($0) - 4, 2) + 0,
+                          substr($0, length($0) - 1, 2) + 0)) {
+      printf "line %d has an expiry date that does not exist: %s\n", NR, $0
+      bad = 1
+    } else if (previous !~ /^# Reason:[[:space:]]*[^[:space:]]/) {
       printf "line %d needs a \"# Reason: ...\" comment directly above it: %s\n", NR, $0
       bad = 1
     }
@@ -63,7 +92,6 @@ output="$(cd "$output" && pwd)"
 # Inside the output directory rather than the system's temporary directory, which Docker Desktop
 # may not share with its containers.
 work="$(mktemp -d "$output/.scan.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
 cp "$exceptions" "$work/exceptions.trivyignore"
 docker save --output "$work/image.tar" "$image"
 
@@ -111,4 +139,5 @@ fi
 } > "$output/blocking.md"
 echo "$image: blocking findings:" >&2
 cat "$output/blocking.md" >&2
+found_blocking=yes
 exit 1

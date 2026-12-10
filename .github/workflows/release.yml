@@ -173,6 +173,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Run the scanner only if Trivy's own release workflow signed it.
+      - run: deploy/verify-trivy-image.sh
       # Writes each image's SBOM, and fails on any critical finding or any high finding with a
       # fix that .github/vulnerability-exceptions.trivyignore does not accept. Both images are
       # scanned before failing, so one run shows every finding.
@@ -296,6 +299,9 @@ jobs:
       CEDAR_PDP: ${{ needs.prepare.outputs.image-prefix }}/cedar-pdp
       CEDAR_PDP_DIGEST: ${{ needs.build.outputs.cedar-pdp-digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -342,25 +348,16 @@ jobs:
           sbom-path: sboms/cedar-pdp/sbom.cdx.json
           push-to-registry: true
           create-storage-record: false
-      # The same checks RELEASING.md tells users to run, so a release whose signature or
-      # attestations cannot be verified is never tagged.
+      # The same check RELEASING.md tells users to run, so a release whose signature or
+      # attestations cannot be verified, or that was not built from a commit on main, is never
+      # tagged.
       - name: Verify the signatures and attestations
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          for image in "${COMPANION}@${COMPANION_DIGEST}" "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}"; do
-            cosign verify "$image" \
-              --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-            for predicate in https://slsa.dev/provenance/v1 https://cyclonedx.org/bom; do
-              gh attestation verify "oci://${image}" \
-                --repo "$GITHUB_REPOSITORY" \
-                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
-                --source-ref "$GITHUB_REF" \
-                --predicate-type "$predicate" > /dev/null
-            done
-            echo "verified ${image}"
-          done
+          deploy/verify-release-image.sh "${COMPANION}@${COMPANION_DIGEST}" "$GITHUB_REF_NAME"
+          deploy/verify-release-image.sh "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "$GITHUB_REF_NAME"
       # Only now do the images become findable by version: the release version, and the release
       # version with the agentgateway version it was tested against.
       - name: Tag the images
@@ -409,11 +406,24 @@ jobs:
           AGENTGATEWAY_VERSION: ${{ needs.prepare.outputs.agentgateway-version }}
         run: |
           agentgateway_digest="${AGENTGATEWAY_IMAGE##*@}"
+          # The released digests, for the weekly scan and for anyone verifying the release. Tags
+          # can be moved; these cannot.
+          jq --null-input \
+            --arg tag "$GITHUB_REF_NAME" \
+            --arg commit "$GITHUB_SHA" \
+            --arg companion "${PREFIX}/companion@${COMPANION_DIGEST}" \
+            --arg cedar "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}" \
+            --arg agentgateway "$AGENTGATEWAY_IMAGE" \
+            '{tag: $tag, commit: $commit,
+              images: {companion: $companion, "cedar-pdp": $cedar},
+              agentgateway: $agentgateway}' > images.json
           cat > notes.md <<EOF
           ## Container images
 
-          Both images passed the vulnerability scan and the end-to-end tests, run against these
-          exact digests with agentgateway ${AGENTGATEWAY_VERSION}, before they were signed and tagged.
+          Both images were built from commit ${GITHUB_SHA} and passed the vulnerability scan and
+          the end-to-end tests, run against these exact digests with agentgateway
+          ${AGENTGATEWAY_VERSION}, before they were signed and tagged. \`images.json\`, attached to
+          this release, records the same digests.
 
           | Service | Image | Digest |
           | --- | --- | --- |
@@ -422,7 +432,8 @@ jobs:
 
           Each image is also tagged \`${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}\`. Each is
           signed with keyless cosign and has a signed SLSA build provenance attestation and a signed
-          CycloneDX SBOM. The commands under "Verify a release" in RELEASING.md check all three.
+          CycloneDX SBOM. \`deploy/verify-release-image.sh\` (see "Verify a release" in RELEASING.md)
+          checks all three, and that the image was built from a commit on main.
 
           ## agentgateway
 
@@ -446,4 +457,4 @@ jobs:
           fi
           # shellcheck disable=SC2086 # flags is empty or one word
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes $flags
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes $flags images.json
