@@ -186,19 +186,26 @@ impl Browser {
         .await;
     }
 
-    /// Waits until the page's status line shows a refusal by the API as an error, and returns it.
+    /// Waits until the page's status line shows a refusal by the API as an error, checks that a
+    /// person can see it, and returns it.
     async fn wait_for_refusal(&self) -> String {
-        self.wait_for(
-            "a refusal",
-            "const m = document.getElementById('message'); \
-             return m.classList.contains('error') && m.textContent.startsWith('403: ') \
-                 ? m.textContent : null;",
-            json!([]),
-        )
-        .await
-        .as_str()
-        .expect("text")
-        .to_owned()
+        let refusal = self
+            .wait_for(
+                "a refusal",
+                "const m = document.getElementById('message'); \
+                 return m.classList.contains('error') && m.textContent.startsWith('403: ') \
+                     ? m.textContent : null;",
+                json!([]),
+            )
+            .await
+            .as_str()
+            .expect("text")
+            .to_owned();
+        assert!(
+            self.displayed("message").await,
+            "the refusal is shown on screen: {refusal}"
+        );
+        refusal
     }
 
     /// Opens the page, pastes `token` into the sign-in box, signs in, and waits until the page
@@ -215,11 +222,15 @@ impl Browser {
                 json!([]),
             )
             .await;
-        // The page empties the box, so the token is not left on screen.
-        let left = self
-            .script("return document.getElementById('token').value;", json!([]))
+        // The page empties the box, so the token is not left on screen. Only whether it is empty
+        // is read back, so a failure cannot print the token.
+        let emptied = self
+            .script(
+                "return document.getElementById('token').value === '';",
+                json!([]),
+            )
             .await;
-        assert_eq!(left, "", "the token box is emptied after signing in");
+        assert!(emptied == true, "the token box is emptied after signing in");
         who.as_str().expect("text").to_owned()
     }
 
@@ -292,10 +303,10 @@ impl Browser {
             .await;
     }
 
-    /// Checks that every network request the page made went to its own address and that
-    /// nothing broke a content security policy or failed in its script, and returns the paths
-    /// it requested.
-    async fn assert_only_own_address(&self) -> Vec<String> {
+    /// Checks that every network request the page made went to its own address, that the log
+    /// holds the page's requests for each of `expected` (with or without a query), so an empty
+    /// log cannot pass, and that nothing broke a content security policy or failed in its script.
+    async fn assert_only_own_address(&self, expected: &[&str]) {
         let entries = self.post("/se/log", json!({"type": "performance"})).await;
         let mut paths = Vec::new();
         for entry in entries.as_array().expect("log entries") {
@@ -313,6 +324,14 @@ impl Browser {
             assert!(path.starts_with('/'), "{url}");
             paths.push(path.to_owned());
         }
+        for path in expected {
+            assert!(
+                paths
+                    .iter()
+                    .any(|asked| asked == path || asked.starts_with(&format!("{path}?"))),
+                "the network log holds the page's request for {path}: {paths:?}"
+            );
+        }
         let messages = self.post("/se/log", json!({"type": "browser"})).await;
         for message in messages.as_array().expect("log entries") {
             let text = message["message"].as_str().unwrap_or_default();
@@ -321,7 +340,6 @@ impl Browser {
                 "the page logged: {message}"
             );
         }
-        paths
     }
 
     async fn close(self) {
@@ -363,7 +381,8 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let admin = stack.published("companion", "9200");
     let driver = stack.published("browser", "4444");
 
-    // Every answer of the admin port, the page and the API alike, carries the strict policy.
+    // Every answer of the admin port, the page and the API alike, carries the strict policy;
+    // here without a token (the API's answer is a 401).
     for path in ["/", "/ui/app.js", "/ui/app.css", &format!("{API}/me")] {
         let response = client()
             .get(format!("http://{admin}{path}"))
@@ -385,6 +404,20 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let frank_id = format!("{ISSUER}#{}", subject(&frank));
     let alice_id = format!("{ISSUER}#{}", subject(&alice));
     let dave_id = format!("{ISSUER}#{}", subject(&dave));
+
+    // A signed-in API answer carries the same policy as the refusal above.
+    let response = client()
+        .get(format!("http://{admin}{API}/me"))
+        .bearer_auth(&erin)
+        .send()
+        .await
+        .expect("the admin port answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        STRICT_POLICY,
+        "a signed-in {API}/me"
+    );
 
     // alice and dave chat once, so each has a record.
     for (who, token) in [("alice", &alice), ("dave", &dave)] {
@@ -497,21 +530,15 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let (status, body) = chat(&gateway, &dave).await;
     assert_eq!(status, StatusCode::OK, "dave is unblocked: {body}");
 
-    let requested = page.assert_only_own_address().await;
-    for path in [
+    page.assert_only_own_address(&[
         "/",
         "/ui/app.js",
         "/ui/app.css",
         "/api/v1/me",
         "/api/v1/budgets",
-    ] {
-        assert!(
-            requested
-                .iter()
-                .any(|asked| asked == path || asked.starts_with(&format!("{path}?"))),
-            "the network log holds the page's request for {path}: {requested:?}"
-        );
-    }
+        "/api/v1/users",
+    ])
+    .await;
     page.close().await;
 
     // erin's changes, made on the page, are recorded under her name.
@@ -590,7 +617,17 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     page.script("document.getElementById('import').click();", json!([]))
         .await;
     page.wait_for_refusal().await;
-    page.assert_only_own_address().await;
+    page.assert_only_own_address(&[
+        "/",
+        "/ui/app.js",
+        "/ui/app.css",
+        "/api/v1/me",
+        "/api/v1/users",
+        "/api/v1/budgets",
+        "/api/v1/export",
+        "/api/v1/import",
+    ])
+    .await;
     page.close().await;
     let after = api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await;
     assert_eq!(after, changes, "the viewer changed nothing");
