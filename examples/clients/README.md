@@ -1,0 +1,68 @@
+# Client examples: signing in and sending requests
+
+**Not for production.** These scripts sign in with the published demo passwords of
+[`examples/keycloak`](../keycloak/README.md) and talk to the stack over plain HTTP.
+
+Two scripts send the same requests to the Compose stack, so you can copy whichever fits your
+client:
+
+- [`curl-examples.sh`](curl-examples.sh): bash, curl, and [jq](https://jqlang.org/).
+- [`python-examples.py`](python-examples.py): Python 3.9 or later, standard library only.
+
+## Run them
+
+Start the stack as in "Run the stack" in the [README](../../README.md#run-the-stack), then, from
+the repository root:
+
+```sh
+examples/clients/curl-examples.sh
+python3 examples/clients/python-examples.py
+```
+
+They use the stack's ports on 127.0.0.1: `AGW_PLUS_GATEWAY_PORT` (3000), `AGW_PLUS_KEYCLOAK_PORT`
+(8080), and `AGW_PLUS_ADMIN_PORT` (9200), the same settings as in the environment file. If you
+changed them in `.env`, run `set -a; . ./.env; set +a` first.
+
+Each step prints the HTTP status and the important part of the answer. A script stops with exit
+status 1 at the first answer that differs from the table below, and leaves the stack as it found
+it, so it can run again. Neither script prints an access token: the curl script hands the token
+to curl through a file descriptor, so it does not appear in the process list either.
+
+## What each step does and should answer
+
+| Step | Request | Expected answer |
+|---|---|---|
+| 1 | alice signs in at Keycloak (`POST /realms/agw-plus/protocol/openid-connect/token`, client `agw-plus-demo-cli`) | 200, an access token |
+| 2 | alice chats: `POST /v1/chat/completions` with model `general-chat` | 200, the mock model's reply `Reply from the fake model server.` |
+| 3 | alice embeds text: `POST /v1/embeddings` with model `general-embed` | 200, the mock embedding `[0.25,0.5,0.75]` |
+| 4 | alice runs the KServe model: `POST /v2/models/fraud-detector/infer` | 200, a `fraud-score` between 0 and 1 (about 0.747 for these inputs) |
+| 5 | dave signs in and runs the same KServe model | 403, error type `forbidden`: the example Cedar rules allow it to researchers only, and dave is not one |
+| 6 | erin, an admin, adds a budget of $0 an hour for alice through the admin API (`POST /api/v1/budgets` on port 9200); alice chats again | 201 for the budget; then 429, error type `budget_exceeded`, with a message naming the budget and when it resets |
+| 7 | erin removes that budget (`DELETE /api/v1/budgets/{id}?version=...`); alice chats again | 204; then 200 and the reply |
+
+All requests to the gateway carry the caller's access token as `authorization: Bearer ...`. The
+gateway answers requests it refuses with a JSON body like
+`{"error": {"type": "...", "message": "..."}}`; a budget refusal also has a `retry-after` header
+and an `error.budget` object with the owner, period, limit, and reset time.
+
+## The over-budget request
+
+The example settings give alice's team, ml-platform, $1.00 a day, and one chat with the mock
+model costs well under a cent, so running out for real would take many thousands of requests.
+Step 6 shows the same refusal at once: an admin gives alice a budget of her own with nothing to
+spend. A budget refuses requests once its spending reaches its limit, so with a limit of $0 the
+next request is refused, exactly as when a real budget runs out. Step 7 removes the budget again;
+a script removes it also when it stops early.
+
+The budget's owner is alice's user id in the companion service: her token's issuer and subject,
+joined by `#` (for example `http://keycloak:8080/realms/agw-plus#<subject>`). The scripts read
+both from the token they received, without checking its signature, only to name her. The admin
+interface and its API are described in
+[the companion service's README](../../crates/companion/README.md#the-admin-interface).
+
+## In CI
+
+[`run-against-compose.sh`](run-against-compose.sh) starts a fresh stack from `.env.example` as
+its own Compose project on free ports, runs both scripts, prints every service's log if anything
+fails, and always removes the stack with its volumes. The `client-examples` job in
+[CI](../../.github/workflows/ci.yml) runs it, after checking the agentgateway image's signature.
