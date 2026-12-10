@@ -1989,13 +1989,11 @@
             "enum": [
               "allowed",
               "refused"
-            ]
+            ],
+            "description": "Refused if the gateway check refused or the last decision's status is not 200; otherwise allowed. A model hidden from a served model list does not make it refused."
           },
           "gateway": {
             "type": "object"
-          },
-          "last_server": {
-            "description": "The last server check's decision; null when no server was tried."
           },
           "cost": {
             "type": [
@@ -2003,6 +2001,9 @@
               "null"
             ],
             "description": "Dollars charged; null until the cost report is charged."
+          },
+          "last_decision": {
+            "description": "The last decision recorded after the gateway check under the same request id: a server check's (`point` is `server`) or the model list's (`list`); null when there is none."
           }
         }
       }

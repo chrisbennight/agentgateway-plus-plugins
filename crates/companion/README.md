@@ -568,7 +568,7 @@ role: **admin** may read and change, **viewer** may only read.
 | `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
 | `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
 | `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
-| `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's and the last server check's decision, the outcome, and its cost once charged. |
+| `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's decision and the last decision after it (a server check's, or the model list's), the outcome (refused when either refused; a model hidden from a served list does not count), and its cost once charged. |
 | `GET /decisions?request_id=` | viewer | Every audit log decision of one request; or, with `user` or `team` instead, the decisions of the caller's latest requests. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |

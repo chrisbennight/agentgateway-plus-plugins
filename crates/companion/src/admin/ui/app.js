@@ -258,7 +258,7 @@ async function listRequests() {
     ["Request id", (item) => item.request_id],
     ["Model", (item) => item.model],
     ["Outcome", (item) => item.outcome],
-    ["Why", (item) => (item.last_server ? item.last_server.reason : item.gateway.reason)],
+    ["Why", (item) => (item.last_decision ? item.last_decision.reason : item.gateway.reason)],
     ["Cost", (item) => (item.cost === null ? "not charged" : "$" + item.cost)],
   ], answer.items);
 }

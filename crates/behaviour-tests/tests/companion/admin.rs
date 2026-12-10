@@ -972,7 +972,8 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
     assert_eq!(items.len(), 2, "{requests}");
     assert_eq!(items[0]["request_id"], refused);
     assert_eq!(items[0]["outcome"], "refused");
-    assert_eq!(items[0]["last_server"]["status"], 429);
+    assert_eq!(items[0]["last_decision"]["status"], 429);
+    assert_eq!(items[0]["last_decision"]["point"], "server");
     assert_eq!(items[0]["cost"], Value::Null);
     assert_eq!(items[1]["request_id"], charged);
     assert_eq!(items[1]["outcome"], "allowed");
@@ -981,6 +982,59 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
         .api(&viewer, "GET", "/requests?team=blue", None, StatusCode::OK)
         .await;
     assert_eq!(team["items"].as_array().expect("requests").len(), 3);
+
+    // Model lists record their decisions at point `list` under the request's id: a refused list
+    // makes the request refused; a served list, even with a model hidden, leaves it allowed.
+    let (list_refused, list_served) = (
+        "00000000000000000000000000000002",
+        "00000000000000000000000000000003",
+    );
+    admin
+        .database
+        .execute(&format!(
+            "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, model,
+                                    allowed, status, reason)
+             VALUES (now(), '{list_refused}', 'gateway', 'https://issuer#carol', 'red', NULL,
+                     true, 200, 'allowed'),
+                    (now(), '{list_refused}', 'list', 'https://issuer#carol', 'red', NULL,
+                     false, 405, 'the model list request does not read the list'),
+                    (now(), '{list_served}', 'gateway', 'https://issuer#carol', 'red', NULL,
+                     true, 200, 'allowed'),
+                    (now(), '{list_served}', 'list', 'https://issuer#carol', 'red', 'model-a',
+                     true, 200, 'shown in the model list'),
+                    (now(), '{list_served}', 'list', 'https://issuer#carol', 'red', 'model-b',
+                     false, 200, 'hidden from the model list');"
+        ))
+        .await;
+    let lists = admin
+        .api(
+            &viewer,
+            "GET",
+            "/requests?user=https%3A%2F%2Fissuer%23carol",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let outcomes: Vec<(&str, &str, i64)> = lists["items"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .map(|item| {
+            (
+                item["request_id"].as_str().expect("an id"),
+                item["outcome"].as_str().expect("an outcome"),
+                item["last_decision"]["status"].as_i64().expect("a status"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (list_served, "allowed", 200),
+            (list_refused, "refused", 405)
+        ]
+    );
+    assert_eq!(lists["items"][1]["last_decision"]["point"], "list");
 
     let decisions = admin
         .api(

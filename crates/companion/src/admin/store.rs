@@ -22,7 +22,7 @@ use tokio_postgres::types::ToSql;
 
 use crate::budgets::{
     ADD_BUDGET_UNLESS_SAME_PERIODS, BudgetSpec, MAX_ID_BYTES, SETTINGS_LOCK, budget_parameters,
-    create_owner, parse_entry,
+    parse_entry,
 };
 use crate::config::BudgetEntry;
 use crate::ledger::{BUDGET_LIST, BudgetState, OwnerKind, budget_state, current_starts};
@@ -974,8 +974,14 @@ pub async fn decisions_of_caller(
 }
 
 /// A caller's latest `limit` requests whose gateway check has an id below `before`, newest first:
-/// when each started, its model, the gateway check's decision, the last server check's decision
-/// (none when no server was tried), and its cost once charged.
+/// when each started, its model, the gateway check's decision, the last decision recorded after
+/// it under the same request id (a server check's, or the model list's; none when there is
+/// none), the outcome, and its cost once charged.
+///
+/// The outcome is what the service last answered: refused if the gateway check refused, otherwise
+/// the last later decision's status, 200 being allowed. The status is used rather than the
+/// record's `allowed`, because a model list served records one decision per model with status
+/// 200, and a model hidden from it is not a refused request.
 pub async fn requests_of_caller(
     pool: &Pool,
     caller: &Caller,
@@ -993,12 +999,12 @@ pub async fn requests_of_caller(
                                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                         g.model, g.allowed, g.status, g.reason,
                         s.allowed, s.status, s.reason, s.server_label, c.cost_nanos,
-                        g.user_id, g.team_id, g.org_id
+                        g.user_id, g.team_id, g.org_id, s.point
                  FROM latest l
                  JOIN audit_log g ON g.id = l.id
                  LEFT JOIN LATERAL (
-                     SELECT allowed, status, reason, server_label FROM audit_log
-                     WHERE request_id = g.request_id AND point = 'server'
+                     SELECT allowed, status, reason, server_label, point FROM audit_log
+                     WHERE request_id = g.request_id AND point <> 'gateway' AND id > g.id
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
                  LEFT JOIN charges c ON c.request_id = g.request_id
@@ -1009,23 +1015,24 @@ pub async fn requests_of_caller(
         .await?;
     rows.iter()
         .map(|row| {
-            let server = match row.try_get::<_, Option<bool>>(7)? {
+            let last_status: Option<i16> = row.try_get(8)?;
+            let last = match row.try_get::<_, Option<bool>>(7)? {
                 None => Value::Null,
                 Some(allowed) => json!({
+                    "point": row.try_get::<_, String>(15)?,
                     "allowed": allowed,
-                    "status": row.try_get::<_, i16>(8)?,
+                    "status": last_status,
                     "reason": row.try_get::<_, String>(9)?,
                     "server": row.try_get::<_, Option<String>>(10)?,
                 }),
             };
             let allowed: bool = row.try_get(4)?;
             let status: i16 = row.try_get(5)?;
-            // What the caller was finally told, as far as the service decided it.
-            let outcome = match (&server, allowed) {
-                (_, false) => "refused",
-                (Value::Null, true) => "allowed",
-                (server, true) if server["allowed"] == true => "allowed",
-                _ => "refused",
+            // What the service last answered.
+            let outcome = if allowed && last_status.is_none_or(|status| status == 200) {
+                "allowed"
+            } else {
+                "refused"
             };
             Ok(json!({
                 "id": row.try_get::<_, i64>(0)?,
@@ -1041,7 +1048,7 @@ pub async fn requests_of_caller(
                     "status": status,
                     "reason": row.try_get::<_, String>(6)?,
                 },
-                "last_server": server,
+                "last_decision": last,
                 "cost": row.try_get::<_, Option<i64>>(11)?.map(dollars),
             }))
         })
@@ -1290,24 +1297,32 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
         }
     }
 
+    // Every owner first, in the order first requests create records (see
+    // `create_owners_in_order`), so this cannot deadlock with them. A first request of an owner
+    // in progress is waited for, so its default budgets are seen below, and one that starts later
+    // finds the owner and adds none. An owner created here gets no default budgets, so the file
+    // restores exactly the budgets it lists.
+    let created = crate::budgets::create_owners_in_order(
+        &transaction,
+        budgets
+            .iter()
+            .filter_map(|spec| Some((spec.owner_kind, spec.owner_id.clone()?))),
+    )
+    .await?;
+    for (kind, owner) in &created {
+        let target = owner_target(*kind);
+        record_change(
+            &transaction,
+            admin,
+            &format!("{target}.create"),
+            (target, owner),
+            None,
+            Some(&json!({"id": owner, "default_budgets": []})),
+        )
+        .await?;
+    }
     for spec in &budgets {
         let owner = spec.owner_id.as_deref().unwrap_or_default();
-        // The owner first: a first request of the same owner in progress is waited for, so its
-        // default budgets are seen below, and one that starts later finds the owner and adds
-        // none. An owner created here gets no default budgets, so the file restores exactly the
-        // budgets it lists.
-        if create_owner(&transaction, spec.owner_kind, owner).await? {
-            let target = owner_target(spec.owner_kind);
-            record_change(
-                &transaction,
-                admin,
-                &format!("{target}.create"),
-                (target, owner),
-                None,
-                Some(&json!({"id": owner, "default_budgets": []})),
-            )
-            .await?;
-        }
         if import_into_existing(&transaction, zone, admin, spec, owner, &mut imported).await? {
             continue;
         }

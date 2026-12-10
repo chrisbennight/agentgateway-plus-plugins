@@ -221,11 +221,18 @@ pub async fn apply(
         replace_defaults(&transaction, defaults).await?;
         applied.defaults = Some(defaults.len());
     }
+    create_owners_in_order(
+        &transaction,
+        budgets
+            .initial
+            .iter()
+            .filter_map(|spec| Some((spec.owner_kind, spec.owner_id.clone()?))),
+    )
+    .await?;
     for spec in &budgets.initial {
         let Some(owner) = &spec.owner_id else {
             continue;
         };
-        create_owner(&transaction, spec.owner_kind, owner).await?;
         let added = transaction
             .execute(
                 ADD_BUDGET_UNLESS_SAME_PERIODS,
@@ -292,6 +299,38 @@ async fn differs(
         }
     }
     Ok(false)
+}
+
+/// Creates the records of `owners` that do not exist yet, without default budgets, and returns
+/// those created now.
+///
+/// They are inserted in the order a first request inserts its caller's records
+/// (`callers::RECORD_CALLER`): every organization, then every team, then every user, each kind
+/// sorted by id. This transaction can then never wait in a cycle with a first request: a first
+/// request holds at most one new record of each kind and waits only for a record of a later kind
+/// than those it holds, while this transaction waits only for a record of the kind it is
+/// inserting and holds records of that kind (in id order) and of earlier kinds. Two such
+/// transactions take turns through the budget settings' lock.
+pub async fn create_owners_in_order(
+    client: &tokio_postgres::Transaction<'_>,
+    owners: impl IntoIterator<Item = (OwnerKind, String)>,
+) -> Result<Vec<(OwnerKind, String)>, Error> {
+    let order = |kind: OwnerKind| match kind {
+        OwnerKind::Org => 0,
+        OwnerKind::Team => 1,
+        OwnerKind::User => 2,
+    };
+    let sorted: std::collections::BTreeSet<(u8, String, OwnerKind)> = owners
+        .into_iter()
+        .map(|(kind, id)| (order(kind), id, kind))
+        .collect();
+    let mut created = Vec::new();
+    for (_, id, kind) in sorted {
+        if create_owner(client, kind, &id).await? {
+            created.push((kind, id));
+        }
+    }
+    Ok(created)
 }
 
 /// Creates the record of an owner if it does not exist yet, without default budgets; says
