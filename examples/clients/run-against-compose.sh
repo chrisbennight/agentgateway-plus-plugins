@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # Starts a fresh Compose stack with the example settings (.env.example), runs both client
-# examples against it, and removes the stack with all its containers, networks, and volumes,
+# examples against it, and removes that stack with all its containers, networks, and volumes,
 # whatever happens. If anything fails, it prints every service's recent log first. CI runs this.
 #
 #   examples/clients/run-against-compose.sh
 #
-# The stack runs as its own Compose project (agw-plus-client-examples, or
-# AGW_PLUS_EXAMPLES_PROJECT) on free ports of 127.0.0.1, so a stack you are already running, and
-# its ports, are not touched.
+# Each run starts a Compose project of its own, named agw-plus-client-examples- and a random
+# suffix, on free ports of 127.0.0.1, and removes only that project: a stack you are already
+# running (the project agw-plus), another run of this script, and their ports are not touched.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-project="${AGW_PLUS_EXAMPLES_PROJECT:-agw-plus-client-examples}"
+suffix="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+project="agw-plus-client-examples-${suffix}"
+# A safeguard: the name above can never be the main stack's, which this script must not remove.
+[[ "$project" != agw-plus ]] || { echo "refusing to use the project name agw-plus" >&2; exit 1; }
 
 # Settings that would change which stack Compose starts, or with what, are taken from
-# .env.example only.
+# .env.example and compose.yaml only.
 unset POSTGRES_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_GATEWAY_CLIENT_SECRET \
-  AGW_PLUS_GATEWAY_CONFIG COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES \
-  COMPOSE_PATH_SEPARATOR
+  AGW_PLUS_GATEWAY_CONFIG AGW_PLUS_PRICES COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES \
+  COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
 
 compose() {
   # Port 0: Docker picks free ports; the environment wins over the environment file.
@@ -26,21 +29,26 @@ compose() {
     --file "${root}/compose.yaml" --env-file "${root}/.env.example" "$@"
 }
 
+# Set just before the stack is started, so the cleanup removes only a project this run made.
+started=""
+
 cleanup() {
   local status=$?
-  if [[ "$status" -ne 0 ]]; then
-    echo "the client examples failed (exit status ${status}); the services' logs follow" >&2
-    # Failing to read the logs must not stop the stack being removed.
-    compose logs --no-color --tail 200 >&2 || echo "could not read the logs" >&2
+  if [[ -n "$started" ]]; then
+    if [[ "$status" -ne 0 ]]; then
+      echo "the client examples failed (exit status ${status}); the services' logs follow" >&2
+      # Failing to read the logs must not stop the stack being removed.
+      compose logs --no-color --tail 200 >&2 || echo "could not read the logs" >&2
+    fi
+    compose down --volumes --remove-orphans || status=1
   fi
-  compose down --volumes --remove-orphans || status=1
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Start from a clean state, whatever an earlier interrupted run left.
-compose down --volumes --remove-orphans
+echo "== starting the stack as Compose project ${project}"
+started=yes
 compose up --detach --wait --wait-timeout 600
 
 # The host port Docker published for a service's container port.

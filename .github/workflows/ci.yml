@@ -239,24 +239,36 @@ jobs:
           cosign verify "$image" \
             --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-      # compose.yaml must name the image verified above; the compose job's tests check that.
-      - name: Check that compose.yaml runs the verified image
+      # Every agentgateway service the stack runs must use the image verified above. Compose
+      # resolves the file, so this reads each service's image as Docker will run it.
+      - name: Check that the stack runs the verified image
         run: |
-          grep --fixed-strings --quiet "image: $(cat deploy/agentgateway.image)" compose.yaml
-      # Starts a fresh stack from .env.example as its own Compose project on free ports, runs the
-      # curl and Python examples, prints the services' logs if anything fails, and always removes
-      # the stack with its volumes.
+          pinned="$(cat deploy/agentgateway.image)"
+          docker compose --file compose.yaml --env-file .env.example config --format json \
+            | jq --exit-status --arg pinned "$pinned" '
+                .services.agentgateway.image == $pinned
+                and ([.services[] | (.image // "")
+                      | select(startswith("ghcr.io/agentgateway/"))
+                      | . == $pinned] | all)' > /dev/null \
+            || { echo "compose.yaml does not run ${pinned} for every agentgateway service" >&2; exit 1; }
+      # Starts a fresh stack from .env.example as a Compose project of its own on free ports, runs
+      # the curl and Python examples, prints the services' logs if anything fails, and always
+      # removes the stack with its volumes.
       - run: examples/clients/run-against-compose.sh
         # Ends the run well before the job's limit, so the step below still runs.
         timeout-minutes: 35
       # The script removes its stack itself, but not when the run is cancelled or times out.
+      # Each run's project is named agw-plus-client-examples- and a random suffix.
       - name: Remove any stack a cancelled run left behind
         if: always()
         run: |
-          docker compose --project-name agw-plus-client-examples --file compose.yaml \
-            --env-file .env.example logs --no-color --tail 200 || echo "could not read the logs"
-          docker compose --project-name agw-plus-client-examples --file compose.yaml \
-            --env-file .env.example down --volumes --remove-orphans
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-client-examples-); do
+            # Failing to read the logs must not stop the stack being removed.
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              down --volumes --remove-orphans
+          done
 
   dependencies:
     name: Licences, advisories, and sources

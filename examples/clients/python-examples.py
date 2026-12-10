@@ -22,6 +22,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from decimal import Decimal
 
 GATEWAY = f"http://127.0.0.1:{os.environ.get('AGW_PLUS_GATEWAY_PORT', '3000')}"
 KEYCLOAK = f"http://127.0.0.1:{os.environ.get('AGW_PLUS_KEYCLOAK_PORT', '8080')}"
@@ -32,6 +33,13 @@ EMBED = {"model": "general-embed", "input": "Hi"}
 INFER = {
     "inputs": [{"name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25]}]
 }
+
+
+# What the mock model servers always answer (examples/mock-model-server).
+REPLY_TEXT = "Reply from the fake model server."
+EMBEDDING = [0.25, 0.5, 0.75]
+# The refusal for the budget of step 6.
+BUDGET_MESSAGE = "The user budget of $0.00 per hour is used up."
 
 
 class StepFailed(Exception):
@@ -72,10 +80,10 @@ def expect(what, status, answer, expected):
     print(f"  HTTP {status}")
 
 
-def show(label, value, ok=True):
-    """Prints a value from an answer, or fails if it is missing or not as expected."""
-    if value is None or not ok:
-        raise StepFailed(f"unexpected {label}: {value!r}")
+def show(label, value, expected):
+    """Prints a value from an answer, or fails unless it equals `expected`."""
+    if value != expected:
+        raise StepFailed(f"expected {label} {expected!r}, got {value!r}")
     print(f"  {label}: {json.dumps(value) if not isinstance(value, str) else value}")
 
 
@@ -109,6 +117,35 @@ def user_id(token):
     return f"{decoded['iss']}#{decoded['sub']}"
 
 
+def remove_zero_budgets(erin, alice_id):
+    """Removes every budget of $0 an hour that alice has: the kind step 6 adds.
+
+    Run before the first chat and at the end, so a budget left behind by a run that stopped
+    early (even one whose answer to the budget's creation was lost) cannot refuse alice's
+    requests in the next run. Returns how many it removed.
+    """
+    query = urllib.parse.urlencode({"owner": "user", "owner_id": alice_id})
+    status, answer = request("GET", f"{ADMIN}/api/v1/budgets?{query}", erin)
+    if status != 200:
+        raise StepFailed(f"listing alice's budgets: HTTP {status}, {answer}")
+    removed = 0
+    for budget in answer["items"]:
+        if (
+            budget["owner_id"] == alice_id
+            and budget["period"] == "hour"
+            and Decimal(budget["limit"]) == 0
+        ):
+            status, answer = request(
+                "DELETE",
+                f"{ADMIN}/api/v1/budgets/{budget['id']}?version={budget['version']}",
+                erin,
+            )
+            if status != 204:
+                raise StepFailed(f"removing budget {budget['id']}: HTTP {status}, {answer}")
+            removed += 1
+    return removed
+
+
 def error_of(answer):
     """The `error` object of a refusal, or an empty one."""
     if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
@@ -117,64 +154,71 @@ def error_of(answer):
 
 
 def run():
-    print("1. alice signs in")
+    print("1. alice and erin (an admin) sign in")
     alice = sign_in("alice")
-    print("  signed in (the token is not shown)")
+    erin = sign_in("erin")
+    print("  signed in (the tokens are not shown)")
+    alice_id = user_id(alice)
+    try:
+        removed = remove_zero_budgets(erin, alice_id)
+        print(f"  $0 budgets of alice left by an earlier run, removed: {removed}")
+        steps(alice, erin, alice_id)
+    finally:
+        # Remove the budget of step 6 also when a step fails, so the script can run again.
+        remove_zero_budgets(erin, alice_id)
 
+
+def steps(alice, erin, alice_id):
     print("2. alice chats with general-chat")
     status, answer = request("POST", f"{GATEWAY}/v1/chat/completions", alice, CHAT)
     expect("alice's chat", status, answer, 200)
-    show("reply", answer["choices"][0]["message"]["content"])
+    show("reply", answer["choices"][0]["message"]["content"], REPLY_TEXT)
 
     print("3. alice embeds text with general-embed")
     status, answer = request("POST", f"{GATEWAY}/v1/embeddings", alice, EMBED)
     expect("alice's embedding", status, answer, 200)
-    embedding = answer["data"][0]["embedding"]
-    show("embedding", embedding, ok=len(embedding) > 0)
+    show("embedding", answer["data"][0]["embedding"], EMBEDDING)
 
     print("4. alice runs the KServe model fraud-detector")
     status, answer = request("POST", f"{GATEWAY}/v2/models/fraud-detector/infer", alice, INFER)
     expect("alice's inference", status, answer, 200)
     scores = [o["data"][0] for o in answer["outputs"] if o["name"] == "fraud-score"]
-    show("fraud-score", scores[0] if scores else None, ok=bool(scores) and 0 < scores[0] < 1)
+    show("fraud-score between 0 and 1", len(scores) == 1 and 0 < scores[0] < 1, True)
+    show("fraud-score", round(scores[0], 3), 0.747)
 
     print("5. dave (team support, not a researcher) is refused the KServe model")
     dave = sign_in("dave")
     status, answer = request("POST", f"{GATEWAY}/v2/models/fraud-detector/infer", dave, INFER)
     expect("dave's inference", status, answer, 403)
     error = error_of(answer)
-    show("error", error.get("type"), ok=error.get("type") == "forbidden")
-    show("message", error.get("message"))
+    show("error", error.get("type"), "forbidden")
+    show("message", error.get("message"), "You may not use this model.")
 
-    print("6. erin (an admin) gives alice a budget of $0 an hour; alice's next chat is refused")
-    erin = sign_in("erin")
+    print("6. erin gives alice a budget of $0 an hour; alice's next chat is refused")
     status, budget = request(
         "POST",
         f"{ADMIN}/api/v1/budgets",
         erin,
-        {"owner": "user", "id": user_id(alice), "period": "hour", "limit": "0"},
+        {"owner": "user", "id": alice_id, "period": "hour", "limit": "0"},
     )
     expect("erin adds the budget", status, budget, 201)
-    # Remove the budget even if a check below fails, so the script can run again.
-    try:
-        show("limit", budget["limit"])
-        status, answer = request("POST", f"{GATEWAY}/v1/chat/completions", alice, CHAT)
-        expect("alice's chat over budget", status, answer, 429)
-        error = error_of(answer)
-        show("error", error.get("type"), ok=error.get("type") == "budget_exceeded")
-        show("message", error.get("message"))
-    finally:
-        print("7. erin removes the budget; alice may chat again")
-        status, answer = request(
-            "DELETE",
-            f"{ADMIN}/api/v1/budgets/{budget['id']}?version={budget['version']}",
-            erin,
-        )
-        expect("erin removes the budget", status, answer, 204)
+    show("limit", budget["limit"], "0.00")
+    status, answer = request("POST", f"{GATEWAY}/v1/chat/completions", alice, CHAT)
+    expect("alice's chat over budget", status, answer, 429)
+    error = error_of(answer)
+    show("error", error.get("type"), "budget_exceeded")
+    refused = error.get("budget", {})
+    shown = f"{refused.get('owner')} {refused.get('period')} {refused.get('limit')}"
+    show("budget", shown, "user hour $0.00")
+    message = error.get("message", "")
+    show("message naming the budget", message.startswith(BUDGET_MESSAGE), True)
+    print(f"  message: {message}")
 
+    print("7. erin removes the budget; alice may chat again")
+    show("budgets removed", remove_zero_budgets(erin, alice_id), 1)
     status, answer = request("POST", f"{GATEWAY}/v1/chat/completions", alice, CHAT)
     expect("alice's chat after the budget is removed", status, answer, 200)
-    show("reply", answer["choices"][0]["message"]["content"])
+    show("reply", answer["choices"][0]["message"]["content"], REPLY_TEXT)
 
     print("Every step gave the expected answer.")
 

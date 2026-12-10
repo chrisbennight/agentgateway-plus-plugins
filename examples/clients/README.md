@@ -32,13 +32,13 @@ to curl through a file descriptor, so it does not appear in the process list eit
 
 | Step | Request | Expected answer |
 |---|---|---|
-| 1 | alice signs in at Keycloak (`POST /realms/agw-plus/protocol/openid-connect/token`, client `agw-plus-demo-cli`) | 200, an access token |
+| 1 | alice and erin, an admin, sign in at Keycloak (`POST /realms/agw-plus/protocol/openid-connect/token`, client `agw-plus-demo-cli`); erin removes any budget of $0 an hour that alice still has from an earlier run (see below) | 200 and an access token for each; the number of leftover budgets removed, normally 0 |
 | 2 | alice chats: `POST /v1/chat/completions` with model `general-chat` | 200, the mock model's reply `Reply from the fake model server.` |
-| 3 | alice embeds text: `POST /v1/embeddings` with model `general-embed` | 200, the mock embedding `[0.25,0.5,0.75]` |
-| 4 | alice runs the KServe model: `POST /v2/models/fraud-detector/infer` | 200, a `fraud-score` between 0 and 1 (about 0.747 for these inputs) |
-| 5 | dave signs in and runs the same KServe model | 403, error type `forbidden`: the example Cedar rules allow it to researchers only, and dave is not one |
-| 6 | erin, an admin, adds a budget of $0 an hour for alice through the admin API (`POST /api/v1/budgets` on port 9200); alice chats again | 201 for the budget; then 429, error type `budget_exceeded`, with a message naming the budget and when it resets |
-| 7 | erin removes that budget (`DELETE /api/v1/budgets/{id}?version=...`); alice chats again | 204; then 200 and the reply |
+| 3 | alice embeds text: `POST /v1/embeddings` with model `general-embed` | 200, the mock embedding `[0.25, 0.5, 0.75]` |
+| 4 | alice runs the KServe model: `POST /v2/models/fraud-detector/infer` | 200, a `fraud-score` between 0 and 1: 0.747 for these inputs, to three decimal places |
+| 5 | dave signs in and runs the same KServe model | 403, error type `forbidden`, message `You may not use this model.`: the example Cedar rules allow it to researchers only, and dave is not one |
+| 6 | erin adds a budget of $0 an hour for alice through the admin API (`POST /api/v1/budgets` on port 9200); alice chats again | 201 and the limit `0.00`; then 429, error type `budget_exceeded`, `error.budget` naming owner `user`, period `hour`, and limit `$0.00`, and a message starting `The user budget of $0.00 per hour is used up.` and naming when it resets |
+| 7 | erin removes that budget (`DELETE /api/v1/budgets/{id}?version=...`); alice chats again | 204 for the one budget; then 200 and the same reply as in step 2 |
 
 All requests to the gateway carry the caller's access token as `authorization: Bearer ...`. The
 gateway answers requests it refuses with a JSON body like
@@ -51,8 +51,15 @@ The example settings give alice's team, ml-platform, $1.00 a day, and one chat w
 model costs well under a cent, so running out for real would take many thousands of requests.
 Step 6 shows the same refusal at once: an admin gives alice a budget of her own with nothing to
 spend. A budget refuses requests once its spending reaches its limit, so with a limit of $0 the
-next request is refused, exactly as when a real budget runs out. Step 7 removes the budget again;
-a script removes it also when it stops early.
+next request is refused, exactly as when a real budget runs out. Step 7 removes the budget again.
+
+The scripts find the budget to remove by listing alice's budgets (`GET /api/v1/budgets` with
+`owner=user` and her id) and removing every one of $0 an hour, the kind step 6 adds; the API has
+no way to label a budget. They do this before the first chat, after step 6, and when they stop
+early, so a budget left behind by an interrupted run, even one whose answer to step 6 never
+arrived, is removed by the next run. Do not give alice a $0 hourly budget of your own on a stack
+you run the scripts against. If she has an hourly budget with another limit, step 6 is refused
+with 409, because a user has at most one budget per period.
 
 The budget's owner is alice's user id in the companion service: her token's issuer and subject,
 joined by `#` (for example `http://keycloak:8080/realms/agw-plus#<subject>`). The scripts read
@@ -62,7 +69,10 @@ interface and its API are described in
 
 ## In CI
 
-[`run-against-compose.sh`](run-against-compose.sh) starts a fresh stack from `.env.example` as
-its own Compose project on free ports, runs both scripts, prints every service's log if anything
-fails, and always removes the stack with its volumes. The `client-examples` job in
-[CI](../../.github/workflows/ci.yml) runs it, after checking the agentgateway image's signature.
+[`run-against-compose.sh`](run-against-compose.sh) starts a fresh stack from `.env.example` as a
+Compose project of its own (`agw-plus-client-examples-` and a random suffix) on free ports, runs
+both scripts, prints every service's log if anything fails, and always removes that project with
+its volumes. It never touches another project, such as a stack you started with
+`docker compose up` (the project `agw-plus`), so it can run beside one. The `client-examples` job in
+[CI](../../.github/workflows/ci.yml) runs it, after checking the agentgateway image's signature and that every agentgateway service
+in `compose.yaml` runs that image.
