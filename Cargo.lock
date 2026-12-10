@@ -225,6 +225,7 @@ dependencies = [
  "jsonwebtoken",
  "mock-model-server",
  "opentelemetry-proto",
+ "price-list",
  "reqwest",
  "rsa",
  "serde_json",
@@ -516,6 +517,7 @@ dependencies = [
  "jiff 1.1.0",
  "jsonwebtoken",
  "opentelemetry-proto",
+ "price-list",
  "prometheus-client",
  "reqwest",
  "rustls",
@@ -1072,6 +1074,7 @@ dependencies = [
 name = "gateway-config-check"
 version = "0.1.0"
 dependencies = [
+ "price-list",
  "yaml-rust2",
 ]
 
@@ -2282,6 +2285,15 @@ dependencies = [
  "arrayvec",
  "typed-arena",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "price-list"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

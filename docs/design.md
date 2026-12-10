@@ -76,7 +76,7 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry becomes a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. |
+| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it; the configuration check refuses a configuration whose prices differ from the list (tested end to end). |
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service prices each `/infer` call from our price list. |
@@ -175,8 +175,56 @@ the other items, such as token exchange and custom prices.
   the ledger is compared with agentgateway's cost metric, which raises an alert.
 - **Prices.** Our price list overrides agentgateway's built-in prices by provider and model name
   (the `custom` provider is looked up as `custom`, `openAI` as `openai`); other models use
-  agentgateway's price. Reports give the cost as text, such as `"0.025"`. A model with no price at all raises an alert and is refused after its
-  first cost report. An optional strict setting refuses every model that is not in our own list.
+  agentgateway's price. Reports give the cost as text, such as `"0.025"`, and the charge is
+  exactly that cost (tested end to end with a model whose built-in price ours replaces).
+  - **One file, checked against agentgateway.** agentgateway accepts custom prices only in its
+    own configuration (`config.modelCatalog`: a catalog written inline, a JSON text, or a JSON
+    file it watches; a missing file is silently skipped). The price list is our own TOML file
+    instead, because it will also hold prices agentgateway cannot apply (KServe inference), and
+    its token prices are written into the configuration as one inline catalog. The configuration
+    check (`gateway-config-check --prices`) refuses to let agentgateway start unless that
+    catalog holds exactly the list's token prices, naming each entry that differs. Each rate
+    given replaces agentgateway's built-in rate; a rate left out keeps the built-in one, so the
+    list requires input and output rates. agentgateway also keeps a built-in model's price tiers
+    (other rates above a context length or for a service tier such as `priority`; 326 of its
+    1,141 built-in models have some) under an entry that sets only rates, so each entry also
+    carries tiers with empty rates for every service tier, which replace the built-in ones and
+    change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
+    tier is charged at our rate only with them).
+  - **Its version** is the SHA-256 digest of the file (`sha256:<hex>`). The companion service
+    records it in every audit record (`price_version`) and with every charge (the version its
+    request's last allowed server check recorded), so every charged cost links to its request,
+    its audit records, and the prices in force (tested end to end).
+  - **A model with no price at all** is reported with its token counts and no cost. If the
+    request was checked under the price list now in force, the companion service records the
+    model as unpriced in Postgres, logs an error, counts it in
+    `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
+    then on; every instance reads the record within a second. A late report of a request checked
+    under an earlier list is only counted. Its first request is answered and
+    not charged. Adding its price to the list (and to agentgateway's configuration) and
+    restarting the companion service lifts the refusal (tested end to end); a refusal recorded
+    under the list version still in force stays, because that list already named the model.
+  - **Strict mode** (`[prices] strict = true`) refuses every model the list does not name from
+    its first request, KServe models included until KServe inference is priced (tested end to
+    end).
+  - **KServe prices** will be a table of their own in the same file, such as
+    `[inference.<model>] per_request = "0.0001"`, which the configuration check does not copy into
+    agentgateway and the companion service charges itself.
+- **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
+  from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
+  interval and records how much it grew in each interval. Both sides are dated by completion: the
+  counter grows when a request finishes, and a charge is recorded when its report arrives. Each
+  round compares the intervals that ended at least the settling time ago and within a horizon (a
+  day by default) with the charges recorded in them, so many small losses add up and newer,
+  correctly charged traffic does not hide them. A positive total (shortfall) means lost reports; a
+  negative one (excess) a report charged more than once. A total beyond the tolerance ($0.01 by
+  default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an error. An
+  interval in which a gateway restarted (a counter series went down or disappeared; agentgateway
+  exposes no process start time) is left out on both sides. The remaining limit: up to one report
+  delay's worth of traffic can be on one side only at the edges of the compared time, so the
+  tolerance must be above that. A report delivered twice is still charged once (tested end to
+  end, with the collector losing one model's reports and delivering every other report twice;
+  the counting is tested with simulated traffic in `src/reconcile.rs`).
 - **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
   model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 
@@ -187,8 +235,8 @@ the other items, such as token exchange and custom prices.
   database write every 5 seconds. Pull request 4314, which proposed sharing one budget across keys,
   was closed without merging. Because of this, the companion service maintains its own ledger.
 - **Models without a price are not charged** against a dollar budget (agentgateway issue 4143; the
-  documentation now states this). The companion service refuses unpriced models, as described in
-  [Budgets](#budgets).
+  documentation now states this). The companion service refuses unpriced models after their first
+  cost report, or from the first request in strict mode, as described in [Budgets](#budgets).
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. agentgateway does not resend an OTLP export that failed
   (tested in [the ledger prototype](ledger-prototype.md#postgres-restart-under-load)), so cost
@@ -401,8 +449,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (Cedar), then the server check before every attempt (Cedar and budgets)
   (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`). Chat and
   embedding calls are charged; KServe inference is not charged yet, because agentgateway reports
-  no cost for it and the price list that will price it is still to come (see the cost section
-  above), so KServe use alone cannot use up a dollar budget today.
+  no cost for it and the price list has no KServe prices yet (see [Budgets](#budgets)), so KServe
+  use alone cannot use up a dollar budget today.
 - **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
   to a chat completion for the example servers, and the call is charged
   (`compose::` stack test, through `paths_around_the_checks_are_closed`).

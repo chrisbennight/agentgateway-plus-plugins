@@ -151,7 +151,8 @@ impl Slice {
         let policy = PolicyService::start().await;
 
         // The example settings, with what only a test changes: free ports on all interfaces,
-        // this test's database, and the policy service's loopback address.
+        // this test's database, the policy service's loopback address, the example price list
+        // read from the checkout, and no comparison with a gateway's metrics (there is none).
         let mut settings = Config::parse(include_str!(
             "../../../../examples/companion/companion.toml"
         ))
@@ -165,6 +166,11 @@ impl Slice {
         settings.database.url = database.url.clone();
         settings.database.pool_size = 16;
         settings.database.audit_writers = 2;
+        if let Some(prices) = &mut settings.prices {
+            prices.file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/companion/prices.toml");
+        }
+        settings.reconciliation = None;
         let Policy::Cedar(cedar) = &settings.policy else {
             panic!("the example settings ask the Cedar policy service");
         };

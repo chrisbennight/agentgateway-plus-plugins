@@ -25,6 +25,7 @@ use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 use crate::models::ModelList;
+use crate::prices::Prices;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
@@ -51,11 +52,13 @@ pub async fn run(
 }
 
 /// The service's pipeline: the sign-in rule with caller records, the configured model routing
-/// and policy, budgets from the ledger, and the audit log. Starts the audit log's writers.
+/// and policy, budgets from the ledger with the refusal of models without a price, and the audit
+/// log, which records `prices`' version. Starts the audit log's writers.
 pub fn pipeline(
     config: &Config,
     pool: &Pool,
     metrics: &Arc<Metrics>,
+    prices: &Arc<Prices>,
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
@@ -69,6 +72,7 @@ pub fn pipeline(
         budget: LedgerBudgets {
             pool: pool.clone(),
             zone: budgets.zone,
+            prices: prices.clone(),
         },
         audit: AuditLog::start(
             crate::audit::writer_pool(
@@ -77,7 +81,8 @@ pub fn pipeline(
             )?,
             config.database.audit_writers,
             metrics.clone(),
-        ),
+        )
+        .with_price_version(prices.version()),
     })
 }
 
@@ -93,6 +98,12 @@ pub async fn start(
 ) -> Result<Started, Error> {
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
+    let prices = Arc::new(Prices::load(config.prices.as_ref())?);
+    let reconciliation = config
+        .reconciliation
+        .as_ref()
+        .map(crate::reconcile::ReconciliationSettings::checked)
+        .transpose()?;
     let pool = crate::db::pool(config.database_connection()?, config.database.pool_size)?;
     // Cost reports are charged on connections of their own, so a burst of checks cannot keep
     // them waiting, nor a burst of reports keep checks waiting.
@@ -229,7 +240,36 @@ pub async fn start(
             );
         }
 
-        let pipeline = Arc::new(pipeline(&config, &pool, &metrics)?);
+        // Models the price list now prices are no longer refused; then every instance's
+        // refusals are read before the first check.
+        let lifted = prices.lift_priced(&pool).await?;
+        if !lifted.is_empty() {
+            tracing::warn!(
+                models = ?lifted,
+                "the price list now prices these models, so they are no longer refused"
+            );
+        }
+        prices.refresh(&pool, &metrics).await?;
+        tracing::info!(
+            price_version = prices.version().unwrap_or("none"),
+            strict = config
+                .prices
+                .as_ref()
+                .is_some_and(|settings| settings.strict),
+            "price list loaded"
+        );
+        tokio::spawn(prices.clone().keep_refreshed(
+            pool.clone(),
+            metrics.clone(),
+            stopped(stop.clone()),
+        ));
+        if let Some(settings) = reconciliation {
+            let reconciler =
+                crate::reconcile::Reconciler::new(charge_pool.clone(), settings, metrics.clone())?;
+            tokio::spawn(reconciler.run(stopped(stop.clone())));
+        }
+
+        let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &prices)?);
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
@@ -249,6 +289,7 @@ pub async fn start(
             pool: charge_pool.clone(),
             metrics: metrics.clone(),
             zone: budgets.zone.clone(),
+            prices: prices.clone(),
         };
         let cost_reports_task = tokio::spawn(
             Server::builder()

@@ -33,6 +33,29 @@ kind = "cedar"
 url = "http://cedar-pdp:8180"
 timeout_ms = 150
 
+# Our price list (examples/companion/prices.toml, mounted here by compose.yaml): the file
+# agentgateway's prices are checked against. Its version is recorded with every decision in the
+# audit log and every charge. A model a cost report shows has no price is refused from then on;
+# with `strict = true`, every model the list does not name is refused from its first request,
+# including the KServe model, which has no token price.
+[prices]
+file = "/etc/companion/prices.toml"
+strict = false
+
+# Compare the ledger with agentgateway's cost metric, read from its metrics port on the stack's
+# private network: every `interval_seconds`, how much the metric grew; once an interval is
+# `settle_seconds` old, with the charges recorded in it, added up over `horizon_seconds` (at
+# least twice settle_seconds plus two intervals, so a loss can raise the alert before it
+# leaves). An alert (the metric companion_reconciliation_alert, and an error in the log) is
+# raised when they have disagreed by more than the tolerance for `settle_seconds`. Up to one report delay's worth of traffic can differ at the edges, so keep
+# the tolerance above that. List every agentgateway instance.
+[reconciliation]
+gateways = ["http://agentgateway:15020/metrics"]
+interval_seconds = 15
+settle_seconds = 60
+horizon_seconds = 86400
+tolerance = "0.01"
+
 # Budget periods start in this time zone: hours, days (midnight), weeks (Monday), and months
 # (the first). Every instance of the service must use the same one. If it changes, a period that
 # then starts at another moment begins again from zero; one that starts at the same moment (an
