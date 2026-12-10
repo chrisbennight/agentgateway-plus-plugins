@@ -104,7 +104,9 @@ async fn serve(
     tracing::info!(
         path = ?uri.path(),
         model = ?model,
-        token_present = claims.is_some(),
+        // Any Authorization header counts, so a token that is not a JWT is not reported as
+        // absent.
+        token_present = headers.contains_key(header::AUTHORIZATION),
         iss = ?reported("iss"),
         aud = ?reported("aud"),
         sub = ?reported("sub"),
