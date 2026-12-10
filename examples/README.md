@@ -12,6 +12,7 @@ together (see "Run the stack" in the [README](../README.md)).
 | [`cedar`](cedar/README.md) | Cedar schema and example policies | `cedar-pdp --check` |
 | [`companion`](../crates/companion/README.md#the-first-slice) | Companion service settings for the first slice, with its one-dollar team budget | `/readyz` on port 9100 |
 | [`agentgateway`](agentgateway/README.md) | agentgateway configuration with every setting the project relies on | `/healthz/ready` on port 15021 |
+| [`clients`](clients/README.md) | curl and Python requests against the running stack: sign in, chat, embeddings, KServe, a refused request, and an over-budget request | CI runs both against a fresh stack |
 
 Build the images from the repository root, for example
 `docker build -f examples/keycloak/Dockerfile -t agw-plus-keycloak .`. CI builds each image and
