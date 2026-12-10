@@ -101,9 +101,11 @@ async fn provider_id(keycloak: &str, name: &str) -> String {
     found[0]["id"].as_str().expect("a provider id").to_owned()
 }
 
-/// The key ids Keycloak publishes in the demo realm's key set, and the answer's `Cache-Control`
-/// header.
-async fn published_keys(keycloak: &str) -> (Vec<String>, String) {
+/// The key ids Keycloak publishes in the demo realm's key set. The answer must keep the caching
+/// headers the deployment docs rely on for the gateway's 15-minute refresh: `Cache-Control:
+/// no-cache` and no `Expires`. If Keycloak changes them, the test fails, so the docs can be
+/// corrected.
+async fn published_keys(keycloak: &str) -> Vec<String> {
     let response = client()
         .get(format!(
             "http://{keycloak}/realms/agw-plus/protocol/openid-connect/certs"
@@ -112,19 +114,29 @@ async fn published_keys(keycloak: &str) -> (Vec<String>, String) {
         .await
         .expect("Keycloak answers");
     assert_eq!(response.status(), StatusCode::OK, "the key set");
-    let cache_control = response
-        .headers()
-        .get(reqwest::header::CACHE_CONTROL)
-        .map(|value| value.to_str().unwrap_or("(not text)").to_owned())
-        .unwrap_or_else(|| "(none)".to_owned());
+    let headers = response.headers();
+    let cache_control: Vec<_> = headers
+        .get_all(reqwest::header::CACHE_CONTROL)
+        .iter()
+        .map(|value| value.to_str().unwrap_or("(not text)"))
+        .collect();
+    assert_eq!(
+        cache_control,
+        ["no-cache"],
+        "Keycloak's key set answer has Cache-Control: no-cache, as the docs say"
+    );
+    assert!(
+        headers.get(reqwest::header::EXPIRES).is_none(),
+        "Keycloak's key set answer has no Expires header, as the docs say: {:?}",
+        headers.get(reqwest::header::EXPIRES)
+    );
     let keys: Value = response.json().await.expect("a key set");
-    let kids = keys["keys"]
+    keys["keys"]
         .as_array()
         .expect("a list of keys")
         .iter()
         .filter_map(|key| key["kid"].as_str().map(str::to_owned))
-        .collect();
-    (kids, cache_control)
+        .collect()
 }
 
 /// The key id in a token's header.
@@ -147,26 +159,27 @@ async fn list_status(gateway: &str, token: &str) -> StatusCode {
     response.status()
 }
 
-/// Asks `status` every few seconds until it answers `wanted`, for at most [`KEY_REFRESH_BOUND`],
-/// and returns how long that took, or `None` if it never did. Any answer other than 200 or 401
-/// fails the test at once.
-async fn wait_for<F, Fut>(wanted: StatusCode, mut status: F) -> Option<Duration>
+/// Asks `status` every few seconds until it answers `wanted`, and returns how long after
+/// `changed` (when the key change was sent to Keycloak) the answer came. Returns `None` if the
+/// answer did not come within [`KEY_REFRESH_BOUND`] of `changed`, including when it came only
+/// after that. Any answer other than 200 or 401 fails the test at once.
+async fn wait_for<F, Fut>(changed: Instant, wanted: StatusCode, mut status: F) -> Option<Duration>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = StatusCode>,
 {
-    let start = Instant::now();
     loop {
         let answer = status().await;
+        let elapsed = changed.elapsed();
         assert!(
             answer == StatusCode::OK || answer == StatusCode::UNAUTHORIZED,
             "the gateway answers 200 or 401, not {answer}"
         );
-        if answer == wanted {
-            return Some(start.elapsed());
-        }
-        if start.elapsed() >= KEY_REFRESH_BOUND {
+        if elapsed > KEY_REFRESH_BOUND {
             return None;
+        }
+        if answer == wanted {
+            return Some(elapsed);
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -191,8 +204,9 @@ fn minutes(duration: Duration) -> String {
 ///   still accepted;
 /// - agentgateway's container was never recreated or restarted.
 ///
-/// The test prints how long the gateway took for each step, and Keycloak's `Cache-Control` answer
-/// for the key set, which is why it takes that long.
+/// Keycloak's key set answers keep `Cache-Control: no-cache` and no `Expires`, which is why the
+/// gateway takes up to 15 minutes. The test prints how long the gateway took for each step,
+/// counted from when the key change was sent to Keycloak.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "waits up to half an hour for the gateway's key refresh; run with the key rotation workflow"]
 async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
@@ -227,12 +241,11 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
         lifetime, TEST_TOKEN_LIFESPAN_SECONDS,
         "the old key's token lasts an hour"
     );
-    let (published, cache_control) = published_keys(&keycloak).await;
+    let published = published_keys(&keycloak).await;
     assert!(
         published.contains(&old_kid),
         "Keycloak publishes {old_kid}: {published:?}"
     );
-    println!("Keycloak's key set answer has Cache-Control: {cache_control}");
     assert_eq!(
         list_status(&gateway, &old_token).await,
         StatusCode::OK,
@@ -244,6 +257,8 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
     let (status, realm) = admin(&keycloak, reqwest::Method::GET, "", None).await;
     assert_eq!(status, StatusCode::OK, "reading the realm: {realm}");
     let realm_id = realm["id"].as_str().expect("the realm's id").to_owned();
+    // The times below count from when the key change is sent, so they include Keycloak's checks.
+    let added_at = Instant::now();
     let (status, added) = admin(
         &keycloak,
         reqwest::Method::POST,
@@ -281,18 +296,20 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
         new_kid,
         "alice's next token is signed with the new key"
     );
-    let (published, _) = published_keys(&keycloak).await;
+    let published = published_keys(&keycloak).await;
     assert!(
         published.contains(&old_kid) && published.contains(&new_kid),
         "Keycloak publishes both keys: {published:?}"
     );
 
     // The gateway accepts the new key's token once it has fetched the key set again.
-    let picked_up = wait_for(StatusCode::OK, || list_status(&gateway, &new_token))
-        .await
-        .unwrap_or_else(|| {
-            panic!("the gateway did not accept the new key within {KEY_REFRESH_BOUND:?}")
-        });
+    let picked_up = wait_for(added_at, StatusCode::OK, || {
+        list_status(&gateway, &new_token)
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!("the gateway did not accept the new key within {KEY_REFRESH_BOUND:?}")
+    });
     println!(
         "the gateway accepted a token signed with the new key {} after it was added",
         minutes(picked_up)
@@ -305,6 +322,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
 
     // The old key is retired: its provider is removed, and Keycloak stops publishing it.
     let old_provider = provider_id(&keycloak, OLD_PROVIDER).await;
+    let removed_at = Instant::now();
     let (status, removed) = admin(
         &keycloak,
         reqwest::Method::DELETE,
@@ -317,7 +335,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
         StatusCode::NO_CONTENT,
         "removing the old key provider: {removed}"
     );
-    let (published, _) = published_keys(&keycloak).await;
+    let published = published_keys(&keycloak).await;
     assert!(
         !published.contains(&old_kid) && published.contains(&new_kid),
         "Keycloak publishes only the new key: {published:?}"
@@ -325,7 +343,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
 
     // The gateway refuses the old key's token, still unexpired, once it has fetched the key set
     // again.
-    let retired = wait_for(StatusCode::UNAUTHORIZED, || {
+    let retired = wait_for(removed_at, StatusCode::UNAUTHORIZED, || {
         list_status(&gateway, &old_token)
     })
     .await

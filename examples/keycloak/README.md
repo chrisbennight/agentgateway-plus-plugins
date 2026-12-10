@@ -112,7 +112,8 @@ The realm has one RSA signing key provider, `rsa-signing-1`. agentgateway reads 
 `http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs` when it starts and fetches it
 again every 15 minutes, without a restart. Keycloak answers the key set with
 `Cache-Control: no-cache` and no `Expires` header, so agentgateway keeps its default of 15 minutes
-(checked on 2026-12-09, and again by the key rotation test below).
+(checked on 2026-12-09). The key rotation test below fails if Keycloak's answer changes either
+header.
 
 **How long a rotation takes to reach the gateway.** Up to 15 minutes, both for a new key and for
 a removed one. Until the gateway's next fetch, it refuses tokens signed with a key it has not
@@ -126,7 +127,12 @@ seconds after it was removed.
 1. Add a second `rsa-generated` key provider with a *lower* priority than the current one (in the
    admin console: Realm settings, Keys, Providers; or `POST /admin/realms/<realm>/components`).
    Keycloak publishes its key at once but keeps signing with the current one.
-2. Wait at least 15 minutes, so the gateway has fetched the new key.
+2. Wait with a margin, for example 20 minutes, so that every gateway instance has fetched the
+   new key. Each instance fetches the key set 15 minutes after its own last fetch, and if a fetch
+   fails it keeps its old keys until a later fetch succeeds, so a Keycloak outage in this window
+   makes it longer. This deployment has no way to confirm that each instance holds the new key
+   (Keycloak issues no token signed with it before step 3), so the margin is the check: if
+   Keycloak was unreachable from a gateway during the wait, wait again.
 3. Raise the new provider's priority above the old one. New tokens are signed with the new key,
    which the gateway already holds; tokens signed with the old key keep working, because Keycloak
    still publishes it.
@@ -136,9 +142,8 @@ seconds after it was removed.
 
 Adding the new provider with a higher priority straight away (as the test does) also works, but
 tokens Keycloak signs with the new key are refused until the gateway's next fetch, up to 15
-minutes later. Steps 1 and
-3 were checked by hand on 2026-12-10: a lower-priority key was published and not used for
-signing, and raising its priority made Keycloak sign with it.
+minutes later. Steps 1 and 3 were checked by hand on 2026-12-10: a lower-priority key was
+published and not used for signing, and raising its priority made Keycloak sign with it.
 
 **Shorten the wait.** agentgateway fetches the key set again when the answer's
 `Cache-Control: max-age` runs out, but at most once a minute (tested in the behaviour tests).
