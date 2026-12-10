@@ -63,6 +63,14 @@ impl Family {
         }
     }
 
+    /// The tool that prints the loaded rules with their packet counters.
+    pub fn save_command(self) -> &'static str {
+        match self {
+            Family::V4 => "iptables-nft-save",
+            Family::V6 => "ip6tables-nft-save",
+        }
+    }
+
     /// The file name the rules are written under in the gateway's staging directory.
     pub fn file_name(self) -> &'static str {
         match self {
@@ -121,6 +129,21 @@ pub fn rules(family: Family, allowed: &[IpAddr]) -> String {
     text
 }
 
+/// The number of packets the refusing rules have refused, read from `iptables-save --counters`
+/// output, in which each rule starts with `[packets:bytes]`.
+pub fn refused_packets(saved: &str) -> Result<u64, String> {
+    let mut total = 0;
+    for line in saved.lines().filter(|line| line.contains(" -j REJECT")) {
+        let packets = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(packets, _)| packets.parse::<u64>().ok())
+            .ok_or_else(|| format!("a refusing rule has no packet counter: {line}"))?;
+        total += packets;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +164,18 @@ mod tests {
                 "fd00::2".parse().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn counts_packets_refused_by_both_refusing_rules() {
+        let saved = "*filter\n\
+                     :OUTPUT DROP [0:0]\n\
+                     [7:420] -A OUTPUT -o lo -j ACCEPT\n\
+                     [2:120] -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset\n\
+                     [1:76] -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited\n\
+                     COMMIT\n";
+        assert_eq!(refused_packets(saved), Ok(3));
+        assert!(refused_packets("-A OUTPUT -j REJECT\n").is_err());
     }
 
     #[test]

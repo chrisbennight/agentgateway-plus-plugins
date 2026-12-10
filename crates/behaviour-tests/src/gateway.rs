@@ -85,15 +85,6 @@ enum Configuration {
     Text(String),
 }
 
-/// Where a gateway may open connections.
-enum Reach {
-    /// Only its own loopback interface, the test process, and these containers the test started
-    /// (such as a database): the setting for every test.
-    TestOnly(Vec<IpAddr>),
-    /// Anywhere, as without the harness. Only for the test that shows the firewall works.
-    Anywhere,
-}
-
 /// A running agentgateway container. It is removed when dropped.
 pub struct Gateway {
     name: String,
@@ -115,30 +106,13 @@ impl Gateway {
     /// `config.readinessAddr` so it can tell when the gateway is ready, and `config.statsAddr`
     /// (unless set) so tests can read metrics; HTTP listeners should use [`LISTENER_PORT`].
     pub async fn start(config: Value) -> Result<Self> {
-        Self::launch(
-            Configuration::Json(config),
-            &[],
-            Reach::TestOnly(Vec::new()),
-        )
-        .await
+        Self::launch(Configuration::Json(config), &[], &[]).await
     }
 
     /// Like [`Gateway::start`], but the gateway may also connect to the containers at `servers`,
     /// which the test started for it, such as [`crate::postgres::Postgres`].
     pub async fn start_reaching(config: Value, servers: &[IpAddr]) -> Result<Self> {
-        Self::launch(
-            Configuration::Json(config),
-            &[],
-            Reach::TestOnly(servers.to_vec()),
-        )
-        .await
-    }
-
-    /// Like [`Gateway::start`], but the gateway may connect anywhere, as it could without this
-    /// harness. Only the test that shows the other gateways cannot reach other addresses uses it,
-    /// as its control.
-    pub async fn start_without_firewall(config: Value) -> Result<Self> {
-        Self::launch(Configuration::Json(config), &[], Reach::Anywhere).await
+        Self::launch(Configuration::Json(config), &[], servers).await
     }
 
     /// Starts a container that reads `config`, an agentgateway configuration file written out
@@ -149,15 +123,14 @@ impl Gateway {
     /// configuration directory, at a path relative to `/etc/agentgateway` inside the container,
     /// for settings that read files, such as secrets.
     pub async fn start_with_text(config: &str, files: &[(&str, &[u8])]) -> Result<Self> {
-        Self::launch(
-            Configuration::Text(config.to_owned()),
-            files,
-            Reach::TestOnly(Vec::new()),
-        )
-        .await
+        Self::launch(Configuration::Text(config.to_owned()), files, &[]).await
     }
 
-    async fn launch(config: Configuration, files: &[(&str, &[u8])], reach: Reach) -> Result<Self> {
+    async fn launch(
+        config: Configuration,
+        files: &[(&str, &[u8])],
+        servers: &[IpAddr],
+    ) -> Result<Self> {
         let name = unique_name();
         let root = work_root()?;
         let config_dir = root.join(&name);
@@ -226,9 +199,7 @@ impl Gateway {
         .map(str::to_owned)
         .collect();
         run_docker(holder).await?;
-        if let Reach::TestOnly(servers) = &reach {
-            gateway.load_firewall(servers).await?;
-        }
+        gateway.load_firewall(servers).await?;
 
         let config_file = format!("{CONFIG_DIR_IN_CONTAINER}/{CONFIG_FILE_NAME}");
         let network = format!("container:{}", gateway.holder_name());
@@ -360,6 +331,32 @@ impl Gateway {
             return Err("the gateway has no address on the default bridge network".into());
         }
         Ok(format!("{address}:{LISTENER_PORT}"))
+    }
+
+    /// How many packets the gateway's firewall has refused so far, over IPv4 and IPv6. Each
+    /// refused connection attempt counts at least once, so a test can tell that a failed
+    /// connection was refused inside the gateway's own network and not somewhere beyond it.
+    pub async fn refused_packets(&self) -> Result<u64> {
+        let mut total = 0;
+        for family in [Family::V4, Family::V6] {
+            let saved = run_docker(vec![
+                "run".to_owned(),
+                "--rm".to_owned(),
+                "--label".to_owned(),
+                CONTAINER_LABEL.to_owned(),
+                "--network".to_owned(),
+                format!("container:{}", self.holder_name()),
+                "--cap-add".to_owned(),
+                "NET_ADMIN".to_owned(),
+                "--entrypoint".to_owned(),
+                family.save_command().to_owned(),
+                network::firewall_image().to_owned(),
+                "--counters".to_owned(),
+            ])
+            .await?;
+            total += network::refused_packets(&saved)?;
+        }
+        Ok(total)
     }
 
     /// The container's name, for running Docker commands by hand while debugging.

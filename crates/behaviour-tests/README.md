@@ -8,7 +8,10 @@ the tests need no internet access or accounts.
 
 A firewall stops each gateway from reaching anything except the test process. So if an
 agentgateway upgrade starts opening connections of its own, for example to fetch a price list or
-report usage, the tests catch it rather than letting it reach the internet unnoticed. Each gateway
+report usage, they never reach the internet, and a feature that depends on them fails in the
+tests. A refused attempt that the gateway quietly ignores does not fail most tests, but the
+firewall counts every refusal (`Gateway::refused_packets`), and the egress test checks that a
+freshly started gateway has made no attempts. Each gateway
 runs in a network owned by a small holder container: the Kubernetes `pause` image, pinned in
 [`deploy/test-network-holder.image`](../../deploy/test-network-holder.image). Before the gateway
 starts, a one-off container from
@@ -109,7 +112,7 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
 | | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. A KServe request names its model in the path, so a binary inference body over the limit is checked and reaches the KServe server unchanged. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
 | | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
-| | The harness's own guarantee: a gateway under test reaches a fake in the test process, but its connections to another container and to an internet address are refused immediately. A control gateway started without the firewall reaches the same container. | `egress::gateway_reaches_the_test_process_and_nothing_else` |
+| | The harness's own guarantee: a gateway under test reaches a fake in the test process, but its connections to another container and to an internet address are refused immediately by its own firewall, whose refusal counter goes up for each and is zero before them. A control gateway whose firewall also allows the other container reaches it. | `egress::gateway_reaches_the_test_process_and_nothing_else` |
 | | With `config.adminAddr` left out, the admin interface (which has no sign-in) cannot be reached from outside the container, while one set to every interface can; the configuration check accepts a file that leaves the setting out because of this default. | `defaults::admin_interface_left_unset_listens_on_loopback_only` |
 
 ### Matching a cost report to its checks
