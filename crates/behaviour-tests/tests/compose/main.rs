@@ -1453,8 +1453,10 @@ fn summary(records: &[Vec<String>]) -> Vec<String> {
 /// Cedar decides who may use which model and which server, through the running stack, with the
 /// example agentgateway configuration unchanged throughout:
 ///
-/// - with the example policies, alice may chat and run the KServe model, and dave may chat but
-///   is refused the KServe model with 403 at the gateway check, before any server;
+/// - with the example policies, every decision they make: dave (support) may chat and embed but
+///   is refused the KServe model with 403 at the gateway check, before any server; bob
+///   (ml-platform) may use the premium model and carol (support, a researcher) is refused it;
+///   alice and carol, researchers, may run the KServe model and bob, who is not one, is refused;
 /// - a changed policy file, put in use with SIGHUP to the policy service, swaps that: dave is now
 ///   refused the chat model with 403 before any server and may run the KServe model; an invalid
 ///   policy file is refused and the previous set kept;
@@ -1526,6 +1528,8 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     let dave = token(&keycloak, "dave").await;
     let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
     let embed = json!({"model": "general-embed", "input": "Hi"});
+    let premium =
+        json!({"model": "frontier-large", "messages": [{"role": "user", "content": "Hi"}]});
     let infer = json!({"inputs": [{
         "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
     }]});
@@ -1533,13 +1537,20 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     let embed_path = "/v1/embeddings";
     let infer_path = "/v2/models/fraud-detector/infer";
 
-    // The example policies.
+    // The example policies, each decision of examples/cedar/README.md: everyone may use the
+    // general models; only the ml-platform team may use the premium model, whatever the roles;
+    // only researchers may run the KServe model, whatever the team.
     let cutoff = last_audit_id(&stack);
     for (who, token, path, body, expected) in [
         ("alice", &alice, chat_path, &chat, StatusCode::OK),
         ("alice", &alice, infer_path, &infer, StatusCode::OK),
         ("dave", &dave, chat_path, &chat, StatusCode::OK),
+        ("dave", &dave, embed_path, &embed, StatusCode::OK),
         ("dave", &dave, infer_path, &infer, StatusCode::FORBIDDEN),
+        ("bob", &bob, chat_path, &premium, StatusCode::OK),
+        ("carol", &carol, chat_path, &premium, StatusCode::FORBIDDEN),
+        ("carol", &carol, infer_path, &infer, StatusCode::OK),
+        ("bob", &bob, infer_path, &infer, StatusCode::FORBIDDEN),
     ] {
         let (status, answer) = post(&gateway, path, token, body.clone()).await;
         assert_eq!(status, expected, "{who} on {path}: {answer}");
@@ -1554,7 +1565,15 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
             "server kserve-fraud-primary ml-platform fraud-detector t 200 permitted",
             "gateway - support general-chat t 200 permitted",
             "server general-primary support general-chat t 200 permitted",
+            "gateway - support general-embed t 200 permitted",
+            "server general-primary support general-embed t 200 permitted",
             "gateway - support fraud-detector f 403 no_permitting_policy",
+            "gateway - ml-platform frontier-large t 200 permitted",
+            "server premium ml-platform frontier-large t 200 permitted",
+            "gateway - support frontier-large f 403 no_permitting_policy",
+            "gateway - support fraud-detector t 200 permitted",
+            "server kserve-fraud-primary support fraud-detector t 200 permitted",
+            "gateway - ml-platform fraud-detector f 403 no_permitting_policy",
         ],
         "the example policies: {records:?}"
     );
