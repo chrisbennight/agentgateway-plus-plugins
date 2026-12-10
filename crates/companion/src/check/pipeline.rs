@@ -610,6 +610,7 @@ mod tests {
             model: model.map(str::to_owned),
             token: None,
             api_key: None,
+            upgrade: false,
         }
     }
 
@@ -691,9 +692,14 @@ mod tests {
         assert_eq!(record.action, Some("list_models"));
         assert_eq!(record.model, None);
         let outcome = pipeline(&log, &[])
-            .check(&gateway_check("/v1/foo", None), now())
+            .check(&gateway_check("/v1/chat/completions", None), now())
             .await;
         assert_eq!(refusal(&outcome).status, 400);
+        assert_eq!(outcome.outcome, CheckOutcome::Refused);
+        let outcome = pipeline(&log, &[])
+            .check(&gateway_check("/v1/foo", None), now())
+            .await;
+        assert_eq!(refusal(&outcome).status, 404);
         assert_eq!(outcome.outcome, CheckOutcome::Refused);
     }
 

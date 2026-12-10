@@ -24,9 +24,10 @@
 //!   call (`/v2/models/{name}/infer`, optionally with `/versions/{version}` before `infer`) is
 //!   `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}` and
 //!   `/v2/models/{name}/ready`, with the same optional version) are `list`, because they only
-//!   show that the model exists, as the model list does. Any other path that names a model is
-//!   refused with 403 without asking, so a new kind of call cannot slip past the policies under
-//!   another action's name.
+//!   show that the model exists, as the model list does. The gateway check's routing already
+//!   refuses any other path with 404 (see [`crate::check::routing`]); should one still get here,
+//!   it is refused with 403 without asking, so a new kind of call cannot slip past the policies
+//!   under another action's name.
 //! - **Resource**: type `model`, the model's name as its id, and the properties `group` (its
 //!   server group) and, at a server check only, `server` (the label of the server about to be
 //!   tried).

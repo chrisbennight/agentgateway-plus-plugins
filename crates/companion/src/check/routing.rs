@@ -10,6 +10,16 @@
 //!   with the group header removed, so only those paths' exact routes can match, and with a new
 //!   request id, by which the model list finds the caller. Any other request that names no model
 //!   is refused.
+//! - A request to any other path is refused unless the path is one of the model APIs the
+//!   policies have an action for ([`action_for_path`]): chat completions, embeddings, Anthropic
+//!   messages, and KServe's inference, model metadata, and readiness paths. The group routes match
+//!   every path under `/v1/` and `/v2/`, and agentgateway reads a path it has no API type for as a
+//!   chat completion, so without this rule a request to an API this deployment does not support
+//!   (images, audio, files, the Responses API, and so on) could reach a server group. This holds
+//!   whichever policy the settings choose.
+//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
+//!   at both checks: a server that accepted the switch would turn the connection into a tunnel
+//!   whose later traffic no check sees and nothing charges.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
 //! field. Under `/v2/` the model comes only from the path `/v2/models/{name}` and everything under
@@ -20,6 +30,7 @@ use std::collections::HashMap;
 
 use crate::check::input::CheckInput;
 use crate::check::pipeline::Refusal;
+use crate::check::policy::action_for_path;
 use crate::config::MAX_NAME_BYTES;
 
 /// The exact paths a request may use without naming a model: the model lists and KServe's
@@ -62,11 +73,22 @@ impl ModelRouting {
 
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
+        if check.upgrade {
+            return Route::Refuse(upgrade_refusal());
+        }
         let path = check.path.as_str();
         // These paths are decided by the path alone, before any model the body names: they
         // never reach a server group, so whatever the body says, the routing headers go.
         if PATHS_WITHOUT_A_MODEL.contains(&path) {
             return Route::WithoutModel;
+        }
+        if action_for_path(path).is_none() {
+            return Route::Refuse(Refusal::new(
+                404,
+                "unsupported_path",
+                "This gateway does not serve this path.",
+                "the path is not an API this gateway serves",
+            ));
         }
         let model = if path == "/v2" || path.starts_with("/v2/") {
             kserve_model(path)
@@ -86,6 +108,9 @@ impl ModelRouting {
 
     /// The route of a server check: the model the server's policy sent must be in a group.
     pub fn route_server_check(&self, check: &CheckInput) -> Route {
+        if check.upgrade {
+            return Route::Refuse(upgrade_refusal());
+        }
         match check.model.as_deref() {
             Some(model) => self.group_of(model),
             None => Route::Refuse(Refusal::new(
@@ -121,6 +146,16 @@ impl ModelRouting {
     }
 }
 
+/// The refusal of a request asking to switch protocols.
+fn upgrade_refusal() -> Refusal {
+    Refusal::new(
+        400,
+        "upgrade_not_supported",
+        "This gateway does not switch protocols; send the request without an Upgrade header.",
+        "the request asks to switch protocols",
+    )
+}
+
 /// The model a KServe path names: `{name}` in `/v2/models/{name}` and everything under it.
 fn kserve_model(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(KSERVE_MODEL_PREFIX)?;
@@ -148,6 +183,7 @@ mod tests {
             model: model.map(str::to_owned),
             token: None,
             api_key: None,
+            upgrade: false,
         }
     }
 
@@ -169,6 +205,24 @@ mod tests {
         }
     }
 
+    /// The status and error type of a refusal.
+    fn refusal(route: Route) -> (u16, String) {
+        match route {
+            Route::Refuse(refusal) => (
+                refusal.status,
+                refusal.body["error"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    fn unsupported() -> (u16, String) {
+        (404, "unsupported_path".to_owned())
+    }
+
     #[test]
     fn a_model_in_a_group_goes_to_that_group() {
         assert_eq!(
@@ -188,15 +242,93 @@ mod tests {
         for path in PATHS_WITHOUT_A_MODEL {
             assert_eq!(gateway(path, None), Route::WithoutModel, "{path}");
         }
+        assert_eq!(
+            refusal(gateway("/v1/chat/completions", None)),
+            (400, "model_required".to_owned())
+        );
         for path in [
             "/v1/foo",
-            "/v1/chat/completions",
             "/v2/repository/index",
             "/v2/models/",
             "/v2/models",
         ] {
-            assert_eq!(status(gateway(path, None)), 400, "{path}");
+            assert_eq!(refusal(gateway(path, None)), unsupported(), "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_model_apis_with_a_policy_action_reach_a_group() {
+        // Other APIs, the model's own path, MCP and agent-to-agent paths, and admin paths are
+        // refused even when the body names a model that has a group.
+        for path in [
+            "/v1/images/generations",
+            "/v1/images/edits",
+            "/v1/audio/speech",
+            "/v1/audio/transcriptions",
+            "/v1/responses",
+            "/v1/completions",
+            "/v1/moderations",
+            "/v1/files",
+            "/v1/batches",
+            "/v1/rerank",
+            "/v1/realtime",
+            "/v1/messages/count_tokens",
+            "/v1/models/model-a",
+            "/v1/chat/completions/",
+            "/v1//chat/completions",
+            "/other/v1/chat/completions",
+            "/chat/completions",
+            "/mcp",
+            "/sse",
+            "/",
+            "/.well-known/agent-card.json",
+            "/admin",
+            "/v2/models/fraud-detector/generate",
+        ] {
+            assert_eq!(
+                refusal(gateway(path, Some("model-a"))),
+                unsupported(),
+                "{path}"
+            );
+        }
+        for path in ["/v1/chat/completions", "/v1/embeddings", "/v1/messages"] {
+            assert_eq!(
+                gateway(path, Some("model-a")),
+                group("model-a", "group-a"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_asking_to_switch_protocols_is_refused_at_both_checks() {
+        let upgrade = |point: Point, path: &str, model: Option<&str>| CheckInput {
+            upgrade: true,
+            ..check(point, path, model)
+        };
+        let routing = routing();
+        for (path, model) in [
+            ("/v2/models/fraud-detector/infer", None),
+            ("/v1/chat/completions", Some("model-a")),
+            ("/v1/models", None),
+        ] {
+            assert_eq!(
+                refusal(routing.route_gateway_check(&upgrade(Point::Gateway, path, model))),
+                (400, "upgrade_not_supported".to_owned()),
+                "{path}"
+            );
+        }
+        let server = Point::Server {
+            label: "a-primary".to_owned(),
+        };
+        assert_eq!(
+            refusal(routing.route_server_check(&upgrade(
+                server,
+                "/v1/chat/completions",
+                Some("model-a")
+            ))),
+            (400, "upgrade_not_supported".to_owned())
+        );
     }
 
     #[test]
@@ -234,10 +366,13 @@ mod tests {
         }
         assert_eq!(status(gateway("/v2/models/unknown/infer", None)), 404);
         assert_eq!(
-            status(gateway("/v2/repository/index", Some("model-a"))),
-            400
+            refusal(gateway("/v2/repository/index", Some("model-a"))),
+            unsupported()
         );
-        assert_eq!(status(gateway("/v2/models/", Some("model-a"))), 400);
+        assert_eq!(
+            refusal(gateway("/v2/models/", Some("model-a"))),
+            unsupported()
+        );
         // The model list path under /v2 needs no model even if the body names one.
         assert_eq!(
             gateway("/v2/health/ready", Some("model-a")),

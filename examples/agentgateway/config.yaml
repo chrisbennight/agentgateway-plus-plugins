@@ -19,7 +19,8 @@
 # that group header sends the request to the group's servers, and the server check runs before
 # every attempt on a server.
 #
-# MCP and A2A are not configured: this project only routes model traffic.
+# MCP and A2A are not configured: this project only routes model traffic. docs/design.md ("Paths
+# around the checks") lists every way into the deployment and what stops it.
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries
 # exactly the same identity entries and timeout.
@@ -185,10 +186,14 @@ routes:
       codes: [500, 502, 503, 504]
     ai: &openai-paths
       # Which API each path is. Without this, an `ai` backend on a route reads every request as
-      # a chat completion. Keys are path suffixes.
+      # a chat completion. Keys are path suffixes. These are the APIs the companion service's
+      # gateway check lets through (it refuses every other path, such as images, audio, or the
+      # Responses API, before a route is chosen); Anthropic messages are translated to chat
+      # completions for these servers.
       routes:
         /v1/chat/completions: completions
         /v1/embeddings: embeddings
+        /v1/messages: messages
   backends:
   - ai:
       # Priority groups: the first group serves while it is healthy; the second is the fallback.

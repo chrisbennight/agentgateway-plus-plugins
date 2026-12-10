@@ -10,6 +10,10 @@
 //!   without a verified token), [`TOKEN_TYPE_ENTRY`] (`{'typ': ...}`, left out when the token has
 //!   no type), and [`KEY_ENTRY`] (`{'apiKey': apiKey}`, null without a verified API key);
 //! - the request's path and headers, which every check request carries.
+//!
+//! agentgateway drops a request's HTTP/2 upgrade (`Upgrade: h2c`) before any check, so the request
+//! carries on as HTTP/1.1. Any other upgrade it passes on to the server once the checks allow the
+//! request, and the check sees it as an `upgrade` header (see [`CheckInput::upgrade`]).
 
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use envoy_types::pb::google::protobuf::value::Kind;
@@ -26,6 +30,9 @@ pub const TOKEN_ENTRY: &str = "agw-plus-token";
 pub const TOKEN_TYPE_ENTRY: &str = "agw-plus-token-type";
 /// The metadata entry carrying a verified API key's metadata.
 pub const KEY_ENTRY: &str = "agw-plus-key";
+
+/// The header asking to switch protocols. agentgateway passes header names on in lowercase.
+const UPGRADE_HEADER: &str = "upgrade";
 
 /// The context key and value that mark the gateway-level check.
 pub const CHECK_CONTEXT: &str = "check";
@@ -76,6 +83,10 @@ pub struct CheckInput {
     pub token: Option<Token>,
     /// A verified API key's metadata.
     pub api_key: Option<Map<String, Value>>,
+    /// Whether the request asks to switch to another protocol, such as WebSocket: it carries an
+    /// `upgrade` header. A server that accepts the switch turns the connection into a tunnel
+    /// whose later traffic no check sees.
+    pub upgrade: bool,
 }
 
 /// Why a check request could not be read. This is a fault in the gateway's configuration, not
@@ -132,6 +143,7 @@ impl CheckInput {
         let request_id = http
             .and_then(|http| http.headers.get(REQUEST_ID_HEADER))
             .cloned();
+        let upgrade = http.is_some_and(|http| http.headers.contains_key(UPGRADE_HEADER));
         let metadata = |entry: &str| {
             attributes
                 .and_then(|attributes| attributes.metadata_context.as_ref())
@@ -166,6 +178,7 @@ impl CheckInput {
             model,
             token,
             api_key,
+            upgrade,
         })
     }
 }
@@ -297,6 +310,18 @@ mod tests {
         assert_eq!(token.claims["sub"], "alice");
         assert_eq!(token.token_type.as_deref(), Some("at+jwt"));
         assert_eq!(input.api_key, None);
+        assert!(!input.upgrade);
+    }
+
+    #[test]
+    fn a_request_asking_to_switch_protocols_is_marked() {
+        let request = check_request(
+            &[(CHECK_CONTEXT, GATEWAY_CHECK)],
+            "/v2/models/model-k/infer",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+            &[],
+        );
+        assert!(CheckInput::read(&request).expect("readable").upgrade);
     }
 
     #[test]

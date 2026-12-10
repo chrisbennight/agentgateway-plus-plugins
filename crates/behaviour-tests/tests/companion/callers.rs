@@ -212,6 +212,7 @@ fn token_check(point: Point, claims: Value) -> CheckInput {
             token_type: Some("at+jwt".to_owned()),
         }),
         api_key: None,
+        upgrade: false,
     }
 }
 
