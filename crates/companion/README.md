@@ -765,7 +765,8 @@ exports and imports budget files. A viewer sees no
 buttons that change anything (and the API refuses them anyway). The page, its script and style,
 and the OpenAPI document hold no data and are served without a token. Every answer carries a
 content security policy that allows only this address, so the page can load nothing else and
-cannot be framed.
+cannot be framed. An end-to-end test drives the page in a headless browser against the
+Compose stack, as an admin and as a viewer, and checks that it requests nothing from elsewhere.
 
 **Looking up requests** by caller and by request id uses three indexes on the audit log: one
 on the request id of every record, and one each on the user and the team of gateway check
