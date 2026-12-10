@@ -185,7 +185,7 @@ fn a_refusal_that_finishes_last_leaves_no_copy_from_an_earlier_allowed_run() {
         .spawn()
         .expect("the allowed run starts");
     // The allowed run takes its turn and then waits for its file, which the pipe holds back.
-    std::thread::sleep(Duration::from_millis(500));
+    wait_until_locked(&directory.join(LOCK));
     let mut refused = check_command(&refused_config, &output)
         .spawn()
         .expect("the refused run starts");
@@ -212,6 +212,25 @@ fn a_refusal_that_finishes_last_leaves_no_copy_from_an_earlier_allowed_run() {
         [LOCK, "allowed.yaml", "refused.yaml"],
         "no temporary file is left"
     );
+}
+
+/// Waits until another process holds the lock on `lock`: the test's own attempt to take it
+/// without waiting fails. Fails the test if that is not seen within ten seconds.
+fn wait_until_locked(lock: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        // The run creates the lock file, so it may not be there yet.
+        if let Ok(file) = fs::File::open(lock) {
+            match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => return,
+                Err(fs::TryLockError::Error(error)) => panic!("trying the lock: {error}"),
+                // Not taken yet; the test's lock is released when `file` is dropped.
+                Ok(()) => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no run took the lock on {}", lock.display());
 }
 
 #[test]

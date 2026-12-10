@@ -58,10 +58,12 @@ impl Output {
         })
     }
 
-    /// Removes the approved copy an earlier run wrote. A copy that is not there is already
-    /// removed.
+    /// Removes the approved copy an earlier run wrote, and makes the removal durable, so a
+    /// crash after a refusal cannot bring the earlier copy back. A copy that is not there is
+    /// already removed.
     pub fn remove_previous(&self) -> io::Result<()> {
-        remove_if_present(&self.path)
+        remove_if_present(&self.path)?;
+        self.directory.sync_all()
     }
 
     /// Writes `contents` as the approved copy, byte for byte. The bytes go to a temporary file
