@@ -305,6 +305,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut reasons = Vec::with_capacity(batch.len());
     let mut policy_versions = Vec::with_capacity(batch.len());
     let mut policy_reasons = Vec::with_capacity(batch.len());
+    let mut budget_ids = Vec::with_capacity(batch.len());
     for record in batch {
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_deref());
@@ -321,6 +322,12 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         reasons.push(record.reason.as_str());
         policy_versions.push(record.policy_version.as_deref());
         policy_reasons.push(record.policy_reason.as_deref());
+        // Each record's budget ids go as one Postgres array literal, such as {3,5}, because an
+        // array of arrays cannot be unnested one record at a time.
+        budget_ids.push(record.budget_ids.as_ref().map(|ids| {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            format!("{{{}}}", ids.join(","))
+        }));
     }
     let client = pool.get().await?;
     let statement = client
@@ -328,11 +335,17 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason)
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
-                                  $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
-                                  $10::text[], $11::bool[], $12::int2[], $13::text[],
-                                  $14::text[], $15::text[])",
+                  policy_reason, budget_ids)
+             SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
+                    org_id, model, model_group, allowed, status, reason, policy_version,
+                    policy_reason, budget_ids::bigint[]
+             FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
+                         $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
+                         $10::text[], $11::bool[], $12::int2[], $13::text[],
+                         $14::text[], $15::text[], $16::text[])
+                  AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
+                            team_id, org_id, model, model_group, allowed, status, reason,
+                            policy_version, policy_reason, budget_ids)",
         )
         .await?;
     client
@@ -354,6 +367,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &reasons,
                 &policy_versions,
                 &policy_reasons,
+                &budget_ids,
             ],
         )
         .await?;

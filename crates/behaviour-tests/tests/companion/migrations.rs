@@ -41,15 +41,19 @@ async fn table_count(database: &Database) -> i64 {
 async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
     let database = Database::empty().await;
     let mut client = database.pool.get().await.expect("connection");
+    let versions: Vec<i32> = MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
     let first = migrations::apply(&mut client, MIGRATIONS)
         .await
         .expect("first run");
-    assert_eq!(first.applied, vec![1, 2, 3]);
+    assert_eq!(first.applied, versions);
     let second = migrations::apply(&mut client, MIGRATIONS)
         .await
         .expect("second run");
     assert!(second.applied.is_empty());
-    assert_eq!(second.already_applied, vec![1, 2, 3]);
+    assert_eq!(second.already_applied, versions);
     drop(client);
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
 

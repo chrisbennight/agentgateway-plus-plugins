@@ -20,6 +20,8 @@
 //! volumes when it ends, also when it fails. A failing test prints the last lines of every
 //! service's log first.
 
+mod budgets;
+
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;

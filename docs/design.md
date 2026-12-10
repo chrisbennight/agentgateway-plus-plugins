@@ -151,7 +151,13 @@ the other items, such as token exchange and custom prices.
 - **Overlapping budgets.** One owner can have several budgets, for example $5 per hour and $100 per
   week. Every request counts toward every budget that applies to the caller, including those of
   their team and organization. Each budget resets on its own schedule. A charge counts in the
-  period in which the request started, even if the response arrives after that period ends.
+  period in which the request started, even if the response arrives after that period ends, and
+  goes to the budgets the request's last allowed server check read and recorded; a request no
+  server check allowed reached no model and is not charged.
+- **Budgets come from the settings file, and later the admin interface.** The companion
+  service's settings give the time zone, the default budgets of new users, teams, and
+  organizations, and initial budgets of named owners, written to Postgres at startup (tested end
+  to end).
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
   does not depend on the request's content (the gateway check reads only the model name, to choose

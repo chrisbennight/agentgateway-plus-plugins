@@ -496,6 +496,7 @@ dependencies = [
  "deadpool-postgres",
  "envoy-types",
  "getrandom",
+ "jiff 1.1.0",
  "opentelemetry-proto",
  "prometheus-client",
  "reqwest",
@@ -1476,6 +1477,7 @@ checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
  "jiff-core 1.1.0",
  "jiff-static 1.1.0",
+ "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",

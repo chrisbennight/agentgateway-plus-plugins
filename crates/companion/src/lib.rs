@@ -4,6 +4,7 @@
 //!
 //! - [`check`]: the checks agentgateway calls, and the pipeline they run.
 //! - [`audit`]: the audit log, written with group commit.
+//! - [`budgets`]: the budget settings: time zone, default budgets, and initial budgets.
 //! - [`callers`]: user, team, and organization records, created when first seen, and blocking.
 //! - [`charging`]: the cost report receiver.
 //! - [`ledger`]: budgets and charges in Postgres.
@@ -15,6 +16,7 @@
 //! - [`server`]: starts everything.
 
 pub mod audit;
+pub mod budgets;
 pub mod callers;
 pub mod charging;
 pub mod check;

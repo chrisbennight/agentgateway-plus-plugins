@@ -6,8 +6,9 @@ use std::time::Duration;
 use behaviour_tests::gateway::http_client;
 use behaviour_tests::wait::poll_until;
 use companion::charging::{Receiver, record};
-use companion::ledger::{ChargeOutcome, Report, charge};
+use companion::ledger::{Owners, Report, budgets_for, charge};
 use companion::metrics::Metrics;
+use companion::period::{Period, Zone};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
@@ -27,20 +28,48 @@ fn report(index: u32, cost_nanos: i64) -> Report {
     Report {
         request_id: id(index),
         cost_nanos,
+        ..Report::default()
     }
 }
 
 /// Records a gateway-level decision for request `index` at `time`, by `user` (if any) in team
-/// `blue` and organization `acme`.
+/// `blue` and organization `acme`, for model `model-a`.
 fn gateway_decision(index: u32, time: i64, user: Option<&str>, allowed: bool) -> String {
     let user = user.map_or("NULL".to_owned(), |user| format!("'{user}'"));
     format!(
-        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, allowed,
-                                status, reason)
-         VALUES (to_timestamp({time}), '{}', 'gateway', {user}, 'blue', 'acme', {allowed},
-                 {}, 'test');",
+        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, model,
+                                allowed, status, reason)
+         VALUES (to_timestamp({time}), '{}', 'gateway', {user}, 'blue', 'acme', 'model-a',
+                 {allowed}, {}, 'test');",
         id(index),
         if allowed { 200 } else { 401 },
+    )
+}
+
+/// Records a server check of request `index` that read the budgets `budgets` (a Postgres array
+/// literal such as `{1,2}`, or `NULL`).
+fn server_decision(index: u32, time: i64, budgets: &str, allowed: bool) -> String {
+    format!(
+        "INSERT INTO audit_log (recorded_at, request_id, point, server_label, team_id, allowed,
+                                status, reason, budget_ids)
+         VALUES (to_timestamp({time}), '{}', 'server', 'a-primary', 'blue', {allowed}, {}, 'test',
+                 {});",
+        id(index),
+        if allowed { 200 } else { 429 },
+        if budgets == "NULL" {
+            "NULL".to_owned()
+        } else {
+            format!("'{budgets}'")
+        },
+    )
+}
+
+/// A gateway allow and a server allow that read `budgets`.
+fn allowed(index: u32, time: i64, user: Option<&str>, budgets: &str) -> String {
+    format!(
+        "{}{}",
+        gateway_decision(index, time, user, true),
+        server_decision(index, time, budgets, true)
     )
 }
 
@@ -60,26 +89,38 @@ async fn usage(database: &Database) -> Vec<(i64, i64, i64)> {
         .collect()
 }
 
-/// A batch is charged once, to every budget of the request's user, team, and organization, in
-/// the period in which the request started; repeats in the batch or in a later delivery charge
-/// nothing; reports without a gateway allow are unmatched; a running total stops at the largest
-/// count instead of failing; and overlapping batches in different orders do not deadlock.
+/// A batch is charged once, to exactly the budgets the request's last allowed server check
+/// recorded, in the period in which the request started; repeats in the batch or in a later
+/// delivery charge nothing; reports without a gateway allow or without a server allow are
+/// unmatched; a running total stops at the largest count instead of failing; and overlapping
+/// batches in different orders do not deadlock.
 #[tokio::test(flavor = "multi_thread")]
-async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
+async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
     let database = Database::migrated().await;
+    let utc = Zone::utc();
     database
         .execute(&format!(
             "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos) VALUES
                  ('user', 'alice', 'hour', 1000000000),
                  ('team', 'blue', 'week', 1000000000),
-                 ('org', 'acme', 'day', 1000000000);
-             {}{}{}{}",
-            gateway_decision(1, HOUR + 10, Some("alice"), true),
+                 ('org', 'acme', 'day', 1000000000),
+                 -- No check below read it, as if it were added after them: never charged.
+                 ('team', 'blue', 'month', 1000000000);
+             {}{}{}{}{}{}{}{}{}",
+            allowed(1, HOUR + 10, Some("alice"), "{1,2,3}"),
             // Started in the previous hour, charged now.
-            gateway_decision(2, HOUR - 5, Some("alice"), true),
+            allowed(2, HOUR - 5, Some("alice"), "{1,2,3}"),
             // An API key: a team and organization, no user.
-            gateway_decision(3, HOUR + 20, None, true),
+            allowed(3, HOUR + 20, None, "{2,3}"),
             gateway_decision(4, HOUR + 30, Some("alice"), false),
+            // Allowed at the gateway, refused at its only server attempt: no model answered.
+            gateway_decision(7, HOUR + 30, Some("alice"), true),
+            server_decision(7, HOUR + 30, "{1,2,3}", false),
+            // A retry: the first attempt read budget 1 only, the last allowed one read 2 and a
+            // budget removed since.
+            gateway_decision(8, HOUR + 40, Some("alice"), true),
+            server_decision(8, HOUR + 40, "{1}", true),
+            server_decision(8, HOUR + 41, "{2,99}", true),
         ))
         .await;
     let batch = [
@@ -87,43 +128,64 @@ async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
         report(1, 100),
         report(2, 20),
         report(3, 3),
-        // Refused at the gateway, and never seen: neither can be charged.
+        // Refused at the gateway, never seen, and refused at the server: none can be charged.
         report(4, 4_000),
         report(5, 5_000),
+        report(7, 7_000),
+        report(8, 8),
     ];
-    let outcome = charge(&database.pool, &batch).await.expect("charges");
+    let outcome = charge(&database.pool, &batch, &utc).await.expect("charges");
     assert_eq!(
-        outcome,
-        ChargeOutcome {
-            charged: 3,
-            duplicates: 1,
-            unmatched: 2
-        }
+        (outcome.charged, outcome.duplicates, outcome.unmatched),
+        (4, 1, 3)
     );
-    let week = companion::period::Period::Week.start(HOUR);
-    let day = companion::period::Period::Day.start(HOUR);
+    let mut charged_models: Vec<_> = outcome
+        .requests
+        .iter()
+        .map(|request| (request.cost_nanos, request.model.as_deref()))
+        .collect();
+    charged_models.sort_unstable();
+    assert_eq!(
+        charged_models,
+        [
+            (3, Some("model-a")),
+            (8, Some("model-a")),
+            (20, Some("model-a")),
+            (100, Some("model-a"))
+        ]
+    );
+    let week = Period::Week.start(HOUR, &utc).expect("week");
+    let day = Period::Day.start(HOUR, &utc).expect("day");
     let expected = vec![
         (1, HOUR - 3_600, 20),
         (1, HOUR, 100),
-        (2, week, 123),
+        (2, week, 131),
         (3, day, 123),
     ];
     assert_eq!(usage(&database).await, expected);
 
-    let again = charge(&database.pool, &batch).await.expect("charges");
+    let again = charge(&database.pool, &batch, &utc).await.expect("charges");
     assert_eq!(
-        again,
-        ChargeOutcome {
-            charged: 0,
-            duplicates: 4,
-            unmatched: 2
-        }
+        (again.charged, again.duplicates, again.unmatched),
+        (0, 5, 3)
     );
+    assert!(again.requests.is_empty());
     assert_eq!(
         usage(&database).await,
         expected,
         "a repeated delivery charged again"
     );
+
+    // A server check recorded before budget ids were recorded charges no budget, but the
+    // request still counts as charged.
+    database
+        .execute(&allowed(9, HOUR + 45, Some("alice"), "NULL"))
+        .await;
+    let old = charge(&database.pool, &[report(9, 9)], &utc)
+        .await
+        .expect("charges");
+    assert_eq!(old.charged, 1);
+    assert_eq!(usage(&database).await, expected);
 
     // A running total near the largest count stops there.
     database
@@ -131,10 +193,10 @@ async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
             "UPDATE budget_usage SET spent_nanos = 9223372036854775800 WHERE budget_id = 1
                  AND period_start = to_timestamp({HOUR});
              {}",
-            gateway_decision(6, HOUR + 40, Some("alice"), true)
+            allowed(6, HOUR + 40, Some("alice"), "{1}")
         ))
         .await;
-    charge(&database.pool, &[report(6, 1_000)])
+    charge(&database.pool, &[report(6, 1_000)], &utc)
         .await
         .expect("a huge total does not fail the batch");
     assert!(usage(&database).await.contains(&(1, HOUR, i64::MAX)));
@@ -143,7 +205,7 @@ async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
     // deadlocking.
     let mut setup = String::new();
     for index in 100..400 {
-        setup.push_str(&gateway_decision(index, HOUR + 50, Some("bob"), true));
+        setup.push_str(&allowed(index, HOUR + 50, Some("bob"), "{2,3}"));
     }
     database.execute(&setup).await;
     let tasks: Vec<_> = (0..8_u32)
@@ -156,7 +218,7 @@ async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
                 if task % 2 == 1 {
                     reports.reverse();
                 }
-                charge(&pool, &reports)
+                charge(&pool, &reports, &Zone::utc())
                     .await
                     .map_err(|error| error.to_string())
             })
@@ -178,6 +240,46 @@ async fn charging_is_idempotent_and_counts_in_the_period_the_request_started() {
     assert_eq!(charged, rows as u64, "each request charged exactly once");
 }
 
+/// Charges count in the periods of the configured time zone: a request that started at 19:00
+/// UTC is in the next day in India, where days start at 18:30 UTC.
+#[tokio::test(flavor = "multi_thread")]
+async fn charges_count_in_the_periods_of_the_time_zone() {
+    let database = Database::migrated().await;
+    let india = Zone::named("Asia/Kolkata").expect("zone");
+    // 2026-12-07T19:00:00Z is 2026-12-08T00:30 in India.
+    let started = HOUR - 3 * 3_600;
+    database
+        .execute(&format!(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos) VALUES
+                 ('team', 'blue', 'day', 1000), ('team', 'blue', 'hour', 1000);
+             {}",
+            allowed(1, started, None, "{1,2}")
+        ))
+        .await;
+    charge(&database.pool, &[report(1, 5)], &india)
+        .await
+        .expect("charges");
+    let local_midnight = started - 30 * 60;
+    assert_eq!(
+        usage(&database).await,
+        [(1, local_midnight, 5), (2, started - 30 * 60, 5)]
+    );
+    let budgets = budgets_for(
+        &database.pool,
+        &Owners {
+            user: None,
+            team: Some("blue".to_owned()),
+            org: None,
+        },
+        started + 60,
+        &india,
+    )
+    .await
+    .expect("read");
+    assert_eq!(budgets[0].spent_nanos, 5);
+    assert_eq!(budgets[0].period_end, local_midnight + 86_400);
+}
+
 fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
@@ -197,7 +299,7 @@ fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
 async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     let database = Database::migrated().await;
     database
-        .execute(&gateway_decision(1, HOUR, Some("alice"), true))
+        .execute(&allowed(1, HOUR, Some("alice"), "{}"))
         .await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = companion::server::start(config(&database.url), async {
@@ -276,6 +378,7 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     let receiver = Receiver {
         pool: database.pool_as("reader"),
         metrics: Arc::new(Metrics::default()),
+        zone: Zone::utc(),
     };
     let status = receiver
         .export(tonic::Request::new(export(vec![record(
@@ -295,7 +398,7 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
 async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_acknowledged() {
     let database = Database::migrated().await;
     database
-        .execute(&gateway_decision(1, HOUR, Some("alice"), true))
+        .execute(&allowed(1, HOUR, Some("alice"), "{}"))
         .await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = companion::server::start(config(&database.url), async {

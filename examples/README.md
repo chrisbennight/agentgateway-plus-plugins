@@ -10,7 +10,7 @@ together (see "Run the stack" in the [README](../README.md)).
 | [`mock-model-server`](mock-model-server/README.md) | Mock OpenAI-compatible chat and embeddings server with fixed token usage | `/healthz` |
 | [`kserve-model`](kserve-model/README.md) | Tiny KServe v2 model that reports which token it received | `/v2/health/ready` |
 | [`cedar`](cedar/README.md) | Cedar schema and example policies | `cedar-pdp --check` |
-| [`companion`](../crates/companion/README.md#the-first-slice) | Companion service settings and the one-dollar budget for the first slice | `/readyz` on port 9100 |
+| [`companion`](../crates/companion/README.md#the-first-slice) | Companion service settings for the first slice, with its one-dollar team budget | `/readyz` on port 9100 |
 | [`agentgateway`](agentgateway/README.md) | agentgateway configuration with every setting the project relies on | `/healthz/ready` on port 15021 |
 
 Build the images from the repository root, for example

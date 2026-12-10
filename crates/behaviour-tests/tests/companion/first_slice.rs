@@ -1,8 +1,7 @@
 //! The first working slice, end to end: the pinned agentgateway image, the companion service
 //! started from the example settings (`examples/companion/companion.toml`) with its own database,
 //! the Cedar policy service loaded with the example policies (`examples/cedar`), and the example
-//! one-dollar budget (`examples/companion/budget.sql`). One chat model and one KServe model sit
-//! behind it.
+//! one-dollar team budget those settings give. One chat model and one KServe model sit behind it.
 //!
 //! The policy service runs inside the test process from the `cedar-pdp` crate: the same schema
 //! and policy loader and the same HTTP router its binary serves, without the command line.
@@ -185,9 +184,6 @@ impl Slice {
         })
         .await;
         assert!(ready.is_some(), "the companion service never became ready");
-        database
-            .execute(include_str!("../../../../examples/companion/budget.sql"))
-            .await;
 
         let host = address_from_gateway(started.checks.port());
         let chat_server = ModelServer::start().await.expect("chat server");

@@ -1,24 +1,93 @@
 //! Budget periods: where each period starts and ends.
 //!
-//! Every period starts at a fixed boundary in UTC: the top of the hour, midnight, Monday at
-//! midnight, the first of the month, or, for a custom length, a whole number of lengths after a
-//! chosen starting point. Spending resets when a period ends. Times are whole seconds since the
-//! Unix epoch (1970-01-01T00:00:00Z); leap seconds do not exist in that count, so every day has
-//! 86,400 seconds.
+//! Every period starts at a fixed boundary in the configured time zone ([`Zone`], UTC by
+//! default): the top of the hour, midnight, Monday at midnight, the first of the month, or, for a
+//! custom length, a whole number of lengths after a chosen starting point. Spending resets when a
+//! period ends. Times are whole seconds since the Unix epoch (1970-01-01T00:00:00Z); leap
+//! seconds do not exist in that count.
 //!
-//! Time zones other than UTC are not handled yet; the design allows a configured time zone.
+//! In a time zone with daylight saving time, local days, weeks, and months are as long as the
+//! clocks make them: the day the clocks go forward is 23 hours long, and the day they go back is
+//! 25. Custom periods are counted in real seconds from their starting point, whatever the time
+//! zone, so every custom period has the same length.
+
+use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp, ZonedDateTime};
+
+use crate::Error;
 
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
-const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
-
-/// 1970-01-05T00:00:00Z, the first Monday after the epoch (1970-01-01 was a Thursday). Weeks start
-/// on Monday, as ISO 8601 weeks do.
-const FIRST_MONDAY: i64 = 4 * SECONDS_PER_DAY;
+const QUARTER_HOUR: i64 = 900;
 
 /// The longest custom period: 366 days. Longer periods are refused, which also keeps the
 /// arithmetic on period starts and ends far from the limits of a 64-bit count.
 pub const MAX_CUSTOM_LENGTH: i64 = 366 * SECONDS_PER_DAY;
+
+/// The time zone in which hours, days, weeks, and months start. Every instance of the service
+/// must use the same one: charges are added to the period row a boundary names, and checks read
+/// the row of the current period.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Zone {
+    zone: TimeZone,
+}
+
+impl Default for Zone {
+    fn default() -> Self {
+        Self::utc()
+    }
+}
+
+impl Zone {
+    pub fn utc() -> Self {
+        Self {
+            zone: TimeZone::UTC,
+        }
+    }
+
+    /// The time zone with this IANA name, such as `Europe/Berlin` or `UTC`, from the time zone
+    /// database built into the service.
+    pub fn named(name: &str) -> Result<Self, Error> {
+        TimeZone::get(name)
+            .map(|zone| Self { zone })
+            .map_err(|_| "unknown time zone; use an IANA name such as UTC or Europe/Berlin".into())
+    }
+
+    /// The time zone's IANA name.
+    pub fn name(&self) -> &str {
+        self.zone.iana_name().unwrap_or("UTC")
+    }
+
+    /// `time` in this time zone.
+    fn local(&self, time: i64) -> Result<ZonedDateTime, Error> {
+        Ok(Timestamp::from_second(time)?.to_zoned_datetime(self.zone.clone()))
+    }
+
+    /// `time` written in RFC 3339 form with this time zone's offset at that moment, for example
+    /// `2026-12-08T00:00:00+05:30`, or with `Z` where the offset is zero.
+    pub fn show(&self, time: i64) -> String {
+        let Ok(timestamp) = Timestamp::from_second(time) else {
+            return time.to_string();
+        };
+        let offset = self.zone.to_offset(timestamp);
+        if offset.seconds() == 0 {
+            timestamp.to_string()
+        } else {
+            timestamp.display_with_offset(offset).to_string()
+        }
+    }
+
+    /// Seconds since the epoch of a local date and time in this time zone, such as
+    /// `2026-01-01T09:00:00`. A time the clocks skip is moved forward by the gap; a time they
+    /// repeat is the earlier of the two.
+    pub fn local_to_epoch(&self, text: &str) -> Result<i64, Error> {
+        let local: jiff::civil::DateTime = text.parse()?;
+        Ok(local
+            .to_zoned_datetime(self.zone.clone())?
+            .timestamp()
+            .as_second())
+    }
+}
 
 /// How a budget's spending is divided into periods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +122,7 @@ impl Period {
         }
     }
 
-    /// The name stored in the database and shown to callers.
+    /// The name stored in the database.
     pub fn name(self) -> &'static str {
         match self {
             Self::Hour => "hour",
@@ -64,208 +133,286 @@ impl Period {
         }
     }
 
-    /// The start of the period that contains `time`.
-    pub fn start(self, time: i64) -> i64 {
+    /// The custom length in seconds, and the starting point, if this is a custom period.
+    pub fn custom_parts(self) -> (Option<i64>, Option<i64>) {
         match self {
-            Self::Hour => floor_to(time, 0, SECONDS_PER_HOUR),
-            Self::Day => floor_to(time, 0, SECONDS_PER_DAY),
-            Self::Week => floor_to(time, FIRST_MONDAY, SECONDS_PER_WEEK),
-            Self::Month => {
-                let (year, month, _) = civil_from_days(time.div_euclid(SECONDS_PER_DAY));
-                days_from_civil(year, month, 1) * SECONDS_PER_DAY
-            }
-            Self::Custom { length, anchor } => floor_to(time, anchor, length),
+            Self::Custom { length, anchor } => (Some(length), Some(anchor)),
+            _ => (None, None),
         }
+    }
+
+    /// The period as shown to callers, after "per": `hour`, `day`, `week`, `month`, or a custom
+    /// length such as `6 hours` or `90 minutes`.
+    pub fn describe(self) -> String {
+        let Self::Custom { length, .. } = self else {
+            return self.name().to_owned();
+        };
+        let (count, unit) = if length % SECONDS_PER_DAY == 0 {
+            (length / SECONDS_PER_DAY, "day")
+        } else if length % SECONDS_PER_HOUR == 0 {
+            (length / SECONDS_PER_HOUR, "hour")
+        } else if length % 60 == 0 {
+            (length / 60, "minute")
+        } else {
+            (length, "second")
+        };
+        if count == 1 {
+            unit.to_owned()
+        } else {
+            format!("{count} {unit}s")
+        }
+    }
+
+    /// The start of the period that contains `time`, in `zone`.
+    pub fn start(self, time: i64, zone: &Zone) -> Result<i64, Error> {
+        Ok(match self {
+            // The local time with its minutes and seconds set to zero, at the offset in force at
+            // `time` where that time exists with it. So the hour the clocks repeat is two hours,
+            // each with its own offset.
+            Self::Hour => zone
+                .local(time)?
+                .with()
+                .minute(0)
+                .second(0)
+                .subsec_nanosecond(0)
+                .build()?
+                .timestamp()
+                .as_second(),
+            Self::Day => zone.local(time)?.start_of_day()?.timestamp().as_second(),
+            Self::Week => {
+                let date = zone.local(time)?.date();
+                let back = i64::from(date.weekday().to_monday_zero_offset());
+                let monday = date.checked_sub(Span::new().days(back))?;
+                midnight(monday, zone)?
+            }
+            Self::Month => midnight(zone.local(time)?.date().first_of_month(), zone)?,
+            Self::Custom { length, anchor } => anchor + (time - anchor).div_euclid(length) * length,
+        })
     }
 
     /// The end of the period that starts at `start`, which is also the start of the next one.
-    /// `start` must be a value returned by [`Period::start`].
-    pub fn end(self, start: i64) -> i64 {
-        match self {
-            Self::Hour => start + SECONDS_PER_HOUR,
-            Self::Day => start + SECONDS_PER_DAY,
-            Self::Week => start + SECONDS_PER_WEEK,
-            Self::Month => {
-                let (year, month, _) = civil_from_days(start.div_euclid(SECONDS_PER_DAY));
-                let (year, month) = if month == 12 {
-                    (year + 1, 1)
+    /// `start` must be a value returned by [`Period::start`] for the same zone.
+    pub fn end(self, start: i64, zone: &Zone) -> Result<i64, Error> {
+        Ok(match self {
+            // Normally an hour later. Where the clocks move by half an hour, one local hour can
+            // be shorter or longer. Every offset in use is a whole number of quarter hours, so
+            // each boundary is on a quarter hour in UTC, and the next is found by stepping.
+            Self::Hour => {
+                let usual = start + SECONDS_PER_HOUR;
+                if Self::Hour.start(usual - 1, zone)? == start
+                    && Self::Hour.start(usual, zone)? == usual
+                {
+                    usual
                 } else {
-                    (year, month + 1)
-                };
-                days_from_civil(year, month, 1) * SECONDS_PER_DAY
+                    let mut next = start + QUARTER_HOUR;
+                    while next < start + 2 * SECONDS_PER_HOUR
+                        && Self::Hour.start(next, zone)? == start
+                    {
+                        next += QUARTER_HOUR;
+                    }
+                    next
+                }
             }
+            Self::Day => midnight(zone.local(start)?.date().tomorrow()?, zone)?,
+            Self::Week => midnight(
+                zone.local(start)?.date().checked_add(Span::new().days(7))?,
+                zone,
+            )?,
+            Self::Month => midnight(zone.local(start)?.date().last_of_month().tomorrow()?, zone)?,
             Self::Custom { length, .. } => start + length,
-        }
+        })
     }
 }
 
-/// The latest time at or before `time` that is a whole number of `length`s from `anchor`,
-/// counting backwards from the anchor as well as forwards.
-fn floor_to(time: i64, anchor: i64, length: i64) -> i64 {
-    anchor + (time - anchor).div_euclid(length) * length
-}
-
-/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar. `month` is 1 to 12.
-///
-/// Howard Hinnant's `days_from_civil` algorithm: it counts years from March so the leap day falls
-/// at the end of the year, and works on 400-year cycles of exactly 146,097 days.
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month = i64::from(month);
-    let day_of_year =
-        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// The date (year, month 1 to 12, day 1 to 31) of a day counted from 1970-01-01. The inverse of
-/// [`days_from_civil`].
-pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    // `month` is 1 to 12 and `day` is 1 to 31 by construction.
-    (year, month as u32, day as u32)
-}
-
-/// A time written in RFC 3339 form in UTC, for example `2026-12-07T23:00:00Z`.
-pub fn rfc3339(time: i64) -> String {
-    let (year, month, day) = civil_from_days(time.div_euclid(SECONDS_PER_DAY));
-    let second_of_day = time.rem_euclid(SECONDS_PER_DAY);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        second_of_day / SECONDS_PER_HOUR,
-        second_of_day % SECONDS_PER_HOUR / 60,
-        second_of_day % 60
-    )
+/// The first moment of `date` in `zone`: midnight, or the end of the gap where the clocks skip
+/// midnight.
+fn midnight(date: jiff::civil::Date, zone: &Zone) -> Result<i64, Error> {
+    Ok(date
+        .to_zoned_datetime(zone.zone.clone())?
+        .start_of_day()?
+        .timestamp()
+        .as_second())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Seconds since the epoch of a UTC date and time.
-    fn at(year: i64, month: u32, day: u32, hour: i64, minute: i64, second: i64) -> i64 {
-        days_from_civil(year, month, day) * SECONDS_PER_DAY
-            + hour * SECONDS_PER_HOUR
-            + minute * 60
-            + second
+    fn zone(name: &str) -> Zone {
+        Zone::named(name).expect("a known zone")
+    }
+
+    /// Seconds since the epoch of a local date and time in `zone`.
+    fn at(zone: &Zone, text: &str) -> i64 {
+        zone.local_to_epoch(text).expect("a valid local time")
+    }
+
+    fn start(period: Period, time: i64, zone: &Zone) -> i64 {
+        period.start(time, zone).expect("start")
+    }
+
+    fn end(period: Period, start: i64, zone: &Zone) -> i64 {
+        period.end(start, zone).expect("end")
     }
 
     #[test]
-    fn civil_dates_round_trip_across_leap_years_and_centuries() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        for days in -800_000..800_000 {
-            let (year, month, day) = civil_from_days(days);
-            assert_eq!(
-                days_from_civil(year, month, day),
-                days,
-                "{year}-{month}-{day}"
-            );
-        }
-        // 2100 is not a leap year, 2000 and 2024 are.
+    fn hour_and_day_periods_start_on_the_boundary_in_utc() {
+        let utc = Zone::utc();
+        let time = at(&utc, "2026-12-07T22:14:59");
         assert_eq!(
-            civil_from_days(days_from_civil(2100, 2, 28) + 1),
-            (2100, 3, 1)
+            start(Period::Hour, time, &utc),
+            at(&utc, "2026-12-07T22:00:00")
         );
         assert_eq!(
-            civil_from_days(days_from_civil(2000, 2, 28) + 1),
-            (2000, 2, 29)
+            end(Period::Hour, at(&utc, "2026-12-07T22:00:00"), &utc),
+            at(&utc, "2026-12-07T23:00:00")
         );
         assert_eq!(
-            civil_from_days(days_from_civil(2024, 2, 28) + 1),
-            (2024, 2, 29)
+            start(Period::Day, time, &utc),
+            at(&utc, "2026-12-07T00:00:00")
         );
-    }
-
-    #[test]
-    fn hour_and_day_periods_start_on_the_boundary() {
-        let time = at(2026, 12, 7, 22, 14, 59);
-        assert_eq!(Period::Hour.start(time), at(2026, 12, 7, 22, 0, 0));
         assert_eq!(
-            Period::Hour.end(at(2026, 12, 7, 22, 0, 0)),
-            at(2026, 12, 7, 23, 0, 0)
-        );
-        assert_eq!(Period::Day.start(time), at(2026, 12, 7, 0, 0, 0));
-        assert_eq!(
-            Period::Day.end(at(2026, 12, 31, 0, 0, 0)),
-            at(2027, 1, 1, 0, 0, 0)
+            end(Period::Day, at(&utc, "2026-12-31T00:00:00"), &utc),
+            at(&utc, "2027-01-01T00:00:00")
         );
         // The boundary itself belongs to the period it starts.
-        let boundary = at(2026, 12, 7, 23, 0, 0);
-        assert_eq!(Period::Hour.start(boundary), boundary);
-        assert_eq!(Period::Hour.start(boundary - 1), at(2026, 12, 7, 22, 0, 0));
+        let boundary = at(&utc, "2026-12-07T23:00:00");
+        assert_eq!(start(Period::Hour, boundary, &utc), boundary);
+        assert_eq!(
+            start(Period::Hour, boundary - 1, &utc),
+            at(&utc, "2026-12-07T22:00:00")
+        );
     }
 
     #[test]
-    fn weeks_start_on_monday_at_midnight() {
-        // 2026-12-07 is a Monday.
-        let monday = at(2026, 12, 7, 0, 0, 0);
-        assert_eq!(Period::Week.start(monday), monday);
-        assert_eq!(Period::Week.start(at(2026, 12, 13, 23, 59, 59)), monday);
+    fn hours_and_days_follow_the_zones_offset() {
+        // India is five and a half hours ahead of UTC, so its hours start at half past in UTC
+        // and its days at 18:30 UTC the day before.
+        let india = zone("Asia/Kolkata");
+        let utc = Zone::utc();
+        let time = at(&utc, "2026-12-07T22:14:59");
         assert_eq!(
-            Period::Week.start(at(2026, 12, 14, 0, 0, 0)),
-            at(2026, 12, 14, 0, 0, 0)
+            start(Period::Hour, time, &india),
+            at(&utc, "2026-12-07T21:30:00")
         );
-        assert_eq!(Period::Week.end(monday), at(2026, 12, 14, 0, 0, 0));
+        assert_eq!(
+            end(Period::Hour, at(&utc, "2026-12-07T21:30:00"), &india),
+            at(&utc, "2026-12-07T22:30:00")
+        );
+        assert_eq!(
+            start(Period::Day, time, &india),
+            at(&utc, "2026-12-07T18:30:00")
+        );
+        assert_eq!(
+            end(Period::Day, at(&utc, "2026-12-07T18:30:00"), &india),
+            at(&utc, "2026-12-08T18:30:00")
+        );
+        // Nepal is 5:45 ahead: its hours start at a quarter past in UTC. 22:14:59 UTC is
+        // 03:59:59 there, in the hour that started at 21:15 UTC.
+        let nepal = zone("Asia/Kathmandu");
+        assert_eq!(
+            start(Period::Hour, time, &nepal),
+            at(&utc, "2026-12-07T21:15:00")
+        );
+    }
+
+    #[test]
+    fn days_are_as_long_as_the_clocks_make_them() {
+        let new_york = zone("America/New_York");
+        // The clocks go forward on 2026-03-08 and back on 2026-11-01.
+        let forward = at(&new_york, "2026-03-08T12:00:00");
+        let day = start(Period::Day, forward, &new_york);
+        assert_eq!(day, at(&new_york, "2026-03-08T00:00:00"));
+        assert_eq!(
+            end(Period::Day, day, &new_york) - day,
+            23 * SECONDS_PER_HOUR
+        );
+        let back = at(&new_york, "2026-11-01T12:00:00");
+        let day = start(Period::Day, back, &new_york);
+        assert_eq!(
+            end(Period::Day, day, &new_york) - day,
+            25 * SECONDS_PER_HOUR
+        );
+        // The hour the clocks repeat is two hours, one after the other.
+        let first = at(&new_york, "2026-11-01T01:30:00");
+        let first_hour = start(Period::Hour, first, &new_york);
+        let second_hour = end(Period::Hour, first_hour, &new_york);
+        assert_eq!(second_hour - first_hour, SECONDS_PER_HOUR);
+        assert_eq!(
+            start(Period::Hour, second_hour + 1_800, &new_york),
+            second_hour
+        );
+    }
+
+    #[test]
+    fn weeks_start_on_monday_at_local_midnight() {
+        let utc = Zone::utc();
+        // 2026-12-07 is a Monday.
+        let monday = at(&utc, "2026-12-07T00:00:00");
+        assert_eq!(start(Period::Week, monday, &utc), monday);
+        assert_eq!(
+            start(Period::Week, at(&utc, "2026-12-13T23:59:59"), &utc),
+            monday
+        );
+        assert_eq!(
+            start(Period::Week, at(&utc, "2026-12-14T00:00:00"), &utc),
+            at(&utc, "2026-12-14T00:00:00")
+        );
+        assert_eq!(
+            end(Period::Week, monday, &utc),
+            at(&utc, "2026-12-14T00:00:00")
+        );
         // Before the epoch: 1969-12-31 (a Wednesday) is in the week of Monday 1969-12-29.
         assert_eq!(
-            Period::Week.start(at(1969, 12, 31, 12, 0, 0)),
-            at(1969, 12, 29, 0, 0, 0)
+            start(Period::Week, at(&utc, "1969-12-31T12:00:00"), &utc),
+            at(&utc, "1969-12-29T00:00:00")
+        );
+        // Sunday evening in UTC is already Monday in Tokyo.
+        let tokyo = zone("Asia/Tokyo");
+        let sunday_evening = at(&utc, "2026-12-13T20:00:00");
+        assert_eq!(
+            start(Period::Week, sunday_evening, &tokyo),
+            at(&tokyo, "2026-12-14T00:00:00")
         );
     }
 
     #[test]
     fn months_start_on_the_first_and_have_their_own_lengths() {
+        let utc = Zone::utc();
         assert_eq!(
-            Period::Month.start(at(2026, 12, 31, 23, 59, 59)),
-            at(2026, 12, 1, 0, 0, 0)
+            start(Period::Month, at(&utc, "2026-12-31T23:59:59"), &utc),
+            at(&utc, "2026-12-01T00:00:00")
         );
         assert_eq!(
-            Period::Month.end(at(2026, 12, 1, 0, 0, 0)),
-            at(2027, 1, 1, 0, 0, 0)
+            end(Period::Month, at(&utc, "2026-12-01T00:00:00"), &utc),
+            at(&utc, "2027-01-01T00:00:00")
         );
         assert_eq!(
-            Period::Month.end(at(2028, 2, 1, 0, 0, 0)),
-            at(2028, 3, 1, 0, 0, 0)
-        );
-        assert_eq!(
-            Period::Month.end(at(2028, 2, 1, 0, 0, 0)) - at(2028, 2, 1, 0, 0, 0),
+            end(Period::Month, at(&utc, "2028-02-01T00:00:00"), &utc)
+                - at(&utc, "2028-02-01T00:00:00"),
             29 * SECONDS_PER_DAY
         );
+        let berlin = zone("Europe/Berlin");
         assert_eq!(
-            Period::Month.start(at(2027, 3, 1, 0, 0, 0)),
-            at(2027, 3, 1, 0, 0, 0)
+            start(Period::Month, at(&utc, "2026-11-30T23:30:00"), &berlin),
+            at(&berlin, "2026-12-01T00:00:00")
         );
     }
 
     #[test]
-    fn custom_periods_count_from_their_anchor_in_both_directions() {
-        let anchor = at(2026, 1, 1, 9, 0, 0);
+    fn custom_periods_count_real_seconds_from_their_anchor_in_any_zone() {
+        let anchor = at(&Zone::utc(), "2026-01-01T09:00:00");
         let ninety_minutes = Period::Custom {
             length: 5_400,
             anchor,
         };
-        assert_eq!(ninety_minutes.start(anchor), anchor);
-        assert_eq!(ninety_minutes.start(anchor + 5_399), anchor);
-        assert_eq!(ninety_minutes.start(anchor + 5_400), anchor + 5_400);
-        assert_eq!(ninety_minutes.start(anchor - 1), anchor - 5_400);
-        assert_eq!(ninety_minutes.end(anchor), anchor + 5_400);
+        for zone in [Zone::utc(), zone("America/New_York")] {
+            assert_eq!(start(ninety_minutes, anchor, &zone), anchor);
+            assert_eq!(start(ninety_minutes, anchor + 5_399, &zone), anchor);
+            assert_eq!(start(ninety_minutes, anchor + 5_400, &zone), anchor + 5_400);
+            assert_eq!(start(ninety_minutes, anchor - 1, &zone), anchor - 5_400);
+            assert_eq!(end(ninety_minutes, anchor, &zone), anchor + 5_400);
+        }
     }
 
     #[test]
@@ -280,17 +427,36 @@ mod tests {
                 anchor: 123,
             },
         ];
-        let mut time = at(2023, 12, 25, 0, 0, 0);
-        while time < at(2025, 3, 1, 0, 0, 0) {
-            for period in periods {
-                let start = period.start(time);
-                assert!(
-                    start <= time && time < period.end(start),
-                    "{period:?} {time}"
-                );
-                assert_eq!(period.start(start), start, "{period:?} start is stable");
+        for zone in [
+            Zone::utc(),
+            zone("Asia/Kolkata"),
+            zone("America/New_York"),
+            zone("Australia/Lord_Howe"),
+        ] {
+            let mut time = at(&Zone::utc(), "2025-12-25T00:00:00");
+            let last = at(&Zone::utc(), "2027-03-01T00:00:00");
+            while time < last {
+                for period in periods {
+                    let first = start(period, time, &zone);
+                    let next = end(period, first, &zone);
+                    assert!(
+                        first <= time && time < next,
+                        "{period:?} {time} in {}",
+                        zone.name()
+                    );
+                    assert_eq!(
+                        start(period, first, &zone),
+                        first,
+                        "{period:?} start is stable"
+                    );
+                    assert_eq!(
+                        start(period, next, &zone),
+                        next,
+                        "{period:?} end starts the next"
+                    );
+                }
+                time += 1_807;
             }
-            time += 3_607;
         }
     }
 
@@ -318,8 +484,30 @@ mod tests {
     }
 
     #[test]
-    fn times_are_written_in_rfc3339() {
-        assert_eq!(rfc3339(at(2026, 12, 7, 23, 0, 0)), "2026-12-07T23:00:00Z");
-        assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
+    fn custom_lengths_are_described_in_the_largest_whole_unit() {
+        let custom = |length| Period::Custom { length, anchor: 0 }.describe();
+        assert_eq!(custom(6 * 3_600), "6 hours");
+        assert_eq!(custom(5_400), "90 minutes");
+        assert_eq!(custom(20), "20 seconds");
+        assert_eq!(custom(2 * 86_400), "2 days");
+        assert_eq!(custom(3_600), "hour");
+        assert_eq!(Period::Week.describe(), "week");
+    }
+
+    #[test]
+    fn times_are_shown_with_the_zones_offset() {
+        let utc = Zone::utc();
+        assert_eq!(
+            utc.show(at(&utc, "2026-12-07T23:00:00")),
+            "2026-12-07T23:00:00Z"
+        );
+        assert_eq!(utc.show(-1), "1969-12-31T23:59:59Z");
+        let india = zone("Asia/Kolkata");
+        assert_eq!(
+            india.show(at(&utc, "2026-12-07T18:30:00")),
+            "2026-12-08T00:00:00+05:30"
+        );
+        assert_eq!(india.name(), "Asia/Kolkata");
+        assert!(Zone::named("Mars/Olympus_Mons").is_err());
     }
 }

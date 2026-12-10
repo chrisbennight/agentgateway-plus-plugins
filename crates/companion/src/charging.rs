@@ -26,6 +26,7 @@ use crate::is_request_id;
 use crate::ledger::{self, Report};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
+use crate::period::Zone;
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -33,14 +34,21 @@ pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
 /// The attribute the access log copies the request id into.
 pub const REQUEST_ID_ATTRIBUTE: &str = "agw_plus.request_id";
 
+/// The attributes holding a request's input and output token counts, as numbers.
+pub const INPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.input_tokens";
+pub const OUTPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.output_tokens";
+
 /// Charges slower than this are logged, to explain delays in charging.
 const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The receiver.
+/// The receiver. Its pool is its own, separate from the checks' pool, so neither can take all
+/// the connections the other needs.
 #[derive(Clone)]
 pub struct Receiver {
     pub pool: Pool,
     pub metrics: Arc<Metrics>,
+    /// The time zone budget periods follow.
+    pub zone: Zone,
 }
 
 impl Receiver {
@@ -73,7 +81,7 @@ impl LogsService for Receiver {
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
-        match ledger::charge(&self.pool, &parsed.reports).await {
+        match ledger::charge(&self.pool, &parsed.reports, &self.zone).await {
             Ok(outcome) => {
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(
@@ -88,6 +96,9 @@ impl LogsService for Receiver {
                     .count_reports(ReportOutcome::Duplicate, outcome.duplicates);
                 self.metrics
                     .count_reports(ReportOutcome::Unmatched, outcome.unmatched);
+                for request in &outcome.requests {
+                    self.metrics.count_spending(request);
+                }
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -143,6 +154,8 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             Ok(cost_nanos) => parsed.reports.push(Report {
                 request_id: request_id.to_owned(),
                 cost_nanos,
+                input_tokens: count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE),
+                output_tokens: count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE),
             }),
             Err(_) => parsed.rejected += 1,
         }
@@ -160,6 +173,22 @@ fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str
         .as_ref()?;
     match value {
         any_value::Value::StringValue(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// A token count: a non-negative whole number. Anything else is left out of the metrics rather
+/// than guessed at; it does not affect the charge.
+fn count_attribute(attributes: &[KeyValue], key: &str) -> Option<i64> {
+    let value = attributes
+        .iter()
+        .find(|attribute| attribute.key == key)?
+        .value
+        .as_ref()?
+        .value
+        .as_ref()?;
+    match value {
+        any_value::Value::IntValue(count) if *count >= 0 => Some(*count),
         _ => None,
     }
 }
@@ -210,11 +239,13 @@ mod tests {
                 reports: vec![
                     Report {
                         request_id: A.to_owned(),
-                        cost_nanos: 1_000_000
+                        cost_nanos: 1_000_000,
+                        ..Report::default()
                     },
                     Report {
                         request_id: A.to_owned(),
-                        cost_nanos: 1_000_000
+                        cost_nanos: 1_000_000,
+                        ..Report::default()
                     },
                 ],
                 received: 6,
@@ -238,9 +269,43 @@ mod tests {
             parsed.reports,
             vec![Report {
                 request_id: A.to_owned(),
-                cost_nanos: 2_000_000
+                cost_nanos: 2_000_000,
+                ..Report::default()
             }]
         );
+    }
+
+    #[test]
+    fn token_counts_are_read_when_they_are_whole_numbers() {
+        let count = |key: &str, value: any_value::Value| KeyValue {
+            key: key.to_owned(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        };
+        let mut counted = record(Some(A), Some("0.001"));
+        counted.attributes.push(count(
+            INPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(11),
+        ));
+        counted.attributes.push(count(
+            OUTPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(7),
+        ));
+        let mut odd = record(Some(B), Some("0.001"));
+        odd.attributes.push(count(
+            INPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(-1),
+        ));
+        odd.attributes.push(count(
+            OUTPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::StringValue("7".to_owned()),
+        ));
+        let parsed = parse_records([counted, odd]);
+        assert_eq!(parsed.reports[0].input_tokens, Some(11));
+        assert_eq!(parsed.reports[0].output_tokens, Some(7));
+        assert_eq!(parsed.reports[1].input_tokens, None);
+        assert_eq!(parsed.reports[1].output_tokens, None);
+        assert_eq!(parsed.reports[1].cost_nanos, 1_000_000, "still charged");
     }
 
     #[test]

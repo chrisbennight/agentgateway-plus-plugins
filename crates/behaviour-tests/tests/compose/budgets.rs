@@ -1,0 +1,553 @@
+//! Dollar budgets through the running stack, with budget settings of the test's own and a second
+//! agentgateway instance: budgets per user, team, and organization, overlapping hourly and weekly
+//! budgets, periods in a time zone other than UTC, a custom period that resets in real time,
+//! overspend under a burst across two gateways, and the spending metrics.
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::{EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, token, write_config};
+
+/// India: five and a half hours ahead of UTC all year, so its hours start at half past in UTC
+/// and its days at 18:30 UTC.
+const ZONE: &str = "Asia/Kolkata";
+const ZONE_OFFSET: i64 = 5 * 3_600 + 1_800;
+
+/// The custom period of the `batch` team: 30 seconds, counted from local midnight of
+/// 2026-01-01 (2025-12-31T18:30:00Z).
+const CUSTOM_LENGTH: i64 = 30;
+const CUSTOM_ANCHOR: i64 = 1_767_205_800;
+
+/// What one chat costs at the example's price: 11 input tokens at $0.15 and 7 output tokens at
+/// $0.60 per million, in nano-dollars.
+const CHAT_NANOS: i64 = 5_850;
+
+/// The burst team's daily limit, in nano-dollars ($0.0001, a little over 17 chats).
+const BURST_LIMIT_NANOS: i64 = 100_000;
+
+/// The budget settings of this test, in place of the example's.
+fn budget_settings() -> String {
+    format!(
+        r#"[budgets]
+time_zone = "{ZONE}"
+
+# Every new user: $0.00001 an hour (two chats use it up) and $0.00002 a week (four chats).
+[[budgets.defaults]]
+owner = "user"
+period = "hour"
+limit = "0.00001"
+
+[[budgets.defaults]]
+owner = "user"
+period = "week"
+limit = "0.00002"
+
+# The batch API key's team: one chat uses up each 30-second period.
+[[budgets.initial]]
+owner = "team"
+id = "batch"
+period = "custom"
+length = "30s"
+start = "2026-01-01T00:00:00"
+limit = "0.000005"
+
+# dave and carol's organization: one chat uses up each day.
+[[budgets.initial]]
+owner = "organization"
+id = "globex"
+period = "day"
+limit = "0.000005"
+
+# The burst API key's team, for the burst across both gateways.
+[[budgets.initial]]
+owner = "team"
+id = "burst"
+period = "day"
+limit = "0.0001"
+"#
+    )
+}
+
+/// Sends a chat or a KServe inference through `gateway` with `credential`, and returns the
+/// status, the `retry-after` header, and the JSON body (null if the body is not JSON).
+async fn send(gateway: &str, credential: &str, kserve: bool) -> (StatusCode, Option<i64>, Value) {
+    let (path, body) = if kserve {
+        (
+            "/v2/models/fraud-detector/infer",
+            json!({"inputs": [{
+                "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
+            }]}),
+        )
+    } else {
+        (
+            "/v1/chat/completions",
+            json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}),
+        )
+    };
+    let response = client()
+        .post(format!("http://{gateway}{path}"))
+        .bearer_auth(credential)
+        .json(&body)
+        .send()
+        .await
+        .expect("the gateway answers");
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, retry_after, body)
+}
+
+/// Sends one request that must be allowed.
+async fn allowed(gateway: &str, credential: &str, kserve: bool, what: &str) {
+    let (status, _, body) = send(gateway, credential, kserve).await;
+    assert_eq!(status, StatusCode::OK, "{what}: {body}");
+}
+
+/// Sends one request that must be refused for a used-up budget of `owner` and `period`, and
+/// returns the seconds until it resets and when, as the refusal says.
+async fn refused(
+    gateway: &str,
+    credential: &str,
+    kserve: bool,
+    (owner, period): (&str, &str),
+    what: &str,
+) -> (i64, String) {
+    let (status, retry_after, body) = send(gateway, credential, kserve).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{what}: {body}");
+    let budget = &body["error"]["budget"];
+    assert_eq!(body["error"]["type"], "budget_exceeded", "{what}: {body}");
+    assert_eq!(budget["owner"], owner, "{what}: {body}");
+    assert_eq!(budget["period"], period, "{what}: {body}");
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with(&format!("The {owner} budget of $")),
+        "{what}: {message}"
+    );
+    let resets_at = budget["resets_at"]
+        .as_str()
+        .expect("a reset time")
+        .to_owned();
+    assert!(message.contains(&resets_at), "{what}: {message}");
+    assert!(
+        resets_at.ends_with("+05:30"),
+        "the reset is shown in the configured time zone: {resets_at}"
+    );
+    let retry_after = retry_after.expect("a retry-after header");
+    assert!(retry_after > 0, "{what}: {retry_after}");
+    (retry_after, resets_at)
+}
+
+fn now() -> i64 {
+    i64::try_from(crate::now()).expect("a time")
+}
+
+/// Waits until `count` requests are charged in all.
+async fn charged(stack: &Stack, count: i64) {
+    let mut found = String::new();
+    for _ in 0..120 {
+        found = stack.sql("SELECT count(*) FROM charges");
+        if found.trim() == count.to_string() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("expected {count} charges, found {found}");
+}
+
+/// What the users' budgets of `period` (`hour` or `week`) have spent in the current period, as
+/// Postgres's own time zone rules place it in India; one user spends at a time in this test.
+fn user_spent(stack: &Stack, period: &str) -> String {
+    stack
+        .sql(&format!(
+            "SELECT coalesce(sum(u.spent_nanos), 0) FROM budget_usage u \
+             JOIN budgets b ON b.id = u.budget_id \
+             WHERE b.owner_kind = 'user' AND b.period_kind = '{period}' \
+               AND u.period_start = date_trunc('{period}', now() AT TIME ZONE '{ZONE}') \
+                                    AT TIME ZONE '{ZONE}'"
+        ))
+        .trim()
+        .to_owned()
+}
+
+/// Moves the users' hourly spending one hour into the past, as if the hour had ended: the
+/// current hour's row becomes the previous hour's. The weekly rows are left alone.
+fn end_the_hour(stack: &Stack) {
+    stack.sql(
+        "UPDATE budget_usage SET period_start = period_start - interval '1 hour' \
+         WHERE budget_id IN (SELECT id FROM budgets \
+                             WHERE owner_kind = 'user' AND period_kind = 'hour')",
+    );
+}
+
+/// Waits, if needed, so that the next `margin` seconds do not cross the start of an hour in the
+/// configured time zone; days and weeks there start on such an hour too.
+async fn clear_of_an_hour_boundary(margin: i64) {
+    let into_hour = (now() + ZONE_OFFSET).rem_euclid(3_600);
+    let left = 3_600 - into_hour;
+    if left < margin {
+        tokio::time::sleep(Duration::from_secs(
+            u64::try_from(left + 2).expect("positive"),
+        ))
+        .await;
+    }
+}
+
+/// The whole stack with the test's budget settings and a second agentgateway: every budget
+/// criterion, end to end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
+async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
+    crate::assert_compose_runs_the_pinned_agentgateway_image();
+    let mut stack = Stack::new("budgets");
+
+    // Two API keys, for the teams batch and burst; only their hashes are written.
+    let (batch_key, batch_digest) = made_up_api_key();
+    let (burst_key, burst_digest) = made_up_api_key();
+    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
+        .expect("the example configuration");
+    assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
+    let gateway_config = write_config(
+        &stack.project,
+        "gateway",
+        &example.replacen(
+            EXAMPLE_API_KEY,
+            &format!(
+                "keyHash: sha256:{batch_digest}\n        metadata:\n          name: batch-job\n          \
+                 team: batch\n      - keyHash: sha256:{burst_digest}\n        metadata:\n          \
+                 name: burst-job\n          team: burst"
+            ),
+            1,
+        ),
+    );
+    stack.gateway_config = Some(gateway_config.clone());
+
+    // The example companion settings with this test's budgets in place of the example's.
+    let settings = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
+        .expect("the example settings");
+    let (before, _) = settings
+        .split_once("[budgets]")
+        .expect("the example settings have a budget section");
+    let settings_path = write_config(
+        &stack.project,
+        "companion",
+        &format!("{before}{}", budget_settings()),
+    );
+    let pinned = std::fs::read_to_string(repository().join("deploy/agentgateway.image"))
+        .expect("deploy/agentgateway.image");
+    let override_text = format!(
+        "services:\n\
+         \x20 companion:\n\
+         \x20   volumes:\n\
+         \x20     - type: bind\n\
+         \x20       source: {settings}\n\
+         \x20       target: /etc/companion/companion.toml\n\
+         \x20       read_only: true\n\
+         \x20 agentgateway-2:\n\
+         \x20   image: {image}\n\
+         \x20   command: [\"--file\", \"/etc/agentgateway/config.yaml\"]\n\
+         \x20   volumes:\n\
+         \x20     - type: bind\n\
+         \x20       source: {gateway}\n\
+         \x20       target: /etc/agentgateway/config.yaml\n\
+         \x20       read_only: true\n\
+         \x20     - probe:/probe:ro\n\
+         \x20   secrets:\n\
+         \x20     - source: keycloak-client-secret\n\
+         \x20       target: /etc/agentgateway/secrets/keycloak-client-secret\n\
+         \x20   ports:\n\
+         \x20     - 127.0.0.1:0:3000\n\
+         \x20   networks: [edge, gateway-private, model-private]\n\
+         \x20   healthcheck:\n\
+         \x20     test: [\"CMD\", \"/probe/busybox\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:15021/healthz/ready\"]\n\
+         \x20     interval: 2s\n\
+         \x20     timeout: 3s\n\
+         \x20     retries: 30\n\
+         \x20   depends_on:\n\
+         \x20     agentgateway:\n\
+         \x20       condition: service_healthy\n",
+        settings = settings_path.display(),
+        image = pinned.trim(),
+        gateway = gateway_config.display(),
+    );
+    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+    stack.build_and_pull();
+    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    let gateway = stack.published("agentgateway", "3000");
+    let second_gateway = stack.published("agentgateway-2", "3000");
+    let keycloak = stack.published("keycloak", "8080");
+    let alice = token(&keycloak, "alice").await;
+    let dave = token(&keycloak, "dave").await;
+
+    // The scenarios below take about two minutes and must not see a real hour, day, or week
+    // end in India.
+    clear_of_an_hour_boundary(240).await;
+
+    // alice (team ml-platform and organization acme, neither with a budget here) received the
+    // default user budgets when first seen: $0.00001 an hour and $0.00002 a week.
+    allowed(&gateway, &alice, false, "alice's first chat").await;
+    allowed(&gateway, &alice, false, "alice's second chat").await;
+    charged(&stack, 2).await;
+    assert_eq!(user_spent(&stack, "hour"), (2 * CHAT_NANOS).to_string());
+    assert_eq!(user_spent(&stack, "week"), (2 * CHAT_NANOS).to_string());
+    // The hourly budget is used up: chat and KServe inference are both refused, and the
+    // refusal names the hour, which ends at the top of an hour in India (half past in UTC).
+    let (wait, resets_at) = refused(&gateway, &alice, false, ("user", "hour"), "chat").await;
+    assert!(resets_at.ends_with(":00:00+05:30"), "{resets_at}");
+    assert!(wait <= 3_600, "{wait}");
+    assert!(
+        (now() + wait + ZONE_OFFSET).rem_euclid(3_600) <= 2,
+        "the reset is the next hour in India: {resets_at}"
+    );
+    refused(&gateway, &alice, true, ("user", "hour"), "inference").await;
+
+    // The hour ends: the hourly spending starts again from zero; the weekly spending is
+    // unchanged.
+    end_the_hour(&stack);
+    assert_eq!(user_spent(&stack, "week"), (2 * CHAT_NANOS).to_string());
+    allowed(&gateway, &alice, true, "alice's inference in the new hour").await;
+    allowed(&gateway, &alice, false, "alice's third chat").await;
+    allowed(&gateway, &alice, false, "alice's fourth chat").await;
+    charged(&stack, 4).await;
+    assert_eq!(user_spent(&stack, "week"), (4 * CHAT_NANOS).to_string());
+    // Both are used up now; the refusal names the one that resets last, the week, which ends
+    // on Monday at midnight in India.
+    let (_, resets_at) = refused(&gateway, &alice, false, ("user", "week"), "chat").await;
+    assert!(resets_at.ends_with("T00:00:00+05:30"), "{resets_at}");
+    // Another hour ends: the weekly budget alone still refuses both kinds of request.
+    end_the_hour(&stack);
+    assert_eq!(
+        user_spent(&stack, "hour"),
+        "0",
+        "no spending in the new hour"
+    );
+    refused(&gateway, &alice, false, ("user", "week"), "chat").await;
+    refused(&gateway, &alice, true, ("user", "week"), "inference").await;
+
+    // An organization's budget: dave's organization, globex, may spend $0.000005 a day, which
+    // one chat uses up; his own hourly budget still has money left. The day ends at midnight in
+    // India.
+    allowed(&gateway, &dave, false, "dave's first chat").await;
+    charged(&stack, 5).await;
+    let (wait, resets_at) = refused(
+        &gateway,
+        &dave,
+        false,
+        ("organization", "day"),
+        "dave's chat",
+    )
+    .await;
+    assert!(resets_at.ends_with("T00:00:00+05:30"), "{resets_at}");
+    assert!(
+        (now() + wait + ZONE_OFFSET).rem_euclid(86_400) <= 2,
+        "the reset is midnight in India: {resets_at}"
+    );
+
+    // A team's budget, through an API key, which is charged to its team: batch may spend
+    // $0.000005 in each 30-second period. Start just after a period begins, so the charge and
+    // the refusal fall in the same period.
+    let into_period = (now() - CUSTOM_ANCHOR).rem_euclid(CUSTOM_LENGTH);
+    tokio::time::sleep(Duration::from_secs(
+        u64::try_from(CUSTOM_LENGTH - into_period + 1).expect("positive"),
+    ))
+    .await;
+    allowed(&gateway, &batch_key, false, "the batch key's chat").await;
+    charged(&stack, 6).await;
+    let (status, retry_after, body) = send(&gateway, &batch_key, false).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let budget = &body["error"]["budget"];
+    assert_eq!(budget["owner"], "team", "{body}");
+    assert_eq!(budget["period"], "custom", "{body}");
+    assert_eq!(budget["period_seconds"], CUSTOM_LENGTH, "{body}");
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("per 30 seconds"), "{message}");
+    let wait = retry_after.expect("a retry-after header");
+    let reset = now() + wait;
+    assert!(
+        (reset - CUSTOM_ANCHOR).rem_euclid(CUSTOM_LENGTH) <= 2 && wait <= CUSTOM_LENGTH,
+        "the reset is the end of the 30-second period: {body}"
+    );
+    // At the reset, the team may spend again.
+    tokio::time::sleep(Duration::from_secs(
+        u64::try_from(wait + 1).expect("positive"),
+    ))
+    .await;
+    allowed(
+        &gateway,
+        &batch_key,
+        false,
+        "the batch key once its period reset",
+    )
+    .await;
+    charged(&stack, 7).await;
+
+    // A burst near a limit, across both gateways. The burst team has a daily $0.0001; fifteen
+    // chats bring it close, then fifty concurrent requests arrive, half at each gateway.
+    for index in 0..15 {
+        allowed(
+            &gateway,
+            &burst_key,
+            false,
+            &format!("burst warm-up {index}"),
+        )
+        .await;
+    }
+    charged(&stack, 22).await;
+    let requests: Vec<_> = (0..50)
+        .map(|index| {
+            let gateway = if index % 2 == 0 {
+                gateway.clone()
+            } else {
+                second_gateway.clone()
+            };
+            let key = burst_key.clone();
+            tokio::spawn(async move { send(&gateway, &key, false).await.0 })
+        })
+        .collect();
+    let mut allowed_in_burst = 0;
+    for request in requests {
+        let status = request.await.expect("request task");
+        match status {
+            StatusCode::OK => allowed_in_burst += 1,
+            StatusCode::TOO_MANY_REQUESTS => {}
+            other => panic!("a burst request got {other}"),
+        }
+    }
+    charged(&stack, 22 + allowed_in_burst).await;
+    // When each charge was made, and when each server check of the burst team allowed one, in
+    // seconds since the epoch.
+    let charges: Vec<(f64, i64)> = stack
+        .sql(
+            "SELECT extract(epoch FROM c.charged_at), c.cost_nanos FROM charges c \
+             JOIN audit_log a ON a.request_id = c.request_id AND a.point = 'gateway' \
+             WHERE a.team_id = 'burst' ORDER BY c.charged_at",
+        )
+        .lines()
+        .map(|line| {
+            let (at, cost) = line.split_once('|').expect("two columns");
+            (at.parse().expect("a time"), cost.parse().expect("a cost"))
+        })
+        .collect();
+    let spent: i64 = charges.iter().map(|(_, cost)| cost).sum();
+    let mut running = 0;
+    let ran_out = charges
+        .iter()
+        .find(|(_, cost)| {
+            running += cost;
+            running >= BURST_LIMIT_NANOS
+        })
+        .map(|(at, _)| *at)
+        .expect("the burst used the budget up");
+    // The requests not yet charged when the budget ran out: those charged in that moment's
+    // batch or later.
+    let uncharged: Vec<i64> = charges
+        .iter()
+        .filter(|(at, _)| *at >= ran_out)
+        .map(|(_, cost)| *cost)
+        .collect();
+    let overspend = spent - BURST_LIMIT_NANOS;
+    eprintln!(
+        "burst: {allowed_in_burst} of 50 allowed across two gateways; spent {spent} nano-dollars \
+         against a limit of {BURST_LIMIT_NANOS}: overspend {overspend} nano-dollars (${:.6}), \
+         the cost of {} requests not yet charged when the budget ran out",
+        overspend as f64 / 1e9,
+        uncharged.len()
+    );
+    assert!(
+        overspend <= uncharged.iter().sum::<i64>(),
+        "the overspend is at most the cost of the requests not yet charged when the budget ran out"
+    );
+    // No server check allowed the team after its budget was seen used up (a second allows for
+    // a check that read the ledger just before the charge committed).
+    let late_allows = stack.sql(&format!(
+        "WITH burst AS ( \
+             SELECT c.charged_at, c.cost_nanos FROM charges c \
+             JOIN audit_log a ON a.request_id = c.request_id AND a.point = 'gateway' \
+             WHERE a.team_id = 'burst'), \
+         running AS ( \
+             SELECT charged_at, sum(cost_nanos) OVER (ORDER BY charged_at) AS total FROM burst), \
+         ran_out AS (SELECT min(charged_at) AS at FROM running WHERE total >= {BURST_LIMIT_NANOS}) \
+         SELECT count(*) FROM audit_log, ran_out \
+         WHERE point = 'server' AND allowed AND team_id = 'burst' \
+           AND recorded_at > ran_out.at + interval '1 second'"
+    ));
+    assert_eq!(late_allows.trim(), "0", "allowed after the budget ran out");
+    // Further requests are refused, at both gateways.
+    for gateway in [&gateway, &second_gateway] {
+        let (status, _, body) = send(gateway, &burst_key, false).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+
+    // Every charge is for a request that the gateway check and a server check allowed, and
+    // went to the budgets that server check recorded.
+    let unlinked = stack.sql(
+        "SELECT count(*) FROM charges c WHERE NOT EXISTS ( \
+             SELECT 1 FROM audit_log g WHERE g.request_id = c.request_id \
+               AND g.point = 'gateway' AND g.allowed) \
+           OR NOT EXISTS ( \
+             SELECT 1 FROM audit_log s WHERE s.request_id = c.request_id \
+               AND s.point = 'server' AND s.allowed AND s.budget_ids IS NOT NULL)",
+    );
+    assert_eq!(unlinked.trim(), "0", "every charge links to its checks");
+
+    // The spending metrics: dollars and tokens by user, team, organization, and model. alice's
+    // four chats, and the batch key's two (an API key has no user).
+    let metrics = stack.compose_ok(&[
+        "exec",
+        "-T",
+        "agentgateway",
+        "/probe/busybox",
+        "wget",
+        "-q",
+        "-O",
+        "-",
+        "http://companion:9100/metrics",
+    ]);
+    let alice_user = format!(
+        "http://keycloak:8080/realms/agw-plus#{}",
+        crate::subject(&alice)
+    );
+    let alice_labels = format!(
+        "user=\"{alice_user}\",team=\"ml-platform\",organization=\"acme\",model=\"general-chat\""
+    );
+    let batch_labels =
+        "user=\"\",team=\"batch\",organization=\"\",model=\"general-chat\"".to_owned();
+    for (labels, chats) in [(alice_labels, 4), (batch_labels, 2)] {
+        let value = |metric: &str| -> f64 {
+            let prefix = format!("{metric}{{{labels}}} ");
+            metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("{prefix} missing from\n{metrics}"))
+                .parse()
+                .expect("a number")
+        };
+        let dollars = value("companion_spend_dollars_total");
+        assert!(
+            (dollars - chats as f64 * CHAT_NANOS as f64 / 1e9).abs() < 1e-12,
+            "{labels}: {dollars}"
+        );
+        assert_eq!(value("companion_charged_requests_total"), f64::from(chats));
+        let input = format!("{labels},kind=\"input\"");
+        let output = format!("{labels},kind=\"output\"");
+        for (labels, tokens) in [(input, 11), (output, 7)] {
+            let prefix = format!("companion_tokens_total{{{labels}}} ");
+            let count: f64 = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("{prefix} missing from\n{metrics}"))
+                .parse()
+                .expect("a number");
+            assert_eq!(count, f64::from(chats * tokens), "{labels}");
+        }
+    }
+
+    stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
+    for kind in ["ps", "network", "volume"] {
+        assert_eq!(stack.leftovers(kind), "", "no {kind} left");
+    }
+}
