@@ -106,6 +106,11 @@ impl Database {
 /// A settings file for the companion service using `database_url`, listening on free ports of
 /// all interfaces, so an agentgateway container can reach it.
 pub fn config(database_url: &str) -> companion::config::Config {
+    config_with(database_url, "")
+}
+
+/// Like [`config`], with `extra` settings appended.
+pub fn config_with(database_url: &str, extra: &str) -> companion::config::Config {
     companion::config::Config::parse(&format!(
         r#"
         [listen]
@@ -125,6 +130,8 @@ pub fn config(database_url: &str) -> companion::config::Config {
 
         [policy]
         kind = "allow-signed-in"
+
+        {extra}
         "#
     ))
     .expect("valid settings")

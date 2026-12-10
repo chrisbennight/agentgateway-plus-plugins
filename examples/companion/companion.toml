@@ -41,10 +41,40 @@ timeout_ms = 150
 time_zone = "UTC"
 
 # The ml-platform team (alice and bob in examples/keycloak) may spend $1.00 a day. Added at the
-# first start; starting again adds nothing, and changing it here does not change the stored
-# budget once it exists.
+# first start; after that the database holds the budgets: change them in the admin interface
+# (below), and starting again adds nothing, even when the budget was removed there.
 [[budgets.initial]]
 owner = "team"
 id = "ml-platform"
 period = "day"
 limit = "1.00"
+
+# The admin interface: a JSON API and a web page for budgets, users, teams, and organizations,
+# on a port of its own. Admins sign in with the same Keycloak access tokens as callers, which the
+# service verifies against Keycloak's published signing keys. On all interfaces of the container;
+# compose.yaml publishes the port on 127.0.0.1 of the host only.
+[admin]
+listen = "0.0.0.0:9200"
+
+[[admin.issuers]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+jwks_url = "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs"
+audiences = ["agw-plus-gateway"]
+# DEMO ONLY: the example Keycloak serves plain http, so its keys are fetched over http, and the
+# service warns about it at startup. Anyone who could change the keys on the way could sign admin
+# tokens of their own. Use an https:// jwks_url and leave this out anywhere else.
+allow_insecure_http_for_demo = true
+
+# Only these claim values grant a role: erin (gateway-admin) may make changes, and frank
+# (gateway-viewer) may only read. Every other token is refused with 403.
+[[sign_in.admin_claims]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+claim = "roles"
+value = "gateway-admin"
+role = "admin"
+
+[[sign_in.admin_claims]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+claim = "roles"
+value = "gateway-viewer"
+role = "viewer"

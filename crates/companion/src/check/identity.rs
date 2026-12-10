@@ -117,6 +117,20 @@ impl SignInRule {
         }
     }
 
+    /// Whether a verified token of `token_type` from `issuer` counts as an access token: the
+    /// same rule the checks apply, so the admin interface accepts exactly the tokens they do.
+    pub fn accepts_token_type(&self, issuer: &str, token_type: Option<&str>) -> bool {
+        self.issuers
+            .get(issuer)
+            .unwrap_or(&self.default)
+            .accepts(token_type)
+    }
+
+    /// The name of the claim that names the user within the issuer.
+    pub fn user_claim(&self) -> &str {
+        &self.claims.user
+    }
+
     /// Applies the rule to one check.
     pub fn identify_now(&self, check: &CheckInput) -> Identified {
         if let Some(token) = &check.token {

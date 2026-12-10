@@ -90,6 +90,15 @@ length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
 start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
 limit = "2.00"
 
+[admin]                       # optional: the admin interface; left out, there is none
+listen = "127.0.0.1:9200"     # optional; this machine only by default
+
+[[admin.issuers]]             # whose access tokens admins sign in with
+issuer = "https://issuer.example"
+jwks_url = "https://issuer.example/keys"   # its published signing keys; https only
+audiences = ["agw-plus-gateway"]           # a token must name one of these in aud
+# allow_insecure_http_for_demo = true      # DEMO ONLY: permits an http:// jwks_url (see below)
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
@@ -101,7 +110,7 @@ broken). It never repeats the file's text, the parser's message, or a configured
 
 ## Stopping
 
-On SIGTERM or Ctrl-C the service stops accepting connections on all three ports, lets the calls
+On SIGTERM or Ctrl-C the service stops accepting connections on all its ports, lets the calls
 in progress finish (checks waiting for their audit record, cost report exports waiting for their
 charge), and then exits. If they have not finished within 20 seconds it exits with an error. A
 deployment must give the container more than 20 seconds between the stop signal and killing it
@@ -167,8 +176,9 @@ service runs its transactions at read committed, whatever the database's or the 
 role in the admin interface: `admin` (may make changes) or `viewer` (may only read). Each entry
 names the issuer, the claim, and the value; a claim matches when it is that text or a list
 containing it. The list is empty by default, so no claim grants anything unless named, and an API
-key never does. `AdminAccess` in [`src/check/identity.rs`](src/check/identity.rs) applies it, for
-the admin interface to use.
+key never does. `AdminAccess` in [`src/check/identity.rs`](src/check/identity.rs) applies it in
+[the admin interface](#the-admin-interface). With an admin interface configured, every issuer
+named here must be in `admin.issuers`, since only those issuers' tokens are verified.
 
 ```toml
 [[sign_in.admin_claims]]
@@ -404,19 +414,25 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   with a `retry-after` header giving the seconds until then. `owner` is `user`, `team`, or
   `organization`; `period` is `hour`, `day`, `week`, `month`, or `custom` (with
   `period_seconds`).
-- **The settings file provides budgets at startup** ([`src/budgets.rs`](src/budgets.rs)), in one
-  transaction that instances starting together take turns at:
-  - `budgets.defaults`, when given (even empty), replace the stored default budgets, which each
-    user, team, or organization receives when first seen. When left out, the stored defaults are
-    kept. Owners seen earlier keep the budgets they have.
-  - `budgets.initial` adds each listed budget of a named owner only if that owner has no budget
-    with the same period yet, so starting again adds nothing and a budget changed in the database
-    is never overwritten. The owner's record is created too, so an owner named here does not also
-    receive the defaults: it has exactly the budgets listed for it (plus any added in the
-    database), never the defaults of its kind, even when its first request comes later.
+- **The settings file provides the budgets of the first start only; after that the database
+  holds them** ([`src/budgets.rs`](src/budgets.rs)), and [the admin interface](#the-admin-interface)
+  changes them. The first start, in one transaction that instances starting together take turns
+  at, writes:
+  - `budgets.defaults`, when listed (even empty), in place of the stored default budgets, which
+    each user, team, or organization receives when first seen. Owners seen earlier keep the
+    budgets they have.
+  - `budgets.initial`: each listed budget of a named owner, unless that owner already has a budget
+    with the same period. The owner's record is created too, so an owner named here does not also
+    receive the defaults: it has exactly the budgets listed for it (plus any added later), never
+    the defaults of its kind, even when its first request comes later.
 
-  Budgets are rows of the `budgets` table (limits in nano-dollars); the admin interface will
-  manage them. Until then, change them in the database.
+  The first start that writes the settings' budgets sets one marker in
+  `budget_settings_written`, whatever the settings list (even nothing). Every later start ignores
+  the settings' budgets entirely: it never replaces or adds to what admins have changed (which
+  the admin interface records), and when the settings differ from what is stored it logs a
+  warning that they are ignored. A database used before this rule existed already had the
+  settings written at every start, so it counts as written. To load budgets from a file after the
+  first start, import a budget file through the admin interface.
 
 ## Cost reports
 
@@ -465,6 +481,24 @@ turns; the transaction runs at read committed whatever the database's default, s
 that waited sees what the one before it recorded. Startup stops if an applied migration's text has changed, or if the database has a
 migration this version does not know (it was migrated by a newer version).
 
+**Upgrading to a version with new migrations: stop every instance first.** A migration can lock
+tables the running instances write to on every check. For example, migration 0006 adds indexes
+to `audit_log`, which blocks audit records until it commits. Instances of the old version still
+running would have their checks refused (503) for as long as the migration takes, which grows
+with the size of the audit log. An old instance started after the migration refuses to start,
+because the database then has a migration it does not know. So do not roll the upgrade one
+instance at a time:
+
+1. Stop every instance of the companion service. agentgateway refuses requests meanwhile, as it
+   does whenever the service is unavailable.
+2. Start one instance of the new version, and wait until `/readyz` answers 200; the migration
+   has then committed.
+3. Start the other instances.
+
+A version has new migrations when its `src/migrations/` holds a file numbered above the highest
+`version` in the database's `schema_migrations` table. An upgrade without new migrations can be
+rolled one instance at a time.
+
 Plain SQL files are used rather than a migration library because the service needs only a
 handful of migrations, Postgres runs schema changes inside transactions, and this needs no
 dependency beyond the database client the service already uses.
@@ -477,7 +511,142 @@ dependency beyond the database client the service already uses.
 | `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
 | `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)); other methods get 405 and use up their request id. |
-| `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until KServe's server-level answers, budget reading, and the admin interface are built. |
+| `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...` | 501 until KServe's server-level answers and budget reading are built. |
+
+The admin interface is on a port of its own; see [The admin interface](#the-admin-interface).
+
+## The admin interface
+
+With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
+users, teams, and organizations on `admin.listen` (127.0.0.1:9200 by default), described in
+OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), and a small
+web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway's admin port
+(15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
+itself.
+
+**Signing in.** Admins use the same OAuth access tokens as callers, sent as
+`Authorization: Bearer <token>`. The service verifies each token itself
+([`src/admin/auth.rs`](src/admin/auth.rs)), with the rules the gateway and the checks apply to
+callers: the issuer must be in `admin.issuers`; the signature must verify with a key the issuer
+publishes at `jwks_url`, chosen by the token's `kid`, with an algorithm that key is for (RSA,
+elliptic-curve, or Ed25519 keys; never a shared secret, so a token signed with HMAC under the
+published public key is refused); `iss` must be the issuer, `aud` must name one of its
+`audiences`, `exp` must be present and not passed and `nbf`, if present, reached (30 seconds of
+clock difference allowed); the token type must be one `sign_in.issuers` accepts for the issuer
+(by default `at+jwt` and `application/at+jwt`); and the user claim (`sign_in.claims.user`) names
+the admin, recorded as `issuer#user`. Then only a claim value in `sign_in.admin_claims` grants a
+role: **admin** may read and change, **viewer** may only read.
+
+- No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or a
+  viewer on a changing endpoint (every `POST`, `PATCH`, and `DELETE`): 403. Both are decided
+  before anything else in the request is read.
+- Signing keys are fetched over https (TLS with rustls, checking certificates against the
+  operating system's trusted ones). A `jwks_url` that is plain http is refused, because anyone
+  who could change the keys on the way could sign admin tokens of their own, unless the issuer
+  sets `allow_insecure_http_for_demo = true`: for a local demo only (the Compose stack's Keycloak
+  serves plain http), and warned about in the log at every start. Keys are cached per issuer, fetched again after 15 minutes or when a
+  token names a key not yet seen (at most once a minute), without following redirects. A key set the issuer answers with replaces the cached
+  keys, even when it holds no usable key, so a key the issuer withdraws stops being trusted at
+  the next fetch. Only when a fetch fails (no answer, an HTTP error, or a body that is not a key
+  set) are the keys of the last successful fetch used, for up to an hour; past that, or with no
+  successful fetch yet, tokens are refused with 503, because the service cannot tell a valid one
+  from an invalid one. Tokens are never logged or stored.
+
+**What admins can do.** Every path below is under `/api/v1`.
+
+| Method and path | Role | What it does |
+|---|---|---|
+| `GET /me` | viewer | Who is signed in, and with which role. |
+| `GET /overview` | viewer | How many users, teams, organizations, and budgets there are, and how many are blocked. |
+| `GET /users`, `/teams`, `/organizations` | viewer | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
+| `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | viewer | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
+| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | admin | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
+| `GET /budgets` | viewer | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. |
+| `POST /budgets` | admin | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
+| `GET /budgets/{id}` | viewer | One budget with its spending. |
+| `PATCH /budgets/{id}` | admin | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
+| `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
+| `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
+| `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
+| `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's decision and the last decision after it (a server check's, or the model list's), the outcome (refused when either refused; a model hidden from a served list does not count), and its cost once charged. |
+| `GET /decisions?request_id=` | viewer | Every audit log decision of one request; or, with `user` or `team` instead, the decisions of the caller's latest requests. |
+| `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
+| `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
+| `POST /import` | admin | Import a budget file (see below). |
+
+A budget or default budget answer includes its `version`, which counts its changes. A change or
+removal must give the version it read, and is refused with 409 (with the budget as it is now) if
+the budget has changed since, so each change record says exactly what it replaced.
+
+**Every change is recorded.** Each change is written to `admin_changes` in the same transaction
+as the change itself, so no change is committed without its record: who made it (`issuer#user`),
+when, the action (such as `budget.change` or `user.block`), the target, and the target before and
+after the change as JSON (empty before a creation and after a removal). A request that changes
+nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
+audit log, the table only grows: the same trigger refuses every update, truncation, and removal
+of a record younger than six months. `GET /changes` shows the records.
+
+**Removing a budget and charging.** Charging locks the budgets it adds to against removal
+until it commits. A removal in progress makes a charge wait and then skip the removed budget, so
+it never fails the other charges of its batch; a limit change does not make charging wait.
+
+**Changes apply at once.** Nothing the checks read is cached: the gateway check reads the
+blocked flags of the caller's user and team on every request, and the server check reads every
+budget of the caller on every attempt. So a change applies from the first check that starts after
+the API has answered, at every instance; there is no delay to wait for. A request already allowed
+at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
+change applies from its next server check.
+
+**Budget files.** `GET /export` writes every budget as a file such as:
+
+```json
+{"format": "agentgateway-plus budgets 1",
+ "time_zone": "UTC",
+ "defaults": [{"owner": "user", "period": "hour", "limit": "0.50"}],
+ "budgets": [{"owner": "team", "id": "ml-platform", "period": "day", "limit": "1.00"},
+             {"owner": "team", "id": "blue", "period": "custom", "length": "21600s",
+              "start": "2026-01-01T06:00:00Z", "limit": "2.00"}]}
+```
+
+Each entry is written as in the settings file. Custom starts are written with their offset from
+UTC, so a start in an hour the clocks repeat names one moment and reads back exactly; a start
+without an offset is read as local time in `time_zone` (the earlier moment of a repeated hour).
+One file holds at most 10,000 entries and 16 MiB, on export and on import alike, so every export
+can be imported again; with more budgets than that, the export is refused rather than written
+in a form that could not be restored. An import of 10,000 entries takes about a minute and holds
+up other budget changes meanwhile.
+`POST /import` takes such a file and, in one transaction: gives each named owner's budget the
+file's limit if the owner has a budget with the same periods, or adds it otherwise (budgets the
+file does not name are kept); and, if the file has `defaults`, replaces the stored defaults with
+them. Owners not seen yet are created without default budgets, so the file restores exactly the
+budgets it lists, and each creation is recorded (`user.create`, `team.create`, or
+`organization.create`). An owner whose first request is being recorded at the same time is
+waited for; a default budget that request gave it, with the same periods as the file's, takes
+the file's limit. Each change is recorded like the same change made by hand. A file with an
+error, or with two budgets of one owner and period, is refused whole.
+
+**The web page.** `/` serves a page (static HTML, a script, and a style sheet built into the
+binary, loading nothing from elsewhere) that calls the API above with a token the admin pastes.
+It keeps the token in memory only, so reloading the page signs out. It lists and searches users,
+teams, and organizations and blocks or unblocks them; lists budgets with their spending, the
+start of the current period, and when it resets, and changes, removes, or adds them (also as
+defaults), a page at a time with a "More" button; shows a caller's requests, the audit log
+decisions of a request or of a user's or team's latest requests, and the record of changes; and
+exports and imports budget files. A viewer sees no
+buttons that change anything (and the API refuses them anyway). The page, its script and style,
+and the OpenAPI document hold no data and are served without a token. Every answer carries a
+content security policy that allows only this address, so the page can load nothing else and
+cannot be framed.
+
+**Looking up requests** by caller and by request id uses three indexes on the audit log: one
+on the request id of every record, and one each on the user and the team of gateway check
+records. Each audit record written therefore updates up to three more indexes; the speed figures
+below were measured before they existed.
+
+**Where to run it.** Keep the admin port off the gateway's path and on a network only admins
+reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
+uses a small connection pool of its own (four connections, ten seconds per statement), so it can
+never take the connections checks need. Prices are not managed here; they stay a reviewed file.
 
 ## Metrics
 
@@ -685,7 +854,8 @@ gets 404), the Cedar policy service at `cedar-pdp:8180` loaded with
 [`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. Its
 `budgets.initial` gives the `ml-platform` team (alice and bob in
 [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day, in UTC; it is added at the
-first start, and starting again adds nothing.
+first start, and starting again adds nothing. Its `[admin]` section turns on the admin interface
+for Keycloak's tokens: the demo user erin has the admin role and frank the viewer role.
 
 With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no
 role) may chat but is refused the KServe model with 403 at the gateway check, and once
@@ -697,8 +867,6 @@ exactly this behind agentgateway.
 
 These belong to later work; the places they plug in are in place:
 
-- **Managing users, teams, and budgets**: blocking and unblocking, and changing budgets after
-  startup, are done in the database until the admin interface is built.
 - **Prices**: our own price list file, the price version recorded with each charge, refusing
   models without a price (and a strict mode refusing every model not in the list), and comparing
   the ledger with agentgateway's cost metric are not built yet. KServe calls carry no cost in
@@ -706,8 +874,7 @@ These belong to later work; the places they plug in are in place:
 - **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
   id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
-- **KServe's server-level answers, budget reading, and the admin interface**: their HTTP routes
-  answer 501.
+- **KServe's server-level answers and budget reading**: their HTTP routes answer 501.
 - **`GET /v1/models/{id}`** (one model's details) is not served: the gateway check refuses it
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Price versions**: audit records have a `price_version` column, empty until this service has

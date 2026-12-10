@@ -122,6 +122,45 @@ pub async fn record_caller(pool: &Pool, caller: &Caller) -> Result<Standing, Err
     })
 }
 
+/// Creates the record of one owner of `kind` named `id`, as [`RECORD_CALLER`] creates a caller's
+/// records when first seen: with each default budget of its kind, in one statement, and nothing
+/// if the record exists already (an insert colliding with one not yet committed waits for it,
+/// then does nothing). Returns the ids of the budgets given, or `None` if the record existed.
+pub async fn create_record(
+    client: &tokio_postgres::Transaction<'_>,
+    kind: crate::ledger::OwnerKind,
+    id: &str,
+) -> Result<Option<Vec<i64>>, Error> {
+    use crate::ledger::OwnerKind;
+    // Fixed text chosen here, never request input.
+    let table = match kind {
+        OwnerKind::User => "users",
+        OwnerKind::Team => "teams",
+        OwnerKind::Org => "organizations",
+    };
+    let statement = format!(
+        "WITH new_owner AS (
+             INSERT INTO {table} (id) VALUES ($1::text)
+             ON CONFLICT (id) DO NOTHING
+             RETURNING id
+         ),
+         given AS (
+             INSERT INTO budgets (owner_kind, owner_id, period_kind, period_seconds,
+                                  period_anchor, limit_nanos)
+             SELECT d.owner_kind, o.id, d.period_kind, d.period_seconds, d.period_anchor,
+                    d.limit_nanos
+             FROM new_owner o JOIN default_budgets d ON d.owner_kind = $2::text
+             ORDER BY d.id
+             RETURNING id
+         )
+         SELECT (SELECT count(*) FROM new_owner),
+                coalesce((SELECT array_agg(id ORDER BY id) FROM given), '{{}}'::bigint[])"
+    );
+    let row = client.query_one(&statement, &[&id, &kind.stored()]).await?;
+    let created: i64 = row.try_get(0)?;
+    Ok((created == 1).then(|| row.try_get(1)).transpose()?)
+}
+
 /// The identity stage with records: `sign_in` decides who is calling; then, at the gateway
 /// check, the caller's records are created when first seen and a blocked caller is refused.
 pub struct CallerRecords<I> {

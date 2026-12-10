@@ -13,6 +13,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 clap = { version = "4.6.10", features = ["derive", "env"] }
 deadpool-postgres = "0.15.0"
 envoy-types = "0.8.0"
+# Reads the query strings of the admin interface. Already in the lockfile through the URL parser.
+form_urlencoded = "1.2.3"
 # Request ids, from the operating system's secure random number generator.
 getrandom = "0.4.4"
 # Budget periods in a configured time zone. The time zone database is built in, so every instance
@@ -20,11 +22,22 @@ getrandom = "0.4.4"
 # lockfile through serde_with.
 jiff = { version = "1.1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs"] }
+# Verifies admins' access tokens in the admin interface, with the pure-Rust key algorithms.
+# Already in the lockfile through the behaviour tests.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+# Prometheus metrics, from the Prometheus project's own Rust client.
+prometheus-client = "0.26.0"
 # Asks the Cedar policy service over plain HTTP on the private network, so no TLS backend is
 # compiled in. Already in the lockfile through the behaviour tests.
 reqwest = { version = "0.13.5", default-features = false }
-# Prometheus metrics, from the Prometheus project's own Rust client.
-prometheus-client = "0.26.0"
+# Fetches identity providers' signing keys for the admin interface, over http or https. TLS comes
+# from rustls with the ring key algorithms, checking certificates against the operating system's
+# trusted ones. A client of its own keeps TLS out of reqwest, whose features every crate in the
+# workspace shares. hyper-util and http-body-util are already in the lockfile through axum.
+http-body-util = "0.1.5"
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "tls12", "ring", "rustls-platform-verifier"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Checksums of applied migrations.

@@ -65,6 +65,14 @@
         {
           "name": "researcher",
           "description": "May run inference on the KServe model in the example Cedar policies."
+        },
+        {
+          "name": "gateway-admin",
+          "description": "Grants the admin role in the companion service's admin interface (sign_in.admin_claims in examples/companion/companion.toml)."
+        },
+        {
+          "name": "gateway-viewer",
+          "description": "Grants the viewer role (read only) in the companion service's admin interface."
         }
       ]
     }
@@ -377,6 +385,26 @@
       "lastName": "Demo",
       "attributes": {"team": ["support"], "organization": ["globex"]},
       "credentials": [{"type": "password", "value": "dave-demo-password", "temporary": false}]
+    },
+    {
+      "username": "erin",
+      "enabled": true,
+      "email": "erin@acme.example",
+      "emailVerified": true,
+      "firstName": "Erin",
+      "lastName": "Demo",
+      "clientRoles": {"agw-plus-gateway": ["gateway-admin"]},
+      "credentials": [{"type": "password", "value": "erin-demo-password", "temporary": false}]
+    },
+    {
+      "username": "frank",
+      "enabled": true,
+      "email": "frank@acme.example",
+      "emailVerified": true,
+      "firstName": "Frank",
+      "lastName": "Demo",
+      "clientRoles": {"agw-plus-gateway": ["gateway-viewer"]},
+      "credentials": [{"type": "password", "value": "frank-demo-password", "temporary": false}]
     }
   ]
 }
