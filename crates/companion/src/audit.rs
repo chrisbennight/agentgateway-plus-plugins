@@ -128,6 +128,8 @@ impl AuditHealth {
 pub struct AuditLog {
     sender: mpsc::Sender<(AuditRecord, Waiter)>,
     health: Arc<AuditHealth>,
+    pool: Pool,
+    metrics: Arc<Metrics>,
 }
 
 impl AuditLog {
@@ -145,7 +147,12 @@ impl AuditLog {
                 health.clone(),
             ));
         }
-        Self { sender, health }
+        Self {
+            sender,
+            health,
+            pool,
+            metrics,
+        }
     }
 
     /// Whether the writers can write, for readiness.
@@ -155,37 +162,42 @@ impl AuditLog {
 }
 
 impl AuditLog {
-    /// Queues every record of `records` and returns once all are durable in Postgres, or with
-    /// the first error once every outcome is known. Queued together, they usually share a batch.
-    pub async fn record_all(&self, records: Vec<AuditRecord>) -> Result<(), Error> {
-        let mut outcomes = Vec::with_capacity(records.len());
-        for record in records {
-            let (waiter, done) = oneshot::channel();
-            self.sender
-                .send((record, waiter))
-                .await
-                .map_err(|_| "the audit log writers have stopped")?;
-            outcomes.push(done);
-        }
-        let mut first_error: Option<Error> = None;
-        for done in outcomes {
-            let error: Option<Error> = match done.await {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error.into()),
-                Err(_) => Some("an audit log writer stopped before reporting the outcome".into()),
-            };
-            if first_error.is_none() {
-                first_error = error;
+    /// Writes `records` in one statement, so either all of them are durable or none is: for
+    /// decisions that stand or fall together, such as the records of one model list. They skip
+    /// the queue; such groups are rare, so they gain little from sharing a commit.
+    pub async fn record_together(&self, records: &[AuditRecord]) -> Result<(), Error> {
+        self.metrics.audit_statements.inc();
+        let written = insert(&self.pool, records).await;
+        let count = records.len() as u64;
+        match &written {
+            Ok(()) => {
+                self.health.record(true);
+                self.metrics.count_audit(AuditOutcome::Written, count);
+            }
+            Err(error) => {
+                if !crate::db::is_data_error(error) {
+                    self.health.record(false);
+                }
+                self.metrics.count_audit(AuditOutcome::Failed, count);
             }
         }
-        first_error.map_or(Ok(()), Err)
+        written
     }
 }
 
 impl AuditStage for AuditLog {
     /// Queues `record` and returns once it is durable in Postgres.
     async fn record(&self, record: AuditRecord) -> Result<(), Error> {
-        self.record_all(vec![record]).await
+        let (waiter, done) = oneshot::channel();
+        self.sender
+            .send((record, waiter))
+            .await
+            .map_err(|_| "the audit log writers have stopped")?;
+        match done.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err("an audit log writer stopped before reporting the outcome".into()),
+        }
     }
 }
 

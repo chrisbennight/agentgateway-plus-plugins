@@ -380,21 +380,25 @@ where
             Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
         record.name_caller(&caller);
-        if let Some(refusal) = blocked {
-            return Ok(Answer::Refuse(refusal));
-        }
 
+        // Routed before a blocked caller is refused, so that refusal also records the model and
+        // group asked for.
         let route = match &input.point {
             Point::Gateway => self.routing.route_gateway_check(input),
             Point::Server { .. } => self.routing.route_server_check(input),
         };
+        if let Route::Group { model, group } = &route {
+            record.model = Some(model.clone());
+            record.model_group = Some(group.clone());
+        }
+        if let Some(refusal) = blocked {
+            return Ok(Answer::Refuse(refusal));
+        }
         let (model, group) = match route {
             Route::Group { model, group } => (Some(model), Some(group)),
             Route::WithoutModel => (None, None),
             Route::Refuse(refusal) => return Ok(Answer::Refuse(refusal)),
         };
-        record.model.clone_from(&model);
-        record.model_group.clone_from(&group);
         let target = Target {
             point: &input.point,
             path: &input.path,
@@ -796,6 +800,8 @@ mod tests {
         assert_eq!(record.caller_kind, Some("token"));
         assert_eq!(record.user.as_deref(), Some("https://issuer#alice"));
         assert_eq!(record.team.as_deref(), Some("blue"));
+        assert_eq!(record.model.as_deref(), Some("model-a"));
+        assert_eq!(record.model_group.as_deref(), Some("group-a"));
     }
 
     #[tokio::test]

@@ -621,3 +621,24 @@ async fn the_audit_log_refuses_changes_and_early_deletion() {
         .expect("count");
     assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (1, 1));
 }
+
+/// Records written together are all written, or, if Postgres refuses any of them, none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_written_together_are_all_or_nothing() {
+    use companion::audit::{AuditLog, writer_pool};
+    use std::sync::Arc;
+
+    let database = Database::migrated().await;
+    let audit = AuditLog::start(
+        writer_pool(database.url.parse().expect("url"), 1).expect("pool"),
+        1,
+        Arc::new(Metrics::default()),
+    );
+    let mut records: Vec<AuditRecord> = (0..10).map(record).collect();
+    records[7].reason = "allowed\0".to_owned();
+    assert!(audit.record_together(&records).await.is_err());
+    assert_eq!(audit_rows(&database).await, 0, "none of them is written");
+    records[7].reason = "allowed".to_owned();
+    audit.record_together(&records).await.expect("written");
+    assert_eq!(audit_rows(&database).await, 10);
+}

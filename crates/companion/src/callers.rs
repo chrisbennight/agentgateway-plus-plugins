@@ -25,10 +25,9 @@
 //! The statement reads existing records without locking them, so callers of the same team do not
 //! wait for each other.
 //!
-//! Like charging, this expects the database's default isolation level, read committed. Under a
-//! stricter default, a first request that collides with another's record not yet committed still
-//! waits for that transaction to end, and then fails with a serialization error and is refused
-//! with 503; records are still created only once.
+//! Like charging, this is written for read committed, which every connection of the service sets
+//! whatever the database's default (see [`crate::db::pool`]): a first request that collides with
+//! another's record not yet committed waits for that transaction to end and then finds it.
 
 use deadpool_postgres::Pool;
 

@@ -521,13 +521,15 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
         }
         records
     };
+    // Compared by request, each request's records in any order: two audit writers may commit a
+    // list's records and the next gateway check's in either order.
     let mut expected = Vec::new();
     for _ in 0..2 {
-        expected.extend(list(&alice_user, r#"["researcher"]"#, [true; 4]));
-        expected.extend(list(&dave_user, "[]", [false, false, true, true]));
+        expected.push(list(&alice_user, r#"["researcher"]"#, [true; 4]));
+        expected.push(list(&dave_user, "[]", [false, false, true, true]));
     }
     // The request without sign-in: refused at the gateway check, before any caller is known.
-    expected.push((
+    expected.push(vec![(
         "gateway",
         Some("list_models"),
         None,
@@ -538,19 +540,28 @@ async fn the_model_list_shows_each_caller_only_the_models_they_may_use() {
         "-",
         "-",
         true,
-    ));
-    assert_eq!(summary, expected);
-    for listing in request_ids[..20].chunks(5) {
-        assert!(
-            listing[0].is_some() && listing.iter().all(|id| *id == listing[0]),
-            "{listing:?}"
-        );
+    )]);
+    let mut by_request: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+    for (id, record) in request_ids.iter().zip(summary) {
+        by_request.entry(id.clone()).or_default().push(record);
     }
+    let mut requests: Vec<_> = by_request.into_values().collect();
+    for records in requests.iter_mut().chain(expected.iter_mut()) {
+        records.sort();
+    }
+    requests.sort();
+    expected.sort();
+    assert_eq!(requests, expected);
 
     // Straight to the companion service, past the gateway: without a request id, with one no
     // gateway check handed out, or with one whose list was already served, the list is refused.
     let direct = format!("http://127.0.0.1:{}/v1/models", slice.companion_http);
-    let used = request_ids[0].clone().expect("request id");
+    let used = request_ids
+        .iter()
+        .flatten()
+        .next()
+        .cloned()
+        .expect("request id");
     let made_up = "0123456789abcdef0123456789abcdef".to_owned();
     for id in [None, Some(made_up), Some(used)] {
         let mut request = http_client().get(&direct);

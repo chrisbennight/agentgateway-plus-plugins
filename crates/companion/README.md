@@ -42,6 +42,7 @@ startup_wait_seconds = 60     # optional: how long to wait for Postgres at start
 
 # Each server group and the models it serves. A model belongs to at most one group. Group names
 # become the value of the x-agw-plus-model-group header, so they are printable ASCII without spaces.
+# Neither group nor model names may hold control characters, quotes, or backslashes.
 [model_groups]
 group-a = ["model-a", "model-b"]
 group-k = ["fraud-detector"]
@@ -141,9 +142,9 @@ Creating records never changes or removes an existing one. Which team and organi
 spending counts toward still comes from their token on every request (and is recorded in the audit
 log), so the tables hold no membership. Organizations cannot be blocked. Existing records are read
 without locks, so callers of one team do not wait for each other; a gateway check of a caller
-already seen costs one round trip to Postgres that writes nothing. This expects the database's
-default isolation level, read committed: under a stricter one, a first request that collides
-with another's record not yet committed is refused with 503 instead of waiting.
+already seen costs one round trip to Postgres that writes nothing. A first request that collides
+with another's record not yet committed waits for it and then finds it: every connection of the
+service runs its transactions at read committed, whatever the database's or the role's default.
 
 **Admin rights from claims.** `sign_in.admin_claims` lists the token claim values that grant a
 role in the admin interface: `admin` (may make changes) or `viewer` (may only read). Each entry
@@ -201,8 +202,10 @@ durable. When Postgres refuses a batch:
   the median and 45 ms at the longest
   (`audit::one_bad_record_in_a_large_batch_is_found_by_splitting`).
 
-Every connection the service opens sets `synchronous_commit = on` when it connects, after any
-options the database URL sets, which overrides the database's and the role's defaults, so an
+Every connection the service opens sets `synchronous_commit = on` and
+`default_transaction_isolation = read committed` when it connects, after any options the
+database URL sets, which overrides the database's and the role's defaults (the service's
+statements are written for read committed), so an
 answered check's audit record and an acknowledged export's charge are on disk. The audit
 writers use their own connections (two per writer, in addition to `pool_size`), on which every
 statement has a 3-second time limit (`statement_timeout`): far beyond a normal batch, and short
@@ -284,7 +287,8 @@ listing attempt, whatever its outcome (a list refused because the policy service
 up too), and an id read from a log is of no use. Of two attempts with one id at the same time,
 the second waits for the first's claim and is refused. A request without an id the gateway check
 handed out, with an id already used, or with one more than 10 seconds old is refused with 403,
-and the refusal is recorded.
+and the refusal is recorded. Both paths take every method, so a request that does not read the
+list (anything but `GET` or `HEAD`) claims its id too, and is refused with 405.
 
 The service then asks the Cedar policy service about every model in one AuthZEN batch request
 (`POST /access/v1/evaluations`, action `list`, one entry per model, all evaluated), with the
@@ -293,7 +297,8 @@ answer for every model within `timeout_ms` refuses the list with 503. Before the
 audit log gets one record per model asked about (point `list`, action `list`, the model and its
 group, `allowed` true if it was shown, the policy service's reason in `policy_reason`, and the
 policies' version), so the log says which models each caller was shown or not shown, and why;
-a list whose records cannot all be written is refused with 503. To list what a request showed:
+the records of one list are written in one statement, so either all are recorded and the list
+is answered, or none is and the list is refused with 503. To list what a request showed:
 
 ```sql
 SELECT model, allowed, policy_reason FROM audit_log
@@ -392,7 +397,7 @@ dependency beyond the database client the service already uses.
 | `GET /healthz` | 200 while the process runs. |
 | `GET /readyz` | 200 once migrations are applied, Postgres answers within a second, and audit records can be written; 503 with the reason otherwise. |
 | `GET /metrics` | Prometheus metrics. |
-| `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)). |
+| `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)); other methods get 405 and use up their request id. |
 | `/v2`, `/v2/health/live`, `/v2/health/ready`, `/budgets/...`, `/admin/...` | 501 until KServe's server-level answers, budget reading, and the admin interface are built. |
 
 ## Metrics

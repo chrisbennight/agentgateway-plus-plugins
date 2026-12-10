@@ -13,8 +13,8 @@
 //! the `list` action, and answers with the models it allows, in OpenAI's list format. Before the
 //! answer is sent, the audit log (point `list`) gets one record per model asked about: `allowed`
 //! says whether the model was shown, and `policy_reason` the policy service's reason. A refused
-//! list gets one record saying why. A list whose records cannot all be written is refused with
-//! 503.
+//! list gets one record saying why. A list's records are written in one statement, so either
+//! all of them are recorded and the list is answered, or none is and it is refused with 503.
 //!
 //! Hiding a model from the list does not stop anyone from calling it: every call is still checked
 //! on its own.
@@ -95,10 +95,12 @@ impl ModelList {
 
     /// The list for the request whose gateway check handed out `request_id`, at `now`: the
     /// answer's JSON body, or a refusal. The decisions are written to the audit log first.
-    pub async fn list(&self, request_id: Option<&str>, now: SystemTime) -> ListAnswer {
+    /// `read` says whether the request reads the list (`GET` or `HEAD`); any other request is
+    /// refused with 405, after its id is claimed, so the id cannot be used afterwards.
+    pub async fn list(&self, request_id: Option<&str>, read: bool, now: SystemTime) -> ListAnswer {
         let mut record = AuditRecord::new(now, LIST_POINT, "");
         record.action = Some(LIST_ACTION);
-        let decision = match self.decide(request_id, now, &mut record).await {
+        let decision = match self.decide(request_id, read, now, &mut record).await {
             Ok(decision) => decision,
             Err((stage, error)) => {
                 tracing::warn!(
@@ -149,7 +151,7 @@ impl ModelList {
                 (ListAnswer::Refused(refusal), vec![record])
             }
         };
-        if let Err(error) = self.audit.record_all(records).await {
+        if let Err(error) = self.audit.record_together(&records).await {
             tracing::warn!(
                 error = %crate::db::describe_any(&error),
                 request_id = request_id.as_deref().unwrap_or("none"),
@@ -165,6 +167,7 @@ impl ModelList {
     async fn decide(
         &self,
         request_id: Option<&str>,
+        read: bool,
         now: SystemTime,
         record: &mut AuditRecord,
     ) -> Result<Decision, (&'static str, Error)> {
@@ -205,6 +208,18 @@ impl ModelList {
             Claim::Claimed(caller) => caller,
         };
         record.name_caller(&caller);
+        if !read {
+            let mut refusal = Refusal::new(
+                405,
+                "method_not_allowed",
+                "The model list is read with GET.",
+                "the model list request does not read the list",
+            );
+            refusal
+                .headers
+                .push(("allow".to_owned(), "GET, HEAD".to_owned()));
+            return Ok(Decision::Refused(refusal));
+        }
         let listing = self
             .policy
             .list(&caller, &self.models)

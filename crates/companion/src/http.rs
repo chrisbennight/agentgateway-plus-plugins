@@ -97,8 +97,9 @@ pub fn router(state: HttpState) -> Router {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         // The model list, served through exact-path routes on the gateway.
-        .route("/v1/models", get(model_list))
-        .route("/models", get(model_list))
+        // Every method, so a request that does not read the list still uses up its id.
+        .route("/v1/models", any(model_list))
+        .route("/models", any(model_list))
         // KServe's server-level paths, which name no model.
         .route("/v2", any(not_built_yet))
         .route("/v2/health/live", any(not_built_yet))
@@ -136,14 +137,19 @@ async fn metrics(State(state): State<HttpState>) -> Response {
     }
 }
 
-async fn model_list(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+async fn model_list(
+    State(state): State<HttpState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Response {
     let Some(models) = state.models.get() else {
         return refused(&Refusal::failed("the service is starting"));
     };
     let request_id = headers
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok());
-    match models.list(request_id, SystemTime::now()).await {
+    let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    match models.list(request_id, read, SystemTime::now()).await {
         ListAnswer::Listed(body) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
