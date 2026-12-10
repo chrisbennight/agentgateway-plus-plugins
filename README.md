@@ -65,6 +65,10 @@ curl -s http://127.0.0.1:3000/v1/chat/completions -H "authorization: Bearer $tok
   -d '{"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}'
 ```
 
+[`examples/clients`](examples/clients/README.md) has curl and Python scripts that sign in and
+call a chat model, an embedding model, and the KServe model, and show a refused request and an
+over-budget request.
+
 To manage budgets and block users or teams, open the admin interface at
 `http://127.0.0.1:9200/` and paste an access token of erin (who may make changes) or frank (who
 may only read). The same token works with the JSON API the page uses, described in

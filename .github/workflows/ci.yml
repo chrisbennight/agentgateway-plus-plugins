@@ -203,6 +203,73 @@ jobs:
               down --volumes --remove-orphans
           done
 
+  client-examples:
+    name: Client examples against the Compose stack
+    runs-on: ubuntu-24.04
+    # Building every image of the stack from scratch takes most of this.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the client example scripts
+        run: |
+          shellcheck examples/clients/*.sh
+          python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' \
+            examples/clients/python-examples.py
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Refuse to run an image that agentgateway's release workflow did not sign for this exact
+      # version. The version comes from the tag in the image reference, for example v1.8.1.
+      - name: Verify the agentgateway image signature
+        run: |
+          image="$(cat deploy/agentgateway.image)"
+          # The digest is what Docker runs; without it a moved tag could run an unverified image.
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "deploy/agentgateway.image must pin a digest, such as ...:v1.8.1@sha256:..." >&2; exit 1 ;;
+          esac
+          version="${image%@*}"
+          version="${version##*:}"
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "deploy/agentgateway.image must name a release tag, such as :v1.8.1" >&2; exit 1 ;;
+          esac
+          cosign verify "$image" \
+            --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      # Every agentgateway service the stack runs must use the image verified above. Compose
+      # resolves the file, so this reads each service's image as Docker will run it.
+      - name: Check that the stack runs the verified image
+        run: |
+          pinned="$(cat deploy/agentgateway.image)"
+          docker compose --file compose.yaml --env-file .env.example config --format json \
+            | jq --exit-status --arg pinned "$pinned" '
+                .services.agentgateway.image == $pinned
+                and ([.services[] | (.image // "")
+                      | select(startswith("ghcr.io/agentgateway/"))
+                      | . == $pinned] | all)' > /dev/null \
+            || { echo "compose.yaml does not run ${pinned} for every agentgateway service" >&2; exit 1; }
+      # Starts a fresh stack from .env.example as a Compose project of its own on free ports, runs
+      # the curl and Python examples, prints the services' logs if anything fails, and always
+      # removes the stack with its volumes.
+      - run: examples/clients/run-against-compose.sh
+        # Ends the run well before the job's limit, so the step below still runs.
+        timeout-minutes: 35
+      # The script removes its stack itself, but not when the run is cancelled or times out.
+      # Each run's project is named agw-plus-client-examples- and a random suffix.
+      - name: Remove any stack a cancelled run left behind
+        if: always()
+        run: |
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-client-examples-); do
+            # Failing to read the logs must not stop the stack being removed.
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              down --volumes --remove-orphans
+          done
+
   dependencies:
     name: Licences, advisories, and sources
     runs-on: ubuntu-24.04
