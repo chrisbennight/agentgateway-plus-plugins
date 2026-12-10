@@ -41,6 +41,20 @@ impl std::error::Error for CostError {}
 /// Signs, exponents, and anything else are refused rather than guessed at, and so is a cost above
 /// [`MAX_COST_PER_REQUEST_NANOS`]; a refused cost is never charged in part.
 pub fn parse_dollars(text: &str) -> Result<i64, CostError> {
+    parse_up_to(text, MAX_COST_PER_REQUEST_NANOS)
+}
+
+/// The largest budget limit: one billion dollars, far below the limit of a 64-bit count of
+/// nano-dollars.
+pub const MAX_LIMIT_NANOS: i64 = 1_000_000_000 * NANOS_PER_DOLLAR;
+
+/// Reads a budget limit in dollars written as text, such as `"5.00"`, like [`parse_dollars`] but
+/// up to [`MAX_LIMIT_NANOS`].
+pub fn parse_limit(text: &str) -> Result<i64, CostError> {
+    parse_up_to(text, MAX_LIMIT_NANOS)
+}
+
+fn parse_up_to(text: &str, ceiling: i64) -> Result<i64, CostError> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
     if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) {
@@ -67,7 +81,7 @@ pub fn parse_dollars(text: &str) -> Result<i64, CostError> {
     }
     nanos
         .checked_add(fraction_nanos)
-        .filter(|total| *total <= MAX_COST_PER_REQUEST_NANOS)
+        .filter(|total| *total <= ceiling)
         .ok_or(CostError::TooLarge)
 }
 
@@ -126,6 +140,14 @@ mod tests {
             parse_dollars("99999999999999999999999"),
             Err(CostError::TooLarge)
         );
+    }
+
+    #[test]
+    fn budget_limits_may_exceed_the_per_request_ceiling_up_to_a_billion() {
+        assert_eq!(parse_limit("25000.50"), Ok(25_000_500_000_000));
+        assert_eq!(parse_limit("1000000000"), Ok(MAX_LIMIT_NANOS));
+        assert_eq!(parse_limit("1000000000.01"), Err(CostError::TooLarge));
+        assert_eq!(parse_limit("-5"), Err(CostError::NotADecimal));
     }
 
     #[test]

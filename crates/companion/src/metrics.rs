@@ -1,8 +1,12 @@
 //! Prometheus metrics, served at `GET /metrics`.
 //!
-//! Labels carry only fixed words (the check point, the outcome, the stage), never a caller, a
-//! model, or any other value taken from a request, so the number of series stays fixed and no
-//! request value reaches the metrics.
+//! Labels carry only fixed words (the check point, the outcome, the stage), never a value taken
+//! from a request, so the number of series stays fixed. The one exception is spending: the
+//! spending and token counters are labelled with the user, team, organization, and model each
+//! charge was recorded under, as the audit log names them (a verified identity and a configured
+//! model), so they have one series for each combination that has spent money.
+
+use std::sync::atomic::AtomicU64;
 
 use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder};
 use prometheus_client::metrics::counter::Counter;
@@ -10,6 +14,9 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
+
+use crate::ledger::{ChargedRequest, Owners};
+use crate::money::NANOS_PER_DOLLAR;
 
 /// Which check: before a route is chosen, or before a server attempt.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -93,6 +100,32 @@ label_values! {
         Rejected => "rejected",
     }
     AuditOutcome { Written => "written", Failed => "failed" }
+    TokenKind { Input => "input", Output => "output" }
+}
+
+/// Whose spending, on which model. A value that is not known (an API key has no user) is empty.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SpendLabels {
+    pub user: String,
+    pub team: String,
+    pub organization: String,
+    pub model: String,
+}
+
+/// Input or output tokens.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum TokenKind {
+    Input,
+    Output,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct TokenLabels {
+    pub user: String,
+    pub team: String,
+    pub organization: String,
+    pub model: String,
+    pub kind: TokenKind,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -138,6 +171,9 @@ pub struct Metrics {
     pub audit_batch_seconds: Histogram,
     pub cost_records: Family<ReportLabels, Counter>,
     pub cost_exports_failed: Counter,
+    pub spend_dollars: Family<SpendLabels, Counter<f64, AtomicU64>>,
+    pub charged_requests: Family<SpendLabels, Counter>,
+    pub tokens: Family<TokenLabels, Counter>,
     pub ready: Gauge,
 }
 
@@ -203,6 +239,25 @@ impl Default for Metrics {
             "Cost report exports answered with UNAVAILABLE so the sender retries them",
             cost_exports_failed.clone(),
         );
+        let spend_dollars = Family::<SpendLabels, Counter<f64, AtomicU64>>::default();
+        registry.register(
+            "spend_dollars",
+            "Dollars charged to budgets, by user, team, organization, and model",
+            spend_dollars.clone(),
+        );
+        let charged_requests = Family::<SpendLabels, Counter>::default();
+        registry.register(
+            "charged_requests",
+            "Requests charged, by user, team, organization, and model",
+            charged_requests.clone(),
+        );
+        let tokens = Family::<TokenLabels, Counter>::default();
+        registry.register(
+            "tokens",
+            "Input and output tokens of allowed requests, with or without a cost, by user, team, \
+             organization, and model",
+            tokens.clone(),
+        );
         let ready = Gauge::default();
         registry.register(
             "ready",
@@ -219,6 +274,9 @@ impl Default for Metrics {
             audit_batch_seconds,
             cost_records,
             cost_exports_failed,
+            spend_dollars,
+            charged_requests,
+            tokens,
             ready,
         }
     }
@@ -252,6 +310,51 @@ impl Metrics {
             self.cost_records
                 .get_or_create(&ReportLabels { outcome })
                 .inc_by(count);
+        }
+    }
+
+    /// Counts one request charged now: its cost, and its tokens when the report gave them.
+    pub fn count_spending(&self, request: &ChargedRequest) {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        let labels = SpendLabels {
+            user: text(&request.owners.user),
+            team: text(&request.owners.team),
+            organization: text(&request.owners.org),
+            model: text(&request.model),
+        };
+        self.spend_dollars
+            .get_or_create(&labels)
+            .inc_by(request.cost_nanos as f64 / NANOS_PER_DOLLAR as f64);
+        self.charged_requests.get_or_create(&labels).inc();
+        self.count_tokens(
+            &request.owners,
+            &request.model,
+            request.input_tokens,
+            request.output_tokens,
+        );
+    }
+
+    /// Counts a request's tokens, those the report gives, whether or not it was charged.
+    pub fn count_tokens(
+        &self,
+        owners: &Owners,
+        model: &Option<String>,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        for (kind, count) in [(TokenKind::Input, input), (TokenKind::Output, output)] {
+            if let Some(count) = count.and_then(|count| u64::try_from(count).ok()) {
+                self.tokens
+                    .get_or_create(&TokenLabels {
+                        user: text(&owners.user),
+                        team: text(&owners.team),
+                        organization: text(&owners.org),
+                        model: text(model),
+                        kind,
+                    })
+                    .inc_by(count);
+            }
         }
     }
 
@@ -292,5 +395,33 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("companion_ready 0"), "{text}");
+    }
+
+    #[test]
+    fn spending_is_counted_by_owner_and_model() {
+        let metrics = Metrics::default();
+        let request = ChargedRequest {
+            owners: Owners {
+                user: None,
+                team: Some("blue".to_owned()),
+                org: Some("acme".to_owned()),
+            },
+            model: Some("general-chat".to_owned()),
+            cost_nanos: 1_500_000_000,
+            input_tokens: Some(11),
+            output_tokens: None,
+        };
+        metrics.count_spending(&request);
+        metrics.count_spending(&request);
+        let text = metrics.encode().expect("encodes");
+        let labels = "user=\"\",team=\"blue\",organization=\"acme\",model=\"general-chat\"";
+        for line in [
+            format!("companion_spend_dollars_total{{{labels}}} 3.0"),
+            format!("companion_charged_requests_total{{{labels}}} 2"),
+            format!("companion_tokens_total{{{labels},kind=\"input\"}} 22"),
+        ] {
+            assert!(text.contains(&line), "{line} missing from\n{text}");
+        }
+        assert!(!text.contains("kind=\"output\""), "{text}");
     }
 }

@@ -16,8 +16,8 @@ use companion::check::input::{
     TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
 };
 use companion::check::pipeline::{
-    AuditRecord, AuditStage, BudgetStage, Identified, IdentityStage, Pipeline, PolicyDecision,
-    PolicyStage, Target, Verdict,
+    AuditRecord, AuditStage, BudgetDecision, BudgetStage, Identified, IdentityStage, Pipeline,
+    PolicyDecision, PolicyStage, Target,
 };
 use companion::check::service::CheckService;
 use companion::metrics::Metrics;
@@ -121,7 +121,7 @@ impl<S: BudgetStage> BudgetStage for Breakable<S> {
         caller: &Caller,
         target: &Target<'_>,
         now: SystemTime,
-    ) -> Result<Verdict, Error> {
+    ) -> Result<BudgetDecision, Error> {
         self.breaker.check(self.step, point_name(target.point))?;
         self.inner.check(caller, target, now).await
     }
@@ -200,6 +200,7 @@ impl Setup {
         let receiver = Receiver {
             pool: pool.clone(),
             metrics: metrics.clone(),
+            zone: companion::period::Zone::utc(),
         };
         let checks = Server::builder()
             .add_service(CheckService::new(Arc::new(pipeline), metrics).into_server())

@@ -339,6 +339,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut actions = Vec::with_capacity(batch.len());
     let mut roles = Vec::with_capacity(batch.len());
     let mut price_versions = Vec::with_capacity(batch.len());
+    let mut budget_ids = Vec::with_capacity(batch.len());
     for record in batch {
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_deref());
@@ -366,6 +367,12 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 .transpose()?,
         );
         price_versions.push(record.price_version.as_deref());
+        // Each record's budget ids go as one Postgres array literal, such as {3,5}, because an
+        // array of arrays cannot be unnested one record at a time.
+        budget_ids.push(record.budget_ids.as_ref().map(|ids| {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            format!("{{{}}}", ids.join(","))
+        }));
     }
     let client = pool.get().await?;
     let statement = client
@@ -373,17 +380,19 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason, action, roles, price_version)
+                  policy_reason, action, roles, price_version, budget_ids)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
-                    policy_reason, action, roles::jsonb, price_version
+                    policy_reason, action, roles::jsonb, price_version, budget_ids::bigint[]
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
-                         $14::text[], $15::text[], $16::text[], $17::text[], $18::text[])
+                         $14::text[], $15::text[], $16::text[], $17::text[], $18::text[],
+                         $19::text[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
-                            policy_version, policy_reason, action, roles, price_version)",
+                            policy_version, policy_reason, action, roles, price_version,
+                            budget_ids)",
         )
         .await?;
     client
@@ -408,6 +417,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &actions,
                 &roles,
                 &price_versions,
+                &budget_ids,
             ],
         )
         .await?;

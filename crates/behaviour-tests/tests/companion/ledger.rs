@@ -1,7 +1,7 @@
 //! The budget read against Postgres.
 
 use companion::ledger::{Owners, budgets_for};
-use companion::period::Period;
+use companion::period::{Period, Zone};
 
 use crate::support::Database;
 
@@ -40,13 +40,12 @@ async fn the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead() 
                  (2, to_timestamp({yesterday}), 900);",
             current = HOUR,
             next = HOUR + 3_600,
-            yesterday = Period::Day.start(HOUR) - 86_400,
+            yesterday = Period::Day.start(HOUR, &Zone::utc()).expect("day") - 86_400,
         ))
         .await;
-    let mut budgets = budgets_for(&database.pool, &alice(), HOUR + 10)
+    let budgets = budgets_for(&database.pool, &alice(), HOUR + 10, &Zone::utc())
         .await
         .expect("read");
-    budgets.sort_by_key(|budget| budget.id);
     let summary: Vec<_> = budgets
         .iter()
         .map(|budget| {
@@ -75,9 +74,10 @@ async fn the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead() 
         ]
     );
     assert_eq!(budgets[0].period_start, HOUR);
+    assert_eq!(budgets[0].period_end, HOUR + 3_600);
 
     // In the next hour the row the fast clock wrote counts.
-    let next = budgets_for(&database.pool, &alice(), HOUR + 3_600)
+    let next = budgets_for(&database.pool, &alice(), HOUR + 3_600, &Zone::utc())
         .await
         .expect("read");
     assert_eq!(
@@ -99,7 +99,7 @@ async fn the_budget_read_sees_only_the_current_period_even_with_a_clock_ahead() 
         user: None,
         ..alice()
     };
-    let budgets = budgets_for(&database.pool, &team_only, HOUR)
+    let budgets = budgets_for(&database.pool, &team_only, HOUR, &Zone::utc())
         .await
         .expect("read");
     assert_eq!(
@@ -134,7 +134,11 @@ async fn the_budget_read_uses_indexes_on_a_filled_ledger() {
                 &Some("user-7"),
                 &Some("blue"),
                 &None::<&str>,
-                &(HOUR as f64),
+                &HOUR,
+                &HOUR,
+                &(HOUR - 22 * 3_600),
+                &(HOUR - 22 * 3_600),
+                &(HOUR - 22 * 3_600 - 6 * 86_400),
             ],
         )
         .await
@@ -151,9 +155,9 @@ async fn the_budget_read_uses_indexes_on_a_filled_ledger() {
     assert!(plan.contains("budget_usage_pkey"), "{plan}");
 }
 
-/// On a filled ledger, the charge finds each reported request's gateway allow through the
-/// partial index on gateway allows, rather than scanning the audit log, so its cost does not
-/// grow with the audit log.
+/// On a filled ledger, the charge finds each reported request's gateway allow and last server
+/// allow through the partial indexes on allows, rather than scanning the audit log, so its cost
+/// does not grow with the audit log.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_charge_finds_gateway_allows_by_index_on_a_filled_ledger() {
     let database = Database::migrated().await;
@@ -191,4 +195,5 @@ async fn the_charge_finds_gateway_allows_by_index_on_a_filled_ledger() {
         "the charge scans a table:\n{plan}"
     );
     assert!(plan.contains("audit_log_gateway_allow"), "{plan}");
+    assert!(plan.contains("audit_log_server_allow"), "{plan}");
 }

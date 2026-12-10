@@ -26,6 +26,7 @@ use crate::is_request_id;
 use crate::ledger::{self, Report};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
+use crate::period::Zone;
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -33,14 +34,21 @@ pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
 /// The attribute the access log copies the request id into.
 pub const REQUEST_ID_ATTRIBUTE: &str = "agw_plus.request_id";
 
+/// The attributes holding a request's input and output token counts, as numbers.
+pub const INPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.input_tokens";
+pub const OUTPUT_TOKENS_ATTRIBUTE: &str = "gen_ai.usage.output_tokens";
+
 /// Charges slower than this are logged, to explain delays in charging.
 const SLOW_CHARGE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The receiver.
+/// The receiver. Its pool is its own, separate from the checks' pool, so neither can take all
+/// the connections the other needs.
 #[derive(Clone)]
 pub struct Receiver {
     pub pool: Pool,
     pub metrics: Arc<Metrics>,
+    /// The time zone budget periods follow.
+    pub zone: Zone,
 }
 
 impl Receiver {
@@ -70,10 +78,11 @@ impl LogsService for Receiver {
         self.metrics
             .count_reports(ReportOutcome::Rejected, parsed.rejected);
         if parsed.reports.is_empty() {
+            self.count_uncharged_tokens(&parsed.tokens_only).await;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
-        match ledger::charge(&self.pool, &parsed.reports).await {
+        match ledger::charge(&self.pool, &parsed.reports, &self.zone).await {
             Ok(outcome) => {
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(
@@ -88,6 +97,10 @@ impl LogsService for Receiver {
                     .count_reports(ReportOutcome::Duplicate, outcome.duplicates);
                 self.metrics
                     .count_reports(ReportOutcome::Unmatched, outcome.unmatched);
+                for request in &outcome.requests {
+                    self.metrics.count_spending(request);
+                }
+                self.count_uncharged_tokens(&parsed.tokens_only).await;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -105,6 +118,43 @@ impl LogsService for Receiver {
     }
 }
 
+impl Receiver {
+    /// Counts the tokens of reports without a cost, under the caller and model their gateway
+    /// allow recorded, for requests a server check allowed. Nothing marks such a report as seen,
+    /// so a report delivered twice counts its tokens twice. This runs only once the export's
+    /// charges are committed, so an export retried after a failed charge is not counted twice
+    /// for that reason. The metrics are the only thing at stake: if the lookup fails, these
+    /// tokens are left uncounted and logged, and the export is still acknowledged.
+    async fn count_uncharged_tokens(&self, reports: &[Report]) {
+        if reports.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = reports
+            .iter()
+            .map(|report| report.request_id.as_str())
+            .collect();
+        match ledger::callers_of(&self.pool, &ids).await {
+            Ok(callers) => {
+                for report in reports {
+                    if let Some((owners, model)) = callers.get(report.request_id.as_str()) {
+                        self.metrics.count_tokens(
+                            owners,
+                            model,
+                            report.input_tokens,
+                            report.output_tokens,
+                        );
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(
+                reports = reports.len(),
+                error = %crate::db::describe_any(&error),
+                "could not find the callers of reports without a cost; their tokens are not counted"
+            ),
+        }
+    }
+}
+
 /// The reports of one export, and counts of the records that cannot be charged.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -116,6 +166,8 @@ pub struct Parsed {
     /// from our own price list instead), a model list or KServe server-level request (which
     /// reaches no model), or a request that failed before the model answered.
     pub without_cost: u64,
+    /// The records without a cost that carry token counts, for the token metrics only.
+    pub tokens_only: Vec<Report>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is not a plain non-negative decimal or is above the per-request ceiling. The rest
     /// of the export is still charged.
@@ -136,14 +188,28 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.rejected += 1;
             continue;
         }
+        let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
+        let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
         let Some(cost) = string_attribute(&record.attributes, COST_ATTRIBUTE) else {
             parsed.without_cost += 1;
+            // Not charged, but its tokens still count in the metrics: a model without a price
+            // is reported with its token counts and no cost.
+            if input_tokens.is_some() || output_tokens.is_some() {
+                parsed.tokens_only.push(Report {
+                    request_id: request_id.to_owned(),
+                    cost_nanos: 0,
+                    input_tokens,
+                    output_tokens,
+                });
+            }
             continue;
         };
         match parse_dollars(cost) {
             Ok(cost_nanos) => parsed.reports.push(Report {
                 request_id: request_id.to_owned(),
                 cost_nanos,
+                input_tokens,
+                output_tokens,
             }),
             Err(_) => parsed.rejected += 1,
         }
@@ -161,6 +227,22 @@ fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str
         .as_ref()?;
     match value {
         any_value::Value::StringValue(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// A token count: a non-negative whole number. Anything else is left out of the metrics rather
+/// than guessed at; it does not affect the charge.
+fn count_attribute(attributes: &[KeyValue], key: &str) -> Option<i64> {
+    let value = attributes
+        .iter()
+        .find(|attribute| attribute.key == key)?
+        .value
+        .as_ref()?
+        .value
+        .as_ref()?;
+    match value {
+        any_value::Value::IntValue(count) if *count >= 0 => Some(*count),
         _ => None,
     }
 }
@@ -211,17 +293,20 @@ mod tests {
                 reports: vec![
                     Report {
                         request_id: A.to_owned(),
-                        cost_nanos: 1_000_000
+                        cost_nanos: 1_000_000,
+                        ..Report::default()
                     },
                     Report {
                         request_id: A.to_owned(),
-                        cost_nanos: 1_000_000
+                        cost_nanos: 1_000_000,
+                        ..Report::default()
                     },
                 ],
                 received: 6,
                 without_id: 2,
                 without_cost: 1,
                 rejected: 1,
+                tokens_only: Vec::new(),
             }
         );
     }
@@ -239,9 +324,58 @@ mod tests {
             parsed.reports,
             vec![Report {
                 request_id: A.to_owned(),
-                cost_nanos: 2_000_000
+                cost_nanos: 2_000_000,
+                ..Report::default()
             }]
         );
+    }
+
+    #[test]
+    fn token_counts_are_read_when_they_are_whole_numbers() {
+        let count = |key: &str, value: any_value::Value| KeyValue {
+            key: key.to_owned(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        };
+        let mut counted = record(Some(A), Some("0.001"));
+        counted.attributes.push(count(
+            INPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(11),
+        ));
+        counted.attributes.push(count(
+            OUTPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(7),
+        ));
+        let mut odd = record(Some(B), Some("0.001"));
+        odd.attributes.push(count(
+            INPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::IntValue(-1),
+        ));
+        odd.attributes.push(count(
+            OUTPUT_TOKENS_ATTRIBUTE,
+            any_value::Value::StringValue("7".to_owned()),
+        ));
+        // No cost: not charged, but its tokens are kept for the metrics.
+        let mut unpriced = record(Some(C), None);
+        unpriced
+            .attributes
+            .push(count(INPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(5)));
+        let parsed = parse_records([counted, odd, unpriced, record(Some(C), None)]);
+        assert_eq!(parsed.without_cost, 2);
+        assert_eq!(
+            parsed.tokens_only,
+            vec![Report {
+                request_id: C.to_owned(),
+                cost_nanos: 0,
+                input_tokens: Some(5),
+                output_tokens: None,
+            }]
+        );
+        assert_eq!(parsed.reports[0].input_tokens, Some(11));
+        assert_eq!(parsed.reports[0].output_tokens, Some(7));
+        assert_eq!(parsed.reports[1].input_tokens, None);
+        assert_eq!(parsed.reports[1].output_tokens, None);
+        assert_eq!(parsed.reports[1].cost_nanos, 1_000_000, "still charged");
     }
 
     #[test]

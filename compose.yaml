@@ -12,9 +12,9 @@
 #   gateway-config-check  refuses to let agentgateway start with a configuration that weakens
 #                         the checks (crates/gateway-config-check); runs once and exits
 #   postgres, cedar-pdp   the companion service's database and the Cedar policy service
-#   companion             the companion service (crates/companion), once both are healthy
-#   budget-seed           adds the example one-dollar team budget (examples/companion/budget.sql);
-#                         runs once after the companion service has created its tables
+#   companion             the companion service (crates/companion), once both are healthy; its
+#                         settings (examples/companion/companion.toml) give the example team its
+#                         one-dollar budget
 #   otel-collector        forwards agentgateway's cost reports to the companion service
 #   keycloak, mock-model, mock-model-fallback, kserve-model
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
@@ -138,19 +138,6 @@ services:
       cedar-pdp:
         condition: service_healthy
 
-  budget-seed:
-    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
-    command: ["psql", "--no-psqlrc", "--set", "ON_ERROR_STOP=1", "--host", "postgres", "--username", "companion", "--dbname", "companion", "--file", "/seed/budget.sql"]
-    environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
-    volumes:
-      - ./examples/companion/budget.sql:/seed/budget.sql:ro
-    networks: [companion-private]
-    depends_on:
-      # Healthy means the migrations have created the tables.
-      companion:
-        condition: service_healthy
-
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     volumes:
@@ -256,8 +243,6 @@ services:
         condition: service_healthy
       companion:
         condition: service_healthy
-      budget-seed:
-        condition: service_completed_successfully
       otel-collector:
         condition: service_healthy
       mock-model:
