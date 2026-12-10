@@ -47,7 +47,7 @@ the other items, such as token exchange and custom prices.
   minute), checks the signature, issuer, audience, expiry, and start of validity, and rejects
   requests without a token in strict mode. The default mode is optional, which allows requests
   without a token. (Tested: strict mode; in permissive mode, each kind of invalid token, and a
-  signing key rotation picked up without a restart.)
+  signing key rotation picked up without a restart; end to end, weekly, a rotation at Keycloak.)
 - **API keys** with metadata, written in the configuration file or (standalone mode only) stored in
   Postgres, with per-key dollar or token budgets. (Tested.)
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
@@ -360,6 +360,11 @@ the other items, such as token exchange and custom prices.
 - **The identity provider must be up when agentgateway starts** (tested on 2026-12-08).
   agentgateway fetches the `jwtAuth` key set at startup and exits if it cannot, so the gateway
   starts after Keycloak is healthy.
+- **A signing key rotated at Keycloak reaches the gateway only after up to 15 minutes** (tested
+  end to end, weekly). Keycloak sends its key set with `Cache-Control: no-cache` and no lifetime,
+  so agentgateway keeps its 15-minute refresh. The Keycloak example's README describes how to
+  rotate without refusing anyone, and how to shorten the wait with a proxy that sets `max-age`
+  ([Signing keys and rotation](../examples/keycloak/README.md#signing-keys-and-rotation)).
 - **Dollar signs are expanded everywhere in the configuration file** (tested on 2026-12-08),
   including in comments; a reference to an unset variable stops startup.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be

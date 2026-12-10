@@ -65,6 +65,10 @@ The model groups match the example Cedar policies in [`examples/cedar`](../cedar
   commands for making an API key are therefore here rather than in the file.
 - **Keycloak must be up first.** agentgateway fetches the signing keys when it starts and exits
   if it cannot.
+- **New signing keys take up to 15 minutes.** agentgateway fetches Keycloak's keys again every
+  15 minutes, so a key rotated at Keycloak is picked up without a restart but not at once.
+  [Signing keys and rotation](../keycloak/README.md#signing-keys-and-rotation) describes how to
+  rotate without refusing anyone and how to shorten the wait.
 - **API keys and token exchange.** API-key callers have no token to exchange, so they cannot use
   a group with token exchange: the example Cedar rules refuse them the KServe model (403), and an
   API key whose team may use the premium model gets 400 `invalid request` from agentgateway when

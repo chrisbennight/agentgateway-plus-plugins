@@ -8,8 +8,12 @@
 //! they are ignored in the normal behaviour test run and have a CI job of their own:
 //!
 //! ```sh
-//! cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+//! cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
+//!     --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
 //! ```
+//!
+//! The key rotation test (`rotation.rs`) waits up to half an hour for the gateway to fetch
+//! Keycloak's keys again, so that job skips it and a weekly workflow runs it instead.
 //!
 //! These are the project's end-to-end tests: real sign-ins at Keycloak, real requests through
 //! agentgateway, and checks of what the callers receive, what reaches the model servers, and what
@@ -28,6 +32,7 @@ mod admin;
 mod budgets;
 mod kserve;
 mod prices;
+mod rotation;
 
 use std::path::PathBuf;
 use std::process::Output;

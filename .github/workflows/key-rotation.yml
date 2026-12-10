@@ -1,0 +1,74 @@
+name: Weekly Keycloak key rotation test
+
+# Rotates the signing key at Keycloak in the Compose stack and checks that the running gateway
+# accepts the new key and refuses the retired one, without a restart. agentgateway fetches
+# Keycloak's key set again only every 15 minutes (Keycloak sends no lifetime with it), so the test
+# takes up to about half an hour after the stack is up. That is too long for every push, so it
+# runs here, each week and on request, instead of in the end-to-end job of ci.yml.
+on:
+  schedule:
+    # Tuesdays at 05:41 UTC.
+    - cron: "41 5 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: key-rotation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  key-rotation:
+    name: Signing-key rotation at Keycloak is picked up without a restart
+    runs-on: ubuntu-24.04
+    # Building every image of the stack, then two waits of up to 16 minutes for the gateway.
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Refuse to run an image that agentgateway's release workflow did not sign for this exact
+      # version. The version comes from the tag in the image reference, for example v1.8.1.
+      - name: Verify the agentgateway image signature
+        run: |
+          image="$(cat deploy/agentgateway.image)"
+          # The digest is what Docker runs; without it a moved tag could run an unverified image.
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "deploy/agentgateway.image must pin a digest, such as ...:v1.8.1@sha256:..." >&2; exit 1 ;;
+          esac
+          version="${image%@*}"
+          version="${version##*:}"
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "deploy/agentgateway.image must name a release tag, such as :v1.8.1" >&2; exit 1 ;;
+          esac
+          cosign verify "$image" \
+            --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      # Starts the stack from a clean state with .env.example as the only setting, rotates the
+      # key through Keycloak's admin API, prints how long the gateway took to accept the new key
+      # and to refuse the retired one, and removes everything with `docker compose down -v`. The
+      # test checks that compose.yaml names the image verified above.
+      - run: >-
+          cargo test -p behaviour-tests --locked --test compose -- --ignored --exact
+          rotation::keycloak_key_rotation_is_picked_up_without_a_restart --nocapture
+        # Ends the test well before the job's limit, so the step below still runs.
+        timeout-minutes: 80
+      # The test removes its stack itself, also when it fails, but not when the run is cancelled
+      # or times out. Print the logs of any stack left behind and remove it.
+      - name: Remove any stack a cancelled run left behind
+        if: always()
+        run: |
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-test-); do
+            # Failing to read the logs must not stop the stack being removed.
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              down --volumes --remove-orphans
+          done
