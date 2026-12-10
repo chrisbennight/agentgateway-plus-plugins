@@ -6,6 +6,12 @@
 # the file would make rustup download development-only components.
 FROM docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa AS build
 WORKDIR /src
+# cargo-auditable records the crates compiled into a binary inside the binary itself, so the
+# image's SBOM and the release's vulnerability scan list them; without it they see only the
+# Debian packages of the runtime image. Installed before the sources are copied, so the layer
+# is reused until this version changes.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo install cargo-auditable --version 0.7.8 --locked
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The caches are shared by every Rust image in this repository; `locked` makes builds that
@@ -16,7 +22,7 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     find crates -type f -exec touch {} + \
-    && cargo build --release --locked -p companion \
+    && cargo auditable build --release --locked -p companion \
     && cp target/release/companion /companion
 
 # Minimal runtime: C runtime libraries only, no shell, running as an unprivileged user.
