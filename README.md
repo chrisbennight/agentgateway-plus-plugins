@@ -36,6 +36,8 @@ Early development: the first working slice runs with Docker Compose (see below).
 [issue #1](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/1), and
 [docs/design.md](docs/design.md) covers the design, what agentgateway already provides, what this
 project builds, and the agentgateway behaviours the design relies on.
+[docs/upgrading-agentgateway.md](docs/upgrading-agentgateway.md) is the procedure for upgrading
+agentgateway, and the upstream changes to watch.
 
 ## Run the stack
 

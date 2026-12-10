@@ -299,7 +299,8 @@ the other items, such as token exchange and custom prices.
   mode. The admin port is bound to localhost.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
-  Every upgrade runs the behaviour tests first.
+  Every upgrade runs the behaviour tests first and follows
+  [the upgrade procedure](upgrading-agentgateway.md).
 
 ## Sending each model to its own server group
 
