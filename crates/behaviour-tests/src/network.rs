@@ -3,7 +3,9 @@
 //! Every upstream a test configures is a fake in the test process, which the gateway reaches at
 //! [`HOST_FROM_GATEWAY`](crate::HOST_FROM_GATEWAY). Nothing else should be reachable, so an
 //! agentgateway upgrade that starts making connections of its own (for example to fetch a price
-//! list or report usage) makes a test fail instead of passing unnoticed.
+//! list or report usage) cannot reach the internet: a feature that depends on such a connection
+//! fails in the tests. An attempt the gateway quietly ignores fails no test by itself, but the
+//! firewall counts it (see `Gateway::refused_packets`).
 //!
 //! Each gateway runs inside a network that a small holder container owns (the Kubernetes `pause`
 //! image, pinned in `deploy/test-network-holder.image`). Before the gateway starts, a one-off
