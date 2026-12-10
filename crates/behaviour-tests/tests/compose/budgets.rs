@@ -238,7 +238,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
             1,
         ),
     );
-    stack.gateway_config = Some(gateway_config.clone());
+    stack.gateway_config = Some(gateway_config);
 
     // The example companion settings with this test's budgets in place of the example's.
     let settings = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
@@ -253,6 +253,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     );
     let pinned = std::fs::read_to_string(repository().join("deploy/agentgateway.image"))
         .expect("deploy/agentgateway.image");
+    // The second agentgateway loads the same copy the configuration check approved as the first.
     let override_text = format!(
         "services:\n\
          \x20 postgres:\n\
@@ -265,12 +266,9 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
          \x20       read_only: true\n\
          \x20 agentgateway-2:\n\
          \x20   image: {image}\n\
-         \x20   command: [\"--file\", \"/etc/agentgateway/config.yaml\"]\n\
+         \x20   command: [\"--file\", \"/etc/agentgateway/approved/config.yaml\"]\n\
          \x20   volumes:\n\
-         \x20     - type: bind\n\
-         \x20       source: {gateway}\n\
-         \x20       target: /etc/agentgateway/config.yaml\n\
-         \x20       read_only: true\n\
+         \x20     - approved-gateway-config:/etc/agentgateway/approved:ro\n\
          \x20     - probe:/probe:ro\n\
          \x20   secrets:\n\
          \x20     - source: keycloak-client-secret\n\
@@ -288,7 +286,6 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
          \x20       condition: service_healthy\n",
         settings = settings_path.display(),
         image = pinned.trim(),
-        gateway = gateway_config.display(),
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();

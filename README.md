@@ -85,10 +85,15 @@ Before agentgateway starts, a configuration check
 ([`crates/gateway-config-check`](crates/gateway-config-check/src/lib.rs)) refuses a configuration
 that would weaken the checks, or whose prices differ from our price list
 ([`examples/companion/prices.toml`](examples/companion/prices.toml)), naming the setting, and
-agentgateway then does not start. The check
-runs only at `docker compose up`: agentgateway reloads edits to its configuration file while it
-runs, and those edits are not checked. Stop the stack (`docker compose down`) before editing the
-file, then start it again with `docker compose up --wait`. Cedar policies, by contrast, change
+agentgateway then does not start. agentgateway runs only a configuration the check approved: the
+check writes an exact copy of the file it passed into a volume, and agentgateway loads that copy,
+never the file on the host. So editing the file while the stack runs changes nothing until the
+check runs again, at the next `docker compose up`; to put an edit in use, run
+`docker compose run --rm gateway-config-check && docker compose restart agentgateway`, or stop
+the stack and start it again. If the check refuses the edit, it also removes the previous copy, and
+agentgateway is not started, nor can it be restarted, until a file passes. A running agentgateway
+keeps the configuration it last loaded. `docker compose restart agentgateway` alone does not run
+the check: it loads the last copy the check approved. Cedar policies, by contrast, change
 who may use which model without touching agentgateway: edit the policy files or
 the schema in [`examples/cedar`](examples/cedar/README.md) (the stack mounts the whole
 directory, so a file an editor replaces is seen too) and run

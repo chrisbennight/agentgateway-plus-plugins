@@ -575,9 +575,12 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   done. Every request still needs a verified token with an admin or viewer claim: a request
   without one from another container gets 401 (`compose::admin` stack test). Keep the admin
   port off networks shared with anything not trusted to try tokens against it.
-- **Editing the configuration file of a running gateway.** agentgateway reloads edits without
-  the configuration check, which runs only when the stack starts (see `compose.yaml`). Changing
-  the file needs access to the host, and the stack should be stopped to change it.
+- **Changing the configuration agentgateway loads without the check.** In the Compose stack,
+  agentgateway loads only a copy of its configuration file that the configuration check approved,
+  from a volume it mounts read-only (see `compose.yaml`), so an edit to the file on the host
+  reaches it only through the check. Anyone who can write to that volume, which needs Docker
+  access on the host, can still change what agentgateway loads; so can a deployment that mounts
+  the file agentgateway loads directly.
 - **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
   path to a model, but its admin console can change which roles and teams a user's token claims.
   Its demo administrator password must be replaced outside local testing.
