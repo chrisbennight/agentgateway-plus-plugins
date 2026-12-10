@@ -109,12 +109,50 @@ checks the same for the premium chat server and the KServe server through the ga
 ### Signing keys and rotation
 
 The realm has one RSA signing key provider, `rsa-signing-1`. agentgateway reads the key set from
-`http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs` and refreshes it every 15
-minutes: Keycloak answers with `Cache-Control: no-cache` and no `Expires` header, so agentgateway
-keeps its default (checked on 2026-12-09). To rotate, add a second `rsa-generated` key provider with a higher priority
-(in the admin console: Realm settings, Keys, Providers): new tokens are signed with the new key
-while the old key stays published, so tokens already issued keep working. Once they have expired
-(5 minutes here) and the gateway has refreshed its key set, disable or delete the old provider.
+`http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs` when it starts and fetches it
+again every 15 minutes, without a restart. Keycloak answers the key set with
+`Cache-Control: no-cache` and no `Expires` header, so agentgateway keeps its default of 15 minutes
+(checked on 2026-12-09, and again by the key rotation test below).
+
+**How long a rotation takes to reach the gateway.** Up to 15 minutes, both for a new key and for
+a removed one. Until the gateway's next fetch, it refuses tokens signed with a key it has not
+seen yet, with 401, and keeps accepting tokens signed with a key Keycloak no longer publishes.
+Measured on 2026-12-10 with the Compose stack (Keycloak 26.8.2, agentgateway 1.8.1): a new key
+was accepted 15 minutes 1 second after it was added, and a removed key was refused 14 minutes 57
+seconds after it was removed.
+
+**Rotate without refusing anyone.** Publish the new key before Keycloak signs with it:
+
+1. Add a second `rsa-generated` key provider with a *lower* priority than the current one (in the
+   admin console: Realm settings, Keys, Providers; or `POST /admin/realms/<realm>/components`).
+   Keycloak publishes its key at once but keeps signing with the current one.
+2. Wait at least 15 minutes, so the gateway has fetched the new key.
+3. Raise the new provider's priority above the old one. New tokens are signed with the new key,
+   which the gateway already holds; tokens signed with the old key keep working, because Keycloak
+   still publishes it.
+4. Once every token signed with the old key has expired (5 minutes in this realm), disable or
+   delete the old provider. The gateway stops accepting the old key at its next fetch, up to 15
+   minutes later. If the old key leaked, delete it at once and accept that window.
+
+Adding the new provider with a higher priority straight away (as the test does) also works, but
+tokens Keycloak signs with the new key are refused until the gateway's next fetch, up to 15
+minutes later. Steps 1 and
+3 were checked by hand on 2026-12-10: a lower-priority key was published and not used for
+signing, and raising its priority made Keycloak sign with it.
+
+**Shorten the wait.** agentgateway fetches the key set again when the answer's
+`Cache-Control: max-age` runs out, but at most once a minute (tested in the behaviour tests).
+Keycloak 26.8.2 sends `no-cache` instead, and the example sets nothing that changes it, so to
+shorten the wait for Keycloak, put a reverse proxy in front of the key set address that replaces the answer's `Cache-Control` with,
+for example, `max-age=60`, and point `jwtAuth.jwks.url` at the proxy. An identity provider that
+sends `max-age` itself is followed without a proxy, down to the one-minute limit. Each fetch is
+one request from each gateway instance, so a short lifetime costs the identity provider little.
+
+The end-to-end test
+[`rotation::keycloak_key_rotation_is_picked_up_without_a_restart`](../../crates/behaviour-tests/README.md#compose-stack-tests)
+rotates the key in the Compose stack through the admin API and checks both steps within 16
+minutes each. It runs every week in the workflow
+[`key-rotation.yml`](../../.github/workflows/key-rotation.yml), which can also be started by hand.
 
 ## Configure token exchange with Keycloak
 

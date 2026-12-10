@@ -264,7 +264,11 @@ jobs:
       # The companion image starts, becomes healthy, and restarts on the same database.
       - run: docker pull --quiet "$(cat deploy/postgres-test.image)"
       - run: crates/companion/container-test.sh "$AGW_PLUS_COMPANION_IMAGE"
-      - run: cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+      # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
+      # in key-rotation.yml instead.
+      - run: >-
+          cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
         env:
           AGW_PLUS_TEST_COMPOSE_FILE: ${{ github.workspace }}/deploy/compose/published-images.yaml
         # Ends the tests well before the job's limit, so the step below still runs.

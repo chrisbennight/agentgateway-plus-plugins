@@ -51,7 +51,18 @@ companion service writes to the audit log and the spend ledger. CI runs them on 
 pull request. Run them locally from the repository root with one command:
 
 ```sh
-cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
+    --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
+```
+
+The command skips one end-to-end test: signing-key rotation at Keycloak, which waits up to half
+an hour for the gateway to fetch Keycloak's keys again. The workflow
+[`key-rotation.yml`](.github/workflows/key-rotation.yml) runs it every week, and can be started
+by hand from the Actions tab. Run it locally with:
+
+```sh
+cargo test -p behaviour-tests --locked --test compose -- --ignored --exact \
+    rotation::keycloak_key_rotation_is_picked_up_without_a_restart --nocapture
 ```
 
 They need Docker with Compose, take several minutes (most of it building the images on the first

@@ -117,11 +117,16 @@ Run each command from the repository root. `NEW` is the release tag being consid
 6. **Run the end-to-end tests**, which build and start the whole Compose stack:
 
    ```sh
-   cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+   cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
+       --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
    ```
 
    These include the configuration check refusing each forbidden setting by name, and agentgateway
    refusing to start when the check fails.
+
+   Then start the workflow `key-rotation.yml` by hand on the upgrade branch (Actions, "Weekly
+   Keycloak key rotation test", Run workflow). It checks, in about half an hour, that the new
+   release still picks up a signing key rotated at Keycloak without a restart.
 
 7. **Confirm the configuration loads without warnings.** The behaviour test
    `examples::example_configuration_loads_and_refuses_unchecked_requests` (run in step 5) starts
