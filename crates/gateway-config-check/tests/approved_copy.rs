@@ -1,10 +1,13 @@
 //! The approved copy: the check writes exactly the file it approved, atomically, and no outcome
 //! but approval leaves a copy behind, so agentgateway can only load a file the check passed.
+//! Writing a copy is supported on Unix only.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use gateway_config_check::approved;
 
@@ -44,14 +47,23 @@ fn names(directory: &Path) -> Vec<String> {
 
 /// Runs the built check with the example price list on `config`, writing the copy to `output`.
 fn check(config: &Path, output: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gateway-config-check"))
+    check_command(config, output)
+        .output()
+        .expect("the check runs")
+}
+
+/// The command [`check`] runs, not yet started.
+fn check_command(config: &Path, output: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-config-check"));
+    command
         .arg("--prices")
         .arg(repository_file("examples/companion/prices.toml"))
         .arg("--output")
         .arg(output)
         .arg(config)
-        .output()
-        .expect("the check runs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
 }
 
 /// The example configuration, which keeps every rule.
@@ -67,6 +79,9 @@ fn forbidden() -> Vec<u8> {
         .replacen("failureMode: deny", "failureMode: allow", 1)
         .into_bytes()
 }
+
+/// The lock file every run on the copy `config.yaml` takes.
+const LOCK: &str = ".config.yaml.lock";
 
 #[test]
 fn an_approved_file_is_copied_byte_for_byte_and_readable_by_all() {
@@ -90,7 +105,11 @@ fn an_approved_file_is_copied_byte_for_byte_and_readable_by_all() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o644);
-    assert_eq!(names(&copies), ["config.yaml"], "no temporary file is left");
+    assert_eq!(
+        names(&copies),
+        [LOCK, "config.yaml"],
+        "no temporary file is left"
+    );
 }
 
 #[test]
@@ -145,33 +164,109 @@ fn the_copy_cannot_replace_a_file_the_check_reads() {
     assert_eq!(fs::read(&prices).expect("price list"), before);
 }
 
+/// An allowed run and a refused run started while it is still going: the refused one waits for
+/// the allowed one, finishes last, and leaves no copy. The allowed run reads its file from a
+/// named pipe, so it holds its turn until the test writes the file; without the turns, the
+/// refused run would finish first and the allowed run would then publish its copy.
 #[test]
-fn a_temporary_file_left_by_a_stopped_run_is_replaced() {
-    let directory = directory("leftover");
-    let path = directory.join("config.yaml");
-    fs::write(directory.join(".config.yaml.partial"), b"half a fi").expect("leftover");
-    approved::write(&path, b"whole").expect("written");
-    assert_eq!(fs::read(&path).expect("copy"), b"whole");
-    assert_eq!(names(&directory), ["config.yaml"]);
+fn a_refusal_that_finishes_last_leaves_no_copy_from_an_earlier_allowed_run() {
+    let directory = directory("concurrent");
+    let output = directory.join("config.yaml");
+    let pipe = directory.join("allowed.yaml");
+    let made = Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success(), "the named pipe is made");
+    let refused_config = directory.join("refused.yaml");
+    fs::write(&refused_config, forbidden()).expect("forbidden configuration");
+
+    let allowed = check_command(&pipe, &output)
+        .spawn()
+        .expect("the allowed run starts");
+    // The allowed run takes its turn and then waits for its file, which the pipe holds back.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut refused = check_command(&refused_config, &output)
+        .spawn()
+        .expect("the refused run starts");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        refused
+            .try_wait()
+            .expect("the refused run's state")
+            .is_none(),
+        "the refused run waits for the allowed run"
+    );
+
+    fs::write(&pipe, example()).expect("the allowed file is sent");
+    let allowed = allowed.wait_with_output().expect("the allowed run ends");
+    assert_eq!(allowed.status.code(), Some(0), "{allowed:?}");
+    let refused = refused.wait_with_output().expect("the refused run ends");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        !output.exists(),
+        "no approved copy is left after the refusal"
+    );
+    assert_eq!(
+        names(&directory),
+        [LOCK, "allowed.yaml", "refused.yaml"],
+        "no temporary file is left"
+    );
 }
 
 #[test]
-fn a_failed_write_leaves_no_temporary_file() {
+fn a_directory_that_cannot_be_opened_gets_nothing_written() {
+    let directory = directory("unopenable");
+    let config = directory.join("config.yaml");
+    fs::write(&config, example()).expect("configuration");
+    let copies = directory.join("approved");
+    fs::create_dir(&copies).expect("copy directory");
+    // Files can be created in the directory, but it cannot be opened (listed).
+    fs::set_permissions(&copies, fs::Permissions::from_mode(0o300)).expect("permissions");
+    let openable = fs::File::open(&copies).is_ok();
+    let run = check(&config, &copies.join("config.yaml"));
+    fs::set_permissions(&copies, fs::Permissions::from_mode(0o755)).expect("permissions");
+    if openable {
+        // A superuser opens any directory, so there is nothing to test.
+        eprintln!("skipped: this user can open a directory without read permission");
+        return;
+    }
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(names(&copies).is_empty(), "nothing is written: {run:?}");
+}
+
+#[test]
+fn an_input_named_like_a_temporary_file_is_untouched() {
+    let directory = directory("temporary-name");
+    // The name a temporary file of an earlier version of the check had.
+    let config = directory.join(".config.yaml.partial");
+    fs::write(&config, example()).expect("configuration");
+    let output = directory.join("config.yaml");
+    let run = check(&config, &output);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(fs::read(&config).expect("configuration"), example());
+    assert_eq!(fs::read(&output).expect("the copy"), example());
+}
+
+#[test]
+fn a_failed_publish_leaves_no_copy_and_no_temporary_file() {
     let directory = directory("failed");
     // A directory where the copy should go, so the rename fails.
     let path = directory.join("config.yaml");
     fs::create_dir(&path).expect("a directory in the way");
-    assert!(approved::write(&path, b"contents").is_err());
+    let output = approved::Output::lock(&path).expect("locked");
+    assert!(output.publish(b"contents").is_err());
     assert!(path.is_dir());
-    assert_eq!(names(&directory), ["config.yaml"]);
+    assert_eq!(names(&directory), [LOCK, "config.yaml"]);
 }
 
 #[test]
 fn removing_a_copy_that_is_not_there_succeeds() {
     let directory = directory("remove");
     let path = directory.join("config.yaml");
-    approved::remove(&path).expect("nothing to remove");
+    let output = approved::Output::lock(&path).expect("locked");
+    output.remove_previous().expect("nothing to remove");
     fs::write(&path, b"copy").expect("copy");
-    approved::remove(&path).expect("removed");
+    output.remove_previous().expect("removed");
     assert!(!path.exists());
 }

@@ -118,7 +118,9 @@ entry that differs, so the prices agentgateway charges are the list's. The Compo
 fails. Given `--output FILE`, the check writes the bytes it read, unchanged, to `FILE` once every
 rule passes (to a temporary file first, then renamed into place, so a reader never sees part of
 it), and removes any earlier copy there before it starts checking, so a refused file leaves no
-copy at all. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
+copy at all. Runs that write the same `FILE` take turns (each holds a lock on `.NAME.lock` next to
+it for the whole run), so an approval cannot land after a later refusal. Writing a copy is
+supported on Unix only. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
 instead of this file: an edit to this file made while the stack runs reaches agentgateway only
 once the check has run again and passed it, as described in the main
 [README](../../README.md#run-the-stack). Run it by hand with

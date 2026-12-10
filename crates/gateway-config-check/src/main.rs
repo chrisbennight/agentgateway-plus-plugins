@@ -9,16 +9,15 @@
 //! then hold exactly its token prices. Left out, the file's prices are not checked.
 //!
 //! `--output` is where to write the approved copy: the exact bytes of FILE, written only if FILE
-//! keeps every rule, for agentgateway to load instead of FILE. The copy an earlier run wrote there
-//! is removed first, whatever the outcome (see `gateway_config_check::approved`). It must not be
-//! FILE or the price list.
+//! keeps every rule, for agentgateway to load instead of FILE. Runs with the same `--output` take
+//! turns, and the copy an earlier run wrote there is removed first, whatever the outcome (see
+//! `gateway_config_check::approved`). It must not be FILE or the price list. Unix only.
 //!
 //! Exit codes: 0 the file keeps every rule (and its copy is written), 1 it breaks at least one
 //! (each is listed on standard error, naming the setting), 2 a file could not be read or
 //! written, the price list is not valid, or the arguments are wrong.
 
 use std::ffi::OsString;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -73,11 +72,19 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
 }
 
 /// Whether `a` and `b` are the same existing file, under any name.
+#[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
+}
+
+/// Elsewhere `--output` is refused (see [`approved::Output::lock`]) before anything is written.
+#[cfg(not(unix))]
+fn same_file(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 fn main() -> ExitCode {
@@ -86,24 +93,37 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let shown = arguments.path.to_string_lossy().into_owned();
-    if let Some(output) = &arguments.output {
-        let output = Path::new(output);
+    // Held until the run ends, so another run on the same copy waits for this one.
+    let mut output = None;
+    if let Some(path) = &arguments.output {
+        let path = Path::new(path);
         let mut inputs = std::iter::once(&arguments.path).chain(&arguments.prices);
-        if inputs.any(|input| same_file(output, Path::new(input))) {
+        if inputs.any(|input| same_file(path, Path::new(input))) {
             eprintln!(
                 "refusing to write the approved copy over a file the check reads: {}",
-                output.display()
+                path.display()
             );
             return ExitCode::from(2);
         }
+        let locked = match approved::Output::lock(path) {
+            Ok(locked) => locked,
+            Err(error) => {
+                eprintln!(
+                    "cannot prepare the approved copy {}: {error}",
+                    path.display()
+                );
+                return ExitCode::from(2);
+            }
+        };
         // Before anything else, so that no outcome but success leaves an approved copy.
-        if let Err(error) = approved::remove(output) {
+        if let Err(error) = locked.remove_previous() {
             eprintln!(
                 "cannot remove the earlier approved copy {}: {error}",
-                output.display()
+                path.display()
             );
             return ExitCode::from(2);
         }
+        output = Some((locked, path));
     }
     // The bytes are read once: the rules are checked on them, and they are what the approved
     // copy holds, so the copy is exactly the file that was checked even if FILE changes meanwhile.
@@ -140,16 +160,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!("the agentgateway configuration {shown} keeps every rule");
-    if let Some(output) = &arguments.output {
-        let output = Path::new(output);
-        if let Err(error) = approved::write(output, &bytes) {
-            eprintln!(
-                "cannot write the approved copy {}: {error}",
-                output.display()
-            );
+    if let Some((locked, path)) = &output {
+        if let Err(error) = locked.publish(&bytes) {
+            eprintln!("cannot write the approved copy {}: {error}", path.display());
             return ExitCode::from(2);
         }
-        println!("wrote the approved copy {}", output.display());
+        println!("wrote the approved copy {}", path.display());
     }
     ExitCode::SUCCESS
 }
