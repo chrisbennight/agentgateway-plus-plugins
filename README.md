@@ -122,6 +122,8 @@ not route (such as batches and files), and policy engines other than Cedar.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development environment, run the checks, and
 submit a change. Report security problems privately as described in [SECURITY.md](SECURITY.md).
+[RELEASING.md](RELEASING.md) describes how releases publish the signed container images, and how
+to verify them.
 
 ## License
 

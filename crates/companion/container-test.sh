@@ -71,7 +71,9 @@ echo "the companion container is healthy"
 # all of them, so a stale image built from older sources fails here.
 migrations="$(find "$root/crates/companion/src/migrations" -name '*.sql' -exec basename {} \; \
   | sed -E -n 's/^0*([0-9]+)_.*\.sql$/\1/p' | sort -n | paste -sd, - | sed 's/,/, /g')"
-if ! docker logs "$name" 2>&1 | grep -qF "applied=[$migrations] already_applied=[]"; then
+# The logs are read in full first: with pipefail, grep -q stopping early would fail docker logs.
+logs="$(docker logs "$name" 2>&1)"
+if ! grep -qF "applied=[$migrations] already_applied=[]" <<<"$logs"; then
   echo "the first start should apply every migration: $migrations" >&2
   docker logs "$name" >&2
   exit 1
@@ -79,7 +81,9 @@ fi
 
 docker restart "$name" > /dev/null
 wait_until_healthy
-if ! docker logs "$name" 2>&1 | grep -qF "applied=[] already_applied=[$migrations]"; then
+# The logs are read in full first: with pipefail, grep -q stopping early would fail docker logs.
+logs="$(docker logs "$name" 2>&1)"
+if ! grep -qF "applied=[] already_applied=[$migrations]" <<<"$logs"; then
   echo "after a restart every migration should already be applied: $migrations" >&2
   docker logs "$name" >&2
   exit 1
