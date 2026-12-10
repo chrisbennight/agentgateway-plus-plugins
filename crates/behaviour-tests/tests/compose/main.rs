@@ -308,6 +308,17 @@ impl Stack {
         self.compose_ok(&["pull", "--ignore-buildable"]);
     }
 
+    /// The image a service of the stack runs, as Compose reads it, so a test that needs one of
+    /// the stack's images uses exactly the pin in `compose.yaml`.
+    fn service_image(&self, service: &str) -> String {
+        let config: Value = serde_json::from_str(&self.compose_ok(&["config", "--format", "json"]))
+            .expect("Compose prints its configuration as JSON");
+        config["services"][service]["image"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the service {service} names an image"))
+            .to_owned()
+    }
+
     /// The `127.0.0.1:port` address a service's container port is published on.
     fn published(&self, service: &str, port: &str) -> String {
         self.compose_ok(&["port", service, port]).trim().to_owned()
@@ -1310,10 +1321,6 @@ fn audiences(claims: &Value) -> Vec<String> {
     }
 }
 
-/// The busybox image the stack already pins, which the test also runs as a policy service that
-/// answers every question unclearly.
-const BUSYBOX: &str = "docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
-
 /// Test policies, added next to the example ones. The first set takes the KServe model away
 /// from no one but gives it to the support team, and takes the chat model from that team.
 const SUPPORT_SWAP: &str = r#"
@@ -1453,8 +1460,11 @@ fn summary(records: &[Vec<String>]) -> Vec<String> {
 /// Cedar decides who may use which model and which server, through the running stack, with the
 /// example agentgateway configuration unchanged throughout:
 ///
-/// - with the example policies, alice may chat and run the KServe model, and dave may chat but
-///   is refused the KServe model with 403 at the gateway check, before any server;
+/// - with the example policies, every decision they make: dave (support) may chat and embed but
+///   is refused the KServe model with 403 at the gateway check, before any server; bob
+///   (ml-platform) may use the premium model and carol (support, a researcher) is refused it;
+///   alice and carol, researchers, may run the KServe model and bob, who is not one, is refused;
+///   the model list shows carol the KServe model and not the premium one, and dave neither;
 /// - a changed policy file, put in use with SIGHUP to the policy service, swaps that: dave is now
 ///   refused the chat model with 403 before any server and may run the KServe model; an invalid
 ///   policy file is refused and the previous set kept;
@@ -1485,6 +1495,13 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
         std::fs::copy(&path, policies.join(path.file_name().expect("a file name")))
             .expect("copy an example policy");
     }
+    // The BusyBox image the stack already pins (for its volume setup), run as a policy service
+    // that answers every question unclearly.
+    let busybox = stack.service_image("volume-setup");
+    assert!(
+        busybox.contains("busybox") && busybox.contains("@sha256:"),
+        "the stack pins BusyBox by digest: {busybox}"
+    );
     let unclear = "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\
                    Content-Length: 20\\r\\nConnection: close\\r\\n\\r\\n{\\\"decision\\\":\\\"maybe\\\"}";
     let override_text = format!(
@@ -1501,7 +1518,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
          \x20       target: /etc/cedar-pdp/test-policies\n\
          \x20       read_only: true\n\
          \x20 unclear-policy-service:\n\
-         \x20   image: {BUSYBOX}\n\
+         \x20   image: {busybox}\n\
          \x20   profiles: [unclear-policy-service]\n\
          \x20   command: [\"nc\", \"-lk\", \"-p\", \"8180\", \"-e\", \"printf\", \"{unclear}\"]\n\
          \x20   networks:\n\
@@ -1526,6 +1543,8 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     let dave = token(&keycloak, "dave").await;
     let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
     let embed = json!({"model": "general-embed", "input": "Hi"});
+    let premium =
+        json!({"model": "frontier-large", "messages": [{"role": "user", "content": "Hi"}]});
     let infer = json!({"inputs": [{
         "name": "input-0", "shape": [3], "datatype": "FP32", "data": [1.5, 2.0, -0.25],
     }]});
@@ -1533,13 +1552,20 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     let embed_path = "/v1/embeddings";
     let infer_path = "/v2/models/fraud-detector/infer";
 
-    // The example policies.
+    // The example policies, each decision of examples/cedar/README.md: everyone may use the
+    // general models; only the ml-platform team may use the premium model, whatever the roles;
+    // only researchers may run the KServe model, whatever the team.
     let cutoff = last_audit_id(&stack);
     for (who, token, path, body, expected) in [
         ("alice", &alice, chat_path, &chat, StatusCode::OK),
         ("alice", &alice, infer_path, &infer, StatusCode::OK),
         ("dave", &dave, chat_path, &chat, StatusCode::OK),
+        ("dave", &dave, embed_path, &embed, StatusCode::OK),
         ("dave", &dave, infer_path, &infer, StatusCode::FORBIDDEN),
+        ("bob", &bob, chat_path, &premium, StatusCode::OK),
+        ("carol", &carol, chat_path, &premium, StatusCode::FORBIDDEN),
+        ("carol", &carol, infer_path, &infer, StatusCode::OK),
+        ("bob", &bob, infer_path, &infer, StatusCode::FORBIDDEN),
     ] {
         let (status, answer) = post(&gateway, path, token, body.clone()).await;
         assert_eq!(status, expected, "{who} on {path}: {answer}");
@@ -1554,11 +1580,49 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
             "server kserve-fraud-primary ml-platform fraud-detector t 200 permitted",
             "gateway - support general-chat t 200 permitted",
             "server general-primary support general-chat t 200 permitted",
+            "gateway - support general-embed t 200 permitted",
+            "server general-primary support general-embed t 200 permitted",
             "gateway - support fraud-detector f 403 no_permitting_policy",
+            "gateway - ml-platform frontier-large t 200 permitted",
+            "server premium ml-platform frontier-large t 200 permitted",
+            "gateway - support frontier-large f 403 no_permitting_policy",
+            "gateway - support fraud-detector t 200 permitted",
+            "server kserve-fraud-primary support fraud-detector t 200 permitted",
+            "gateway - ml-platform fraud-detector f 403 no_permitting_policy",
         ],
         "the example policies: {records:?}"
     );
     let example_version = records[0][8].clone();
+
+    // The model list follows the same rules: carol, a researcher in the support team, sees the
+    // KServe model but not the premium one, and dave, in the same team without the role, sees
+    // neither.
+    for (who, token, expected) in [
+        (
+            "carol",
+            &carol,
+            &["fraud-detector", "general-chat", "general-embed"][..],
+        ),
+        ("dave", &dave, &["general-chat", "general-embed"][..]),
+    ] {
+        let response = client()
+            .get(format!("http://{gateway}/v1/models"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("the gateway answers");
+        let status = response.status();
+        let body = response.text().await.expect("body");
+        assert_eq!(status, StatusCode::OK, "{who} lists the models: {body}");
+        let list: Value = serde_json::from_str(&body).expect("a JSON list");
+        let models: Vec<&str> = list["data"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|model| model["id"].as_str().expect("an id"))
+            .collect();
+        assert_eq!(models, expected, "{who} lists the models");
+    }
 
     // A changed policy file, put in use without touching agentgateway. The reload takes effect
     // once the policy service has handled the signal, so the test waits for dave's chat to be

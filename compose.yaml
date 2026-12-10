@@ -36,8 +36,9 @@
 #
 # Images: the project's services and the example servers are built from their Dockerfiles in
 # this repository, again on every `up` (`pull_policy: build`; unchanged layers come from the build
-# cache), so an image built from another checkout is never reused. Every pulled image is pinned
-# by digest. The agentgateway image is the one in
+# cache), so an image built from another checkout is never reused. Every pulled image, here and
+# in the Dockerfiles, is pinned by digest, and Renovate (renovate.json) proposes new tags and
+# digests as pull requests. The agentgateway image is the one in
 # deploy/agentgateway.image, the single place the project pins it. Compose cannot read an image
 # reference from a file, so it is repeated below, and a test
 # (`compose::compose_runs_the_pinned_agentgateway_image` in crates/behaviour-tests) fails if the

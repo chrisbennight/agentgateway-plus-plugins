@@ -2,6 +2,18 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "docker:pinDigests"],
   "minimumReleaseAge": "7 days",
+  "description": "ignorePaths repeats the list config:recommended sets, without **/examples/**: the example images (Keycloak, the KServe model server, the mock model server) run in the Compose stack, so their pinned images must be kept current too.",
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/bower_components/**",
+    "**/vendor/**",
+    "**/__tests__/**",
+    "**/test/**",
+    "**/tests/**",
+    "**/__fixtures__/**",
+    "**/.mise/locks/**",
+    "**/.config/mise/locks/**"
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -14,6 +26,21 @@
     }
   ],
   "packageRules": [
+    {
+      "description": "Container images. The registries give Renovate no date for a digest (a new build of the same tag, such as a base image's security fixes) and none for many tags, and Renovate would hold every such update forever. Updates with a date still wait seven days; those without one are proposed at once, never merged automatically, and merged by a person only after the pull request's CI has built every image and run the behaviour and end-to-end tests with them. The agentgateway rule below comes later, so it still decides agentgateway's own updates.",
+      "matchDatasources": ["docker"],
+      "automerge": false,
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "prBodyNotes": [
+        "Container images without a release date in their registry are not held for seven days. Merge only once the image builds, the behaviour tests, and the end-to-end tests have passed."
+      ]
+    },
+    {
+      "description": "Every digest-only image update in one pull request.",
+      "matchDatasources": ["docker"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "container image digests"
+    },
     {
       "description": "agentgateway: one pull request that updates every file pinning it (deploy/agentgateway.image and compose.yaml), never merged automatically. GHCR gives Renovate no release dates, so Renovate cannot hold the update for seven days itself and would otherwise hold it forever; the CI job that checks the pinned release's age on GitHub enforces the seven days instead.",
       "matchDepNames": ["ghcr.io/agentgateway/agentgateway"],

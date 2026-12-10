@@ -93,8 +93,9 @@ who may use which model without touching agentgateway: edit the policy files or
 the schema in [`examples/cedar`](examples/cedar/README.md) (the stack mounts the whole
 directory, so a file an editor replaces is seen too) and run
 `docker compose kill --signal SIGHUP cedar-pdp`; a policy set that fails its checks is refused
-and the previous one kept. Stop the stack and remove all its data
-with `docker compose down -v`. Changes made in the Keycloak admin console are lost whenever the
+and the previous one kept. Stop the stack and remove all its containers, networks, and data
+with `docker compose down -v`; the images it built or pulled stay for the next start, and
+`docker compose down -v --rmi all` removes those too. Changes made in the Keycloak admin console are lost whenever the
 Keycloak container is recreated (for example by `docker compose down` and `up`), because Keycloak
 keeps its data inside the container and a new container imports the demo realm fresh.
 
