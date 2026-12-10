@@ -66,6 +66,23 @@ jobs:
       - run: docker pull "$(cat deploy/postgres-test.image)"
       - run: cargo test -p behaviour-tests --locked
 
+  agentgateway-release-age:
+    name: The pinned agentgateway release is at least seven days old
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Renovate opens agentgateway upgrades as soon as they appear, because the image registry
+      # gives it no release dates; this job holds them until the release is a week old. It reads
+      # the date when it runs, so re-run it on an upgrade pull request once the week has passed.
+      - run: deploy/check-agentgateway-release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   companion-image:
     name: Companion service image starts and passes its health check
     runs-on: ubuntu-24.04

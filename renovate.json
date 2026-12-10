@@ -1,5 +1,28 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "docker:pinDigests"],
-  "minimumReleaseAge": "7 days"
+  "minimumReleaseAge": "7 days",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images pinned in plain files under deploy/, one per file, written as image:tag@sha256:digest.",
+      "managerFilePatterns": ["/^deploy/[^/]+\\.image$/"],
+      "matchStrings": [
+        "(?<depName>[^\\s:@]+):(?<currentValue>[^\\s:@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "agentgateway: one pull request that updates every file pinning it (deploy/agentgateway.image and compose.yaml), never merged automatically. GHCR gives Renovate no release dates, so Renovate cannot hold the update for seven days itself and would otherwise hold it forever; the CI job that checks the pinned release's age on GitHub enforces the seven days instead.",
+      "matchDepNames": ["ghcr.io/agentgateway/agentgateway"],
+      "groupName": "agentgateway",
+      "automerge": false,
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "prBodyNotes": [
+        "Follow the upgrade procedure in docs/upgrading-agentgateway.md before merging: read the release notes, and wait for the signature check, the release age check, the behaviour tests, and the end-to-end tests to pass."
+      ]
+    }
+  ]
 }

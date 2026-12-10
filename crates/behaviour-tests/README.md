@@ -90,6 +90,8 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | When a server check refuses an attempt (here the failover attempt), that server receives nothing and the caller gets the check's answer. | `model_groups::a_refused_server_check_keeps_the_request_from_that_server` |
 | | `/v1/embeddings` takes the same path to its group, with the server check, and its OTLP record carries the cost of the priced model and the request id. | `model_groups::embedding_requests_reach_their_group_with_a_server_check_and_a_cost` |
 | | The listener-level check sees the model only in request bodies within `frontendPolicies.http.maxBufferSize`; a larger body is refused. | `model_groups::gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit` |
+| | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
+| | With `config.adminAddr` left out, the admin interface (which has no sign-in) cannot be reached from outside the container, while one set to every interface can; the configuration check accepts a file that leaves the setting out because of this default. | `defaults::admin_interface_left_unset_listens_on_loopback_only` |
 
 ### Matching a cost report to its checks
 
@@ -164,7 +166,6 @@ llm.policies.apiKey`. The `llm` section has a request-level `extAuthz` policy bu
 one, so requests with a Postgres-stored key get the request-level check but no check before each
 server attempt. Keys written in the configuration file under a route's `apiKey` policy do get both,
 so the deployment uses those (see the design).
-| | The example configuration in `examples/agentgateway/config.yaml` loads with no warnings, and refuses requests it cannot check (see [its README](../../examples/agentgateway/README.md)). | `examples::example_configuration_loads_and_refuses_unchecked_requests` |
 
 ### Reading the token type from CEL
 

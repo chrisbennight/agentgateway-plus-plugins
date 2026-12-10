@@ -8,6 +8,7 @@ mod backend_checks;
 mod budget_refusals;
 mod config_reload;
 mod cost_reports;
+mod defaults;
 mod embeddings;
 mod examples;
 mod ext_authz_failure;
