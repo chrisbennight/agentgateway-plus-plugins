@@ -15,7 +15,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 
-use crate::ledger::ChargedRequest;
+use crate::ledger::{ChargedRequest, Owners};
 use crate::money::NANOS_PER_DOLLAR;
 
 /// Which check: before a route is chosen, or before a server attempt.
@@ -254,7 +254,8 @@ impl Default for Metrics {
         let tokens = Family::<TokenLabels, Counter>::default();
         registry.register(
             "tokens",
-            "Input and output tokens of charged requests, by user, team, organization, and model",
+            "Input and output tokens of allowed requests, with or without a cost, by user, team, \
+             organization, and model",
             tokens.clone(),
         );
         let ready = Gauge::default();
@@ -325,17 +326,31 @@ impl Metrics {
             .get_or_create(&labels)
             .inc_by(request.cost_nanos as f64 / NANOS_PER_DOLLAR as f64);
         self.charged_requests.get_or_create(&labels).inc();
-        for (kind, count) in [
-            (TokenKind::Input, request.input_tokens),
-            (TokenKind::Output, request.output_tokens),
-        ] {
+        self.count_tokens(
+            &request.owners,
+            &request.model,
+            request.input_tokens,
+            request.output_tokens,
+        );
+    }
+
+    /// Counts a request's tokens, those the report gives, whether or not it was charged.
+    pub fn count_tokens(
+        &self,
+        owners: &Owners,
+        model: &Option<String>,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        for (kind, count) in [(TokenKind::Input, input), (TokenKind::Output, output)] {
             if let Some(count) = count.and_then(|count| u64::try_from(count).ok()) {
                 self.tokens
                     .get_or_create(&TokenLabels {
-                        user: labels.user.clone(),
-                        team: labels.team.clone(),
-                        organization: labels.organization.clone(),
-                        model: labels.model.clone(),
+                        user: text(&owners.user),
+                        team: text(&owners.team),
+                        organization: text(&owners.org),
+                        model: text(model),
                         kind,
                     })
                     .inc_by(count);
@@ -384,7 +399,6 @@ mod tests {
 
     #[test]
     fn spending_is_counted_by_owner_and_model() {
-        use crate::ledger::Owners;
         let metrics = Metrics::default();
         let request = ChargedRequest {
             owners: Owners {

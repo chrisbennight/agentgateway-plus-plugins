@@ -34,7 +34,9 @@ url = "http://cedar-pdp:8180"
 timeout_ms = 150
 
 # Budget periods start in this time zone: hours, days (midnight), weeks (Monday), and months
-# (the first). Every instance of the service must use the same one.
+# (the first). Every instance of the service must use the same one. If it changes, a period that
+# then starts at another moment begins again from zero; one that starts at the same moment (an
+# hour in UTC and in Europe/Berlin, say) keeps what it has spent.
 [budgets]
 time_zone = "UTC"
 

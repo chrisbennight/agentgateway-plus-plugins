@@ -163,7 +163,9 @@ pub const BUDGET_READ: &str =
 /// Each budget's usage row is looked up by the exact start of its current period, the same start
 /// a charge writes to. Any other row (an earlier period, a later one written by an instance
 /// whose clock runs ahead, or a row named by boundaries of a time zone used before) does not
-/// count, so after a change of time zone the current periods start afresh, and reads and charges
+/// count. Rows are keyed by the moment a period starts, so after a change of time zone a period
+/// whose start moves begins again from zero, one whose start is the same moment in both zones
+/// keeps its spending, and reads and charges
 /// still agree.
 ///
 /// A budget the code cannot read fails the whole read, so its owner's checks are refused rather
@@ -548,6 +550,35 @@ fn usage_additions(
         }
     }
     Ok(additions)
+}
+
+/// The caller and model of each request id in `$1` that the gateway check and a server check
+/// allowed.
+pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model
+     FROM audit_log a
+     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
+       AND EXISTS (SELECT 1 FROM audit_log s
+                   WHERE s.request_id = a.request_id AND s.point = 'server' AND s.allowed)";
+
+/// Whom each request was made by, and for which model, by request id, as the gateway allow
+/// recorded them; only for requests a server check allowed, as for charges.
+pub async fn callers_of(
+    pool: &Pool,
+    request_ids: &[&str],
+) -> Result<HashMap<String, (Owners, Option<String>)>, Error> {
+    let client = pool.get().await?;
+    let statement = client.prepare_cached(CALLERS_OF).await?;
+    let rows = client.query(&statement, &[&request_ids]).await?;
+    let mut callers = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let owners = Owners {
+            user: row.try_get(1)?,
+            team: row.try_get(2)?,
+            org: row.try_get(3)?,
+        };
+        callers.insert(row.try_get::<_, String>(0)?, (owners, row.try_get(4)?));
+    }
+    Ok(callers)
 }
 
 /// Seconds since the epoch, rounded down.

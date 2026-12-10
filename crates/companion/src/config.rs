@@ -132,7 +132,9 @@ fn default_charge_pool_size() -> usize {
 #[serde(deny_unknown_fields)]
 pub struct BudgetSettings {
     /// The IANA time zone in which hours, days, weeks, and months start, and in which custom
-    /// periods' `start` is read. Every instance must use the same one.
+    /// periods' `start` is read. Every instance must use the same one. After a change, a period
+    /// whose start moves to another moment begins again from zero; one whose start is the same
+    /// moment in both zones keeps its spending.
     #[serde(default = "default_time_zone")]
     pub time_zone: String,
     /// The default budgets of new users, teams, and organizations. When given (even empty), they

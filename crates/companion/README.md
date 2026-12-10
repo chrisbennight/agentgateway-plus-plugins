@@ -384,8 +384,13 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   clocks change, a local day is 23 or 25 hours long. Custom periods count real seconds from their
   `start` (read as a local time in that zone), whatever the clocks do. The time zone database is
   built into the service, so every instance of one build agrees. Every instance must use the same
-  time zone: a charge is added to the period its boundaries name. Changing it starts every
-  current hourly, daily, weekly, and monthly period afresh.
+  time zone: a charge is added to the period its boundaries name. Spending is kept per budget and per period start, as a moment in time. After a change of time
+  zone, a period whose start moves (a day in UTC and a day in India start at different moments)
+  begins again from zero; a period whose start is the same moment in both zones (an hour in UTC and
+  in `Europe/Berlin`, for example) keeps what it has spent.
+  Stored custom periods are not affected, since their boundaries do not depend on the zone; but
+  an initial custom budget's `start` is read in the new zone at the next start, and if that moves
+  its boundaries, a second budget is added beside the old one, which should then be removed.
 - **The refusal says which budget and when it resets**, without naming the owner (an API key's
   caller may not know its team's name):
 
@@ -407,7 +412,8 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   - `budgets.initial` adds each listed budget of a named owner only if that owner has no budget
     with the same period yet, so starting again adds nothing and a budget changed in the database
     is never overwritten. The owner's record is created too, so an owner named here does not also
-    receive the defaults.
+    receive the defaults: it has exactly the budgets listed for it (plus any added in the
+    database), never the defaults of its kind, even when its first request comes later.
 
   Budgets are rows of the `budgets` table (limits in nano-dollars); the admin interface will
   manage them. Until then, change them in the database.
@@ -492,7 +498,7 @@ was recorded under:
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of charged requests, when their report gives them. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of requests a server check allowed, when their report gives them, whether or not the report has a cost. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
 `organization` are empty when the caller has none; `model` is the configured model name. Each
@@ -501,8 +507,12 @@ instance counts the charges it made, from when it started, so sum them across in
 every combination that has spent money, so with many users they are large. Do not drop the `user`
 label while scraping: series that then share their labels overwrite each other and counts are
 lost. To keep fewer series for long, add up with a recording rule instead, such as
-`sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result. A request whose report carries no cost (a model without a price, or a KServe call) is not
-charged and not counted.
+`sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result.
+
+A report without a cost (a model without a price, or a KServe call) is not charged and adds
+nothing to the dollar and charged-request counters, but the tokens it reports are counted, under
+the caller and model of its gateway allow. Nothing records such a report as seen, so one the
+collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, and failed exports.
 

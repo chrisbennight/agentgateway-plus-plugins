@@ -147,7 +147,9 @@ the other items, such as token exchange and custom prices.
 - **Periods.** Each budget has a dollar amount, an owner (a user, team, or organization, or the
   default for new ones), and a period: hour, day, week, month, or a custom length. Periods start at
   fixed boundaries, such as the top of the hour or Monday, in a configured time zone (UTC by
-  default), and spending resets to zero when a period ends.
+  default), and spending resets to zero when a period ends. Spending is kept by the moment a
+  period starts, so after a change of time zone a period whose start moves begins again from
+  zero, and one that starts at the same moment keeps what it has spent.
 - **Overlapping budgets.** One owner can have several budgets, for example $5 per hour and $100 per
   week. Every request counts toward every budget that applies to the caller, including those of
   their team and organization. Each budget resets on its own schedule. A charge counts in the

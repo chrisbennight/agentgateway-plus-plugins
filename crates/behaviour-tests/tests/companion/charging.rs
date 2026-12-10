@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use behaviour_tests::gateway::http_client;
 use behaviour_tests::wait::poll_until;
-use companion::charging::{Receiver, record};
+use companion::charging::{INPUT_TOKENS_ATTRIBUTE, OUTPUT_TOKENS_ATTRIBUTE, Receiver, record};
 use companion::ledger::{Owners, Report, budgets_for, charge};
 use companion::metrics::Metrics;
 use companion::period::{Period, Zone};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use tonic::codec::CompressionEncoding;
 
@@ -340,14 +341,37 @@ fn export(records: Vec<LogRecord>) -> ExportLogsServiceRequest {
     }
 }
 
+/// `record` with its input and output token counts.
+fn with_tokens(mut record: LogRecord, input: i64, output: i64) -> LogRecord {
+    for (key, count) in [
+        (INPUT_TOKENS_ATTRIBUTE, input),
+        (OUTPUT_TOKENS_ATTRIBUTE, output),
+    ] {
+        record.attributes.push(KeyValue {
+            key: key.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::IntValue(count)),
+            }),
+            ..Default::default()
+        });
+    }
+    record
+}
+
 /// The running service accepts a gzip-compressed export on its cost report port, charges it,
-/// and counts it in its metrics; when charging fails, the receiver answers `UNAVAILABLE`, which
-/// the OpenTelemetry Collector retries.
+/// and counts it in its metrics, including the tokens of an allowed request reported without a
+/// cost (which is not charged) but not those of a request no server check allowed; when charging
+/// fails, the receiver answers `UNAVAILABLE`, which the OpenTelemetry Collector retries.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     let database = Database::migrated().await;
     database
-        .execute(&allowed(1, HOUR, Some("alice"), "{}"))
+        .execute(&format!(
+            "{}{}{}",
+            allowed(1, HOUR, Some("alice"), "{}"),
+            allowed(3, HOUR, Some("alice"), "{}"),
+            gateway_decision(4, HOUR, Some("alice"), true)
+        ))
         .await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = companion::server::start(config(&database.url), async {
@@ -378,9 +402,13 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
             .expect("connect")
             .send_compressed(CompressionEncoding::Gzip);
     logs.export(export(vec![
-        record(Some(&id(1)), Some("0.025")),
+        with_tokens(record(Some(&id(1)), Some("0.025")), 11, 7),
         record(None, Some("0.5")),
         record(Some(&id(2)), None),
+        // Allowed, but without a price: its tokens count, nothing is charged.
+        with_tokens(record(Some(&id(3)), None), 9, 4),
+        // Never allowed by a server check: its tokens do not count.
+        with_tokens(record(Some(&id(4)), None), 1_000, 1_000),
     ]))
     .await
     .expect("a gzip export is accepted");
@@ -408,7 +436,10 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     for line in [
         "companion_cost_report_records_total{outcome=\"charged\"} 1",
         "companion_cost_report_records_total{outcome=\"without_id\"} 1",
-        "companion_cost_report_records_total{outcome=\"without_cost\"} 1",
+        "companion_cost_report_records_total{outcome=\"without_cost\"} 3",
+        "companion_charged_requests_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\"} 1",
+        "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"input\"} 20",
+        "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"output\"} 11",
     ] {
         assert!(metrics.contains(line), "{line} missing from\n{metrics}");
     }
