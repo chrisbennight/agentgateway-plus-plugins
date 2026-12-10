@@ -61,8 +61,8 @@ pub enum ReportOutcome {
     WithoutId,
     /// A request id but no cost: an unpriced model, or a request that failed before an answer.
     WithoutCost,
-    /// A request id that the gateway check could not have handed out, or a cost that is not a
-    /// plain decimal or is above the per-request ceiling.
+    /// A request id that the gateway check could not have handed out, or a cost that is present
+    /// but not a non-negative decimal (text or a number) or is above the per-request ceiling.
     Rejected,
 }
 

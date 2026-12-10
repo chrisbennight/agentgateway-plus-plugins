@@ -98,7 +98,7 @@ strict = false                # optional: refuse every model the list does not n
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
 interval_seconds = 15         # optional: how often to compare
 settle_seconds = 60           # optional: how long a report may take; also how long a difference must last
-horizon_seconds = 86400       # optional: how far back the comparison adds up; at least settle + 2 intervals
+horizon_seconds = 86400       # optional: how far back the comparison adds up; at least 2 × settle + 2 intervals
 tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
 
 [admin]                       # optional: the admin interface; left out, there is none
@@ -476,7 +476,8 @@ frontendPolicies:
 - Charging uses a connection pool of its own (`database.charge_pool_size`), so a burst of checks
   cannot keep cost reports from being charged, nor a burst of reports keep checks waiting.
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
-  a cost that is not a plain decimal or is above $10,000, is refused and counted; running totals
+  a cost that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
+  is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
   allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
@@ -537,9 +538,14 @@ completion: the counter grows when a request finishes, and a charge is recorded
   more than agentgateway counted, such as one report charged twice).
 - Differences add up over the whole horizon, so many small losses raise the alert once together
   they pass `tolerance`, newer traffic charged correctly does not hide older losses, and nothing
-  is forgotten until it is older than the horizon. `horizon_seconds` must be at least
-  `settle_seconds` plus two intervals (the settings are refused otherwise), so there is always
-  something to compare; intervals leave the horizon by their end time.
+  is forgotten until it is older than the horizon. `horizon_seconds` must be at least twice
+  `settle_seconds` plus two intervals (the settings are refused otherwise): a loss is compared
+  once its interval is `settle_seconds` old and must then last `settle_seconds` more to raise the
+  alert, so it must still be within the horizon by then. Intervals leave the horizon by their end
+  time.
+- Each round reads the counters first and only then takes the time that ends the interval, so a
+  request the counters include finished before that boundary, and its charge is never dated
+  before the interval its count is in.
 - The alert is raised once the difference has stayed beyond the tolerance for `settle_seconds`,
   and cleared when it is back within it; an error is logged when it is raised and an info line
   when it clears.

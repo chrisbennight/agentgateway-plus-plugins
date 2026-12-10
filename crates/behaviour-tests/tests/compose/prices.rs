@@ -304,8 +304,10 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     })
     .await;
     // Once the report has had time to arrive, the ledger agrees with agentgateway's cost metric:
-    // the duplicate was not charged.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // the duplicate was not charged. An alert needs the interval to settle (8 seconds) and the
+    // difference to last as long again, so this waits twice the settling time, one interval,
+    // and a margin before looking.
+    tokio::time::sleep(Duration::from_secs(2 * 8 + 1 + 3)).await;
     let metrics = companion_metrics(&stack);
     assert_eq!(
         value(&metrics, "companion_reconciliation_alert"),

@@ -71,8 +71,8 @@ pub struct ReconciliationSettings {
     /// must last before it raises the alert.
     #[serde(default = "default_settle")]
     pub settle_seconds: u64,
-    /// How far back the comparison adds up, in seconds: at least `settle_seconds` plus two
-    /// intervals, so there is always something to compare.
+    /// How far back the comparison adds up, in seconds: at least twice `settle_seconds` plus two
+    /// intervals, so a loss can raise the alert before it leaves the horizon.
     #[serde(default = "default_horizon")]
     pub horizon_seconds: u64,
     /// The largest disagreement that raises no alert, in dollars, as text such as `"0.01"`.
@@ -142,13 +142,17 @@ impl ReconciliationSettings {
         if !(1..=86_400).contains(&self.settle_seconds) {
             return Err("reconciliation.settle_seconds must be from 1 to 86400".into());
         }
-        if self.horizon_seconds < self.settle_seconds + 2 * self.interval_seconds
+        // A loss is compared once its interval is settle_seconds old, and must then stay
+        // beyond the tolerance for settle_seconds more before it raises the alert, so it must
+        // stay within the horizon for twice the settling time, plus up to two intervals of
+        // reading delay.
+        if self.horizon_seconds < 2 * self.settle_seconds + 2 * self.interval_seconds
             || self.horizon_seconds > MAX_HORIZON_SECONDS
         {
             return Err(format!(
-                "reconciliation.horizon_seconds must be at least settle_seconds plus two \
-                 intervals, so there is always something to compare, and at most \
-                 {MAX_HORIZON_SECONDS}"
+                "reconciliation.horizon_seconds must be at least twice settle_seconds plus two \
+                 intervals, so a loss can raise the alert before it leaves the horizon, and at \
+                 most {MAX_HORIZON_SECONDS}"
             )
             .into());
         }
@@ -355,6 +359,19 @@ impl Tracker {
     }
 }
 
+/// Reads the counters with `read`, and only once they are read takes the time with `time`, the
+/// boundary of the ledger's interval. A request counted in the snapshot finished before the
+/// boundary, so its charge can never fall before the interval its count is in; a request that
+/// finishes after the snapshot is counted in the next interval, as its charge is.
+pub async fn snapshot_then_time<R, T>(
+    read: impl std::future::Future<Output = Result<R, Error>>,
+    time: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<(R, T), Error> {
+    let readings = read.await?;
+    let at = time.await?;
+    Ok((readings, at))
+}
+
 /// Reads the counters and the ledger, and raises or clears the alert.
 pub struct Reconciler {
     pool: Pool,
@@ -403,8 +420,7 @@ impl Reconciler {
     /// One round: read every gateway (a failure leaves the last reading in place, so the next
     /// interval covers the gap), then compare what has settled.
     async fn round(&mut self) -> Result<(), Error> {
-        let at = self.database_now().await?;
-        let readings = self.read_counters().await?;
+        let (readings, at) = snapshot_then_time(self.read_counters(), self.database_now()).await?;
         if self.tracker.observe(at, readings) {
             self.metrics.reconciliation_skipped.inc();
             tracing::info!(
@@ -794,6 +810,92 @@ agentgateway_other_total 5
         assert!(alert);
     }
 
+    /// At the shortest horizon the settings accept, a single loss still raises the alert before
+    /// it leaves the horizon.
+    #[test]
+    fn at_the_shortest_horizon_a_loss_still_alerts() {
+        let (interval, settle) = (15, 60);
+        let horizon = 2 * settle + 2 * interval;
+        let mut simulation = Simulation::new(settle, horizon);
+        simulation.steady(600, 30, 1);
+        simulation.requests[200].2 = None;
+        let rounds = simulation.run(10, 600, interval);
+        assert!(
+            rounds.iter().any(|(_, _, alert)| *alert),
+            "the loss raised the alert"
+        );
+        // With the horizon the settings used to allow (one settling time plus two intervals),
+        // the same loss leaves the horizon before it has lasted the settling time.
+        let mut short = Simulation::new(settle, settle + 2 * interval);
+        short.steady(600, 30, 1);
+        short.requests[200].2 = None;
+        assert!(
+            short
+                .run(10, 600, interval)
+                .iter()
+                .all(|(_, _, alert)| !*alert),
+            "a shorter horizon forgets the loss first"
+        );
+    }
+
+    /// The counters are read before the time that bounds the ledger's interval is taken.
+    #[tokio::test]
+    async fn the_counters_are_read_before_the_boundary_time_is_taken() {
+        let order = std::sync::Mutex::new(Vec::new());
+        let read = async {
+            order.lock().expect("lock").push("read");
+            Ok::<_, Error>(1)
+        };
+        let time = async {
+            order.lock().expect("lock").push("time");
+            Ok::<_, Error>(2)
+        };
+        let (readings, at) = snapshot_then_time(read, time).await.expect("both");
+        assert_eq!((readings, at), (1, 2));
+        assert_eq!(*order.lock().expect("lock"), ["read", "time"]);
+        // A failed read takes no time and ends the round.
+        let timed = std::sync::atomic::AtomicBool::new(false);
+        let failed = snapshot_then_time(async { Err::<i32, Error>("down".into()) }, async {
+            timed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<i32, Error>(0)
+        })
+        .await;
+        assert!(failed.is_err());
+        assert!(!timed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A request that finishes between a reading and the boundary time: with the boundary taken
+    /// after the snapshot, its count and its charge land in the same interval, so nothing shows
+    /// as an excess.
+    #[test]
+    fn a_request_finishing_around_a_reading_is_compared_on_one_side_only_briefly() {
+        let mut tracker = Tracker::default();
+        let settle = Duration::from_secs(10);
+        let horizon = Duration::from_secs(1_000);
+        tracker.observe(at(0), vec![series(&[])]);
+        // A request finishes at 99.5 (before the snapshot at 100, so it is counted) and is
+        // charged at 100.2, after the snapshot but before the boundary time at 100.5.
+        tracker.observe(
+            at(100) + Duration::from_millis(500),
+            vec![series(&[("", 7)])],
+        );
+        tracker.observe(at(200), vec![series(&[("", 7)])]);
+        let compared = tracker
+            .compared(at(300), settle, horizon)
+            .expect("compared");
+        let charged_at = at(100) + Duration::from_millis(200);
+        let charged: i64 = compared
+            .ranges
+            .iter()
+            .filter(|(start, end)| charged_at >= *start && charged_at < *end)
+            .map(|_| 7)
+            .sum();
+        // The first interval holds both the count and the charge.
+        assert_eq!(compared.counted - charged, 0);
+        let first = (at(0), at(100) + Duration::from_millis(500));
+        assert!(charged_at >= first.0 && charged_at < first.1);
+    }
+
     #[test]
     fn intervals_are_dropped_by_their_end() {
         let mut tracker = Tracker::default();
@@ -830,10 +932,10 @@ agentgateway_other_total 5
         assert_eq!(checked.settle, Duration::from_secs(60));
         assert_eq!(checked.horizon, Duration::from_secs(86_400));
         assert_eq!(checked.tolerance_nanos, 10_000_000);
-        // The shortest horizon: the settling time plus two intervals.
+        // The shortest horizon: twice the settling time plus two intervals.
         settings(
             "gateways = [\"http://a:1/\"]\ninterval_seconds = 10\nsettle_seconds = 60\n\
-             horizon_seconds = 80",
+             horizon_seconds = 140",
         )
         .expect("valid");
         for (text, expected) in [
@@ -853,7 +955,7 @@ agentgateway_other_total 5
             ),
             (
                 "gateways = [\"http://a:1/\"]\ninterval_seconds = 10\nsettle_seconds = 60\n\
-                 horizon_seconds = 79",
+                 horizon_seconds = 139",
                 "horizon_seconds",
             ),
             (
