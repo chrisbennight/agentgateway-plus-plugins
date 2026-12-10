@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Our price list, which the configuration's prices must equal.
+price-list = { path = "../price-list", version = "0.1.0" }
 # A maintained YAML 1.2 parser that resolves anchors and aliases as agentgateway does. Without the
 # default `encoding` feature: the configuration is UTF-8 text.
 yaml-rust2 = { version = "0.13.2", default-features = false }

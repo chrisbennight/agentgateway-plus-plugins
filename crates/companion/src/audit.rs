@@ -130,6 +130,8 @@ pub struct AuditLog {
     health: Arc<AuditHealth>,
     pool: Pool,
     metrics: Arc<Metrics>,
+    /// The version of the price list in force, written into every record that does not name one.
+    price_version: Option<Arc<str>>,
 }
 
 impl AuditLog {
@@ -152,7 +154,23 @@ impl AuditLog {
             health,
             pool,
             metrics,
+            price_version: None,
         }
+    }
+
+    /// Writes `version`, the version of the price list in force, into every record that does not
+    /// name one, so each decision can be traced to the prices that applied when it was made.
+    pub fn with_price_version(mut self, version: Option<&str>) -> Self {
+        self.price_version = version.map(Arc::from);
+        self
+    }
+
+    /// `record` with the price list's version, unless it names one already.
+    fn stamped(&self, mut record: AuditRecord) -> AuditRecord {
+        if record.price_version.is_none() {
+            record.price_version = self.price_version.as_deref().map(str::to_owned);
+        }
+        record
     }
 
     /// Whether the writers can write, for readiness.
@@ -167,7 +185,11 @@ impl AuditLog {
     /// the queue; such groups are rare, so they gain little from sharing a commit.
     pub async fn record_together(&self, records: &[AuditRecord]) -> Result<(), Error> {
         self.metrics.audit_statements.inc();
-        let written = insert(&self.pool, records).await;
+        let records: Vec<AuditRecord> = records
+            .iter()
+            .map(|record| self.stamped(record.clone()))
+            .collect();
+        let written = insert(&self.pool, &records).await;
         let count = records.len() as u64;
         match &written {
             Ok(()) => {
@@ -190,7 +212,7 @@ impl AuditStage for AuditLog {
     async fn record(&self, record: AuditRecord) -> Result<(), Error> {
         let (waiter, done) = oneshot::channel();
         self.sender
-            .send((record, waiter))
+            .send((self.stamped(record), waiter))
             .await
             .map_err(|_| "the audit log writers have stopped")?;
         match done.await {

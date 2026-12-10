@@ -29,6 +29,9 @@
 //! - nothing the check cannot read with certainty: one YAML document, no merge keys (`<<`), and
 //!   only the top-level sections it knows.
 //!
+//! Given our price list, [`check_prices`] also refuses a file whose prices
+//! (`config.modelCatalog`) are not exactly the price list's token prices (see [`prices`]).
+//!
 //! Each problem names the setting by its path in the file, such as
 //! `gateways.default.extAuthz.failureMode`, and never repeats the value written there.
 //!
@@ -40,6 +43,10 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use yaml_rust2::{Yaml, YamlLoader};
+
+pub mod prices;
+
+pub use prices::check_prices;
 
 /// One broken rule: the setting's path in the file and what is wrong with it.
 #[derive(Debug, Clone, PartialEq, Eq)]

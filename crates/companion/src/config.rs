@@ -44,6 +44,12 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
+    /// Our price list, and whether models it does not name are refused (see
+    /// [`crate::prices`]). Without it, records name no price version.
+    pub prices: Option<crate::prices::PriceSettings>,
+    /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
+    /// it, no comparison is made.
+    pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
     /// The admin interface. Left out, the service runs without one.
     pub admin: Option<AdminSettings>,
     #[serde(default)]
@@ -531,6 +537,9 @@ impl Config {
             }
         }
         crate::budgets::Budgets::from_settings(&self.budgets)?;
+        if let Some(reconciliation) = &self.reconciliation {
+            reconciliation.checked()?;
+        }
         if let Some(admin) = &self.admin {
             self.check_admin(admin)?;
         }
@@ -955,6 +964,13 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
+        let prices = config.prices.expect("a price list");
+        assert!(!prices.strict);
+        config
+            .reconciliation
+            .expect("a reconciliation")
+            .checked()
+            .expect("valid");
         let admin = config.admin.expect("the example has an admin interface");
         assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
         assert_eq!(config.sign_in.admin_claims.len(), 2);

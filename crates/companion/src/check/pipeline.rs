@@ -10,7 +10,8 @@
 //!    allows a request without a model only on the paths that serve model lists and KServe's
 //!    server-level answers. The server check requires a model that belongs to a group.
 //! 4. **Policy** ([`PolicyStage`]): may this caller use this model (on this server)?
-//! 5. **Budget** ([`BudgetStage`]): has every budget that applies money left?
+//! 5. **Budget** ([`BudgetStage`]): can the model's use be charged (it has a price), and has
+//!    every budget that applies money left?
 //! 6. **Audit** ([`AuditStage`]): the decision is written durably before it is returned.
 //!
 //! The first stage that refuses decides; later stages do not run, except the audit record, which
@@ -200,8 +201,10 @@ pub struct AuditRecord {
     pub policy_version: Option<String>,
     /// The policy service's reason for its decision, when it was asked.
     pub policy_reason: Option<String>,
-    /// The version of the price list that priced the request. Always empty for now: this
-    /// service has no price list of its own yet.
+    /// The version of the price list in force when the decision was made. Left empty here, the
+    /// audit log fills it in with the version the service loaded (see
+    /// [`crate::audit::AuditLog::with_price_version`]); it stays empty only when the settings
+    /// name no price list.
     pub price_version: Option<String>,
     /// The budgets the budget stage read, when it ran: the budgets a charge for the request
     /// goes to.

@@ -1,0 +1,507 @@
+//! The project's own price list: a TOML file kept under version control, read by the companion
+//! service and by the agentgateway configuration check.
+//!
+//! ```toml
+//! # US dollars per million tokens, written as decimal text, keyed by provider and model name.
+//! [tokens.custom.general-chat]
+//! input = "0.15"
+//! output = "0.60"
+//!
+//! [tokens.openai."gpt-4.1"]
+//! input = "2"
+//! output = "8"
+//! cache_read = "0.5"
+//! ```
+//!
+//! **Token prices** (`[tokens.<provider>.<model>]`) are prices agentgateway applies. The provider
+//! is the name agentgateway looks prices up under: `custom` for a `custom` provider, `openai` for
+//! `openAI`, and so on. Each entry must be copied into the agentgateway configuration as a
+//! `config.modelCatalog` entry for that provider and model; the configuration check
+//! (`crates/gateway-config-check`) refuses a configuration whose `modelCatalog` does not hold
+//! exactly these entries. agentgateway then reports costs at these prices, so the cost it reports
+//! and its cost metric already use them.
+//!
+//! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
+//! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional. Each
+//! rate given replaces agentgateway's built-in rate for that model; a rate left out keeps the
+//! built-in one, if agentgateway has one, so write every rate the model is billed for.
+//!
+//! agentgateway also keeps a built-in model's price tiers (other rates above a context length,
+//! or for a service tier such as `priority`; 326 of the 1,141 built-in models in 1.8.1 have
+//! some) unless the entry replaces them. So each entry in agentgateway's configuration also
+//! carries one tier with empty rates for any service tier and one for each of
+//! [`SERVICE_TIERS`], which replace the built-in tiers and change no rate; the configuration
+//! check requires them. The price list itself has no tiers: a model is charged its list rates
+//! whatever the context length or service tier.
+//!
+//! **Other kinds of price** go in tables of their own, which the configuration check does not copy
+//! into agentgateway. Pricing KServe inference calls, which carry no token counts, would add a
+//! table such as `[inference.<model>]` with a `per_request` price that the companion service
+//! charges itself; models in it then count as priced too.
+//!
+//! **The version** of a price list is the SHA-256 digest of the file's bytes, written
+//! `sha256:<hex>`. Any change to the file, even to a comment, gives a new version. The companion
+//! service records it with every decision and every charge.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// The most a token rate may be: one million dollars per million tokens. Far above any real
+/// price, so a larger one is a mistake.
+pub const MAX_RATE_DOLLARS: u64 = 1_000_000;
+
+/// The most decimal places a rate may have; agentgateway refuses more.
+pub const MAX_RATE_DECIMALS: usize = 6;
+
+/// The service tiers agentgateway 1.8.1 prices separately (`serviceTier` in its catalog).
+pub const SERVICE_TIERS: [&str; 6] = [
+    "standard",
+    "flex",
+    "priority",
+    "reserved",
+    "ultrafast",
+    "fast",
+];
+
+/// The longest provider or model name accepted, in bytes.
+pub const MAX_NAME_BYTES: usize = 256;
+
+/// Why a price list cannot be used. The message names the entry and the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceListError(String);
+
+impl fmt::Display for PriceListError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PriceListError {}
+
+/// A token rate in US dollars per million tokens, counted in millionths of a dollar, so that
+/// two rates written differently (`"0.6"` and `"0.60"`) compare equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rate {
+    micros: u64,
+}
+
+impl Rate {
+    /// Reads a rate written as agentgateway accepts it: a non-negative decimal with at most
+    /// [`MAX_RATE_DECIMALS`] decimal places, without a sign or an exponent, and at most
+    /// [`MAX_RATE_DOLLARS`].
+    pub fn parse(text: &str) -> Option<Self> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty()
+            || !digits(whole)
+            || !digits(fraction)
+            || (text.contains('.') && fraction.is_empty())
+            || fraction.len() > MAX_RATE_DECIMALS
+            || whole.len() > 7
+        {
+            return None;
+        }
+        let whole: u64 = whole.parse().ok()?;
+        if whole > MAX_RATE_DOLLARS {
+            return None;
+        }
+        let mut micros = whole * 1_000_000;
+        let mut scale = 100_000;
+        for byte in fraction.bytes() {
+            micros += u64::from(byte - b'0') * scale;
+            scale /= 10;
+        }
+        if micros > MAX_RATE_DOLLARS * 1_000_000 {
+            return None;
+        }
+        Some(Self { micros })
+    }
+
+    /// Millionths of a dollar per million tokens, which is also millionths of a millionth of a
+    /// dollar (picodollars) per token.
+    pub fn micros(self) -> u64 {
+        self.micros
+    }
+}
+
+impl fmt::Display for Rate {
+    /// The rate as plain decimal text, without trailing zeros, such as `0.6`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let whole = self.micros / 1_000_000;
+        let fraction = self.micros % 1_000_000;
+        if fraction == 0 {
+            return write!(formatter, "{whole}");
+        }
+        let digits = format!("{fraction:06}");
+        write!(formatter, "{whole}.{}", digits.trim_end_matches('0'))
+    }
+}
+
+/// Which tokens a rate applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RateKind {
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    Reasoning,
+}
+
+impl RateKind {
+    pub const ALL: [Self; 5] = [
+        Self::Input,
+        Self::Output,
+        Self::CacheRead,
+        Self::CacheWrite,
+        Self::Reasoning,
+    ];
+
+    /// The name in the price list file.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::CacheRead => "cache_read",
+            Self::CacheWrite => "cache_write",
+            Self::Reasoning => "reasoning",
+        }
+    }
+
+    /// The name of the same rate in agentgateway's `modelCatalog` (`rates`).
+    pub fn catalog_name(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::CacheRead => "cacheRead",
+            Self::CacheWrite => "cacheWrite",
+            Self::Reasoning => "reasoning",
+        }
+    }
+
+    /// The kind whose agentgateway name is `name`.
+    pub fn from_catalog_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.catalog_name() == name)
+    }
+}
+
+/// A provider and a model name, as agentgateway looks prices up.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelKey {
+    pub provider: String,
+    pub model: String,
+}
+
+/// A checked price list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriceList {
+    version: String,
+    tokens: BTreeMap<ModelKey, BTreeMap<RateKind, Rate>>,
+}
+
+/// The file as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    tokens: BTreeMap<String, BTreeMap<String, TokenEntry>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenEntry {
+    input: Option<String>,
+    output: Option<String>,
+    cache_read: Option<String>,
+    cache_write: Option<String>,
+    reasoning: Option<String>,
+}
+
+impl TokenEntry {
+    fn get(&self, kind: RateKind) -> Option<&str> {
+        match kind {
+            RateKind::Input => self.input.as_deref(),
+            RateKind::Output => self.output.as_deref(),
+            RateKind::CacheRead => self.cache_read.as_deref(),
+            RateKind::CacheWrite => self.cache_write.as_deref(),
+            RateKind::Reasoning => self.reasoning.as_deref(),
+        }
+    }
+}
+
+impl PriceList {
+    /// Reads and checks the price list file at `path`.
+    pub fn load(path: &Path) -> Result<Self, PriceListError> {
+        let bytes = std::fs::read(path).map_err(|error| {
+            PriceListError(format!(
+                "cannot read the price list {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::parse(&bytes)
+            .map_err(|error| PriceListError(format!("the price list {}: {error}", path.display())))
+    }
+
+    /// Reads and checks a price list from the bytes of its file.
+    pub fn parse(bytes: &[u8]) -> Result<Self, PriceListError> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| PriceListError("is not UTF-8 text".to_owned()))?;
+        let file: File = toml::from_str(text).map_err(|error| {
+            // The parser's own message names the line and the problem; prices are not secret.
+            PriceListError(format!("is not a valid price list: {error}"))
+        })?;
+        let mut tokens = BTreeMap::new();
+        for (provider, models) in file.tokens {
+            if !is_name(&provider) || provider.contains(char::is_whitespace) {
+                return Err(PriceListError(format!(
+                    "tokens: a provider name must be 1 to {MAX_NAME_BYTES} bytes without spaces, \
+                     control characters, quotes, or backslashes"
+                )));
+            }
+            for (model, entry) in models {
+                if !is_name(&model) {
+                    return Err(PriceListError(format!(
+                        "tokens.{provider}: a model name must be 1 to {MAX_NAME_BYTES} bytes \
+                         without control characters, quotes, or backslashes"
+                    )));
+                }
+                let place = format!("tokens.{provider}.{model}");
+                let mut rates = BTreeMap::new();
+                for kind in RateKind::ALL {
+                    let Some(text) = entry.get(kind) else {
+                        continue;
+                    };
+                    let rate = Rate::parse(text).ok_or_else(|| {
+                        PriceListError(format!(
+                            "{place}.{}: a rate must be a non-negative decimal such as \"0.15\", \
+                             with at most {MAX_RATE_DECIMALS} decimal places, of at most \
+                             {MAX_RATE_DOLLARS} dollars per million tokens",
+                            kind.file_name()
+                        ))
+                    })?;
+                    rates.insert(kind, rate);
+                }
+                for required in [RateKind::Input, RateKind::Output] {
+                    if !rates.contains_key(&required) {
+                        return Err(PriceListError(format!(
+                            "{place}: {} is required (write \"0\" if the model has no such \
+                             tokens), because a rate left out keeps agentgateway's built-in one",
+                            required.file_name()
+                        )));
+                    }
+                }
+                tokens.insert(
+                    ModelKey {
+                        provider: provider.clone(),
+                        model,
+                    },
+                    rates,
+                );
+            }
+        }
+        Ok(Self {
+            version: version_of(bytes),
+            tokens,
+        })
+    }
+
+    /// The version: `sha256:` and the SHA-256 digest of the file, in lowercase hexadecimal.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Every token price, by provider and model, with its rates.
+    pub fn tokens(&self) -> &BTreeMap<ModelKey, BTreeMap<RateKind, Rate>> {
+        &self.tokens
+    }
+
+    /// True if the list prices `model` for any provider.
+    pub fn prices_model(&self, model: &str) -> bool {
+        self.tokens.keys().any(|key| key.model == model)
+    }
+
+    /// Every model name the list prices, for any provider, sorted, each once.
+    pub fn models(&self) -> impl Iterator<Item = &str> {
+        self.tokens
+            .keys()
+            .map(|key| key.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+    }
+}
+
+/// The version of a price list file: `sha256:<hex digest of its bytes>`.
+pub fn version_of(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut version = String::with_capacity(7 + 64);
+    version.push_str("sha256:");
+    for byte in digest {
+        version.push_str(&format!("{byte:02x}"));
+    }
+    version
+}
+
+/// A name agentgateway can look up and a TOML key or YAML key can hold plainly: 1 to
+/// [`MAX_NAME_BYTES`] bytes, without control characters, quotes, or backslashes.
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+        # A comment.
+        [tokens.custom.general-chat]
+        input = "0.15"
+        output = "0.60"
+
+        [tokens.openai."gpt-4.1"]
+        input = "2"
+        output = "8"
+        cache_read = "0.5"
+    "#;
+
+    #[test]
+    fn reads_token_prices_by_provider_and_model() {
+        let list = PriceList::parse(EXAMPLE.as_bytes()).expect("valid");
+        let chat = &list.tokens()[&ModelKey {
+            provider: "custom".to_owned(),
+            model: "general-chat".to_owned(),
+        }];
+        assert_eq!(chat[&RateKind::Input].micros(), 150_000);
+        assert_eq!(chat[&RateKind::Output].to_string(), "0.6");
+        assert_eq!(chat.len(), 2);
+        let gpt = &list.tokens()[&ModelKey {
+            provider: "openai".to_owned(),
+            model: "gpt-4.1".to_owned(),
+        }];
+        assert_eq!(
+            gpt[&RateKind::CacheRead],
+            Rate::parse("0.50").expect("rate")
+        );
+        assert!(list.prices_model("gpt-4.1"));
+        assert!(!list.prices_model("custom"));
+        assert_eq!(
+            list.models().collect::<Vec<_>>(),
+            ["general-chat", "gpt-4.1"]
+        );
+    }
+
+    #[test]
+    fn the_version_is_the_digest_of_the_file_and_changes_with_any_edit() {
+        let list = PriceList::parse(EXAMPLE.as_bytes()).expect("valid");
+        assert_eq!(list.version(), version_of(EXAMPLE.as_bytes()));
+        assert!(list.version().starts_with("sha256:"));
+        assert_eq!(list.version().len(), 7 + 64);
+        let edited = EXAMPLE.replace("A comment", "Another comment");
+        let other = PriceList::parse(edited.as_bytes()).expect("valid");
+        assert_ne!(other.version(), list.version());
+        assert_eq!(other.tokens(), list.tokens());
+        assert_eq!(
+            version_of(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_prices_nothing() {
+        let list = PriceList::parse(b"").expect("valid");
+        assert!(list.tokens().is_empty());
+        assert!(!list.prices_model("general-chat"));
+    }
+
+    #[test]
+    fn rates_are_plain_decimals_within_agentgateways_limits() {
+        for (text, micros) in [
+            ("0", 0),
+            ("0.000001", 1),
+            ("15", 15_000_000),
+            ("1000000", 1_000_000_000_000),
+            ("007.5", 7_500_000),
+        ] {
+            assert_eq!(Rate::parse(text).map(Rate::micros), Some(micros), "{text}");
+        }
+        for text in [
+            "",
+            ".5",
+            "5.",
+            "-1",
+            "+1",
+            "1e3",
+            "0.0000001",
+            "1000000.1",
+            "10000000",
+            "1,5",
+            " 1",
+            "NaN",
+        ] {
+            assert_eq!(Rate::parse(text), None, "{text:?}");
+        }
+        assert_eq!(
+            Rate::parse("0.000010").expect("rate").to_string(),
+            "0.00001"
+        );
+        assert_eq!(Rate::parse("75").expect("rate").to_string(), "75");
+    }
+
+    #[test]
+    fn mistakes_are_refused_naming_the_entry() {
+        for (text, expected) in [
+            (
+                "[tokens.custom.m]\ninput = \"1\"\n",
+                "tokens.custom.m: output is required",
+            ),
+            (
+                "[tokens.custom.m]\ninput = \"-1\"\noutput = \"1\"\n",
+                "tokens.custom.m.input: a rate must be",
+            ),
+            (
+                "[tokens.custom.m]\ninput = 1\noutput = \"1\"\n",
+                "not a valid price list",
+            ),
+            (
+                "[tokens.custom.m]\ninput = \"1\"\noutput = \"1\"\nper_page = \"1\"\n",
+                "not a valid price list",
+            ),
+            (
+                "[prices.custom.m]\ninput = \"1\"\n",
+                "not a valid price list",
+            ),
+            (
+                "[tokens.\"cus tom\".m]\ninput = \"1\"\noutput = \"1\"\n",
+                "a provider name",
+            ),
+            (
+                "[tokens.custom.\"m\\\"\"]\ninput = \"1\"\noutput = \"1\"\n",
+                "tokens.custom: a model name",
+            ),
+        ] {
+            let error = PriceList::parse(text.as_bytes())
+                .expect_err(text)
+                .to_string();
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+        assert!(PriceList::parse(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn catalog_names_match_agentgateways() {
+        assert_eq!(RateKind::CacheRead.catalog_name(), "cacheRead");
+        assert_eq!(
+            RateKind::from_catalog_name("cacheWrite"),
+            Some(RateKind::CacheWrite)
+        );
+        assert_eq!(RateKind::from_catalog_name("cache_write"), None);
+    }
+}

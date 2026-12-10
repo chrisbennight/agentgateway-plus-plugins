@@ -7,6 +7,10 @@
 //! answers `UNAVAILABLE`, which the collector retries, and never a code the collector treats as
 //! permanent, which would drop the export. Duplicates are harmless, because each request is
 //! charged once. Exports compressed with gzip, the collector's default, are accepted.
+//!
+//! A record with token counts but no cost is for a model agentgateway has no price for. Its model
+//! is recorded as unpriced, and refused from then on (see [`crate::prices`]); if that record
+//! cannot be written, the export is answered `UNAVAILABLE` too, so it is sent again.
 
 use std::sync::Arc;
 
@@ -27,6 +31,7 @@ use crate::ledger::{self, Report};
 use crate::metrics::{Metrics, ReportOutcome};
 use crate::money::parse_dollars;
 use crate::period::Zone;
+use crate::prices::{Prices, UnpricedReport};
 
 /// The attribute holding a request's cost in dollars, as text.
 pub const COST_ATTRIBUTE: &str = "agw.ai.usage.cost.total";
@@ -49,6 +54,8 @@ pub struct Receiver {
     pub metrics: Arc<Metrics>,
     /// The time zone budget periods follow.
     pub zone: Zone,
+    /// Where models found without a price are recorded.
+    pub prices: Arc<Prices>,
 }
 
 impl Receiver {
@@ -77,8 +84,15 @@ impl LogsService for Receiver {
             .count_reports(ReportOutcome::WithoutCost, parsed.without_cost);
         self.metrics
             .count_reports(ReportOutcome::Rejected, parsed.rejected);
+        if parsed.rejected > 0 {
+            tracing::warn!(
+                records = parsed.rejected,
+                "refused cost report records whose request id or cost cannot be read; they are \
+                 not charged and mark no model as unpriced"
+            );
+        }
         if parsed.reports.is_empty() {
-            self.count_uncharged_tokens(&parsed.tokens_only).await;
+            self.uncharged(&parsed.tokens_only).await?;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
@@ -100,7 +114,7 @@ impl LogsService for Receiver {
                 for request in &outcome.requests {
                     self.metrics.count_spending(request);
                 }
-                self.count_uncharged_tokens(&parsed.tokens_only).await;
+                self.uncharged(&parsed.tokens_only).await?;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -119,39 +133,65 @@ impl LogsService for Receiver {
 }
 
 impl Receiver {
-    /// Counts the tokens of reports without a cost, under the caller and model their gateway
-    /// allow recorded, for requests a server check allowed. Nothing marks such a report as seen,
-    /// so a report delivered twice counts its tokens twice. This runs only once the export's
-    /// charges are committed, so an export retried after a failed charge is not counted twice
-    /// for that reason. The metrics are the only thing at stake: if the lookup fails, these
-    /// tokens are left uncounted and logged, and the export is still acknowledged.
-    async fn count_uncharged_tokens(&self, reports: &[Report]) {
+    /// Handles the reports that carry token counts but no cost, for requests a server check
+    /// allowed: agentgateway had no price for their models, which are recorded as unpriced and
+    /// refused from then on if the request was checked under the price list now in force (see
+    /// [`Prices::record_unpriced`]); and their tokens are counted under the caller and model their
+    /// gateway allow recorded.
+    ///
+    /// This runs only once the export's charges are committed. If the callers cannot be found or
+    /// the models cannot be recorded, the export is answered `UNAVAILABLE` and sent again; its
+    /// charges are then duplicates, and its tokens are counted only once the recording succeeds.
+    /// Nothing marks a report without a cost as seen, so a report delivered twice counts its
+    /// tokens twice.
+    async fn uncharged(&self, reports: &[Report]) -> Result<(), Status> {
         if reports.is_empty() {
-            return;
+            return Ok(());
         }
         let ids: Vec<&str> = reports
             .iter()
             .map(|report| report.request_id.as_str())
             .collect();
-        match ledger::callers_of(&self.pool, &ids).await {
-            Ok(callers) => {
-                for report in reports {
-                    if let Some((owners, model)) = callers.get(report.request_id.as_str()) {
-                        self.metrics.count_tokens(
-                            owners,
-                            model,
-                            report.input_tokens,
-                            report.output_tokens,
-                        );
-                    }
-                }
+        let callers = ledger::callers_of(&self.pool, &ids)
+            .await
+            .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
+        let unpriced: Vec<UnpricedReport> = reports
+            .iter()
+            .filter_map(|report| {
+                let caller = callers.get(report.request_id.as_str())?;
+                Some(UnpricedReport {
+                    model: caller.model.clone()?,
+                    request_id: report.request_id.clone(),
+                    price_version: caller.price_version.clone(),
+                })
+            })
+            .collect();
+        self.prices
+            .record_unpriced(&self.pool, &unpriced, &self.metrics)
+            .await
+            .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
+        for report in reports {
+            if let Some(caller) = callers.get(report.request_id.as_str()) {
+                self.metrics.count_tokens(
+                    &caller.owners,
+                    &caller.model,
+                    report.input_tokens,
+                    report.output_tokens,
+                );
             }
-            Err(error) => tracing::warn!(
-                reports = reports.len(),
-                error = %crate::db::describe_any(&error),
-                "could not find the callers of reports without a cost; their tokens are not counted"
-            ),
         }
+        Ok(())
+    }
+
+    /// Logs a failure to handle reports without a cost, and asks the sender to retry.
+    fn retry(&self, reports: usize, what: &str, error: &crate::Error) -> Status {
+        self.metrics.cost_exports_failed.inc();
+        tracing::warn!(
+            reports,
+            error = %crate::db::describe_any(error),
+            "could not {what} reports without a cost; asking the sender to retry"
+        );
+        Status::unavailable("recording reports without a cost failed; send the export again")
     }
 }
 
@@ -169,8 +209,8 @@ pub struct Parsed {
     /// The records without a cost that carry token counts, for the token metrics only.
     pub tokens_only: Vec<Report>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
-    /// the cost is not a plain non-negative decimal or is above the per-request ceiling. The rest
-    /// of the export is still charged.
+    /// the cost is present but not a non-negative decimal (as text or a number) or is above the
+    /// per-request ceiling. The rest of the export is still charged.
     pub rejected: u64,
 }
 
@@ -190,21 +230,31 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
-        let Some(cost) = string_attribute(&record.attributes, COST_ATTRIBUTE) else {
-            parsed.without_cost += 1;
-            // Not charged, but its tokens still count in the metrics: a model without a price
-            // is reported with its token counts and no cost.
-            if input_tokens.is_some() || output_tokens.is_some() {
-                parsed.tokens_only.push(Report {
-                    request_id: request_id.to_owned(),
-                    cost_nanos: 0,
-                    input_tokens,
-                    output_tokens,
-                });
+        let cost = match cost_attribute(&record.attributes) {
+            Cost::Text(text) => parse_dollars(text),
+            Cost::Number(text) => parse_dollars(&text),
+            // A cost that is there but cannot be read is a malformed report, not a model
+            // without a price: it is refused and counted, and marks no model as unpriced.
+            Cost::Unreadable => {
+                parsed.rejected += 1;
+                continue;
             }
-            continue;
+            Cost::Missing => {
+                parsed.without_cost += 1;
+                // Not charged, but its tokens still count in the metrics: a model without a
+                // price is reported with its token counts and no cost.
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    parsed.tokens_only.push(Report {
+                        request_id: request_id.to_owned(),
+                        cost_nanos: 0,
+                        input_tokens,
+                        output_tokens,
+                    });
+                }
+                continue;
+            }
         };
-        match parse_dollars(cost) {
+        match cost {
             Ok(cost_nanos) => parsed.reports.push(Report {
                 request_id: request_id.to_owned(),
                 cost_nanos,
@@ -215,6 +265,38 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
     }
     parsed
+}
+
+/// A record's cost attribute, as agentgateway may write it.
+enum Cost<'a> {
+    Missing,
+    /// Text, such as `"0.025"`, as agentgateway 1.8.1 writes it.
+    Text(&'a str),
+    /// A number, written out as plain decimal text.
+    Number(String),
+    /// Present, but not text or a number.
+    Unreadable,
+}
+
+fn cost_attribute(attributes: &[KeyValue]) -> Cost<'_> {
+    let Some(attribute) = attributes
+        .iter()
+        .find(|attribute| attribute.key == COST_ATTRIBUTE)
+    else {
+        return Cost::Missing;
+    };
+    match attribute
+        .value
+        .as_ref()
+        .and_then(|value| value.value.as_ref())
+    {
+        Some(any_value::Value::StringValue(text)) => Cost::Text(text),
+        Some(any_value::Value::IntValue(whole)) => Cost::Number(whole.to_string()),
+        // Rust writes a finite f64 in plain decimal without an exponent; a negative, infinite,
+        // or not-a-number value is then refused as not a non-negative decimal.
+        Some(any_value::Value::DoubleValue(value)) => Cost::Number(value.to_string()),
+        _ => Cost::Unreadable,
+    }
 }
 
 fn string_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
@@ -379,17 +461,43 @@ mod tests {
     }
 
     #[test]
-    fn a_cost_written_as_a_number_is_not_charged() {
-        let mut numeric = record(Some(A), None);
-        numeric.attributes.push(KeyValue {
-            key: COST_ATTRIBUTE.to_owned(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::DoubleValue(0.001)),
-            }),
-            ..Default::default()
-        });
-        let parsed = parse_records([numeric]);
-        assert!(parsed.reports.is_empty());
-        assert_eq!(parsed.without_cost, 1);
+    fn a_cost_written_as_a_number_is_charged_and_an_unreadable_one_refused() {
+        let with_cost = |id: &str, value: any_value::Value| {
+            let mut record = record(Some(id), None);
+            record.attributes.push(KeyValue {
+                key: COST_ATTRIBUTE.to_owned(),
+                value: Some(AnyValue { value: Some(value) }),
+                ..Default::default()
+            });
+            record.attributes.push(KeyValue {
+                key: INPUT_TOKENS_ATTRIBUTE.to_owned(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::IntValue(11)),
+                }),
+                ..Default::default()
+            });
+            record
+        };
+        let parsed = parse_records([
+            with_cost(A, any_value::Value::DoubleValue(0.001)),
+            with_cost(B, any_value::Value::IntValue(2)),
+            with_cost(C, any_value::Value::BoolValue(true)),
+            with_cost(C, any_value::Value::DoubleValue(-1.0)),
+            with_cost(C, any_value::Value::DoubleValue(f64::NAN)),
+        ]);
+        assert_eq!(
+            parsed
+                .reports
+                .iter()
+                .map(|report| (report.request_id.as_str(), report.cost_nanos))
+                .collect::<Vec<_>>(),
+            [(A, 1_000_000), (B, 2_000_000_000)]
+        );
+        assert_eq!(parsed.rejected, 3);
+        assert_eq!(parsed.without_cost, 0);
+        assert!(
+            parsed.tokens_only.is_empty(),
+            "a malformed cost does not make the model look unpriced"
+        );
     }
 }

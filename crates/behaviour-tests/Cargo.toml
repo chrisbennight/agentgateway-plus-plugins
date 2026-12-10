@@ -22,6 +22,8 @@ base64ct = { version = "1.8.3", features = ["alloc"] }
 # Parses the form-encoded body of OAuth token exchange requests sent to the fake token issuer.
 form_urlencoded = "1.2.3"
 mock-model-server = { path = "../mock-model-server", version = "0.1.0" }
+# Our price list, for the companion service's price tests.
+price-list = { path = "../price-list", version = "0.1.0" }
 # The operating system's random number generator, used to create RSA signing keys, the ids the
 # authorization fake hands out, and throwaway API keys.
 getrandom = { version = "0.4.4", features = ["sys_rng"] }

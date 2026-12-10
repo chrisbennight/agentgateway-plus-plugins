@@ -179,8 +179,9 @@ impl Setup {
         let pool = database.pool.clone();
         let metrics = Arc::new(Metrics::default());
         let settings = config(&database.url);
+        let prices = Arc::new(companion::prices::Prices::none());
         let service: ServicePipeline =
-            companion::server::pipeline(&settings, &pool, &metrics).expect("pipeline");
+            companion::server::pipeline(&settings, &pool, &metrics, &prices).expect("pipeline");
         let breaker = Breaker::default();
         let pipeline = Pipeline {
             identity: breaker.wrap(Step::Identity, service.identity),
@@ -201,6 +202,7 @@ impl Setup {
             pool: pool.clone(),
             metrics: metrics.clone(),
             zone: companion::period::Zone::utc(),
+            prices,
         };
         let checks = Server::builder()
             .add_service(CheckService::new(Arc::new(pipeline), metrics).into_server())

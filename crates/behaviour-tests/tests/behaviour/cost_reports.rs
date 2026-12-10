@@ -363,6 +363,103 @@ async fn custom_price_replaces_the_built_in_price() {
     }
 }
 
+/// Tiers that replace every built-in tier of a model, by service tier, with one that changes no
+/// rate: an overlay entry replaces the built-in tiers of each service tier it gives tiers for.
+/// The same tiers the configuration check requires with each price (`price_list::SERVICE_TIERS`).
+fn neutral_tiers() -> Value {
+    let mut tiers = vec![json!({"rates": {}})];
+    tiers.extend(
+        price_list::SERVICE_TIERS
+            .iter()
+            .map(|tier| json!({"serviceTier": tier, "rates": {}})),
+    );
+    Value::Array(tiers)
+}
+
+/// A built-in model's price tiers survive an overlay that sets only its rates: a reply served at
+/// the `priority` service tier is priced at agentgateway's built-in priority rates, not ours.
+/// Neutral tiers for every service tier in the overlay replace them, so the reply is priced at
+/// our rates.
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_tiers_survive_an_overlay_unless_replaced_with_neutral_ones() {
+    // A model server whose replies say they were served at the priority tier.
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let app = axum::Router::new().fallback(|| async {
+        axum::Json(json!({
+            "id": "chatcmpl-tiers",
+            "object": "chat.completion",
+            "created": 1_800_000_000,
+            "model": BUILT_IN_MODEL,
+            "service_tier": "priority",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": INPUT_TOKENS,
+                "completion_tokens": OUTPUT_TOKENS,
+                "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS,
+            },
+        }))
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let config = |model: Value| {
+        json!({
+            "config": {
+                "logging": {"format": "json"},
+                "modelCatalog": [{"inline": {"providers": {"openai": {"models": {
+                    BUILT_IN_MODEL: model,
+                }}}}}],
+            },
+            "gateways": {"default": {"port": LISTENER_PORT}},
+            "routes": [{
+                "name": "chat",
+                "backends": [{"ai": {
+                    "name": "openai",
+                    "provider": {"openAI": {}},
+                    "hostOverride": address_from_gateway(port),
+                }}],
+            }],
+        })
+    };
+    let rates = json!({"input": "1000", "output": "2000"});
+    let (rates_only, with_neutral_tiers) = tokio::join!(
+        Gateway::start(config(json!({"rates": rates}))),
+        Gateway::start(config(json!({"rates": rates, "tiers": neutral_tiers()}))),
+    );
+    let rates_only = rates_only.expect("start gateway with rates only");
+    let with_neutral_tiers = with_neutral_tiers.expect("start gateway with neutral tiers");
+    let mut costs = Vec::new();
+    for gateway in [&rates_only, &with_neutral_tiers] {
+        let reply = chat(gateway, BUILT_IN_MODEL, &[]).await;
+        assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+        let entry = &wait_for_access_log(gateway, 1).await[0];
+        costs.push(parse_cost(
+            entry[COST_FIELD]
+                .as_str()
+                .unwrap_or_else(|| panic!("no cost: {entry}")),
+        ));
+    }
+    server.abort();
+    let ours = expected_cost(1000.0, 2000.0);
+    assert!(
+        (costs[0] - ours).abs() > 1e-9,
+        "with rates only, the built-in priority tier decides the cost: {}",
+        costs[0]
+    );
+    assert_cost(
+        costs[1],
+        ours,
+        "with neutral tiers, our rates decide the cost",
+    );
+}
+
 /// A model with no price at all is reported with its token counts but without a cost, in the
 /// access log, in the OTLP export, and in the cost metric. agentgateway counts the failed price
 /// lookup as `Missing`.

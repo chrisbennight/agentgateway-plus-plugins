@@ -45,12 +45,18 @@ config:
     # subject identify a person across identity providers. Requests made with an API key have no
     # token; the companion service identifies them from the key's metadata instead.
     user: "jwt.iss + '#' + jwt.sub"
-  # Custom prices, in US dollars per million tokens, written as decimal text, keyed by provider
-  # and model name. An entry without `metadata` replaces agentgateway's built-in price for that
-  # model, so the cost agentgateway reports already uses our prices. Models served by a `custom`
-  # provider are looked up under the provider name `custom`. The companion service refuses models
-  # with no price. KServe inference calls carry no token counts, so the companion service prices
-  # them itself.
+  # Our price list (examples/companion/prices.toml), in US dollars per million tokens, written as
+  # decimal text, keyed by provider and model name. An entry without `metadata` replaces
+  # agentgateway's built-in price for that model, so the cost agentgateway reports, and its cost
+  # metric, already use our prices. Models served by a `custom` provider are looked up under the
+  # provider name `custom`. This must hold exactly the price list's token prices: the
+  # configuration check compares the two and refuses to let agentgateway start if they differ.
+  # The companion service refuses a model once a cost report shows it has no price. KServe
+  # inference calls carry no token counts, so they are not priced here.
+  #
+  # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
+  # length, or for a service tier such as priority) with ones that change no rate, so only our
+  # rates apply; the check requires them. The anchor writes them once.
   modelCatalog:
   - inline:
       providers:
@@ -58,11 +64,20 @@ config:
           models:
             general-chat:
               rates: {input: "0.15", output: "0.60"}
+              tiers: &no-built-in-tiers
+              - {rates: {}}
+              - {serviceTier: standard, rates: {}}
+              - {serviceTier: flex, rates: {}}
+              - {serviceTier: priority, rates: {}}
+              - {serviceTier: reserved, rates: {}}
+              - {serviceTier: ultrafast, rates: {}}
+              - {serviceTier: fast, rates: {}}
             frontier-large:
               rates: {input: "15", output: "75"}
+              tiers: *no-built-in-tiers
             general-embed:
-              endpoints: [embeddings]
-              rates: {input: "0.02"}
+              rates: {input: "0.02", output: "0"}
+              tiers: *no-built-in-tiers
 
 frontendPolicies:
   http:
