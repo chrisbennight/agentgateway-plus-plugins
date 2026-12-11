@@ -38,23 +38,12 @@ with whatever fonts the viewer has.
 
 ## Rendering the PNG files
 
-The PNG files are rendered from the SVG sources with headless Chromium from the image pinned in
+The PNG files were rendered from the SVG sources with headless Chromium from the image pinned in
 [`deploy/browser-test.image`](../../deploy/browser-test.image), so the fonts are the same on every
-machine. From the repository root, note the image, then go to a folder Docker can mount that holds
-the SVG files and an HTML page placing the SVG at the size you want, with no page margin. For the
-header, at twice its size so it stays sharp on high-density screens:
-
-```sh
-browser_image="$(cat deploy/browser-test.image)"
-cd docs/artwork
-printf '%s' '<html><body style="margin:0"><img src="header.svg" width="1920" height="320"></body></html>' > header.html
-docker run --rm --network none -v "$PWD:/work" --entrypoint chromium "$browser_image" \
-  --headless --no-sandbox --disable-gpu --hide-scrollbars --default-background-color=00000000 \
-  --window-size=1920,320 --screenshot=/work/header.png file:///work/header.html &&
-  rm header.html
-```
-
-If Docker fails, the command stops before removing the page, so the failure is not hidden.
+machine. Each SVG was placed alone on an HTML page with no margin and a transparent background, at
+the PNG's size (the headers at twice their size, 1920 × 320, so they stay sharp on high-density
+screens), and Chromium's `--screenshot` option saved the page. After changing an SVG, render it
+again the same way and check the result on a light and a dark background.
 
 The social preview is set by hand under the repository's Settings, General, Social preview; GitHub
 has no API for it.

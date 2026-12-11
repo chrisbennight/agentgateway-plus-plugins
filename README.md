@@ -1,6 +1,7 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/artwork/header-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/artwork/header.png">
     <img src="docs/artwork/header.png" width="960" alt="agentgateway-plus-plugins: sign-in, access policies, and spending budgets for agentgateway">
   </picture>
 </h1>
