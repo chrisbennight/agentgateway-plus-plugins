@@ -22,42 +22,30 @@ a `v*` tag could therefore tag a commit that is not on `main`, with a workflow e
 workflow's own check that the commit is on `main`, and get a signed release. The workflow's check
 only guards against mistakes. Two things close the gap, and both are required:
 
-- **Only release maintainers can create, move, or delete `v*` tags.** This needs a repository
-  ruleset, which a repository admin sets up once (below). `main` must also only change through
-  reviewed pull requests, as it already does.
+- **Only release maintainers can create `v*` tags, and nobody can move or delete one.** Two
+  repository rulesets enforce this (below). `main` must also only change through reviewed pull
+  requests, as it already does.
 - **Verification does not trust the workflow.** [`deploy/verify-release-image.sh`](deploy/verify-release-image.sh)
   (see [Verify a release](#verify-a-release)) reads the commit each image was built from out of
   its signed provenance, and fails unless that commit is on `main`.
 
-To create the ruleset in the web interface: the repository's Settings, Rules, Rulesets, New
-ruleset, New tag ruleset. Name it "Release tags", set Enforcement status to Active, add the target
-pattern `v*` under Target tags, tick Restrict creations, Restrict updates, Restrict deletions,
-and Block force pushes, and add only the people or role allowed to release (such as Repository
-admin) to the Bypass list. Or, as a repository admin, with the GitHub CLI (`actor_id` 5 is the
-Repository admin role):
+The two tag rulesets, both active and both targeting `refs/tags/v*`, are under Settings, Rules,
+Rulesets:
 
-```sh
-gh api --method POST repos/chrisbennight/agentgateway-plus-plugins/rulesets --input - <<'EOF'
-{
-  "name": "Release tags",
-  "target": "tag",
-  "enforcement": "active",
-  "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
-  "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"},
-            {"type": "non_fast_forward"}],
-  "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
-}
-EOF
-```
+| Ruleset | Rules | Who can bypass |
+|---|---|---|
+| "Release tags are permanent" | Restrict updates, Restrict deletions, Block force pushes | Nobody, not even admins |
+| "Only the owner and the project app create release tags" | Restrict creations | The Repository admin role and the project's GitHub App |
 
-Check it under Settings, Rules, Rulesets: a person without bypass must be refused when pushing a
-`v*` tag.
+Check them before the first release, and recreate them with the same settings if they are ever
+removed: a person without bypass must be refused when pushing a `v*` tag, and nobody can move or
+delete one.
 
 ## Make a release
 
 1. **Start from a green main.** Every check of the CI workflow must pass on the commit you will
-   release. Only commits on `main` can be released, and only by someone the "Release tags"
-   ruleset allows to create `v*` tags (see above; do not release before it exists).
+   release. Only commits on `main` can be released, and only by someone the tag rulesets allow
+   to create `v*` tags (see above; do not release unless both are active).
 2. **Set the version.** In a pull request, change `version` under `[workspace.package]` in
    [`Cargo.toml`](Cargo.toml) to the new version, such as `0.2.0` (or `0.2.0-rc.1` for a
    pre-release), run `cargo check --workspace` so `Cargo.lock` records it, and merge. The release
