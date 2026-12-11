@@ -35,7 +35,7 @@ Rulesets:
 | Ruleset | Rules | Who can bypass |
 |---|---|---|
 | "Release tags are permanent" | Restrict updates, Restrict deletions, Block force pushes | Nobody, not even admins |
-| "Only the owner and the project app create release tags" | Restrict creations | The Repository admin role and the project's GitHub App |
+| "Only the owner and the project app create release tags" | Restrict creations | The Repository admin role and the project's GitHub App (app ID 4398273) |
 
 Check them before the first release, and recreate them with the same settings if they are ever
 removed: a person without bypass must be refused when pushing a `v*` tag, and nobody can move or
