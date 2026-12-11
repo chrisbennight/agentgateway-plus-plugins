@@ -1,4 +1,9 @@
-# agentgateway-plus-plugins
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/artwork/header-dark.png">
+    <img src="docs/artwork/header.png" width="960" alt="agentgateway-plus-plugins: sign-in, access policies, and spending budgets for agentgateway">
+  </picture>
+</h1>
 
 A ready-to-run LLM gateway built on open-source
 [agentgateway](https://github.com/agentgateway/agentgateway), with two small Rust services that add
