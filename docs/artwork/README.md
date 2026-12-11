@@ -50,9 +50,11 @@ cd docs/artwork
 printf '%s' '<html><body style="margin:0"><img src="header.svg" width="1920" height="320"></body></html>' > header.html
 docker run --rm --network none -v "$PWD:/work" --entrypoint chromium "$browser_image" \
   --headless --no-sandbox --disable-gpu --hide-scrollbars --default-background-color=00000000 \
-  --window-size=1920,320 --screenshot=/work/header.png file:///work/header.html
-rm header.html
+  --window-size=1920,320 --screenshot=/work/header.png file:///work/header.html &&
+  rm header.html
 ```
+
+If Docker fails, the command stops before removing the page, so the failure is not hidden.
 
 The social preview is set by hand under the repository's Settings, General, Social preview; GitHub
 has no API for it.
