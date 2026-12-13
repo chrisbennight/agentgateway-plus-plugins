@@ -12,9 +12,10 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use crate::provider::{IdentityProvider, assert_exchanged_by_gateway};
 use crate::{
-    DOWN, Stack, audit_since, client, edited_prices, exchanged_token, last_audit_id, repository,
-    set_policy, subject, summary, token, write_config, write_file,
+    DOWN, Stack, audit_since, client, edited_prices, last_audit_id, repository, set_policy,
+    subject, summary, write_config, write_file,
 };
 
 /// The inference path of the example KServe model.
@@ -299,13 +300,13 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
 
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
     // alice: team ml-platform, organization acme, researcher. carol: team support, organization
     // globex, researcher. dave: team support, no role. The example rules let researchers run and
     // see the KServe model.
-    let alice = token(&keycloak, "alice").await;
-    let carol = token(&keycloak, "carol").await;
-    let dave = token(&keycloak, "dave").await;
+    let alice = provider.user_token("alice").await;
+    let carol = provider.user_token("carol").await;
+    let dave = provider.user_token("dave").await;
     // The successful inference calls through the gateway, by caller; each is charged.
     let mut alice_calls = 0;
     let mut carol_calls = 0;
@@ -314,7 +315,9 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
     // answers the same request sent to it directly with a token exchanged for it; the server
     // receives a token exchanged for its own group, for alice.
     let cutoff = last_audit_id(&stack);
-    let primary_token = exchanged_token(&keycloak, &alice, "kserve-fraud-primary").await;
+    let primary_token = provider
+        .exchanged_token(&alice, "kserve-fraud-primary")
+        .await;
     for request in [json_inference(), binary_inference()] {
         let what = request.what;
         let reply = infer(&gateway, Some(&alice), &request).await;
@@ -325,9 +328,14 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
             answer["parameters"]["token_aud"], "kserve-fraud-primary",
             "{what}"
         );
-        assert_eq!(
-            answer["parameters"]["token_azp"], "agw-plus-gateway",
-            "{what}"
+        assert_exchanged_by_gateway(
+            answer["parameters"]["token_client_id"]
+                .as_str()
+                .expect("a reported client_id"),
+            answer["parameters"]["token_act"]
+                .as_str()
+                .expect("a reported act"),
+            what,
         );
         assert_eq!(
             answer["parameters"]["token_sub"],
@@ -583,9 +591,8 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
            AND g.point = 'gateway' AND g.allowed \
          ORDER BY c.charged_at",
     );
-    let issuer = "http://keycloak:8080/realms/agw-plus#";
-    let alice_user = format!("{issuer}{}", subject(&alice));
-    let carol_user = format!("{issuer}{}", subject(&carol));
+    let alice_user = provider.user_id(&alice);
+    let carol_user = provider.user_id(&carol);
     let mut per_caller = std::collections::BTreeMap::new();
     for line in charges.lines() {
         let fields: Vec<&str> = line.split('|').collect();

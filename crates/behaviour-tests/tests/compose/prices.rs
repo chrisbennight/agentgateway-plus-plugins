@@ -10,7 +10,8 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{Stack, post, repository, token, write_config, write_file};
+use crate::provider::IdentityProvider;
+use crate::{Stack, post, repository, write_config, write_file};
 
 /// A model agentgateway 1.8.1 has a built-in price for, under the provider `openai`.
 const BUILT_IN_MODEL: &str = "gpt-4o-mini";
@@ -275,9 +276,9 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let mut gateway_address = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
-    let dave = token(&keycloak, "dave").await;
-    let alice = token(&keycloak, "alice").await;
+    let provider = IdentityProvider::discover(&stack).await;
+    let dave = provider.user_token("dave").await;
+    let alice = provider.user_token("alice").await;
 
     // Our price replaces the built-in one, and is exactly what is charged, once, although the
     // collector delivers the report twice; the charge records the price list's version.

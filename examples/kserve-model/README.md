@@ -22,10 +22,11 @@ curl -s 127.0.0.1:8080/v2/models/fraud-detector/infer -H 'content-type: applicat
 Each inference request reports some claims of its bearer token, so a test can check that the
 gateway exchanged the caller's token for one addressed to this server group:
 
-- the reply's `parameters` hold `token_present`, `token_iss`, `token_aud`, `token_sub`, and
-  `token_azp` (empty strings when there is no token);
+- the reply's `parameters` hold `token_present`, `token_iss`, `token_aud`, `token_sub`,
+  `token_client_id` (RFC 9068), and `token_act` (RFC 8693, as JSON); a claim the token lacks, or
+  every claim when there is no token, is an empty string;
 - the server logs the same values on one line, for example
-  `inference request: token_present=True iss='http://keycloak:8080/realms/agw-plus' aud='kserve-fraud-primary' sub='...' azp='agw-plus-gateway'`.
+  `inference request: token_present=True iss='http://keycloak:8080/realms/agw-plus' aud='kserve-fraud-primary' sub='...' client_id='' act=''`.
 
 The token itself is never logged or returned, and other claims, such as the user's team, are left
 out.

@@ -11,7 +11,8 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use super::{api, chat, encoded, refused_for};
-use crate::{ISSUER, Stack, client, subject, token, write_config};
+use crate::provider::IdentityProvider;
+use crate::{Stack, client, write_config};
 
 /// The image of the browser and its driver, pinned by digest in one file that Renovate updates.
 const BROWSER_IMAGE: &str = include_str!("../../../../../deploy/browser-test.image");
@@ -348,7 +349,7 @@ impl Browser {
 }
 
 /// The whole stack from a clean state, with a headless browser beside it. In the browser, erin
-/// (admin) pastes her Keycloak access token into the page and signs in, adds an hourly and a
+/// (admin) pastes her access token into the page and signs in, adds an hourly and a
 /// weekly budget for alice, and alice's next request through the gateway is checked against
 /// both; setting the weekly, then the hourly limit to zero on the page refuses her next request
 /// naming that period. erin blocks dave on the page and his next request is refused; she
@@ -377,7 +378,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
     let admin = stack.published("companion", "9200");
     let driver = stack.published("browser", "4444");
 
@@ -396,14 +397,14 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         );
     }
 
-    let erin = token(&keycloak, "erin").await;
-    let frank = token(&keycloak, "frank").await;
-    let alice = token(&keycloak, "alice").await;
-    let dave = token(&keycloak, "dave").await;
-    let erin_id = format!("{ISSUER}#{}", subject(&erin));
-    let frank_id = format!("{ISSUER}#{}", subject(&frank));
-    let alice_id = format!("{ISSUER}#{}", subject(&alice));
-    let dave_id = format!("{ISSUER}#{}", subject(&dave));
+    let erin = provider.user_token("erin").await;
+    let frank = provider.user_token("frank").await;
+    let alice = provider.user_token("alice").await;
+    let dave = provider.user_token("dave").await;
+    let erin_id = provider.user_id(&erin);
+    let frank_id = provider.user_id(&frank);
+    let alice_id = provider.user_id(&alice);
+    let dave_id = provider.user_id(&dave);
 
     // A signed-in API answer carries the same policy as the refusal above.
     let response = client()

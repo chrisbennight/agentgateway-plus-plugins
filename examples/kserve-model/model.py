@@ -7,8 +7,8 @@ Python SDK, which also provides the health and readiness endpoints
 
 So that token exchange can be checked end to end, every inference request reports some claims of
 the bearer token it arrived with: they are logged, and returned in the reply's `parameters`
-(`token_present`, `token_iss`, `token_aud`, `token_sub`, `token_azp`). The raw token is never
-logged or returned.
+(`token_present`, `token_iss`, `token_aud`, `token_sub`, `token_client_id`, `token_act`). The raw
+token is never logged or returned.
 
 The token is decoded WITHOUT checking its signature, issuer, audience, or expiry. It is only
 reported, never trusted. A real model server that relies on the caller's identity must verify
@@ -35,9 +35,10 @@ MODEL_NAME = "fraud-detector"
 # While a file exists at this path, inference requests fail with 503.
 FAIL_FILE = os.environ.get("KSERVE_MODEL_FAIL_FILE")
 
-# The claims reported for each request. Anything else in the token, such as the user's team or
-# roles, is left out of the logs.
-REPORTED_CLAIMS = ("iss", "aud", "sub", "azp")
+# The claims reported for each request: the standard ones that show who the token is for and which
+# client asked for it (`client_id`, RFC 9068, and `act`, RFC 8693). Anything else in the token,
+# such as the user's team or roles, is left out of the logs.
+REPORTED_CLAIMS = ("iss", "aud", "sub", "client_id", "act")
 
 
 def unverified_claims(authorization: str | None) -> dict | None:
@@ -61,9 +62,15 @@ def unverified_claims(authorization: str | None) -> dict | None:
 
 
 def claim_text(value) -> str:
-    """Writes a claim as text; an audience list becomes its entries separated by spaces."""
+    """Writes a claim as text.
+
+    An audience list becomes its entries separated by spaces, and an object (such as `act`) its
+    JSON, compact and with keys in their order in the token.
+    """
     if isinstance(value, list):
         return " ".join(str(item) for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"))
     return "" if value is None else str(value)
 
 
@@ -87,12 +94,13 @@ class FraudDetector(kserve.Model):
         reported = {name: claim_text((claims or {}).get(name)) for name in REPORTED_CLAIMS}
         # %r quotes each value, so text a caller put in a token cannot forge extra log lines.
         logger.info(
-            "inference request: token_present=%r iss=%r aud=%r sub=%r azp=%r",
+            "inference request: token_present=%r iss=%r aud=%r sub=%r client_id=%r act=%r",
             claims is not None,
             reported["iss"],
             reported["aud"],
             reported["sub"],
-            reported["azp"],
+            reported["client_id"],
+            reported["act"],
         )
         if FAIL_FILE and os.path.exists(FAIL_FILE):
             # The KServe SDK answers this error with 503.

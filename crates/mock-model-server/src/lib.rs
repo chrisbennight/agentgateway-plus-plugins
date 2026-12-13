@@ -128,7 +128,8 @@ async fn serve(
         iss = ?reported("iss"),
         aud = ?reported("aud"),
         sub = ?reported("sub"),
-        azp = ?reported("azp"),
+        client_id = ?reported("client_id"),
+        act = ?reported("act"),
         "request"
     );
     if let Some(fail_file) = &settings.fail_file
@@ -144,9 +145,10 @@ async fn serve(
     reply(&method, uri.path(), &body, &settings.listed_models)
 }
 
-/// The token claims logged for each request. Anything else in the token, such as the user's team
-/// or roles, is left out of the logs.
-pub const REPORTED_CLAIMS: [&str; 4] = ["iss", "aud", "sub", "azp"];
+/// The token claims logged for each request: the standard ones that show who the token is for and
+/// which client asked for it (`client_id`, RFC 9068, and `act`, RFC 8693). Anything else in the
+/// token, such as the user's team or roles, is left out of the logs.
+pub const REPORTED_CLAIMS: [&str; 5] = ["iss", "aud", "sub", "client_id", "act"];
 
 /// The payload of a bearer JWT in `authorization`, decoded without any verification, or `None`
 /// if there is none. A header that is not a bearer token, or a token whose payload is not
@@ -173,8 +175,8 @@ fn unverified_claims(
     }
 }
 
-/// One claim as text: an audience list becomes its entries separated by spaces, and a missing
-/// claim is empty.
+/// One claim as text: an audience list becomes its entries separated by spaces, an object (such as
+/// `act`) its JSON, and a missing claim is empty.
 fn claim_text(claims: &serde_json::Map<String, Value>, name: &str) -> String {
     match claims.get(name) {
         None | Some(Value::Null) => String::new(),
@@ -447,14 +449,15 @@ mod tests {
     #[test]
     fn bearer_token_claims_are_read_without_verification() {
         let payload = Base64UrlUnpadded::encode_string(
-            br#"{"iss":"https://issuer","aud":["premium","other"],"sub":"alice","team":"t"}"#,
+            br#"{"iss":"https://issuer","aud":["premium","other"],"sub":"alice","team":"t","act":{"sub":"gw"}}"#,
         );
         let header = |value: &str| HeaderValue::from_str(value).expect("header value");
         let claims =
             unverified_claims(Some(&header(&format!("Bearer x.{payload}.sig")))).expect("claims");
         assert_eq!(claim_text(&claims, "aud"), "premium other");
         assert_eq!(claim_text(&claims, "sub"), "alice");
-        assert_eq!(claim_text(&claims, "azp"), "");
+        assert_eq!(claim_text(&claims, "act"), r#"{"sub":"gw"}"#);
+        assert_eq!(claim_text(&claims, "client_id"), "");
         for absent in [
             "Basic dXNlcjpwYXNz".to_owned(),
             "Bearer not-a-jwt".to_owned(),

@@ -10,7 +10,8 @@ use std::time::Duration;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::{Stack, client, token};
+use super::provider::IdentityProvider;
+use super::{Stack, client};
 
 /// A request that must be refused at the gateway check: its method, path, and JSON body, if any.
 struct Refused {
@@ -287,13 +288,13 @@ fn records_since(stack: &Stack, cutoff: i64) -> Vec<String> {
 pub(super) async fn paths_around_the_checks_are_closed(
     stack: &Stack,
     gateway: &str,
-    keycloak: &str,
+    provider: &IdentityProvider,
 ) {
     private_ports_cannot_be_reached(stack);
 
     // dave is in the support team, which has no budget, so nothing he sends is refused for money.
-    let dave = token(keycloak, "dave").await;
-    let alice = token(keycloak, "alice").await;
+    let dave = provider.user_token("dave").await;
+    let alice = provider.user_token("alice").await;
     let cutoff = last_id(stack);
 
     // Refused at the gateway check: without a credential for sign-in, with one for the path.

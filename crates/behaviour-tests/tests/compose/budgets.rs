@@ -8,7 +8,8 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, token, write_config};
+use crate::provider::IdentityProvider;
+use crate::{EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, write_config};
 
 /// India: five and a half hours ahead of UTC all year, so its hours start at half past in UTC
 /// and its days at 18:30 UTC.
@@ -292,9 +293,9 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
     let second_gateway = stack.published("agentgateway-2", "3000");
-    let keycloak = stack.published("keycloak", "8080");
-    let alice = token(&keycloak, "alice").await;
-    let dave = token(&keycloak, "dave").await;
+    let provider = IdentityProvider::discover(&stack).await;
+    let alice = provider.user_token("alice").await;
+    let dave = provider.user_token("dave").await;
 
     // The scenarios below take about two minutes and must not see a real hour, day, or week
     // end in India.
@@ -529,10 +530,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         "-",
         "http://companion:9100/metrics",
     ]);
-    let alice_user = format!(
-        "http://keycloak:8080/realms/agw-plus#{}",
-        crate::subject(&alice)
-    );
+    let alice_user = provider.user_id(&alice);
     let alice_labels = format!(
         "user=\"{alice_user}\",team=\"ml-platform\",organization=\"acme\",model=\"general-chat\""
     );
