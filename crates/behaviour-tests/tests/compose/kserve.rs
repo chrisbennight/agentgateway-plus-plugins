@@ -325,6 +325,11 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
         alice_calls += 1;
         let answer = reply.json();
         assert_eq!(
+            answer["parameters"]["token_iss"],
+            provider.issuer(),
+            "{what}"
+        );
+        assert_eq!(
             answer["parameters"]["token_aud"], "kserve-fraud-primary",
             "{what}"
         );

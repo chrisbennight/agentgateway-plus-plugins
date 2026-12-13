@@ -1273,12 +1273,13 @@ async fn model_servers_receive_tokens_issued_for_them(
 }
 
 /// The value of the field `name` in a log line of the mock model server, which writes each
-/// claim as `name="text"` with Rust's escaping of quotes and backslashes. A missing field is
-/// empty.
+/// claim as `name="text"` with Rust's escaping of quotes and backslashes, and an absent claim as
+/// an empty text. A missing field fails the test, so a server that stops reporting a claim is not
+/// taken for a token without it.
 fn logged_field(line: &str, name: &str) -> String {
-    let Some(start) = line.find(&format!(" {name}=\"")) else {
-        return String::new();
-    };
+    let start = line
+        .find(&format!(" {name}=\""))
+        .unwrap_or_else(|| panic!("the mock model server logs {name}: {line}"));
     let mut value = String::new();
     let mut chars = line[start + name.len() + 3..].chars();
     while let Some(c) = chars.next() {

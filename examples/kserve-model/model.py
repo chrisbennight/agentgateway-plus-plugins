@@ -65,12 +65,12 @@ def claim_text(value) -> str:
     """Writes a claim as text.
 
     An audience list becomes its entries separated by spaces, and an object (such as `act`) its
-    JSON, compact and with keys in their order in the token.
+    JSON, compact and with sorted keys, so the same claim always gives the same text.
     """
     if isinstance(value, list):
         return " ".join(str(item) for item in value)
     if isinstance(value, dict):
-        return json.dumps(value, separators=(",", ":"))
+        return json.dumps(value, separators=(",", ":"), sort_keys=True)
     return "" if value is None else str(value)
 
 

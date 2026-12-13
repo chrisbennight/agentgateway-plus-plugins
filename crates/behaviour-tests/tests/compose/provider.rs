@@ -126,16 +126,24 @@ impl IdentityProvider {
         format!("{}#{}", self.issuer, crate::subject(token))
     }
 
-    /// The address the tests reach `url` at: the same path on the port Compose publishes. `url`
-    /// must be on the provider's own host, as the containers see it.
+    /// The address the tests reach `url` at: the same path and query on the port Compose
+    /// publishes. `url` must be on the provider's own origin, as the containers see it, with no
+    /// user information, so a misleading discovery document cannot send the tests elsewhere.
     fn reachable(&self, url: &str) -> String {
-        let path = url.strip_prefix(&self.origin).unwrap_or_else(|| {
-            panic!(
-                "{url} is not served by the identity provider at {}",
-                self.origin
-            )
-        });
-        format!("http://{}{path}", self.published)
+        let parsed = reqwest::Url::parse(url)
+            .unwrap_or_else(|error| panic!("the provider's address {url:?} is a URL: {error}"));
+        assert!(
+            parsed.origin().ascii_serialization() == self.origin
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "{url} is not served by the identity provider at {}",
+            self.origin
+        );
+        let query = parsed
+            .query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default();
+        format!("http://{}{}{query}", self.published, parsed.path())
     }
 
     /// Signs in the demo user `user` and returns the access token.
