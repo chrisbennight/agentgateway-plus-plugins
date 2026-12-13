@@ -1,5 +1,5 @@
 //! The admin interface through the running stack, as an admin uses it: on its own port, published
-//! on 127.0.0.1 only, signed in with Keycloak access tokens. erin holds the admin role and frank
+//! on 127.0.0.1 only, signed in with access tokens from the identity provider. erin holds the admin role and frank
 //! the viewer role (`gateway-admin` and `gateway-viewer` in examples/keycloak); alice and dave
 //! hold neither.
 
@@ -12,7 +12,8 @@ use companion::config::AdminRole;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{ISSUER, Stack, client, post, subject, token};
+use crate::provider::IdentityProvider;
+use crate::{Stack, client, post};
 
 /// Sends a request to the admin interface at `admin`, with `token` if given, and returns the
 /// status and the JSON body (or the body as a string when it is not JSON, null when empty).
@@ -94,20 +95,20 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
     let admin = stack.published("companion", "9200");
     assert!(
         admin.starts_with("127.0.0.1:"),
         "the admin interface is published on the loopback address only: {admin}"
     );
 
-    let erin = token(&keycloak, "erin").await;
-    let frank = token(&keycloak, "frank").await;
-    let alice = token(&keycloak, "alice").await;
-    let dave = token(&keycloak, "dave").await;
-    let erin_id = format!("{ISSUER}#{}", subject(&erin));
-    let alice_id = format!("{ISSUER}#{}", subject(&alice));
-    let dave_id = format!("{ISSUER}#{}", subject(&dave));
+    let erin = provider.user_token("erin").await;
+    let frank = provider.user_token("frank").await;
+    let alice = provider.user_token("alice").await;
+    let dave = provider.user_token("dave").await;
+    let erin_id = provider.user_id(&erin);
+    let alice_id = provider.user_id(&alice);
+    let dave_id = provider.user_id(&dave);
 
     // Every endpoint, with a user or team id and a budget id that do not exist, and an empty
     // body for changes: no request below changes anything.

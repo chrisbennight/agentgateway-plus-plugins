@@ -104,7 +104,9 @@ with `aud: premium` and `azp: agw-plus-gateway`; asking for an audience the gate
 scope for was answered with 400 `invalid_request` ("Requested audience not available"), and a wrong
 client secret with 401 `unauthorized_client`. The end-to-end test in
 [`crates/behaviour-tests/tests/compose`](../../crates/behaviour-tests/README.md#compose-stack-tests)
-checks the same for the premium chat server and the KServe server through the gateway.
+checks the audience and subject of the tokens the premium chat server and the KServe server receive
+through the gateway. It does not check `azp`, which is an OpenID Connect ID-token claim; it checks
+`client_id` (RFC 9068) or `act` (RFC 8693) when a provider issues them, and Keycloak issues neither.
 
 ### Signing keys and rotation
 
@@ -283,5 +285,5 @@ How the policy tells these apart, and its limits:
 ### Delegation (`act`)
 
 Keycloak can add an `act` (actor) claim naming the gateway to exchanged tokens only with a preview
-feature, which is off by default. The example does not use it: the `azp` claim already names the
-gateway's client.
+feature, which is off by default. The example does not use it. Keycloak's `azp` claim names the
+gateway's client, but nothing in this project relies on it (see above).

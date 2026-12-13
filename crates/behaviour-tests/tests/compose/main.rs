@@ -15,7 +15,8 @@
 //! The key rotation test (`rotation.rs`) waits up to half an hour for the gateway to fetch
 //! Keycloak's keys again, so that job skips it and a weekly workflow runs it instead.
 //!
-//! These are the project's end-to-end tests: real sign-ins at Keycloak, real requests through
+//! These are the project's end-to-end tests: real sign-ins at the identity provider (Keycloak,
+//! from `examples/keycloak`; see `provider.rs` for how the tests reach it), real requests through
 //! agentgateway, and checks of what the callers receive, what reaches the model servers, and what
 //! the companion service writes to the audit log and the spend ledger.
 //!
@@ -32,6 +33,7 @@ mod admin;
 mod budgets;
 mod kserve;
 mod prices;
+mod provider;
 mod rotation;
 
 use std::path::PathBuf;
@@ -39,6 +41,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use behaviour_tests::issuer::mint_with_public_key_as_secret;
+use provider::{IdentityProvider, assert_exchanged_by_gateway};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use yaml_rust2::YamlLoader;
@@ -169,8 +172,8 @@ const TEST_LISTED_CHAT_PRICE: &str =
 const EXAMPLE_API_KEY: &str = "keyHash: sha256:0000000000000000000000000000000000000000000000000000000000000000\n        metadata:\n          name: example-batch-job\n          team: ml-platform";
 const API_KEY_TEAM: &str = "support";
 
-/// The issuer and audience of the gateway's access tokens, as in the example configuration.
-const ISSUER: &str = "http://keycloak:8080/realms/agw-plus";
+/// The audience of the gateway's access tokens, as in the example configuration. It is also the
+/// gateway's client at the identity provider, which asks for exchanged tokens.
 const GATEWAY_AUDIENCE: &str = "agw-plus-gateway";
 
 /// The example agentgateway configuration with one edit.
@@ -416,52 +419,10 @@ fn client() -> reqwest::Client {
 }
 
 /// The `sub` claim of an access token. The signature is not checked: this reads a token the test
-/// itself just received from Keycloak, to compare with what the audit log recorded.
+/// itself just received from the identity provider, to compare with what the audit log recorded.
 fn subject(token: &str) -> String {
     let claims: Value = jsonwebtoken::dangerous::insecure_decode_claims(token).expect("a JWT");
     claims["sub"].as_str().expect("a subject").to_owned()
-}
-
-/// Signs in a demo user at Keycloak with the demo client and returns the access token.
-async fn token(keycloak: &str, user: &str) -> String {
-    token_from(keycloak, "agw-plus-demo-cli", user).await
-}
-
-/// Signs in a demo user at Keycloak with the public client `client_id` and returns the access
-/// token.
-async fn token_from(keycloak: &str, client_id: &str, user: &str) -> String {
-    let password = format!("{user}-demo-password");
-    let form = [
-        ("grant_type", "password"),
-        ("client_id", client_id),
-        ("username", user),
-        ("password", password.as_str()),
-    ];
-    token_request(keycloak, "agw-plus", &form, &format!("sign-in for {user}")).await
-}
-
-/// Sends `form` to the token endpoint of Keycloak's `realm` and returns the access token. A
-/// failure shows Keycloak's answer, which carries no token.
-async fn token_request(keycloak: &str, realm: &str, form: &[(&str, &str)], what: &str) -> String {
-    let body = form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(form)
-        .finish();
-    let response = client()
-        .post(format!(
-            "http://{keycloak}/realms/{realm}/protocol/openid-connect/token"
-        ))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .expect("Keycloak answers");
-    let status = response.status();
-    let body: Value = response.json().await.expect("a JSON answer");
-    assert_eq!(status, StatusCode::OK, "{what}: {}", body["error"]);
-    body["access_token"]
-        .as_str()
-        .expect("an access token")
-        .to_owned()
 }
 
 /// A setting from the example environment file. Only demo values live there; the tests read
@@ -473,61 +434,6 @@ fn example_setting(name: &str) -> String {
         .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
         .unwrap_or_else(|| panic!("the example environment file sets {name}"))
         .to_owned()
-}
-
-/// Adds a public client to the demo realm through Keycloak's admin API, signed in as the demo
-/// administrator. The client lets demo users sign in with their password and gets the same
-/// identity claims and gateway audience as the demo client, but it leaves Keycloak's access token
-/// type at its default (`JWT`) instead of the access token type `at+jwt`.
-async fn add_untyped_token_client(keycloak: &str, client_id: &str) {
-    let password = example_setting("KEYCLOAK_ADMIN_PASSWORD");
-    let form = [
-        ("grant_type", "password"),
-        ("client_id", "admin-cli"),
-        ("username", "admin"),
-        ("password", password.as_str()),
-    ];
-    let admin = token_request(keycloak, "master", &form, "administrator sign-in").await;
-    let response = client()
-        .post(format!("http://{keycloak}/admin/realms/agw-plus/clients"))
-        .bearer_auth(admin)
-        .json(&json!({
-            "clientId": client_id,
-            "publicClient": true,
-            "standardFlowEnabled": false,
-            "directAccessGrantsEnabled": true,
-            "defaultClientScopes": ["agw-plus-identity", "agw-plus-gateway-audience"],
-        }))
-        .send()
-        .await
-        .expect("Keycloak answers");
-    let status = response.status();
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "adding a client: {}",
-        response.text().await.unwrap_or_default()
-    );
-}
-
-/// Exchanges `token` at Keycloak, as the gateway's client, for a token addressed to `audience`.
-async fn exchanged_token(keycloak: &str, token: &str, audience: &str) -> String {
-    let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
-    let form = [
-        (
-            "grant_type",
-            "urn:ietf:params:oauth:grant-type:token-exchange",
-        ),
-        ("client_id", GATEWAY_AUDIENCE),
-        ("client_secret", secret.as_str()),
-        ("subject_token", token),
-        (
-            "subject_token_type",
-            "urn:ietf:params:oauth:token-type:access_token",
-        ),
-        ("audience", audience),
-    ];
-    token_request(keycloak, "agw-plus", &form, "token exchange").await
 }
 
 /// The seconds since 1970, for token claims.
@@ -778,12 +684,12 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         "a model server cannot reach the companion service"
     );
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
 
     // alice: team ml-platform (which has the one-dollar budget), researcher. dave: team support,
     // no role.
-    let alice = token(&keycloak, "alice").await;
-    let dave = token(&keycloak, "dave").await;
+    let alice = provider.user_token("alice").await;
+    let dave = provider.user_token("dave").await;
 
     // alice embeds and runs the KServe model before she chats, because her chat uses up her
     // team's budget.
@@ -854,7 +760,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     // requests, and a server check for each request the gateway check allowed. The refusals are
     // there too: dave's at the gateway check (403), and alice's last chat at the server check
     // (429). Each request's records share one request id, and no two requests share one.
-    let issuer = "http://keycloak:8080/realms/agw-plus#";
+    let issuer = format!("{}#", provider.issuer());
     let records = stack.sql(
         "SELECT request_id, point, coalesce(server_label, '-'), user_id, coalesce(team_id, '-'), \
                 coalesce(model, '-'), allowed, status, coalesce(policy_reason, '-') \
@@ -869,8 +775,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         .map(|record| {
             assert_eq!(record.len(), 9, "one audit record: {record:?}");
             assert!(
-                record[3].starts_with(issuer),
-                "the user is the Keycloak issuer and subject: {record:?}"
+                record[3].starts_with(&issuer),
+                "the user is the provider's issuer and subject: {record:?}"
             );
             [&record[1..3], &record[4..]].concat().join(" ")
         })
@@ -931,14 +837,14 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     expected.sort_unstable();
     assert_eq!(charges, expected, "the charges, by request id");
 
-    sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &keycloak, &api_key).await;
+    sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
 
     // Callers are recorded when first seen, and a blocked caller is refused on the next request:
     // dave chatted earlier, so he has a user record; once it is blocked, his next chat is refused
     // with 403, and once unblocked he is allowed again. The statements name no value from
     // outside: dave is the one token user whose KServe request the policy refused, and the test
     // checks that is him by the subject of his token.
-    let dave_user = format!("http://keycloak:8080/realms/agw-plus#{}", subject(&dave));
+    let dave_user = provider.user_id(&dave);
     let dave_record = "SELECT user_id FROM audit_log WHERE point = 'gateway' AND status = 403 \
                        AND model = 'fraud-detector' AND user_id LIKE 'http%'";
     let blocked = stack.sql(&format!(
@@ -971,8 +877,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         "an unblocked user is allowed again: {body}"
     );
 
-    model_servers_receive_tokens_issued_for_them(&stack, &gateway, &keycloak).await;
-    skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &keycloak).await;
+    model_servers_receive_tokens_issued_for_them(&stack, &gateway, &provider).await;
+    skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &provider).await;
     model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &[&alice, &dave, &api_key])
         .await;
     edits_reach_agentgateway_only_through_the_check(&stack, &configured).await;
@@ -1098,33 +1004,32 @@ async fn edits_reach_agentgateway_only_through_the_check(stack: &Stack, approved
 
 /// Sign-in through the running stack. Every request below without a valid access token or a known
 /// API key is refused with 401, on the chat path and on the KServe path alike, and none reaches a
-/// model server (the audit log has no server check for any of them). Keycloak signs some of the
-/// bad tokens itself: one for another audience (from a token exchange) and one that is not an
-/// access token (from a client added for the test, which leaves Keycloak's token type at `JWT`);
-/// the latter passes agentgateway's token checks and is refused by the companion service's token
-/// type check. A token signed with HS256 using Keycloak's published public key as the shared
-/// secret (the algorithm-confusion attack) names Keycloak's key and is refused. Tokens Keycloak
-/// cannot be made to sign (expired, not yet valid, or from another issuer) are signed by the test
-/// with its own key and name Keycloak's key, so agentgateway checks them against it and refuses
-/// them; the behaviour tests show that each of these is refused for its own reason. A known API
+/// model server (the audit log has no server check for any of them). The identity provider signs
+/// some of the bad tokens itself: one for another audience (from a token exchange) and one that is
+/// not an access token (its header type is `JWT`, not `at+jwt`); the latter passes agentgateway's
+/// token checks and is refused by the companion service's token type check. A token signed with
+/// HS256 using the provider's published public key as the shared secret (the algorithm-confusion
+/// attack) names the provider's key and is refused. Tokens the provider cannot be made to sign
+/// (expired, not yet valid, or from another issuer) are signed by the test with its own key and
+/// name the provider's key, so agentgateway checks them against it and refuses them; the behaviour tests show that each of these is refused for its own reason. A known API
 /// key is accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model
 /// with 403, and its checks are recorded under its team.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
-    keycloak: &str,
+    provider: &IdentityProvider,
     api_key: &str,
 ) {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
-    let alice = token(keycloak, "alice").await;
+    let alice = provider.user_token("alice").await;
     let header = jsonwebtoken::decode_header(&alice).expect("a JWT");
     assert_eq!(header.typ.as_deref(), Some("at+jwt"));
-    let keycloak_key = header.kid.expect("Keycloak names its signing key");
+    let provider_key = header.kid.expect("the provider names its signing key");
     let claims: Value = jsonwebtoken::dangerous::insecure_decode_claims(&alice).expect("claims");
 
-    // A key pair of the test's own, which Keycloak does not publish.
+    // A key pair of the test's own, which the provider does not publish.
     let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("an RSA key");
     let own_key = EncodingKey::from_rsa_der(
         private
@@ -1139,21 +1044,23 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         }
         let mut header = Header::new(Algorithm::RS256);
         header.typ = Some("at+jwt".to_owned());
-        header.kid = Some(keycloak_key.clone());
+        header.kid = Some(provider_key.clone());
         jsonwebtoken::encode(&header, &changed, &own_key).expect("a signed token")
     };
     let now = now();
     let other_key = with(json!({}));
     let expired = with(json!({"iat": now - 3900, "exp": now - 3600}));
     let not_yet_valid = with(json!({"nbf": now + 300, "exp": now + 900}));
-    let other_issuer = with(json!({"iss": "http://keycloak:8080/realms/another-realm"}));
-    // HS256 with Keycloak's published signing key as the shared secret.
-    let published = keycloak_public_key(keycloak, &keycloak_key).await;
+    let other_issuer = with(json!({"iss": format!("{}-another", provider.issuer())}));
+    // HS256 with the provider's published signing key as the shared secret.
+    let published = provider.public_key(&provider_key).await;
     let public_key_as_secret = mint_with_public_key_as_secret(&published, "at+jwt", &claims)
         .expect("a token signed with the public key as a shared secret");
 
-    // Signed by Keycloak, for another audience.
-    let other_audience = exchanged_token(keycloak, &alice, "kserve-fraud-primary").await;
+    // Signed by the provider, for another audience.
+    let other_audience = provider
+        .exchanged_token(&alice, "kserve-fraud-primary")
+        .await;
     let exchanged: Value =
         jsonwebtoken::dangerous::insecure_decode_claims(&other_audience).expect("claims");
     assert!(
@@ -1162,15 +1069,13 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         audiences(&exchanged)
     );
 
-    // Signed by Keycloak, for the gateway, but not an access token.
-    let untyped_client = "agw-plus-test-untyped-tokens";
-    add_untyped_token_client(keycloak, untyped_client).await;
-    let untyped = token_from(keycloak, untyped_client, "alice").await;
+    // Signed by the provider, for the gateway, but not an access token.
+    let untyped = provider.untyped_user_token("alice").await;
     let header = jsonwebtoken::decode_header(&untyped).expect("a JWT");
     assert_eq!(header.typ.as_deref(), Some("JWT"));
     let untyped_claims: Value =
         jsonwebtoken::dangerous::insecure_decode_claims(&untyped).expect("claims");
-    assert_eq!(untyped_claims["iss"], ISSUER);
+    assert_eq!(untyped_claims["iss"], provider.issuer());
     assert!(
         audiences(&untyped_claims).contains(&GATEWAY_AUDIENCE.to_owned()),
         "the token is for the gateway: {:?}",
@@ -1266,16 +1171,17 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
 }
 
 /// Token exchange through the running stack. The premium chat server and the KServe server each
-/// receive a token Keycloak issued for their own group, naming the caller as its subject, and not
-/// the caller's token: the audience is the group's, not the gateway's, and the authorized party
-/// is the gateway's client, not the demo client alice signed in with. The servers report the
-/// claims without verifying the token (the mock chat server in its log, the KServe server in its
+/// receive a token the identity provider issued for their own group, naming the caller as its
+/// subject, and not the caller's token: the audience is the group's, not the gateway's. When the
+/// provider names the party that asked for the token (`client_id` or `act`), that is the gateway's
+/// client; the example Keycloak names neither. The servers report the claims without verifying
+/// the token (the mock chat server in its log, the KServe server in its
 /// reply). The general group has no token exchange and receives no token at all, because sign-in
 /// at the gateway removes the caller's.
 async fn model_servers_receive_tokens_issued_for_them(
     stack: &Stack,
     gateway: &str,
-    keycloak: &str,
+    provider: &IdentityProvider,
 ) {
     // alice's chat used up her team's budget earlier; a test-only raise lets her requests reach
     // the servers again.
@@ -1286,12 +1192,11 @@ async fn model_servers_receive_tokens_issued_for_them(
     );
     assert_eq!(raised.trim(), "ml-platform", "the team budget is raised");
 
-    let alice = token(keycloak, "alice").await;
+    let alice = provider.user_token("alice").await;
     let caller: Value = jsonwebtoken::dangerous::insecure_decode_claims(&alice).expect("claims");
     let caller_subject = caller["sub"].as_str().expect("a subject");
-    // The claims below tell an exchanged token from the caller's own.
+    // The audience tells an exchanged token from the caller's own.
     assert_eq!(audiences(&caller), [GATEWAY_AUDIENCE]);
-    assert_eq!(caller["azp"], "agw-plus-demo-cli");
 
     let chat = json!({"model": "frontier-large", "messages": [{"role": "user", "content": "Hi"}]});
     let (status, body) = post(gateway, "/v1/chat/completions", &alice, chat).await;
@@ -1316,10 +1221,9 @@ async fn model_servers_receive_tokens_issued_for_them(
     assert_eq!(premium.len(), 1, "one premium request: {logs}");
     for claim in [
         "token_present=true".to_owned(),
-        format!("iss={ISSUER:?}"),
+        format!("iss={:?}", provider.issuer()),
         "aud=\"premium\"".to_owned(),
         format!("sub={caller_subject:?}"),
-        "azp=\"agw-plus-gateway\"".to_owned(),
     ] {
         assert!(
             premium[0].contains(&claim),
@@ -1327,6 +1231,11 @@ async fn model_servers_receive_tokens_issued_for_them(
             premium[0]
         );
     }
+    assert_exchanged_by_gateway(
+        &logged_field(premium[0], "client_id"),
+        &logged_field(premium[0], "act"),
+        "the premium server's token",
+    );
     let general: Vec<&str> = logs
         .lines()
         .filter(|line| line.contains("model=\"general-"))
@@ -1351,10 +1260,36 @@ async fn model_servers_receive_tokens_issued_for_them(
     let answer: Value = serde_json::from_str(&body).expect("a JSON answer");
     let reported = &answer["parameters"];
     assert_eq!(reported["token_present"], true, "{body}");
-    assert_eq!(reported["token_iss"], ISSUER, "{body}");
+    assert_eq!(reported["token_iss"], provider.issuer(), "{body}");
     assert_eq!(reported["token_aud"], "kserve-fraud-primary", "{body}");
     assert_eq!(reported["token_sub"], caller_subject, "{body}");
-    assert_eq!(reported["token_azp"], "agw-plus-gateway", "{body}");
+    assert_exchanged_by_gateway(
+        reported["token_client_id"]
+            .as_str()
+            .expect("a reported client_id"),
+        reported["token_act"].as_str().expect("a reported act"),
+        &format!("the KServe server's token: {body}"),
+    );
+}
+
+/// The value of the field `name` in a log line of the mock model server, which writes each
+/// claim as `name="text"` with Rust's escaping of quotes and backslashes, and an absent claim as
+/// an empty text. A missing field fails the test, so a server that stops reporting a claim is not
+/// taken for a token without it.
+fn logged_field(line: &str, name: &str) -> String {
+    let start = line
+        .find(&format!(" {name}=\""))
+        .unwrap_or_else(|| panic!("the mock model server logs {name}: {line}"));
+    let mut value = String::new();
+    let mut chars = line[start + name.len() + 3..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return value,
+            '\\' => value.extend(chars.next()),
+            other => value.push(other),
+        }
+    }
+    panic!("the field {name} is closed: {line}")
 }
 
 /// The model list through the running stack, then a search for secrets. alice (team
@@ -1467,24 +1402,7 @@ async fn model_lists_are_filtered_and_no_token_is_recorded(
     }
 }
 
-/// The public key Keycloak publishes under `kid` in the demo realm's key set.
-async fn keycloak_public_key(keycloak: &str, kid: &str) -> jsonwebtoken::jwk::Jwk {
-    let keys: jsonwebtoken::jwk::JwkSet = client()
-        .get(format!(
-            "http://{keycloak}/realms/agw-plus/protocol/openid-connect/certs"
-        ))
-        .send()
-        .await
-        .expect("Keycloak answers")
-        .json()
-        .await
-        .expect("a key set");
-    keys.find(kid)
-        .cloned()
-        .unwrap_or_else(|| panic!("Keycloak publishes the key {kid}"))
-}
-
-/// The `aud` claim as a list: Keycloak writes a single audience as a string.
+/// The `aud` claim as a list: a single audience may be written as a string (RFC 7519).
 fn audiences(claims: &Value) -> Vec<String> {
     match &claims["aud"] {
         Value::String(audience) => vec![audience.clone()],
@@ -1706,16 +1624,16 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
 
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
     let gateway_config = std::fs::read(repository().join("examples/agentgateway/config.yaml"))
         .expect("the example configuration");
     let gateway_started = gateway_container_state(&stack);
     // alice and bob: team ml-platform; carol and dave: team support. alice and carol are
     // researchers.
-    let alice = token(&keycloak, "alice").await;
-    let bob = token(&keycloak, "bob").await;
-    let carol = token(&keycloak, "carol").await;
-    let dave = token(&keycloak, "dave").await;
+    let alice = provider.user_token("alice").await;
+    let bob = provider.user_token("bob").await;
+    let carol = provider.user_token("carol").await;
+    let dave = provider.user_token("dave").await;
     let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
     let embed = json!({"model": "general-embed", "input": "Hi"});
     let premium =

@@ -19,9 +19,9 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::provider::{IdentityProvider, KeycloakAdmin};
 use crate::{
-    Stack, assert_compose_runs_the_pinned_agentgateway_image, client, example_setting,
-    gateway_container_state, token, token_request,
+    Stack, assert_compose_runs_the_pinned_agentgateway_image, client, gateway_container_state,
 };
 
 /// How long each step waits for the gateway to fetch Keycloak's key set again: its 15-minute
@@ -41,56 +41,15 @@ const NEW_PROVIDER: &str = "rsa-signing-2";
 /// five minutes would let the token expire first, and the test could not tell why it was refused.
 const TEST_TOKEN_LIFESPAN_SECONDS: u64 = 3600;
 
-/// Signs in as the demo administrator and returns an access token for Keycloak's admin API. Each
-/// call signs in again, because the administrator's tokens last only a minute.
-async fn admin_token(keycloak: &str) -> String {
-    let password = example_setting("KEYCLOAK_ADMIN_PASSWORD");
-    let form = [
-        ("grant_type", "password"),
-        ("client_id", "admin-cli"),
-        ("username", "admin"),
-        ("password", password.as_str()),
-    ];
-    token_request(keycloak, "master", &form, "administrator sign-in").await
-}
-
-/// Sends a request to the demo realm's admin API at `path`, as the demo administrator, and
-/// returns the status and the body (JSON, or null when empty).
-async fn admin(
-    keycloak: &str,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut request = client()
+/// The id of the example realm's key provider named `name`.
+async fn provider_id(admin: &KeycloakAdmin<'_>, name: &str) -> String {
+    let (status, found) = admin
         .request(
-            method,
-            format!("http://{keycloak}/admin/realms/agw-plus{path}"),
+            reqwest::Method::GET,
+            &format!("/components?type=org.keycloak.keys.KeyProvider&name={name}"),
+            None,
         )
-        .bearer_auth(admin_token(keycloak).await);
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await.expect("Keycloak answers");
-    let status = response.status();
-    let text = response.text().await.expect("body");
-    let body = if text.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&text).unwrap_or(Value::String(text))
-    };
-    (status, body)
-}
-
-/// The id of the demo realm's key provider named `name`.
-async fn provider_id(keycloak: &str, name: &str) -> String {
-    let (status, found) = admin(
-        keycloak,
-        reqwest::Method::GET,
-        &format!("/components?type=org.keycloak.keys.KeyProvider&name={name}"),
-        None,
-    )
-    .await;
+        .await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -101,42 +60,22 @@ async fn provider_id(keycloak: &str, name: &str) -> String {
     found[0]["id"].as_str().expect("a provider id").to_owned()
 }
 
-/// The key ids Keycloak publishes in the demo realm's key set. The answer must keep the caching
-/// headers the deployment docs rely on for the gateway's 15-minute refresh: `Cache-Control:
-/// no-cache` and no `Expires`. If Keycloak changes them, the test fails, so the docs can be
-/// corrected.
-async fn published_keys(keycloak: &str) -> Vec<String> {
-    let response = client()
-        .get(format!(
-            "http://{keycloak}/realms/agw-plus/protocol/openid-connect/certs"
-        ))
-        .send()
-        .await
-        .expect("Keycloak answers");
-    assert_eq!(response.status(), StatusCode::OK, "the key set");
-    let headers = response.headers();
-    let cache_control: Vec<_> = headers
-        .get_all(reqwest::header::CACHE_CONTROL)
-        .iter()
-        .map(|value| value.to_str().unwrap_or("(not text)"))
-        .collect();
+/// The key ids Keycloak publishes in the example realm's key set. The answer must keep the
+/// caching headers the deployment docs rely on for the gateway's 15-minute refresh:
+/// `Cache-Control: no-cache` and no `Expires`. If Keycloak changes them, the test fails, so the
+/// docs can be corrected.
+async fn published_keys(provider: &IdentityProvider) -> Vec<String> {
+    let (kids, cache_control, expires) = provider.published_keys().await;
     assert_eq!(
         cache_control,
         ["no-cache"],
         "Keycloak's key set answer has Cache-Control: no-cache, as the docs say"
     );
     assert!(
-        headers.get(reqwest::header::EXPIRES).is_none(),
-        "Keycloak's key set answer has no Expires header, as the docs say: {:?}",
-        headers.get(reqwest::header::EXPIRES)
+        expires.is_none(),
+        "Keycloak's key set answer has no Expires header, as the docs say: {expires:?}"
     );
-    let keys: Value = response.json().await.expect("a key set");
-    keys["keys"]
-        .as_array()
-        .expect("a list of keys")
-        .iter()
-        .filter_map(|key| key["kid"].as_str().map(str::to_owned))
-        .collect()
+    kids
 }
 
 /// The key id in a token's header.
@@ -144,7 +83,7 @@ fn kid(token: &str) -> String {
     jsonwebtoken::decode_header(token)
         .expect("a JWT")
         .kid
-        .expect("Keycloak names its signing key")
+        .expect("the token names its signing key")
 }
 
 /// The status the gateway answers a model list with `token` with: 200 once it holds the token's
@@ -215,16 +154,19 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
-    let keycloak = stack.published("keycloak", "8080");
+    let provider = IdentityProvider::discover(&stack).await;
+    let admin = provider.keycloak_admin().expect(
+        "this test rotates keys through Keycloak's admin API, so it runs only against Keycloak",
+    );
     let gateway_state = gateway_container_state(&stack);
 
-    let (status, realm) = admin(
-        &keycloak,
-        reqwest::Method::PUT,
-        "",
-        Some(json!({"accessTokenLifespan": TEST_TOKEN_LIFESPAN_SECONDS})),
-    )
-    .await;
+    let (status, realm) = admin
+        .request(
+            reqwest::Method::PUT,
+            "",
+            Some(json!({"accessTokenLifespan": TEST_TOKEN_LIFESPAN_SECONDS})),
+        )
+        .await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
@@ -232,7 +174,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
     );
 
     // A token signed with the realm's key, valid for the rest of the test.
-    let old_token = token(&keycloak, "alice").await;
+    let old_token = provider.user_token("alice").await;
     let old_kid = kid(&old_token);
     let claims: Value =
         jsonwebtoken::dangerous::insecure_decode_claims(&old_token).expect("claims");
@@ -241,7 +183,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
         lifetime, TEST_TOKEN_LIFESPAN_SECONDS,
         "the old key's token lasts an hour"
     );
-    let published = published_keys(&keycloak).await;
+    let published = published_keys(&provider).await;
     assert!(
         published.contains(&old_kid),
         "Keycloak publishes {old_kid}: {published:?}"
@@ -254,49 +196,49 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
 
     // The rotation: a new key provider with a higher priority, so Keycloak signs with its key
     // and keeps publishing the old one.
-    let (status, realm) = admin(&keycloak, reqwest::Method::GET, "", None).await;
+    let (status, realm) = admin.request(reqwest::Method::GET, "", None).await;
     assert_eq!(status, StatusCode::OK, "reading the realm: {realm}");
     let realm_id = realm["id"].as_str().expect("the realm's id").to_owned();
     // The times below count from when the key change is sent, so they include Keycloak's checks.
     let added_at = Instant::now();
-    let (status, added) = admin(
-        &keycloak,
-        reqwest::Method::POST,
-        "/components",
-        Some(json!({
-            "name": NEW_PROVIDER,
-            "providerId": "rsa-generated",
-            "providerType": "org.keycloak.keys.KeyProvider",
-            "parentId": realm_id,
-            "config": {
-                "priority": ["200"],
-                "keySize": ["2048"],
-                "algorithm": ["RS256"],
-                "active": ["true"],
-                "enabled": ["true"],
-            },
-        })),
-    )
-    .await;
+    let (status, added) = admin
+        .request(
+            reqwest::Method::POST,
+            "/components",
+            Some(json!({
+                "name": NEW_PROVIDER,
+                "providerId": "rsa-generated",
+                "providerType": "org.keycloak.keys.KeyProvider",
+                "parentId": realm_id,
+                "config": {
+                    "priority": ["200"],
+                    "keySize": ["2048"],
+                    "algorithm": ["RS256"],
+                    "active": ["true"],
+                    "enabled": ["true"],
+                },
+            })),
+        )
+        .await;
     assert_eq!(
         status,
         StatusCode::CREATED,
         "adding a key provider: {added}"
     );
-    let (status, keys) = admin(&keycloak, reqwest::Method::GET, "/keys", None).await;
+    let (status, keys) = admin.request(reqwest::Method::GET, "/keys", None).await;
     assert_eq!(status, StatusCode::OK, "reading the realm's keys: {keys}");
     let new_kid = keys["active"]["RS256"]
         .as_str()
         .expect("an active RS256 key")
         .to_owned();
     assert_ne!(new_kid, old_kid, "Keycloak signs with the new key");
-    let new_token = token(&keycloak, "alice").await;
+    let new_token = provider.user_token("alice").await;
     assert_eq!(
         kid(&new_token),
         new_kid,
         "alice's next token is signed with the new key"
     );
-    let published = published_keys(&keycloak).await;
+    let published = published_keys(&provider).await;
     assert!(
         published.contains(&old_kid) && published.contains(&new_kid),
         "Keycloak publishes both keys: {published:?}"
@@ -321,21 +263,21 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
     );
 
     // The old key is retired: its provider is removed, and Keycloak stops publishing it.
-    let old_provider = provider_id(&keycloak, OLD_PROVIDER).await;
+    let old_provider = provider_id(&admin, OLD_PROVIDER).await;
     let removed_at = Instant::now();
-    let (status, removed) = admin(
-        &keycloak,
-        reqwest::Method::DELETE,
-        &format!("/components/{old_provider}"),
-        None,
-    )
-    .await;
+    let (status, removed) = admin
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/components/{old_provider}"),
+            None,
+        )
+        .await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
         "removing the old key provider: {removed}"
     );
-    let published = published_keys(&keycloak).await;
+    let published = published_keys(&provider).await;
     assert!(
         !published.contains(&old_kid) && published.contains(&new_kid),
         "Keycloak publishes only the new key: {published:?}"
