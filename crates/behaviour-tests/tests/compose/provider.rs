@@ -20,7 +20,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use yaml_rust2::YamlLoader;
 
-use crate::{GATEWAY_AUDIENCE, Stack, client, example_setting, repository};
+use crate::{GATEWAY_AUDIENCE, Stack, example_setting, repository};
 
 /// The identity provider of a running stack, with its endpoints found through discovery.
 pub(crate) struct IdentityProvider {
@@ -90,7 +90,7 @@ impl IdentityProvider {
             "{}/.well-known/openid-configuration",
             issuer.trim_end_matches('/')
         );
-        let document: Value = client()
+        let document: Value = provider_client()
             .get(provider.reachable(&discovery))
             .send()
             .await
@@ -205,7 +205,7 @@ impl IdentityProvider {
 
     /// The public key the provider publishes under `kid` in its signing-key set.
     pub(crate) async fn public_key(&self, kid: &str) -> jsonwebtoken::jwk::Jwk {
-        let keys: jsonwebtoken::jwk::JwkSet = client()
+        let keys: jsonwebtoken::jwk::JwkSet = provider_client()
             .get(self.reachable(&self.jwks_uri))
             .send()
             .await
@@ -221,7 +221,7 @@ impl IdentityProvider {
     /// The key ids in the provider's signing-key set, with every `Cache-Control` value of the
     /// answer and its `Expires` header, if any.
     pub(crate) async fn published_keys(&self) -> (Vec<String>, Vec<String>, Option<String>) {
-        let response = client()
+        let response = provider_client()
             .get(self.reachable(&self.jwks_uri))
             .send()
             .await
@@ -306,7 +306,7 @@ impl KeycloakAdmin<'_> {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut request = client()
+        let mut request = provider_client()
             .request(
                 method,
                 format!(
@@ -350,13 +350,23 @@ impl KeycloakAdmin<'_> {
     }
 }
 
+/// An HTTP client for the provider that follows no redirects, so a request checked to go to the
+/// provider's own origin, with a password or a token in it, cannot be sent on elsewhere.
+fn provider_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+}
+
 /// Sends `form` to the token endpoint `endpoint` and returns the access token. A failure shows
 /// the provider's error code, never a token.
 async fn token_request(endpoint: &str, form: &[(&str, &str)], what: &str) -> String {
     let body = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
         .finish();
-    let response = client()
+    let response = provider_client()
         .post(endpoint)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
