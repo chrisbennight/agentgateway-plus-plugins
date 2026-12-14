@@ -204,10 +204,10 @@ secret in a secret store and give it to agentgateway as a file (here
 ### 2. The caller's token must name the gateway
 
 Keycloak exchanges only a token whose `aud` already includes the client asking for the exchange.
-Every client whose tokens the gateway accepts therefore needs the gateway's client in the audience
-of its tokens: give those clients a client scope with an Audience mapper for the gateway's client
-(here `agw-plus-gateway-audience`, a default scope of `agw-plus-demo-cli`). agentgateway's
-`jwtAuth` requires the same audience, so a token without it never reaches the exchange.
+Give clients that need exchange a scope with an Audience mapper for the gateway client
+(here `agw-plus-gateway-audience`, a default scope of `agw-plus-demo-cli`). A token naming only
+the model URL passes `jwtAuth`, but Keycloak refuses exchange for premium or KServe
+requests because the token lacks the gateway client ID.
 
 ### 3. One audience per server group, from a client scope
 

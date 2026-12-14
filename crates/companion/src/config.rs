@@ -497,6 +497,14 @@ impl Config {
                 .model_resource
                 .as_ref()
                 .ok_or("admin requires sign_in.model_resource")?;
+            if config
+                .sign_in
+                .issuers
+                .iter()
+                .any(|i| i.audiences.contains(&admin.resource))
+            {
+                return Err("the admin URL cannot be a model audience".into());
+            }
             for issuer in &mut admin.issuers {
                 issuer.audiences.push(admin.resource.clone());
                 if issuer.audiences.contains(model)
@@ -886,6 +894,8 @@ mod tests {
                 admin
             );
         }
+        let both = serde_json::json!(["https://models", "https://admin"]);
+        assert!(!rule.valid_audience("https://other", Some(&both), false));
         assert!(!rule.valid_audience("https://other", Some(&serde_json::json!("model-id")), false));
         for bad in [
             "invalid",
@@ -948,8 +958,11 @@ mod tests {
                 .to_string();
             assert!(!error.contains("FakeSecret123"), "{error}");
         }
-        let no_issuers = format!("{MINIMAL}\n[admin]\nissuers = []\n");
-        assert!(Config::parse(&no_issuers).is_err());
+        let no_issuers = format!(
+            "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://models'\n[admin]\nresource = 'https://admin'\nissuers = []\n"
+        );
+        let error = Config::parse(&no_issuers).expect_err("empty issuer list");
+        assert!(error.to_string().contains("admin.issuers lists no issuer"));
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl Accepted {
 #[derive(Clone, Debug)]
 pub struct SignInRule {
     model_resource: Option<String>,
+    admin_resource: Option<String>,
     model_aliases: HashMap<String, Vec<String>>,
     admin_audiences: HashMap<String, Vec<String>>,
     issuers: HashMap<String, Accepted>,
@@ -100,6 +101,7 @@ impl SignInRule {
     pub fn from_config(config: &crate::config::Config) -> Self {
         let mut rule = Self::new(&config.sign_in);
         if let Some(admin) = &config.admin {
+            rule.admin_resource = Some(admin.resource.clone());
             for entry in &admin.issuers {
                 rule.admin_audiences
                     .insert(entry.issuer.clone(), entry.audiences.clone());
@@ -111,6 +113,7 @@ impl SignInRule {
     pub fn new(settings: &SignIn) -> Self {
         Self {
             model_resource: settings.model_resource.clone(),
+            admin_resource: None,
             model_aliases: settings
                 .issuers
                 .iter()
@@ -173,10 +176,11 @@ impl SignInRule {
                     .model_aliases
                     .get(issuer)
                     .is_some_and(|ids| ids.contains(name));
-            admin_match |= self
-                .admin_audiences
-                .get(issuer)
-                .is_some_and(|ids| ids.contains(name));
+            admin_match |= self.admin_resource.as_ref() == Some(name)
+                || self
+                    .admin_audiences
+                    .get(issuer)
+                    .is_some_and(|ids| ids.contains(name));
         }
         (model_match, admin_match) == (!admin, admin)
     }
