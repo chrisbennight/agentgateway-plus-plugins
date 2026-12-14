@@ -32,7 +32,7 @@ to curl through a file descriptor, so it does not appear in the process list eit
 
 | Step | Request | Expected answer |
 |---|---|---|
-| 1 | alice and erin, an admin, sign in at Keycloak (`POST /realms/agw-plus/protocol/openid-connect/token`, client `agw-plus-demo-cli`); erin removes any budget of $0 an hour that alice still has from an earlier run (see below) | 200 and an access token for each; the number of leftover budgets removed, normally 0 |
+| 1 | alice and erin, an admin, sign in at Keycloak (`POST /realms/agw-plus/protocol/openid-connect/token`, `agw-plus-demo-cli` for alice and `agw-plus-admin-cli` for erin); erin removes any budget of $0 an hour that alice still has from an earlier run (see below) | 200 and an access token for each; the number of leftover budgets removed, normally 0 |
 | 2 | alice chats: `POST /v1/chat/completions` with model `general-chat` | 200, the mock model's reply `Reply from the fake model server.` |
 | 3 | alice embeds text: `POST /v1/embeddings` with model `general-embed` | 200, the mock embedding `[0.25, 0.5, 0.75]` |
 | 4 | alice runs the KServe model: `POST /v2/models/fraud-detector/infer` | 200, a `fraud-score` between 0 and 1: 0.747 for these inputs, to three decimal places |

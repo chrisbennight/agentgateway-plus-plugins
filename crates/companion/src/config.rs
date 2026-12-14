@@ -62,6 +62,8 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettings {
+    /// The public URL of the admin API.
+    pub resource: String,
     /// Where the admin interface listens. On this machine only by default.
     #[serde(default = "default_admin_listen")]
     pub listen: SocketAddr,
@@ -81,13 +83,40 @@ pub struct AdminIssuer {
     pub issuer: String,
     /// Where the issuer publishes its signing keys (a JSON Web Key Set), over https.
     pub jwks_url: String,
-    /// The audiences accepted: a token must name at least one of them in `aud`.
+    /// Extra audience identifiers. Parsing adds the admin resource URL.
+    #[serde(default, deserialize_with = "audience_list")]
     pub audiences: Vec<String>,
     /// Allows `jwks_url` to be plain http. For a local demo only: anyone who can change the keys
     /// on the way could sign admin tokens of their own. Off by default, and warned about at
     /// startup when on.
     #[serde(default)]
     pub allow_insecure_http_for_demo: bool,
+}
+
+fn audience_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if values.is_empty() || values.iter().any(|value| value.trim().is_empty()) {
+        return Err(serde::de::Error::custom(
+            "expected nonempty audience identifiers",
+        ));
+    }
+    Ok(values)
+}
+
+fn check_resource(value: &str) -> Result<(), Error> {
+    let url = reqwest::Url::parse(value).map_err(|_| "invalid resource URL")?;
+    if !crate::check::identity::is_http_url(value)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "expected an HTTP or HTTPS resource URL without credentials, query or fragment".into(),
+        );
+    }
+    Ok(())
 }
 
 impl AdminIssuer {
@@ -260,9 +289,9 @@ pub struct BudgetEntry {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
-    /// Issuers whose tokens are accepted with other types than [`DEFAULT_TOKEN_TYPES`]. agentgateway
-    /// has already verified the token's issuer, signature, audience, and expiry; this only decides
-    /// which token types count as access tokens.
+    /// Required when the admin API is enabled. Otherwise the gateway can check audiences alone.
+    pub model_resource: Option<String>,
+    /// Issuer-specific token types and additional model audience identifiers.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
     /// Which token claims (and API key metadata fields) name the caller's user, team,
@@ -349,6 +378,9 @@ impl Default for Claims {
 pub struct Issuer {
     /// The issuer, exactly as in the token's `iss` claim.
     pub issuer: String,
+    /// Extra identifiers for the model API.
+    #[serde(default, deserialize_with = "audience_list")]
+    pub audiences: Vec<String>,
     /// The token types (`typ` header) accepted from this issuer.
     #[serde(default = "default_token_types")]
     pub token_types: Vec<String>,
@@ -454,7 +486,29 @@ impl Config {
 
     /// Parses and checks settings written in TOML.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text).map_err(|error| describe_toml(text, &error))?;
+        let mut config: Self = toml::from_str(text).map_err(|error| describe_toml(text, &error))?;
+        if let Some(model) = &config.sign_in.model_resource {
+            check_resource(model)?;
+        }
+        if let Some(admin) = &mut config.admin {
+            check_resource(&admin.resource)?;
+            let model = config
+                .sign_in
+                .model_resource
+                .as_ref()
+                .ok_or("admin requires sign_in.model_resource")?;
+            for issuer in &mut admin.issuers {
+                issuer.audiences.push(admin.resource.clone());
+                if issuer.audiences.contains(model)
+                    || config.sign_in.issuers.iter().any(|other| {
+                        other.issuer == issuer.issuer
+                            && other.audiences.iter().any(|a| issuer.audiences.contains(a))
+                    })
+                {
+                    return Err("model and admin audiences overlap for the same issuer".into());
+                }
+            }
+        }
         config.check()?;
         Ok(config)
     }
@@ -504,6 +558,15 @@ impl Config {
             return Err("sign_in.claims: a claim name is empty".into());
         }
         for (index, issuer) in self.sign_in.issuers.iter().enumerate() {
+            if self.sign_in.issuers[..index]
+                .iter()
+                .any(|other| other.issuer == issuer.issuer)
+            {
+                return Err("duplicate sign_in issuer".into());
+            }
+            if !issuer.audiences.is_empty() && self.sign_in.model_resource.is_none() {
+                return Err("model audiences require sign_in.model_resource".into());
+            }
             if issuer.issuer.is_empty() {
                 return Err(format!("sign_in.issuers[{index}]: the issuer is empty").into());
             }
@@ -569,12 +632,6 @@ impl Config {
             issuer
                 .jwks_url()
                 .map_err(|error| format!("admin.issuers[{index}]: {error}"))?;
-            if issuer.audiences.is_empty() || issuer.audiences.iter().any(String::is_empty) {
-                return Err(format!(
-                    "admin.issuers[{index}]: audiences must list at least one non-empty audience"
-                )
-                .into());
-            }
         }
         // A claim from an issuer whose tokens are never verified could grant nothing; listing one
         // is a mistake.
@@ -788,11 +845,64 @@ mod tests {
     }
 
     #[test]
+    fn each_api_accepts_its_url_and_only_its_own_issuer_aliases() {
+        let text = format!(
+            r#"{MINIMAL}
+            [sign_in]
+            model_resource = "https://models"
+            [[sign_in.issuers]]
+            issuer = "https://issuer"
+            audiences = ["model-id"]
+            [admin]
+            resource = "https://admin"
+            [[admin.issuers]]
+            issuer = "https://issuer"
+            jwks_url = "https://issuer/keys"
+            audiences = ["admin-id"]
+        "#
+        );
+        let config = Config::parse(&text).expect("separate audiences");
+        let rule = crate::check::identity::SignInRule::from_config(&config);
+        for (aud, model, admin) in [
+            (serde_json::json!("https://models"), true, false),
+            (serde_json::json!("https://admin"), false, true),
+            (serde_json::json!(["model-id", "account"]), true, false),
+            (serde_json::json!("admin-id"), false, true),
+            (serde_json::json!(["admin-id", "model-id"]), false, false),
+            (
+                serde_json::json!(["https://admin", "https://models"]),
+                false,
+                false,
+            ),
+            (serde_json::json!(["model-id", 1]), false, false),
+            (serde_json::json!(null), false, false),
+        ] {
+            assert_eq!(
+                rule.valid_audience("https://issuer", Some(&aud), false),
+                model
+            );
+            assert_eq!(
+                rule.valid_audience("https://issuer", Some(&aud), true),
+                admin
+            );
+        }
+        assert!(!rule.valid_audience("https://other", Some(&serde_json::json!("model-id")), false));
+        for bad in [
+            "invalid",
+            "https://models?q",
+            "https://user@models",
+            "https://models#x",
+        ] {
+            assert!(Config::parse(&text.replace("https://models", bad)).is_err());
+        }
+    }
+
+    #[test]
     fn the_admin_interface_is_off_unless_configured_and_needs_verifiable_issuers() {
         assert!(Config::parse(MINIMAL).expect("valid").admin.is_none());
         let admin = |issuer: &str| {
             format!(
-                "{MINIMAL}\n[admin]\n[[admin.issuers]]\n{issuer}\n\
+                "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://models'\n[admin]\nresource = 'https://admin'\n[[admin.issuers]]\n{issuer}\n\
                  [[sign_in.admin_claims]]\nissuer = \"https://issuer\"\nclaim = \"roles\"\n\
                  value = \"gateway-admin\"\nrole = \"admin\"\n"
             )
@@ -811,7 +921,14 @@ mod tests {
         let config = Config::parse(&admin(valid)).expect("valid");
         let settings = config.admin.expect("admin settings");
         assert_eq!(settings.listen, "127.0.0.1:9200".parse().unwrap());
-        assert_eq!(settings.issuers[0].audiences, ["gateway"]);
+        assert_eq!(settings.issuers[0].audiences, ["gateway", "https://admin"]);
+        assert!(Config::parse(&admin(valid).replace("https://models", "https://admin")).is_err());
+        let aliases = format!(
+            "{}\n[[sign_in.issuers]]\nissuer = 'https://issuer'\naudiences = ['gateway']",
+            admin(valid)
+        );
+        assert!(Config::parse(&aliases).is_err());
+        assert!(Config::parse(&aliases.replace("['gateway']", "['model-id']")).is_ok());
         for broken in [
             valid.replace("https://issuer/keys", "ftp://issuer/keys"),
             valid.replace(

@@ -127,7 +127,7 @@ gateways:
       issuer: http://keycloak:8080/realms/agw-plus
       # The gateway accepts only tokens addressed to it. Keycloak needs this audience in the
       # caller's token for token exchange too.
-      audiences: [agw-plus-gateway]
+      audiences: ["http://127.0.0.1:3000", agw-plus-gateway]
       # Signing keys are fetched from here when the gateway starts (it exits if it cannot) and
       # refreshed every 15 minutes by default, so a new Keycloak key is picked up without a
       # restart.

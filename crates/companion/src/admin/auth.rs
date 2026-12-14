@@ -172,7 +172,7 @@ impl Verifier {
         let http = https_client()?;
         Ok(Self {
             issuers,
-            sign_in: SignInRule::new(&config.sign_in),
+            sign_in: SignInRule::from_config(config),
             access: AdminAccess::new(&config.sign_in),
             http,
         })
@@ -229,6 +229,12 @@ impl Verifier {
             ));
         }
         let claims = self.check_signature(issuer, &header, token).await?;
+        if !self
+            .sign_in
+            .valid_audience(issuer_name, claims.get("aud"), true)
+        {
+            return Err(Refused::Unauthenticated("invalid admin token audience"));
+        }
         let user = claims
             .get(self.sign_in.user_claim())
             .and_then(Value::as_str)

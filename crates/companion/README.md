@@ -57,6 +57,9 @@ timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 300 ms
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
+[sign_in]
+model_resource = "https://models.example"  # required with admin
+
 [sign_in.claims]              # optional; the defaults match examples/keycloak
 user = "sub"                  # the caller is issuer#<this claim>
 team = "team"                 # also read from an API key's metadata; of several values, the first
@@ -102,12 +105,13 @@ horizon_seconds = 86400       # optional: how far back the comparison adds up; a
 tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
 
 [admin]                       # optional: the admin interface; left out, there is none
+resource = "https://admin.example"
 listen = "127.0.0.1:9200"     # optional; this machine only by default
 
 [[admin.issuers]]             # whose access tokens admins sign in with
 issuer = "https://issuer.example"
 jwks_url = "https://issuer.example/keys"   # its published signing keys; https only
-audiences = ["agw-plus-gateway"]           # a token must name one of these in aud
+# audiences = ["admin-id"]                 # optional additional admin identifiers
 # allow_insecure_http_for_demo = true      # DEMO ONLY: permits an http:// jwks_url (see below)
 
 [log]
@@ -653,14 +657,14 @@ web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway'
 (15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
 itself.
 
-**Signing in.** Admins use the same OAuth access tokens as callers, sent as
+**Signing in.** Admins use separate OAuth access tokens for the admin API, sent as
 `Authorization: Bearer <token>`. The service verifies each token itself
 ([`src/admin/auth.rs`](src/admin/auth.rs)), with the rules the gateway and the checks apply to
 callers: the issuer must be in `admin.issuers`; the signature must verify with a key the issuer
 publishes at `jwks_url`, chosen by the token's `kid`, with an algorithm that key is for (RSA,
 elliptic-curve, or Ed25519 keys; never a shared secret, so a token signed with HMAC under the
-published public key is refused); `iss` must be the issuer, `aud` must name one of its
-`audiences`, `exp` must be present and not passed and `nbf`, if present, reached (30 seconds of
+published public key is refused); `iss` must be the issuer, `aud` must name the admin URL or one of its
+issuer-specific aliases and must exclude the model audience, `exp` must be present and not passed and `nbf`, if present, reached (30 seconds of
 clock difference allowed); the token type must be one `sign_in.issuers` accepts for the issuer
 (by default `at+jwt` and `application/at+jwt`); and the user claim (`sign_in.claims.user`) names
 the admin, recorded as `issuer#user`. Then only a claim value in `sign_in.admin_claims` grants a

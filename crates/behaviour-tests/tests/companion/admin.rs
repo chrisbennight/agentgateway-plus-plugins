@@ -30,7 +30,10 @@ fn admin_settings(issuer: &TokenIssuer) -> String {
     let port = issuer.port();
     format!(
         r#"
+        [sign_in]
+        model_resource = "https://models.example"
         [admin]
+        resource = "https://admin.example"
         listen = "127.0.0.1:0"
 
         [[admin.issuers]]

@@ -82,7 +82,7 @@ may only read). The same token works with the JSON API the page uses, described 
 
 ```sh
 admin_token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
-  -d grant_type=password -d client_id=agw-plus-demo-cli \
+  -d grant_type=password -d client_id=agw-plus-admin-cli \
   -d username=erin -d password=erin-demo-password | jq -r .access_token)"
 curl -s http://127.0.0.1:9200/api/v1/budgets -H "authorization: Bearer $admin_token"
 ```

@@ -186,6 +186,29 @@
       ]
     },
     {
+      "name": "agw-plus-admin-audience",
+      "description": "Addresses the token to the companion admin API.",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "admin audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "http://127.0.0.1:9200",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "premium-audience",
       "description": "Lets the gateway exchange a caller's token for one addressed to the premium chat server group.",
       "protocol": "openid-connect",
@@ -272,6 +295,24 @@
         "access.token.header.type.rfc9068": "true"
       },
       "defaultClientScopes": ["agw-plus-identity", "agw-plus-gateway-audience"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "agw-plus-admin-cli",
+      "name": "Demo admin caller (password sign-in, demo only, not for production)",
+      "description": "Lets the demo users get access tokens with a user name and password. The password grant is deprecated and must not be enabled outside a demo.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": true,
+      "attributes": {
+        "access.token.header.type.rfc9068": "true"
+      },
+      "defaultClientScopes": ["agw-plus-identity", "agw-plus-admin-audience"],
       "optionalClientScopes": []
     },
     {

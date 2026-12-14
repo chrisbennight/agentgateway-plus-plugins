@@ -56,7 +56,7 @@ sign_in() {
   status="$(printf '%s' "${user}-demo-password" | curl --silent --show-error \
     --output "$sign_in_body" --write-out '%{http_code}' \
     "${keycloak}/realms/agw-plus/protocol/openid-connect/token" \
-    --data grant_type=password --data client_id=agw-plus-demo-cli \
+    --data grant_type=password --data "client_id=${2:-agw-plus-demo-cli}" \
     --data-urlencode "username=${user}" --data-urlencode "password@-")"
   # Command substitutions do not stop at errors on their own, so each failure is checked here.
   if [[ "$status" != 200 ]]; then
@@ -144,7 +144,7 @@ infer='{"inputs": [{"name": "input-0", "shape": [3], "datatype": "FP32", "data":
 
 echo "1. alice and erin (an admin) sign in"
 alice="$(sign_in alice)"
-erin="$(sign_in erin)"
+erin="$(sign_in erin agw-plus-admin-cli)"
 echo "  signed in (the tokens are not shown)"
 # A user's id is the token's issuer and subject, joined by '#'. The claims are the middle part of
 # the token, in base64url; this reads them without checking the signature, only to name alice.

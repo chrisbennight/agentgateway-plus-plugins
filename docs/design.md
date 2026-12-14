@@ -77,10 +77,28 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
 | Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it; the configuration check refuses a configuration whose prices differ from the list (tested end to end). |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with the same OAuth access tokens as callers, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
+
+## Token audiences
+
+An audience identifies the API allowed to use an access token. Set `sign_in.model_resource`
+and `admin.resource` to the public URLs clients use. The companion requires both when admin
+is enabled. Without admin or a model URL, the gateway alone checks the model audience.
+
+Each URL is accepted by default. If an issuer uses other identifiers, add them under
+`sign_in.issuers[].audiences` for models or `admin.issuers[].audiences` for admin.
+Set the gateway's `jwtAuth.audiences` to the model URL and its aliases for that issuer.
+The companion refuses overlapping identifiers for the same issuer at startup. Both APIs
+return 401 for a token naming the other API, including one that names both. A valid admin
+token without the required role gets 403. API keys still work for models.
+
+To migrate, configure the issuer to issue separate tokens first. Give the admin client
+only the admin audience and keep the existing model audience on the model client. Remove
+the shared value from admin settings, apply both URLs and update admin callers to sign in
+again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audiences).
 
 ## How a request flows
 

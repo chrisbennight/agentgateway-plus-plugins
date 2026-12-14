@@ -64,7 +64,7 @@ pub fn pipeline(
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     Ok(Pipeline {
         identity: CallerRecords {
-            sign_in: SignInRule::new(&config.sign_in),
+            sign_in: SignInRule::from_config(config),
             pool: pool.clone(),
         },
         routing: ModelRouting::new(config.model_routes()?),

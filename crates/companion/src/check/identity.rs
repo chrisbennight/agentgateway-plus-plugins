@@ -88,14 +88,35 @@ impl Accepted {
 /// The sign-in rule described in the module documentation.
 #[derive(Clone, Debug)]
 pub struct SignInRule {
+    model_resource: Option<String>,
+    model_aliases: HashMap<String, Vec<String>>,
+    admin_audiences: HashMap<String, Vec<String>>,
     issuers: HashMap<String, Accepted>,
     default: Accepted,
     claims: Claims,
 }
 
 impl SignInRule {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let mut rule = Self::new(&config.sign_in);
+        if let Some(admin) = &config.admin {
+            for entry in &admin.issuers {
+                rule.admin_audiences
+                    .insert(entry.issuer.clone(), entry.audiences.clone());
+            }
+        }
+        rule
+    }
+
     pub fn new(settings: &SignIn) -> Self {
         Self {
+            model_resource: settings.model_resource.clone(),
+            model_aliases: settings
+                .issuers
+                .iter()
+                .map(|i| (i.issuer.clone(), i.audiences.clone()))
+                .collect(),
+            admin_audiences: HashMap::new(),
             issuers: settings
                 .issuers
                 .iter()
@@ -118,7 +139,7 @@ impl SignInRule {
     }
 
     /// Whether a verified token of `token_type` from `issuer` counts as an access token: the
-    /// same rule the checks apply, so the admin interface accepts exactly the tokens they do.
+    /// same rule the checks apply, with separate audience checks for each API.
     pub fn accepts_token_type(&self, issuer: &str, token_type: Option<&str>) -> bool {
         self.issuers
             .get(issuer)
@@ -129,6 +150,35 @@ impl SignInRule {
     /// The name of the claim that names the user within the issuer.
     pub fn user_claim(&self) -> &str {
         &self.claims.user
+    }
+
+    /// A token may also name a provider service, but must never name both of our APIs.
+    pub(crate) fn valid_audience(&self, issuer: &str, aud: Option<&Value>, admin: bool) -> bool {
+        let Some(resource) = &self.model_resource else {
+            return !admin;
+        };
+        let mut model_match = false;
+        let mut admin_match = false;
+        let values = match aud {
+            Some(value @ Value::String(_)) => std::slice::from_ref(value),
+            Some(Value::Array(values)) => values.as_slice(),
+            _ => return false,
+        };
+        for value in values {
+            let Value::String(name) = value else {
+                return false;
+            };
+            model_match |= name == resource
+                || self
+                    .model_aliases
+                    .get(issuer)
+                    .is_some_and(|ids| ids.contains(name));
+            admin_match |= self
+                .admin_audiences
+                .get(issuer)
+                .is_some_and(|ids| ids.contains(name));
+        }
+        (model_match, admin_match) == (!admin, admin)
     }
 
     /// Applies the rule to one check.
@@ -153,6 +203,9 @@ impl SignInRule {
                 return refused(
                     "the token's issuer is not an http or https URL with a host and no query or fragment",
                 );
+            }
+            if !self.valid_audience(issuer, token.claims.get("aud"), false) {
+                return refused("the token audience is not valid for the model API");
             }
             let user = format!("{issuer}#{subject}");
             return match (
@@ -339,8 +392,10 @@ mod tests {
                 issuer: "https://legacy".to_owned(),
                 token_types: vec!["JWT".to_owned()],
                 accept_untyped: true,
+                audiences: Vec::new(),
             }],
             admin_claims: Vec::new(),
+            model_resource: None,
         })
     }
 
@@ -489,6 +544,7 @@ mod tests {
                 ..Claims::default()
             },
             admin_claims: Vec::new(),
+            model_resource: None,
         });
         let claims = json!({"iss": "https://issuer", "sub": "x", "preferred_username": "alice",
                             "org": "acme", "organization": "ignored"});

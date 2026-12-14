@@ -65,7 +65,7 @@ alice and bob (team ml-platform) may use the expensive model, and only alice and
 
 Tokens are signed JWTs with the header `typ: at+jwt` (RFC 9068). Keycloak sets this type when a
 client enables the setting "Use "at+jwt" as access token header type" (client attribute
-`access.token.header.type.rfc9068`); both clients below enable it. The companion service accepts
+`access.token.header.type.rfc9068`); both demo sign-in clients and the gateway enable it. The companion service accepts
 only access tokens, recognized by that header: by default the types `at+jwt` and
 `application/at+jwt`, and a token of any other type (Keycloak's default is `JWT`) is refused with
 401. The accepted types are set per identity provider (`sign_in.issuers` in the companion
@@ -81,10 +81,29 @@ Checked on 2026-12-08 against this image: alice's token had header
 `{"alg": "RS256", "typ": "at+jwt", "kid": ...}` and the claims above, with
 `aud: agw-plus-gateway`.
 
+### Separate API audiences
+
+Use `agw-plus-demo-cli` for model calls. For the admin page or API, change the sign-in
+command above to use `client_id=agw-plus-admin-cli`. A role alone cannot make a model
+token valid for admin. The example admin client uses the same demo-only password grant.
+
+To upgrade an existing realm, add the `agw-plus-admin-audience` client scope with an
+Audience mapper whose **Included Custom Audience** is the public admin URL
+(`http://127.0.0.1:9200` locally). Give the new admin client that default scope and
+`agw-plus-identity`. Enable the `at+jwt` header. Keep the gateway audience scope only
+on the model client. Remove the old shared audience from the companion's admin issuer
+and configure the [resource URLs and aliases](../../docs/design.md#token-audiences).
+Request fresh tokens. Existing model tokens will no longer work for admin.
+
+Keycloak requires the requesting client ID for exchange, so the model API also accepts
+`agw-plus-gateway`. Keep using `audience` for the downstream client IDs. Both `audience`
+and `resource` are defined by [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693#section-2.1).
+
 ### Clients
 
 | Client | Kind | Purpose |
 |---|---|---|
+| `agw-plus-admin-cli` | public | **Demo only.** Issues admin tokens through the `agw-plus-admin-audience` scope. |
 | `agw-plus-demo-cli` | public | **Demo only.** Lets the demo users get tokens with a user name and password (the password grant, which is deprecated and must not be enabled in production). Its tokens include `agw-plus-gateway` in `aud` through the client scope `agw-plus-gateway-audience`. |
 | `agw-plus-gateway` | confidential | agentgateway itself. Standard Token Exchange (RFC 8693) is enabled. Demo secret: `demo-gateway-secret-change-me`. |
 | `premium`, `kserve-fraud-primary`, `kserve-fraud-fallback` | confidential, no flows | Exist only to be token audiences, one per server group with token exchange. |

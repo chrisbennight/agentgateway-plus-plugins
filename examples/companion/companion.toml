@@ -56,6 +56,14 @@ settle_seconds = 60
 horizon_seconds = 86400
 tolerance = "0.01"
 
+[sign_in]
+model_resource = "http://127.0.0.1:3000"
+
+[[sign_in.issuers]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+# Keycloak requires the exchanging client ID in the incoming audience.
+audiences = ["agw-plus-gateway"]
+
 # Budget periods start in this time zone: hours, days (midnight), weeks (Monday), and months
 # (the first). Every instance of the service must use the same one. If it changes, a period that
 # then starts at another moment begins again from zero; one that starts at the same moment (an
@@ -73,16 +81,16 @@ period = "day"
 limit = "1.00"
 
 # The admin interface: a JSON API and a web page for budgets, users, teams, and organizations,
-# on a port of its own. Admins sign in with the same Keycloak access tokens as callers, which the
+# on a port of its own. Admins sign in with separate Keycloak admin tokens, which the
 # service verifies against Keycloak's published signing keys. On all interfaces of the container;
 # compose.yaml publishes the port on 127.0.0.1 of the host only.
 [admin]
+resource = "http://127.0.0.1:9200"
 listen = "0.0.0.0:9200"
 
 [[admin.issuers]]
 issuer = "http://keycloak:8080/realms/agw-plus"
 jwks_url = "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs"
-audiences = ["agw-plus-gateway"]
 # DEMO ONLY: the example Keycloak serves plain http, so its keys are fetched over http, and the
 # service warns about it at startup. Anyone who could change the keys on the way could sign admin
 # tokens of their own. Use an https:// jwks_url and leave this out anywhere else.

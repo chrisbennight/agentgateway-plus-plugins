@@ -156,6 +156,28 @@ impl IdentityProvider {
         }
     }
 
+    pub(crate) async fn admin_token(&self, user: &str) -> String {
+        match self.tokens {
+            TokenSource::KeycloakDemoRealm => {
+                self.keycloak_password_sign_in("agw-plus-admin-cli", user)
+                    .await
+            }
+        }
+    }
+
+    /// Only the isolated test realm gets a client that issues a token for both APIs.
+    pub(crate) async fn dual_token(&self, user: &str) -> String {
+        match self.tokens {
+            TokenSource::KeycloakDemoRealm => {
+                let id = "agw-plus-test-both";
+                KeycloakAdmin { provider: self }
+                    .add_test_client(id, true)
+                    .await;
+                self.keycloak_password_sign_in(id, user).await
+            }
+        }
+    }
+
     /// Exchanges `token`, as the gateway's client, for a token addressed to the server group
     /// `audience`, as the gateway does before a request reaches that group.
     pub(crate) async fn exchanged_token(&self, token: &str, audience: &str) -> String {
@@ -196,7 +218,7 @@ impl IdentityProvider {
                 // `at+jwt` setting through the admin API.
                 let client_id = "agw-plus-test-untyped-tokens";
                 KeycloakAdmin { provider: self }
-                    .add_untyped_token_client(client_id)
+                    .add_test_client(client_id, false)
                     .await;
                 self.keycloak_password_sign_in(client_id, user).await
             }
@@ -329,10 +351,12 @@ impl KeycloakAdmin<'_> {
         (status, body)
     }
 
-    /// Adds a public client to the example realm. The client lets demo users sign in with their
-    /// password and gets the same identity claims and gateway audience as the demo client, but it
-    /// leaves Keycloak's access token type at its default (`JWT`) instead of `at+jwt`.
-    async fn add_untyped_token_client(&self, client_id: &str) {
+    /// Issue either a normal access token with both audiences or a model token of type JWT.
+    async fn add_test_client(&self, client_id: &str, both: bool) {
+        let mut scopes = vec!["agw-plus-identity", "agw-plus-gateway-audience"];
+        if both {
+            scopes.push("agw-plus-admin-audience");
+        }
         let (status, answer) = self
             .request(
                 reqwest::Method::POST,
@@ -342,7 +366,8 @@ impl KeycloakAdmin<'_> {
                     "publicClient": true,
                     "standardFlowEnabled": false,
                     "directAccessGrantsEnabled": true,
-                    "defaultClientScopes": ["agw-plus-identity", "agw-plus-gateway-audience"],
+                    "defaultClientScopes": scopes,
+                    "attributes": {"access.token.header.type.rfc9068": both.to_string()},
                 })),
             )
             .await;
