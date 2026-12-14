@@ -87,14 +87,14 @@ def show(label, value, expected):
     print(f"  {label}: {json.dumps(value) if not isinstance(value, str) else value}")
 
 
-def sign_in(user):
+def sign_in(user, client_id="agw-plus-demo-cli"):
     """Signs in a demo user at Keycloak and returns the access token."""
     status, answer = request(
         "POST",
         f"{KEYCLOAK}/realms/agw-plus/protocol/openid-connect/token",
         form={
             "grant_type": "password",
-            "client_id": "agw-plus-demo-cli",
+            "client_id": client_id,
             "username": user,
             "password": f"{user}-demo-password",
         },
@@ -156,7 +156,7 @@ def error_of(answer):
 def run():
     print("1. alice and erin (an admin) sign in")
     alice = sign_in("alice")
-    erin = sign_in("erin")
+    erin = sign_in("erin", "agw-plus-admin-cli")
     print("  signed in (the tokens are not shown)")
     alice_id = user_id(alice)
     try:

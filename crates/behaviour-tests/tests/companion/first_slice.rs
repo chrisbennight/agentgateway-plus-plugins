@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::ModelServer;
 use behaviour_tests::wait::poll_until;
@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::support::Database;
 
+const MODEL_RESOURCE: &str = "http://127.0.0.1:3000";
 const CHAT_MODEL: &str = "general-chat";
 const CHAT_GROUP: &str = "general";
 const CHAT_SERVER: &str = "general-primary";
@@ -218,7 +219,7 @@ impl Slice {
                 "jwtAuth": {
                     "mode": "permissive",
                     "issuer": issuer.issuer(),
-                    "audiences": [DEFAULT_AUDIENCE],
+                    "audiences": [MODEL_RESOURCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},
                 },
                 "extAuthz": check_policy(
@@ -295,6 +296,7 @@ impl Slice {
     /// An access token for `subject`, with the claims the example identity provider gives.
     fn token(&self, subject: &str, team: &str, organization: &str, roles: &[&str]) -> String {
         let mut claims = self.issuer.standard_claims(subject);
+        claims["aud"] = json!(MODEL_RESOURCE);
         claims["team"] = json!(team);
         claims["organization"] = json!(organization);
         // Keycloak leaves the claim out when the user has no role.

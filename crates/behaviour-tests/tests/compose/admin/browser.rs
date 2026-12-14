@@ -397,8 +397,8 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         );
     }
 
-    let erin = provider.user_token("erin").await;
-    let frank = provider.user_token("frank").await;
+    let erin = provider.admin_token("erin").await;
+    let frank = provider.admin_token("frank").await;
     let alice = provider.user_token("alice").await;
     let dave = provider.user_token("dave").await;
     let erin_id = provider.user_id(&erin);

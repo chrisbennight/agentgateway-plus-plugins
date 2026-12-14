@@ -102,10 +102,33 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         "the admin interface is published on the loopback address only: {admin}"
     );
 
-    let erin = provider.user_token("erin").await;
-    let frank = provider.user_token("frank").await;
+    let erin = provider.admin_token("erin").await;
+    let frank = provider.admin_token("frank").await;
     let alice = provider.user_token("alice").await;
     let dave = provider.user_token("dave").await;
+    let alice_admin = provider.admin_token("alice").await;
+    let dave_admin = provider.admin_token("dave").await;
+    let model = provider.user_token("erin").await;
+    let both = provider.dual_token("erin").await;
+    let decoded: Value =
+        jsonwebtoken::dangerous::insecure_decode_claims(&both).expect("test token");
+    assert_eq!(
+        jsonwebtoken::decode_header(&both)
+            .expect("test header")
+            .typ
+            .as_deref(),
+        Some("at+jwt")
+    );
+    let ids = crate::audiences(&decoded);
+    assert!(ids.iter().any(|a| a == crate::GATEWAY_AUDIENCE));
+    assert!(ids.iter().any(|a| a == "http://127.0.0.1:9200"));
+    for token in [&model, &both] {
+        let (status, _) = send(&admin, "GET", &format!("{API}/me"), Some(token), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for token in [&erin, &both] {
+        assert_eq!(chat(&gateway, token).await.0, StatusCode::UNAUTHORIZED);
+    }
     let erin_id = provider.user_id(&erin);
     let alice_id = provider.user_id(&alice);
     let dave_id = provider.user_id(&dave);
@@ -126,7 +149,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
             StatusCode::UNAUTHORIZED,
             "{method} {path}: {answer}"
         );
-        for (who, token) in [("alice", &alice), ("dave", &dave)] {
+        for (who, token) in [("alice", &alice_admin), ("dave", &dave_admin)] {
             let (status, answer) = send(&admin, method, &path, Some(token), body.clone()).await;
             assert_eq!(
                 status,
@@ -179,11 +202,11 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     // The admin interface is not reachable through the gateway.
     let response = client()
         .get(format!("http://{gateway}{API}/me"))
-        .bearer_auth(&erin)
+        .bearer_auth(&model)
         .send()
         .await
         .expect("the gateway answers");
-    assert_ne!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let text = response.text().await.unwrap_or_default();
     assert!(!text.contains(&erin_id), "{text}");
 
