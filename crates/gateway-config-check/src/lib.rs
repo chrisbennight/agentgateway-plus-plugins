@@ -404,9 +404,12 @@ fn reads_tool_payload(text: &str) -> bool {
             }
             index += 1;
         }
-        // A path may join names CEL reads apart, such as `x in.mcp.tool`, so the `mcp` variable
-        // counts wherever it appears in the path.
-        let (path, parts) = match parts.iter().position(|part| *part == "mcp") {
+        // A path may join names CEL reads apart, such as `x in.mcp.tool`, so the `mcp`, `request`,
+        // and `response` variables count wherever they appear in the path.
+        let (path, parts) = match parts
+            .iter()
+            .position(|part| matches!(*part, "mcp" | "request" | "response"))
+        {
             Some(at) if at > 0 => {
                 let offset: usize = parts[..at].iter().map(|part| part.len() + 1).sum();
                 (&code[start + offset..index], parts[at..].to_vec())
@@ -509,7 +512,8 @@ fn check_environment_references(text: &str, problems: &mut Vec<Problem>) {
             format!(
                 "has environment references (line {}), which agentgateway replaces before \
                  reading the file, so this check cannot know what they become; write the values \
-                 out (API keys only as their hash, `keyHash`)",
+                 out, keeping secrets out of this file (API keys only as their hash, `keyHash`; \
+                 the session key in agentgateway's `SESSION_KEY` environment variable)",
                 lines.join(", ")
             ),
         ));
@@ -1292,6 +1296,7 @@ mod tests {
             "has(mcp.tool.arguments) ? 'yes' : 'no'",
             "mcp.toolsList",
             "'query' in.mcp.tool.arguments",
+            "'x' in.request.body.split(',')",
             // A field named `mcp` of something else counts too: this check cannot tell.
             "llm.mcp",
             "0-mcp.tool.arguments.amount",
