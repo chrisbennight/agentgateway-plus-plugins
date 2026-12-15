@@ -389,11 +389,26 @@ fn reads_tool_payload(text: &str) -> bool {
     let bytes = code.as_bytes();
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let mut index = 0;
+    // Whether a name may start at `index`: not inside another name.
+    let mut boundary = true;
     while index < bytes.len() {
-        if !is_name_byte(bytes[index]) || (index > 0 && is_name_byte(bytes[index - 1])) {
+        if !is_name_byte(bytes[index]) {
+            boundary = true;
             index += 1;
             continue;
         }
+        if !boundary {
+            index += 1;
+            continue;
+        }
+        // A number ends at its last digit, and a name may follow at once, as CEL reads `0in`.
+        if bytes[index].is_ascii_digit() {
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            continue;
+        }
+        boundary = false;
         // A name path: names joined by dots, with no space between.
         let start = index;
         let mut parts = Vec::new();
@@ -1392,6 +1407,7 @@ mod tests {
             "mcp.toolsList",
             "'query' in.mcp.tool.arguments",
             "'x' in.request.body.split(',')",
+            "0in.request.body.split(',').size() > 0",
             // A field named `mcp` of something else counts too: this check cannot tell.
             "llm.mcp",
             "0-mcp.tool.arguments.amount",
