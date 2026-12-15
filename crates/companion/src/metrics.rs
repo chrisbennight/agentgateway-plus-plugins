@@ -19,11 +19,13 @@ use prometheus_client::registry::Registry;
 use crate::ledger::{ChargedRequest, Owners};
 use crate::money::NANOS_PER_DOLLAR;
 
-/// Which check: before a route is chosen, or before a server attempt.
+/// Which check: before a route is chosen, before a server attempt, or the MCP hook.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Point {
     Gateway,
     Server,
+    /// A decision of the MCP hook: a request, or a tool list.
+    Mcp,
 }
 
 /// How a check ended.
@@ -83,7 +85,7 @@ macro_rules! label_values {
 }
 
 label_values! {
-    Point { Gateway => "gateway", Server => "server" }
+    Point { Gateway => "gateway", Server => "server", Mcp => "mcp" }
     CheckOutcome { Allowed => "allowed", Refused => "refused", Failed => "failed" }
     Stage {
         Request => "request",

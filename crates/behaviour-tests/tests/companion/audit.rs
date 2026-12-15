@@ -15,6 +15,7 @@ fn record(index: usize) -> AuditRecord {
         request_id: Some(format!("{index:032x}")),
         point: "server",
         server_label: Some("a-primary".to_owned()),
+        tool: None,
         action: Some("chat"),
         caller_kind: Some("token"),
         user: Some("https://issuer#alice".to_owned()),

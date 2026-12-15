@@ -179,9 +179,13 @@ pub trait AuditStage: Send + Sync + 'static {
 pub struct AuditRecord {
     pub recorded_at: SystemTime,
     pub request_id: Option<String>,
-    /// `gateway`, `server`, or `list` (the model list's decision).
+    /// `gateway`, `server`, or `list` (the model list's decision); for MCP, `mcp` (a request the
+    /// MCP hook decided) or `mcp_list` (whether a tool was shown in a tool list).
     pub point: &'static str,
+    /// The model server about to be tried, or the MCP server a request goes to.
     pub server_label: Option<String>,
+    /// The MCP tool called or listed, as its server names it.
+    pub tool: Option<String>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -219,6 +223,7 @@ impl AuditRecord {
             request_id: None,
             point,
             server_label: None,
+            tool: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,

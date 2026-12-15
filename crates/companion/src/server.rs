@@ -277,8 +277,22 @@ pub async fn start(
             pipeline.policy.clone(),
             pipeline.audit.clone(),
         ));
+        // The MCP hook answers on the same address as the checks, deciding with the same
+        // sign-in rule, policy, and audit log.
+        let mcp_hook = crate::mcp::McpHook {
+            sign_in: SignInRule::from_config(&config),
+            standing: crate::mcp::Records { pool: pool.clone() },
+            policy: pipeline.policy.clone(),
+            audit: pipeline.audit.clone(),
+            metrics: metrics.clone(),
+        };
+        tokio::spawn(crate::mcp::sessions::keep_forgetting_idle(
+            pool.clone(),
+            stopped(stop.clone()),
+        ));
         let checks_task = tokio::spawn(
             Server::builder()
+                .add_service(crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook)))
                 .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
                 .serve_with_incoming_shutdown(
                     TcpIncoming::from(checks_listener).with_nodelay(Some(true)),

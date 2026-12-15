@@ -5,127 +5,25 @@
 //! the result before it returns it. Each test chooses the answers, fixed or computed from each
 //! call, and an optional delay before answering, and can read every call received.
 //!
-//! The messages and the service are written out here from agentgateway's
-//! `crates/protos/proto/ext_mcp.proto` (package `agentgateway.dev.ext_mcp`) instead of being
-//! generated, so the tests need no protocol buffer compiler. Field numbers and names follow that
-//! file exactly; if a new agentgateway release changes it, update this module to match.
+//! The messages and the gRPC plumbing are the companion service's own
+//! ([`companion::mcp::wire`]), so the fake and the real hook speak exactly the same protocol.
 
-use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::http;
-use envoy_types::pb::google::protobuf::Struct;
 use serde_json::Value;
-use tonic::codegen::{Body, BoxFuture, StdError};
-use tonic::server::{Grpc, NamedService, UnaryService};
+use tonic::Status;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
-use tonic::{Code, Request, Response, Status};
 
 use crate::recording::Recorder;
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 
-/// The gRPC service name agentgateway calls.
-pub const SERVICE_NAME: &str = "agentgateway.dev.ext_mcp.ExtMcp";
-
-/// One MCP request agentgateway asks about (`McpRequest`).
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct McpRequest {
-    /// The names of the servers (targets) the call goes to, without any prefix.
-    #[prost(string, repeated, tag = "1")]
-    pub service_names: Vec<String>,
-    /// The JSON-RPC method, such as `tools/call`.
-    #[prost(string, tag = "2")]
-    pub method: String,
-    /// The values of the processor's `metadata` expressions.
-    #[prost(message, optional, tag = "3")]
-    pub metadata_context: Option<Struct>,
-    /// The JSON-RPC `params`, as JSON text, when the method has any.
-    #[prost(bytes = "vec", optional, tag = "4")]
-    pub mcp_request: Option<Vec<u8>>,
-    /// The caller's HTTP request headers.
-    #[prost(message, repeated, tag = "5")]
-    pub headers: Vec<McpHeader>,
-}
-
-/// One MCP result agentgateway asks about before returning it (`McpResponse`).
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct McpResponse {
-    #[prost(string, repeated, tag = "1")]
-    pub service_names: Vec<String>,
-    #[prost(string, tag = "2")]
-    pub method: String,
-    #[prost(message, optional, tag = "3")]
-    pub metadata_context: Option<Struct>,
-    /// The JSON-RPC `result`, as JSON text.
-    #[prost(bytes = "vec", tag = "4")]
-    pub mcp_response: Vec<u8>,
-}
-
-/// The answer to a [`McpRequest`] (`McpRequestResult`).
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct McpRequestResult {
-    #[prost(oneof = "Outcome", tags = "1, 2, 3")]
-    pub result: Option<Outcome>,
-    #[prost(message, optional, tag = "4")]
-    pub header_mutation: Option<HeaderMutation>,
-    #[prost(message, optional, tag = "5")]
-    pub metadata: Option<Struct>,
-}
-
-/// The answer to a [`McpResponse`] (`McpResponseResult`).
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct McpResponseResult {
-    #[prost(oneof = "Outcome", tags = "1, 2, 3")]
-    pub result: Option<Outcome>,
-}
-
-/// Pass, replace the body, or refuse (the `result` oneof of both answers).
-#[derive(Clone, PartialEq, prost::Oneof)]
-pub enum Outcome {
-    #[prost(message, tag = "1")]
-    Pass(Pass),
-    /// The replacement `params` or `result`, as JSON text.
-    #[prost(bytes = "vec", tag = "2")]
-    Mutated(Vec<u8>),
-    #[prost(message, tag = "3")]
-    Error(AuthorizationError),
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Pass {}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct HeaderMutation {
-    #[prost(message, repeated, tag = "1")]
-    pub set: Vec<McpHeader>,
-    #[prost(string, repeated, tag = "2")]
-    pub remove: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct McpHeader {
-    #[prost(string, tag = "1")]
-    pub key: String,
-    #[prost(bytes = "vec", tag = "2")]
-    pub value: Vec<u8>,
-}
-
-/// A refusal. `code` is one of the `ERROR_*` constants.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct AuthorizationError {
-    #[prost(int32, tag = "1")]
-    pub code: i32,
-    #[prost(string, tag = "2")]
-    pub reason: String,
-    #[prost(bytes = "vec", optional, tag = "3")]
-    pub mcp_error: Option<Vec<u8>>,
-}
-
-/// `AuthorizationError.Code.PERMISSION_DENIED`.
-pub const ERROR_PERMISSION_DENIED: i32 = 1;
+pub use companion::mcp::wire::{
+    AuthorizationError, ERROR_PERMISSION_DENIED, HeaderMutation, McpHeader, McpRequest,
+    McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass, SERVICE_NAME,
+};
+use companion::mcp::wire::{ExtMcp, ExtMcpService};
 
 /// What the fake answers to a request check.
 #[derive(Clone, Debug)]
@@ -179,7 +77,9 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+}
 
+impl ExtMcp for Service {
     async fn check_request(
         &self,
         call: McpRequest,
@@ -264,7 +164,7 @@ impl ExtMcpServer {
             requests: Recorder::default(),
             responses: Recorder::default(),
         };
-        let server = Server::builder().add_service(ExtMcpService(service.clone()));
+        let server = Server::builder().add_service(ExtMcpService::new(Arc::new(service.clone())));
         let task = tokio::spawn(async move {
             // The server only stops when the test drops it, so a serve error means checks fail
             // and the test reports that.
@@ -322,115 +222,5 @@ impl ExtMcpServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         change(&mut behaviour);
-    }
-}
-
-impl McpRequest {
-    /// The `params` as JSON, or `Value::Null` when there are none or they are not JSON.
-    pub fn params(&self) -> Value {
-        self.mcp_request
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .unwrap_or(Value::Null)
-    }
-
-    /// The first value of the caller's header `name`, as text.
-    pub fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .iter()
-            .find(|header| header.key.eq_ignore_ascii_case(name))
-            .map(|header| String::from_utf8_lossy(&header.value).into_owned())
-    }
-
-    /// The `metadata_context` as JSON.
-    pub fn metadata(&self) -> Value {
-        struct_to_json(self.metadata_context.as_ref())
-    }
-}
-
-impl McpResponse {
-    /// The `result` as JSON, or `Value::Null` when it is not JSON.
-    pub fn result(&self) -> Value {
-        serde_json::from_slice(&self.mcp_response).unwrap_or(Value::Null)
-    }
-}
-
-/// Converts an optional protocol buffer `Struct` to JSON, `Value::Null` when absent.
-fn struct_to_json(value: Option<&Struct>) -> Value {
-    value.map_or(Value::Null, crate::ext_authz::struct_to_json)
-}
-
-/// The gRPC service, routing the two methods to [`Service`] the way generated code would.
-#[derive(Clone)]
-struct ExtMcpService(Service);
-
-impl NamedService for ExtMcpService {
-    const NAME: &'static str = SERVICE_NAME;
-}
-
-struct CheckRequestMethod(Service);
-
-impl UnaryService<McpRequest> for CheckRequestMethod {
-    type Response = McpRequestResult;
-    type Future = BoxFuture<Response<McpRequestResult>, Status>;
-
-    fn call(&mut self, request: Request<McpRequest>) -> Self::Future {
-        let service = self.0.clone();
-        Box::pin(async move {
-            service
-                .check_request(request.into_inner())
-                .await
-                .map(Response::new)
-        })
-    }
-}
-
-struct CheckResponseMethod(Service);
-
-impl UnaryService<McpResponse> for CheckResponseMethod {
-    type Response = McpResponseResult;
-    type Future = BoxFuture<Response<McpResponseResult>, Status>;
-
-    fn call(&mut self, request: Request<McpResponse>) -> Self::Future {
-        let service = self.0.clone();
-        Box::pin(async move {
-            service
-                .check_response(request.into_inner())
-                .await
-                .map(Response::new)
-        })
-    }
-}
-
-impl<B> tonic::codegen::Service<http::Request<B>> for ExtMcpService
-where
-    B: Body + Send + 'static,
-    B::Error: Into<StdError> + Send + 'static,
-{
-    type Response = http::Response<tonic::body::Body>;
-    type Error = Infallible;
-    type Future = BoxFuture<Self::Response, Infallible>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Infallible>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let service = self.0.clone();
-        let path = request.uri().path().to_owned();
-        Box::pin(async move {
-            let response = if path == format!("/{SERVICE_NAME}/CheckRequest") {
-                Grpc::new(tonic_prost::ProstCodec::default())
-                    .unary(CheckRequestMethod(service), request)
-                    .await
-            } else if path == format!("/{SERVICE_NAME}/CheckResponse") {
-                Grpc::new(tonic_prost::ProstCodec::default())
-                    .unary(CheckResponseMethod(service), request)
-                    .await
-            } else {
-                Status::new(Code::Unimplemented, "unknown method").into_http()
-            };
-            Ok(response)
-        })
     }
 }
