@@ -1240,6 +1240,11 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
             .unwrap_or_else(|| panic!("the {which} does not see the API key"));
         assert_eq!(key["apiKey"]["team"], API_KEY_TEAM, "{which}: {key}");
         assert_eq!(key["apiKey"]["key"], "<redacted>", "{which}: {key}");
+        assert_eq!(
+            checked_header(check, API_KEY_HEADER),
+            None,
+            "{which}: agentgateway removes a verified key's header before the checks"
+        );
         assert_eq!(verified_token(check), None, "{which}");
     }
     assert_eq!(setup.server_checks.check_count(), 3);
