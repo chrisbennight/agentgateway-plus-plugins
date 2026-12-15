@@ -119,10 +119,15 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
         let answer = McpClient::new(&gateway, Some(token)).initialize().await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
         let challenge = answer.header("www-authenticate").unwrap_or_default();
+        // The challenge's parameters, in any order, each matched whole by name and value.
+        let parameters: Vec<&str> = challenge
+            .strip_prefix("Bearer ")
+            .map(|rest| rest.split(", ").collect())
+            .unwrap_or_default();
+        let metadata = format!("resource_metadata=\"{RESOURCE_METADATA_URL}\"");
         assert!(
-            challenge.starts_with("Bearer ")
-                && challenge.contains(&format!("resource_metadata=\"{RESOURCE_METADATA_URL}\""))
-                && challenge.contains("error=\"invalid_token\""),
+            parameters.contains(&metadata.as_str())
+                && parameters.contains(&"error=\"invalid_token\""),
             "{what}: {challenge}"
         );
     }

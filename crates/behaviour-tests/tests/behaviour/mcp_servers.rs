@@ -96,8 +96,9 @@ async fn servers_behind_one_endpoint_get_tool_names_prefixed_with_the_server_nam
 /// Sessions without a session key. The gateway hands out one session id for all its servers,
 /// and a request without it is refused. The id is the servers' own session ids, encoded in
 /// base64 but not encrypted or signed, so a client can read them and can make up an id that the
-/// gateway accepts and passes on to a server. Ending the session with `DELETE` ends each server's
-/// session, but the gateway still accepts the same id afterwards and sends it on to the servers.
+/// gateway accepts and passes on to a server. `DELETE` is passed on to each server with its own
+/// session id, but the gateway still accepts the same id afterwards and sends it on to the
+/// servers.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_ids_without_a_session_key_are_readable_and_can_be_made_up() {
     let alpha = McpServer::start("alpha", &["search"])

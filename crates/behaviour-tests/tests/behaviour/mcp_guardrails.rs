@@ -104,6 +104,12 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
     assert_eq!(alpha.tool_calls(), [("other".to_owned(), json!({}))]);
     let other_call = alpha.requests_for("tools/call").pop().expect("a call");
     assert_eq!(other_call.header("x-policy-decision"), Some("allowed"));
+    let servers: Vec<_> = policy
+        .requests()
+        .iter()
+        .map(|check| check.service_names.clone())
+        .collect();
+    assert_eq!(servers, [["alpha"], ["alpha"], ["beta"]]);
     assert_eq!(
         beta.tool_calls(),
         [(
