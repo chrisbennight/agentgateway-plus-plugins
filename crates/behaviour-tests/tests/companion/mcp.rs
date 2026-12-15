@@ -272,13 +272,18 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // Alice presenting dave's session is refused, and nothing reaches a server.
     let mut hijack = McpClient::new(&slice.gateway, Some(&platform));
     hijack.session.clone_from(&dave.session);
-    let answer = hijack.call_tool("docs_search", json!({"query": "x"})).await;
-    assert_eq!(answer.content_text(), REFUSED);
-    let listed = hijack.list_tools().await;
-    assert!(listed.message.is_some(), "{listed:?}");
+    let hijacked_answer = hijack.call_tool("docs_search", json!({"query": "x"})).await;
+    assert_eq!(hijacked_answer.content_text(), REFUSED);
+    let hijacked_list = hijack.list_tools().await;
+    assert!(hijacked_list.message.is_some(), "{hijacked_list:?}");
     assert!(
-        listed.message.as_ref().unwrap().get("error").is_some(),
-        "{listed:?}"
+        hijacked_list
+            .message
+            .as_ref()
+            .unwrap()
+            .get("error")
+            .is_some(),
+        "{hijacked_list:?}"
     );
     assert_eq!(slice.docs.tool_calls().len(), 1);
     // Dave's own session still works.
@@ -360,6 +365,34 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         }
     }
     assert!(!sessions.is_empty(), "docs saw no session");
+    // Requests before a session exists (dave connected first, then alice) carry dave's tokens,
+    // then alice's, never the other way round.
+    let unsessioned: Vec<String> = slice
+        .docs
+        .requests()
+        .iter()
+        .filter(|request| request.header("mcp-session-id").is_none())
+        .map(|request| {
+            request
+                .header("authorization")
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let switch = unsessioned
+        .iter()
+        .position(|token| alice_tokens.contains(token))
+        .expect("alice's connection reached docs");
+    assert!(
+        switch > 0
+            && unsessioned[..switch]
+                .iter()
+                .all(|token| dave_tokens.contains(token))
+            && unsessioned[switch..]
+                .iter()
+                .all(|token| alice_tokens.contains(token)),
+        "a docs request before its session carried another caller's token"
+    );
     for tokens in sessions.values() {
         assert!(
             tokens.iter().all(|token| alice_tokens.contains(token))
@@ -539,9 +572,17 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         "the stored key reached the gateway's log"
     );
     // Nor did any answer the callers received carry it.
-    for answer in [&dave_list, &alice_list, &read, &close]
-        .into_iter()
-        .chain(refused.iter())
+    for answer in [
+        &dave_list,
+        &alice_list,
+        &read,
+        &close,
+        &search,
+        &hijacked_answer,
+        &hijacked_list,
+    ]
+    .into_iter()
+    .chain(refused.iter())
     {
         let headers = format!("{:?}", answer.headers);
         assert!(

@@ -439,7 +439,14 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
                 .to_owned(),
         )),
     }
-    if let Yaml::Array(credentials) = &auth["credentials"] {
+    let credentials = &auth["credentials"];
+    if !credentials.is_badvalue() && !matches!(credentials, Yaml::Array(_)) {
+        problems.push(problem(
+            &format!("{base}.credentials"),
+            "must be a list of credentials, each read from a file".to_owned(),
+        ));
+    }
+    if let Yaml::Array(credentials) = credentials {
         for (index, credential) in credentials.iter().enumerate() {
             let here = format!("{base}.credentials[{index}]");
             if !credential["expression"].is_badvalue() {
@@ -1742,6 +1749,10 @@ mod tests {
             (
                 "backendAuth: {credentials: [{location: {header: {name: x-key}}, expression: jwt.sub}]}",
                 "routes[0].policies.backendAuth.credentials[0].expression",
+            ),
+            (
+                "backendAuth: {credentials: {location: {header: {name: x-key}}, key: inline}}",
+                "routes[0].policies.backendAuth.credentials",
             ),
         ] {
             let found = settings(&with_route_policy(policy));
