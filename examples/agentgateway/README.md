@@ -18,7 +18,7 @@ server group"), and every setting the project relies on is explained by a commen
   as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
   timeout, the default failure mode (refuse), and no decision cache. Its metadata carries the
-  model (`json(request.body).model`) and the caller's identity in three entries:
+  model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
   access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and

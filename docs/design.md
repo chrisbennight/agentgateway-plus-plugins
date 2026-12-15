@@ -485,7 +485,7 @@ before it chooses a route, in this order: `jwtAuth`, `apiKey`, `extAuthz`, then 
 headers an allowing `extAuthz` answer sets. The configuration uses that:
 
 - The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
-  `protocol.grpc.metadata` set to `{'model': json(request.body).model}`, so the companion service
+  `protocol.grpc.metadata` set to `has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}` (the mark is described under Limits below), so the companion service
   receives the requested model without receiving the body. Three more metadata entries carry the
   identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
   key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
@@ -654,7 +654,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** The configuration check refuses a missing body size limit
   (`frontendPolicies.http.maxBufferSize`) or a gateway check model entry other than the one that
-  marks a body over it, a failure mode that allows requests, a
+  marks a body over it, a server check whose model entry is not agentgateway's own reading of
+  the model (`llm.requestModel`, or the KServe path), a failure mode that allows requests, a
   decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
   default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
   `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity

@@ -22,6 +22,8 @@
 //! - the request body size limit, `frontendPolicies.http.maxBufferSize`, is written out, and the
 //!   gateway check's model entry is exactly the expression that marks a body over it, so such a
 //!   body is refused with 413;
+//! - every server check's model entry is agentgateway's own reading of the model
+//!   (`llm.requestModel`, or the KServe path), never the routed model header;
 //! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
 //! - no `extAuthz` has a `cache`, which would skip both the decision and the audit record;
 //! - the admin interface, which has no sign-in, listens on a loopback address only;
@@ -324,6 +326,15 @@ fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>
 const GATEWAY_MODEL_EXPRESSION: &str =
     "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}";
 
+/// The server check's model entry: agentgateway's own parsed model, or for KServe, which names
+/// the model in the path `/v2/models/{name}/...`, that path segment. Either way it is read from
+/// the request itself, never from the routed model header the gateway check set, so the server
+/// check's comparison of the two means something.
+const SERVER_MODEL_EXPRESSIONS: [&str; 2] = [
+    "{'model': llm.requestModel}",
+    "{'model': request.path.split('/')[3]}",
+];
+
 /// The deployment's request body size limit is `frontendPolicies.http.maxBufferSize`, the most
 /// the gateway holds before choosing a route. It must be written out, so the limit is a decision
 /// in the file rather than agentgateway's default, which may change between releases.
@@ -440,7 +451,7 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
                 problems,
             );
             let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
-            if !model.is_badvalue() && model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
+            if model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
                 problems.push(problem(
                     &format!("{base}.extAuthz.protocol.grpc.metadata.{MODEL_METADATA}"),
                     format!(
@@ -650,6 +661,21 @@ fn check_server(server: &Yaml, base: &str, problems: &mut Vec<Problem>) {
             None,
             problems,
         );
+        let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
+        if !model
+            .as_str()
+            .is_some_and(|model| SERVER_MODEL_EXPRESSIONS.contains(&model))
+        {
+            problems.push(problem(
+                &format!("{base}.policies.extAuthz.protocol.grpc.metadata.{MODEL_METADATA}"),
+                format!(
+                    "must be exactly `{}` (or, for KServe, `{}`): the server check compares \
+                     agentgateway's own reading of the model with the model the gateway check \
+                     routed on",
+                    SERVER_MODEL_EXPRESSIONS[0], SERVER_MODEL_EXPRESSIONS[1]
+                ),
+            ));
+        }
     } else {
         problems.push(problem(
             &format!("{base}.policies.extAuthz"),
@@ -704,6 +730,24 @@ mod tests {
             (
                 edit("    maxBufferSize: 16777216\n", "", 0),
                 "frontendPolicies.http.maxBufferSize",
+            ),
+            // A gateway check without its model entry.
+            (
+                edit(
+                    "            agw-plus: \"has(request.body)",
+                    "            agw-plus-removed: \"has(request.body)",
+                    0,
+                ),
+                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+            ),
+            // A server check whose model is the routed model header, not agentgateway's own.
+            (
+                edit(
+                    "\"{'model': llm.requestModel}\"",
+                    "\"{'model': request.headers['x-agw-plus-model']}\"",
+                    0,
+                ),
+                "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.protocol.grpc.metadata.agw-plus",
             ),
             // A gateway check model entry that does not mark a body over the limit.
             (

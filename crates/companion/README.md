@@ -374,7 +374,7 @@ gateways:
         grpc:
           context: {check: gateway}
           metadata:
-            agw-plus: "{'model': json(request.body).model}"
+            agw-plus: "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}"
             agw-plus-token: "{'claims': jwt}"
             agw-plus-token-type: >-
               {'typ': unvalidatedJwtPayload("x." +
