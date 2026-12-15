@@ -449,6 +449,13 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     if let Yaml::Array(credentials) = credentials {
         for (index, credential) in credentials.iter().enumerate() {
             let here = format!("{base}.credentials[{index}]");
+            if !matches!(credential, Yaml::Hash(_)) {
+                problems.push(problem(
+                    &here,
+                    "must be a credential's settings, with its key read from a file".to_owned(),
+                ));
+                continue;
+            }
             if !credential["expression"].is_badvalue() {
                 problems.push(problem(
                     &format!("{here}.expression"),
@@ -1753,6 +1760,10 @@ mod tests {
             (
                 "backendAuth: {credentials: {location: {header: {name: x-key}}, key: inline}}",
                 "routes[0].policies.backendAuth.credentials",
+            ),
+            (
+                "backendAuth: {credentials: [inline-secret]}",
+                "routes[0].policies.backendAuth.credentials[0]",
             ),
         ] {
             let found = settings(&with_route_policy(policy));

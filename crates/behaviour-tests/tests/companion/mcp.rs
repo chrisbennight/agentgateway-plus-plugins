@@ -287,12 +287,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     );
     assert_eq!(slice.docs.tool_calls().len(), 1);
     // Dave's own session still works.
-    assert_eq!(
-        dave.call_tool("docs_search", json!({"query": "x"}))
-            .await
-            .tool_text(),
-        slice.docs.result_text("search")
-    );
+    let dave_search = dave.call_tool("docs_search", json!({"query": "x"})).await;
+    assert_eq!(dave_search.tool_text(), slice.docs.result_text("search"));
 
     // Each server got its own credential on every request, never a caller's token: tickets its
     // stored key, docs a token exchanged for its audience from the caller's token. Compared
@@ -485,11 +481,21 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             row.action.as_deref() == Some("tools/call") && row.server.as_deref() == Some("tickets")
         })
         .filter_map(|row| row.user.as_deref())
-        .map(|user| user.rsplit('#').next().unwrap_or_default())
         .collect();
+    let (dave_user, alice_user) = (
+        format!("{}#dave", slice.issuer.issuer()),
+        format!("{}#alice", slice.issuer.issuer()),
+    );
     assert_eq!(
         ticket_callers,
-        ["dave", "dave", "dave", "dave", "dave", "alice"]
+        [
+            &dave_user,
+            &dave_user,
+            &dave_user,
+            &dave_user,
+            &dave_user,
+            &alice_user
+        ]
     );
     let hijacked: Vec<&AuditRow> = records
         .iter()
@@ -580,6 +586,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         &search,
         &hijacked_answer,
         &hijacked_list,
+        &dave_search,
     ]
     .into_iter()
     .chain(refused.iter())
@@ -604,6 +611,11 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         slice.tickets.requests_for("tools/list").len(),
     );
     let answer = dave.call_tool("docs_search", json!({"query": "x"})).await;
+    assert!(
+        !answer.body.contains(&slice.tickets_key)
+            && !format!("{:?}", answer.headers).contains(&slice.tickets_key),
+        "a refusal carried the stored key"
+    );
     assert_eq!(
         answer.error(),
         &json!({"code": -32603, "message": "guardrail check failed"})
