@@ -523,9 +523,13 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
         .gateway
         .url(&format!("/v1/realtime?model={REALTIME_MODEL}"))
         .replacen("http://", "ws://", 1);
-    let (mut socket, response) = tokio_tungstenite::connect_async(url)
-        .await
-        .expect("the gateway upgrades the connection");
+    let (mut socket, response) = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio_tungstenite::connect_async(url),
+    )
+    .await
+    .expect("the upgrade is answered in time")
+    .expect("the gateway upgrades the connection");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(
         setup.realtime.targets(),
@@ -559,9 +563,18 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
         log.contains("loaded config from"),
         "the gateway's log could not be read: {log}"
     );
-    let open: Vec<&str> = log
+    // Each line is a timestamp Docker added, then one JSON object; request records have
+    // `"scope": "request"`.
+    let open: Vec<Value> = log
         .lines()
-        .filter(|line| line.contains("\"scope\":\"request\"") && line.contains("/v1/realtime"))
+        .filter_map(|line| line.split_once(' ').map(|(_, entry)| entry))
+        .filter_map(|entry| serde_json::from_str::<Value>(entry).ok())
+        .filter(|entry| entry["scope"] == "request")
+        .filter(|entry| {
+            entry["http.path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/v1/realtime"))
+        })
         .collect();
     assert!(
         open.is_empty(),
