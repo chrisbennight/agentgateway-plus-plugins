@@ -514,7 +514,11 @@ companion service, and the example Cedar policies: `companion::mcp`).
 - **Sessions.** agentgateway serves anyone who presents a session id, so the hook binds each
   session to the first caller whose request carries it, keyed by the user from the verified
   token, and refuses anyone else. The MCP 2026-07-28 revision has no sessions; this applies to
-  clients of 2025-11-25 and earlier.
+  clients of 2025-11-25 and earlier. agentgateway 1.8.1 limits this: the hook never sees the
+  session id it hands out at `initialize`, so a session is bound at its next checked request
+  rather than at its start, and `DELETE` (ending a session) and the answers of
+  `resources/subscribe`, `resources/unsubscribe`, and `completion/complete` reach the server
+  before or without the hook.
 - **Only the request kinds a policy can decide pass.** `initialize`, `ping`, `tools/list`, and
   `logging/setLevel` reach no tool; prompts, resources, and the rest are refused until policies
   can name them.

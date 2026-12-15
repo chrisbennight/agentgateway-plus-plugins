@@ -252,6 +252,17 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         request: &McpRequest,
         record: &mut AuditRecord,
     ) -> Result<Decided, Failure> {
+        // What a single-server request goes to is recorded whatever is decided, so a refusal
+        // still says which server and tool were asked for.
+        if let [server] = request.service_names.as_slice() {
+            record.server_label = Some(server.clone());
+        }
+        let call = (request.method == "tools/call")
+            .then(|| tool_call(request.mcp_request.as_deref()))
+            .flatten();
+        if let Some((tool, _)) = &call {
+            record.tool = Some(tool.clone());
+        }
         let caller = match self.identify(request.metadata_context.as_ref()) {
             Identified::Caller(caller) => caller,
             Identified::Refused(refusal) | Identified::Blocked { refusal, .. } => {
@@ -308,8 +319,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         };
-        record.server_label = Some(server.clone());
-        let Some((tool, arguments)) = tool_call(request.mcp_request.as_deref()) else {
+        let Some((tool, arguments)) = call else {
             "the tool call names no tool or its arguments are not an object"
                 .clone_into(&mut record.reason);
             return Ok(Decided::Refuse {
@@ -317,7 +327,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         };
-        record.tool = Some(tool.clone());
         let decision = self
             .policy
             .call_tool(&caller, server, &tool, &arguments)
@@ -598,6 +607,26 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> ExtMcp for McpHook<S, P, A> {
                     error = %crate::db::describe_any(&error),
                     "an MCP tool list could not be filtered; refusing it"
                 );
+                // The refusal is recorded too, unless the audit log is what failed.
+                let mut record = AuditRecord::new(SystemTime::now(), MCP_LIST_POINT, "");
+                record.action = Some("tools/list");
+                record.request_id = crate::check::pipeline::new_request_id().ok();
+                if let Identified::Caller(caller) =
+                    self.identify(response.metadata_context.as_ref())
+                {
+                    record.name_caller(&caller);
+                }
+                record.status = 503;
+                record.reason = format!("the {} stage failed", stage.name());
+                if stage != Stage::Audit
+                    && let Err(error) = self.audit.record(record).await
+                {
+                    self.metrics.count_stage_error(Stage::Audit);
+                    tracing::warn!(
+                        error = %crate::db::describe_any(&error),
+                        "could not record the refused MCP tool list"
+                    );
+                }
                 Err(Status::unavailable("the tool list could not be filtered"))
             }
         }
@@ -963,6 +992,20 @@ mod tests {
         );
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records[0].reason, "the session belongs to another caller");
+        // A refused tool call still records what it asked for.
+        let mut theirs = call("read", json!({}));
+        theirs.headers = request("ping", &[], Value::Null, Some("session-1")).headers;
+        hook.check_request(theirs).await.expect("answered");
+        let record = world
+            .records
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("record");
+        assert_eq!(record.server_label.as_deref(), Some("files"));
+        assert_eq!(record.tool.as_deref(), Some("read"));
+        assert!(!record.allowed);
     }
 
     #[tokio::test]
@@ -1121,6 +1164,11 @@ mod tests {
             .await
             .expect_err("failed");
         assert_eq!(error.code(), tonic::Code::Unavailable);
+        let refused = world.records.lock().unwrap().clone();
+        assert_eq!(refused.len(), 1, "the refused list is recorded");
+        assert_eq!(refused[0].point, MCP_LIST_POINT);
+        assert_eq!(refused[0].status, 503);
+        assert_eq!(refused[0].user.as_deref(), Some(ALICE));
         let world = self::world(|world| world.audit_fails = true);
         assert!(
             hook(&world)

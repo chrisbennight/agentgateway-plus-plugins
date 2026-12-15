@@ -257,8 +257,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             (Some("tickets"), Some("delete"), false),
             (Some("tickets"), Some("read"), false),
             (Some("tickets"), Some("read"), false),
-            // The hijacked session's call is refused before any server is chosen.
-            (None, None, false),
+            // The hijacked session's call, refused, still names what it asked for.
+            (Some("docs"), Some("search"), false),
             (Some("docs"), Some("search"), true),
         ]
     );
@@ -301,8 +301,12 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert!(
         records
             .iter()
-            .filter(|row| row.action.as_deref() == Some("tools/call") && row.server.is_some())
-            .all(|row| row.policy_version.is_some())
+            .filter(|row| {
+                row.action.as_deref() == Some("tools/call")
+                    && row.reason != "the session belongs to another caller"
+            })
+            .all(|row| row.policy_version.is_some()),
+        "every tool call that reached the policy names its version"
     );
     let client = slice.database.pool.get().await.expect("connection");
     let stored: i64 = client
@@ -327,6 +331,10 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         let _ = companion.await;
     }
     let before = slice.docs.tool_calls().len();
+    let lists_before = (
+        slice.docs.requests_for("tools/list").len(),
+        slice.tickets.requests_for("tools/list").len(),
+    );
     let answer = dave.call_tool("docs_search", json!({"query": "x"})).await;
     assert_eq!(
         answer.error(),
@@ -338,4 +346,12 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         &json!({"code": -32603, "message": "guardrail check failed"})
     );
     assert_eq!(slice.docs.tool_calls().len(), before);
+    assert_eq!(
+        (
+            slice.docs.requests_for("tools/list").len(),
+            slice.tickets.requests_for("tools/list").len(),
+        ),
+        lists_before,
+        "a tool list reached a server without its check"
+    );
 }

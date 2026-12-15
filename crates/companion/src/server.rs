@@ -286,10 +286,6 @@ pub async fn start(
             audit: pipeline.audit.clone(),
             metrics: metrics.clone(),
         };
-        tokio::spawn(crate::mcp::sessions::keep_forgetting_idle(
-            pool.clone(),
-            stopped(stop.clone()),
-        ));
         let checks_task = tokio::spawn(
             Server::builder()
                 .add_service(crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook)))

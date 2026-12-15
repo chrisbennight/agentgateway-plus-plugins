@@ -404,9 +404,11 @@ Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs))
 - **Whose session.** agentgateway serves anyone who presents a session id, so the hook binds
   each session to the first caller whose request carries its id and refuses anyone else on it
   (the MCP security best practices: bind session ids to the user from the verified token). The
-  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest and deleted after 30
-  days without use; after that, the next caller to use the id owns it. `initialize` carries no
-  session id, so the session is bound by the client's next checked request.
+  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest and never deleted by the
+  service, since agentgateway accepts an id for as long as its session key is unchanged (after
+  changing that key, the rows may be deleted). `initialize` carries no session id and the hook
+  does not see the id agentgateway hands out, so the session is bound by the client's next
+  checked request, not at its start; and `DELETE`, which ends a session, does not pass the hook.
 - **Tool calls.** Every `tools/call` is asked about with the caller, the server, the tool, and the
   arguments (see [MCP tools](../cedar-pdp/README.md#mcp-tools)); a hidden tool is decided like any
   other. A refused call, a call to a hidden or unknown tool, and a call from another caller's
@@ -419,7 +421,8 @@ Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs))
   and are allowed. Every other request (prompts, resources, completions, tasks) is refused: no
   policy can permit it yet. agentgateway checks `resources/subscribe`, `resources/unsubscribe`,
   and `completion/complete` only once the server has answered, so their answers are refused
-  instead. Notifications, `GET` streams, and `DELETE` do not pass the hook.
+  instead, after the server has acted on them. Notifications and `GET` streams do not pass the
+  hook either.
 - **Records and failures.** Every decision is in the audit log: one record (point `mcp`) per
   request and one (point `mcp_list`) per tool of a tool list, with no argument or result. Only
   the Cedar policy decides: with `kind = "allow-signed-in"` every MCP request fails. When the
