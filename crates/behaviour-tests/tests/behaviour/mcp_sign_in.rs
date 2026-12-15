@@ -43,6 +43,8 @@ async fn metadata(gateway: &Gateway, host: &str) -> Value {
 /// check it. A token for another audience, an expired token, a token from another issuer, or one
 /// signed with a key the issuer does not publish is refused with 401 and `error="invalid_token"`,
 /// still pointing at the metadata. A valid token is accepted, and it does not reach the server.
+/// A session id does not replace the token: a call on a valid session without a valid token is
+/// refused with 401.
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_in_follows_the_mcp_authorization_specification() {
     let issuer = TokenIssuer::start().await.expect("start issuer");
@@ -142,6 +144,22 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
     assert_eq!(
         client.call_tool("search", json!({})).await.tool_text(),
         server.result_text("search")
+    );
+    // A valid session id does not stand in for a token: every request needs one.
+    for (token, what) in [(None, "no token"), (Some(&expired), "an expired token")] {
+        let mut holder = McpClient::new(&gateway, token.map(String::as_str));
+        holder.session = client.session.clone();
+        let answer = holder.call_tool("search", json!({})).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNAUTHORIZED,
+            "session with {what}"
+        );
+    }
+    assert_eq!(
+        server.tool_calls().len(),
+        1,
+        "a call without a valid token ran"
     );
     for request in server.requests() {
         // No header at all may carry the token; not assert_eq!, so a failure does not print it.
