@@ -541,7 +541,9 @@ end in `companion::mcp`, which runs one server of each kind):
 
 - **Token exchange** (RFC 8693) for a server that trusts the same identity provider: the target's
   `backendAuth.oauthTokenExchange` exchanges the caller's token for one issued for the server's
-  audience, which names the user. Delegation (`act`) follows #84.
+  audience, which names the user. The configuration check requires the exchange's host to be
+  the host and port of a sign-in issuer in the file, since the caller's token is sent there.
+  Delegation (`act`) follows #84.
 - **Stored key** for an external server that accepts only a bearer token or API key: the
   target's `backendAuth.key` reads it from a file, which the deployment mounts from its secret
   store. agentgateway removes the caller's token before forwarding, sends the key only to that
@@ -550,7 +552,7 @@ end in `companion::mcp`, which runs one server of each kind):
   sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
   skipping certificate checks.
 - **Never the caller's token.** The configuration check refuses `backendAuth.passthrough` on
-  every backend, and any setting that reads `jwt.rawToken` other than token exchange and the
+  every backend, and any setting that reads `rawToken` other than token exchange and the
   companion service's checks, so no header or transformation can copy the caller's token.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any

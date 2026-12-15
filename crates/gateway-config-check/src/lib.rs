@@ -39,7 +39,8 @@
 //!   [`MCP_NAMES`] for what such an expression may read, and never the request or response
 //!   body);
 //! - no server is ever sent the caller's own token: no `backendAuth.passthrough`, and no setting
-//!   reads `jwt.rawToken` except token exchange and the companion service's checks; a stored key
+//!   reads `jwt.rawToken` except token exchange (whose host must be a sign-in issuer's) and the
+//!   companion service's checks; a stored key
 //!   (`backendAuth.key`, `credentials[].key`) is a file mounted from the secret store, never
 //!   written here or computed from the request, and an MCP server sent one is reached over
 //!   verified HTTPS;
@@ -155,6 +156,7 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
         }
     }
     check_admin_address(root, &mut problems);
+    check_exchange_hosts(root, &mut problems);
     check_body_limit(root, &mut problems);
     // The companion service's HTTP routes are on the same host as its check, on another port.
     let companion_host = host_name(Some(companion_check));
@@ -207,12 +209,7 @@ struct Within {
 /// trades it for a token issued for one server, and the checks of the companion service, whose
 /// metadata expressions read only the token's type header (and must be exactly as written, see
 /// [`IDENTITY_METADATA`]). Anywhere else, reading it could send the caller's own token to a server.
-const RAW_TOKEN_SETTINGS: [&str; 4] = [
-    "oauthTokenExchange",
-    "crossAppAccess",
-    "extAuthz",
-    "mcpGuardrails",
-];
+const RAW_TOKEN_SETTINGS: [&str; 3] = ["oauthTokenExchange", "extAuthz", "mcpGuardrails"];
 
 /// The logging, tracing, and metrics settings, each under `config` or `frontendPolicies`.
 const TELEMETRY_SECTIONS: [&str; 5] = [
@@ -329,7 +326,9 @@ fn walk(
                 if name == "mcpGuardrails" {
                     check_guardrail_kinds(value, &here, problems);
                 }
-                if name == "backendAuth" {
+                // agentgateway reads `backendAuth` among a target's, backend's, or route's policies;
+                // the same name elsewhere, such as a log field, is something else.
+                if name == "backendAuth" && path.len() >= 2 && path[path.len() - 2] == "policies" {
                     check_backend_auth(value, &here, problems);
                 }
                 if name == "mcp" {
@@ -365,7 +364,8 @@ fn walk(
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
         Yaml::String(text) => {
-            if !within.raw_token_allowed && reads_raw_token(text) {
+            let file_path = path.last().is_some_and(|key| key == "file");
+            if !within.raw_token_allowed && !file_path && reads_raw_token(text) {
                 problems.push(problem(
                     &join(path),
                     "must not read the caller's raw token (`jwt.rawToken`): outside token \
@@ -400,23 +400,21 @@ fn reads_raw_token_by_design(path: &[String]) -> bool {
         return false;
     }
     match name.as_str() {
-        "oauthTokenExchange" | "crossAppAccess" => parent == "backendAuth",
+        "oauthTokenExchange" => parent == "backendAuth",
         "extAuthz" => parent == "policies" || (path.len() == 3 && path[0] == "gateways"),
         "mcpGuardrails" => parent == "policies",
         _ => false,
     }
 }
 
-/// Whether an expression reads a raw token: the field name `rawToken` after a dot, as in
-/// `jwt.rawToken`. A file path or a name that merely contains the word does not count.
+/// Whether an expression may read a raw token: the word `rawToken` on its own, however it is
+/// reached (`jwt.rawToken`, `jwt. rawToken`, `jwt['rawToken']`). A longer name that merely
+/// contains it does not count; file paths are not read for it (see [`walk`]).
 fn reads_raw_token(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     text.match_indices("rawToken").any(|(at, word)| {
-        at > 0
-            && bytes[at - 1] == b'.'
-            && !bytes
-                .get(at + word.len())
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        !(at > 0 && is_name(&bytes[at - 1])) && !bytes.get(at + word.len()).is_some_and(is_name)
     })
 }
 
@@ -515,6 +513,104 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
                 ));
             }
         }
+    }
+}
+
+/// Every `host:port` of a sign-in issuer the file names (`jwtAuth.issuer`,
+/// `mcpAuthentication.issuer`), wherever those settings are.
+fn issuer_hosts(node: &Yaml, hosts: &mut Vec<String>) {
+    match node {
+        Yaml::Hash(entries) => {
+            for (key, value) in entries {
+                if matches!(key.as_str(), Some("jwtAuth" | "mcpAuthentication"))
+                    && let Some(issuer) = value["issuer"].as_str()
+                    && let Some(host) = url_authority(issuer)
+                {
+                    hosts.push(host);
+                }
+                issuer_hosts(value, hosts);
+            }
+        }
+        Yaml::Array(items) => items.iter().for_each(|item| issuer_hosts(item, hosts)),
+        _ => {}
+    }
+}
+
+/// The `host:port` of an http or https URL, with the scheme's default port when none is written.
+fn url_authority(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if authority.contains(':') {
+        return Some(authority);
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(format!("{authority}:80")),
+        "https" => Some(format!("{authority}:443")),
+        _ => None,
+    }
+}
+
+/// Token exchange sends the caller's token to its `host`, so that host must be the identity
+/// provider the caller signed in with: the `host:port` of a `jwtAuth` or `mcpAuthentication`
+/// issuer in this file. Any other host, such as the server itself, would receive the caller's
+/// token even if it refused the exchange.
+fn check_exchange_hosts(root: &Yaml, problems: &mut Vec<Problem>) {
+    let mut hosts = Vec::new();
+    issuer_hosts(root, &mut hosts);
+    let mut exchanges = Vec::new();
+    find_exchanges(root, &mut Vec::new(), &mut exchanges);
+    for (here, exchange) in exchanges {
+        let host = exchange["host"].as_str().map(str::to_ascii_lowercase);
+        let known = host.as_deref().is_some_and(|host| {
+            hosts.iter().any(|issuer| {
+                issuer == host
+                    || issuer
+                        .strip_suffix(":80")
+                        .or_else(|| issuer.strip_suffix(":443"))
+                        .is_some_and(|bare| bare == host)
+            })
+        });
+        if !known {
+            problems.push(problem(
+                &format!("{here}.host"),
+                "must be the host and port of a sign-in issuer in this file (`jwtAuth` or \
+                 `mcpAuthentication`): token exchange sends the caller's token there"
+                    .to_owned(),
+            ));
+        }
+    }
+}
+
+/// Every `backendAuth.oauthTokenExchange`, with its path.
+fn find_exchanges<'a>(node: &'a Yaml, path: &mut Vec<String>, found: &mut Vec<(String, &'a Yaml)>) {
+    match node {
+        Yaml::Hash(entries) => {
+            for (key, value) in entries {
+                let Some(name) = key.as_str() else {
+                    continue;
+                };
+                path.push(name.to_owned());
+                if name == "oauthTokenExchange"
+                    && path.len() >= 2
+                    && path[path.len() - 2] == "backendAuth"
+                {
+                    found.push((join(path), value));
+                }
+                find_exchanges(value, path, found);
+                path.pop();
+            }
+        }
+        Yaml::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                path.push(format!("[{index}]"));
+                find_exchanges(item, path, found);
+                path.pop();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1774,6 +1870,20 @@ mod tests {
                 "routes[0].policies.backendAuth.passthrough",
             ),
             ("backendAuth: passthrough", "routes[0].policies.backendAuth"),
+            (
+                "requestHeaderModifier: {set: {x-a: 'jwt. rawToken.unredacted()', x-b: \"jwt['rawToken']\"}}",
+                "routes[0].policies.requestHeaderModifier.set.x-a",
+            ),
+            (
+                "requestHeaderModifier: {set: {x-a: 'jwt. rawToken.unredacted()', x-b: \"jwt['rawToken']\"}}",
+                "routes[0].policies.requestHeaderModifier.set.x-b",
+            ),
+            // Token exchange to a host that is not the identity provider.
+            (
+                "backendAuth: {oauthTokenExchange: {host: 'mock-model-premium:8000', path: /token, \
+                 subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [x]}}",
+                "routes[0].policies.backendAuth.oauthTokenExchange.host",
+            ),
             // A setting named like token exchange somewhere it is not one.
             (
                 "transformations: {request: {set: {oauthTokenExchange: jwt.rawToken.unredacted()}}}",
@@ -1820,11 +1930,11 @@ mod tests {
             );
         }
         for policy in [
-            "backendAuth: {key: {file: /run/secrets/rawToken}}",
+            "backendAuth: {key: {file: /run/secrets/tickets.rawToken}}",
             "backendAuth: {key: {file: /run/secrets/server-key}}",
             "backendAuth: {key: {value: {file: /run/secrets/server-key}, location: {header: {name: x-api-key}}}}",
             "backendAuth: {credentials: [{location: {header: {name: x-key}}, key: {file: /run/secrets/k}}]}",
-            "backendAuth: {oauthTokenExchange: {host: idp:8080, path: /token, \
+            "backendAuth: {oauthTokenExchange: {host: 'keycloak:8080', path: /token, \
              subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [server]}}",
         ] {
             let found = settings(&with_route_policy(policy));
@@ -1833,6 +1943,17 @@ mod tests {
                 "{policy}: {found:?}"
             );
         }
+    }
+
+    /// Only `backendAuth` among policies is read as one: a log field of that name is not.
+    #[test]
+    fn a_field_named_backend_auth_is_not_a_policy() {
+        let text = edit(
+            "agw_plus.api_key.team: 'apiKey.team'",
+            "backendAuth: jwt.sub",
+            0,
+        );
+        assert_eq!(settings(&text), Vec::<String>::new());
     }
 
     /// An MCP server sent a stored key is reached only over verified HTTPS.

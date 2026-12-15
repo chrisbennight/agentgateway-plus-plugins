@@ -229,11 +229,13 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never the undeclared `delete`. The close tool is shown to
     // support although some tickets may not be closed.
+    let dave_list = dave.list_tools().await;
     assert_eq!(
-        dave.list_tools().await.tool_names(),
+        dave_list.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
-    assert_eq!(alice.list_tools().await.tool_names(), ["docs_search"]);
+    let alice_list = alice.list_tools().await;
+    assert_eq!(alice_list.tool_names(), ["docs_search"]);
 
     // Calls are decided on the caller, server, tool, and arguments.
     let read = dave.call_tool("tickets_read", json!({"id": "T-1"})).await;
@@ -366,15 +368,31 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
                 .any(|exchange| exchange.subject_token.as_deref() == Some(caller.as_str())),
             "a caller's token was not exchanged"
         );
-        for server in [&slice.docs, &slice.tickets] {
-            for request in server.requests() {
+    }
+    // No part of any request to either server (headers, query, body) holds a caller's token or
+    // the other server's credential; the authorization header was checked above.
+    for (server, others) in [
+        (&slice.docs, vec![slice.tickets_key.clone()]),
+        (&slice.tickets, issued.clone()),
+    ] {
+        for request in server.requests() {
+            let mut parts: Vec<String> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| *name != "authorization")
+                .map(|(_, value)| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                .collect();
+            parts.push(request.query.clone().unwrap_or_default());
+            parts.push(String::from_utf8_lossy(&request.body).into_owned());
+            let secrets = [support.as_str(), platform.as_str()].into_iter().chain(
+                others
+                    .iter()
+                    .map(|other| other.trim_start_matches("Bearer ")),
+            );
+            for secret in secrets {
                 assert!(
-                    request
-                        .headers
-                        .values()
-                        .all(|value| !String::from_utf8_lossy(value.as_bytes())
-                            .contains(caller.as_str())),
-                    "a caller's token reached {}",
+                    parts.iter().all(|part| !part.contains(secret)),
+                    "a credential not meant for {} reached it",
                     server.name()
                 );
             }
@@ -498,7 +516,10 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         "the stored key reached the gateway's log"
     );
     // Nor did any answer the callers received carry it.
-    for answer in [&read, &close].into_iter().chain(refused.iter()) {
+    for answer in [&dave_list, &alice_list, &read, &close]
+        .into_iter()
+        .chain(refused.iter())
+    {
         let headers = format!("{:?}", answer.headers);
         assert!(
             !answer.body.contains(&slice.tickets_key) && !headers.contains(&slice.tickets_key),
