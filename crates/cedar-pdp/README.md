@@ -199,9 +199,9 @@ part that guarded them was left out) is skipped rather than denying the question
 shown if some arguments could be permitted, and also when the conditions on the arguments can
 never all hold. A context with anything else is denied.
 
-In a batch, a tool call must carry its own `context`: one that takes the batch's top-level
-`context` is denied, because every entry would read the same arguments again. Questions without
-arguments may share it.
+In a batch, a tool call must carry its own `context` when more than one entry would take the
+batch's top-level `context`: such an entry is denied, because each would read the same arguments
+again. Questions without arguments may share it.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

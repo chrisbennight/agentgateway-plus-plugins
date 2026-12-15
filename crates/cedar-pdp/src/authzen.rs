@@ -108,7 +108,7 @@ pub struct Evaluation<'a> {
     pub action: &'a Action,
     pub resource: &'a Resource,
     pub context: Option<&'a Map<String, Value>>,
-    /// Whether the context is the batch's top-level one, shared by every entry without its own.
+    /// Whether the context is the batch's top-level one, taken by more than one entry.
     pub shared_context: bool,
 }
 
@@ -173,6 +173,12 @@ impl EvaluationsRequest {
                 items.len()
             ));
         }
+        // How many entries take the top-level context; it is shared only if several do.
+        let sharing = if self.context.is_some() {
+            items.iter().filter(|item| item.context.is_none()).count()
+        } else {
+            0
+        };
         let entries = items
             .iter()
             .enumerate()
@@ -199,7 +205,7 @@ impl EvaluationsRequest {
                         .or(self.resource.as_ref())
                         .ok_or_else(|| missing("resource"))?,
                     context: item.context.as_ref().or(self.context.as_ref()),
-                    shared_context: item.context.is_none() && self.context.is_some(),
+                    shared_context: item.context.is_none() && sharing > 1,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

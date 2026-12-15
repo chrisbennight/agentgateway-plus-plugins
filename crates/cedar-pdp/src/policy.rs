@@ -1038,6 +1038,7 @@ mod tests {
                 {"action": {"name": "read"}},
                 {"action": {"name": "read"}, "context": {"input": {"path": "/own"}}},
                 {"action": {"name": "read"}, "context": {}},
+                {"action": {"name": "write"}},
             ],
         }))
         .expect("request");
@@ -1053,6 +1054,21 @@ mod tests {
         assert_eq!(reason(&decisions[0]), "unmappable_request");
         assert!(decisions[1].decision);
         assert!(decisions[2].decision, "a question without arguments");
+        assert!(!decisions[3].decision);
+        // One entry taking the top-level context reads it once.
+        let single: crate::authzen::EvaluationsRequest = serde_json::from_value(json!({
+            "subject": {"type": "user", "id": "issuer|someone"},
+            "resource": {"type": "mcp_server", "id": "files"},
+            "context": {"input": {"path": "/shared"}},
+            "evaluations": [{"action": {"name": "read"}}],
+        }))
+        .expect("request");
+        let crate::authzen::ExpandedRequest::Batch { entries, .. } =
+            single.expand().expect("valid")
+        else {
+            panic!("a batch");
+        };
+        assert!(store.decide(entries[0]).decision);
     }
 
     #[test]
