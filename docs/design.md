@@ -646,7 +646,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   kind `expression`) are refused, because Cedar, asked by the companion service, is the only
   place MCP access is decided; and no logging, tracing, or metrics expression may read a tool
   call's arguments or result, nor the request or response body that carries them, only which
-  method, server, and tool was called (same unit tests).
+  method, session, server, tool, prompt, resource, or task it was (same unit tests).
 - **Backends other than checked model servers.** The configuration check allows only `ai`
   backends whose every server has a server check, and a plain `host` backend only to the
   companion service. It refuses dynamic backends (whose target comes from the request; advisory

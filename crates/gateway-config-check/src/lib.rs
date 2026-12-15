@@ -199,6 +199,17 @@ const TELEMETRY_SECTIONS: [&str; 5] = [
     "standardAttributes",
 ];
 
+/// Within those settings and outside their field maps, the settings that hold an address or a
+/// fixed word rather than an expression.
+const TELEMETRY_ADDRESSES: [&str; 6] = [
+    "host",
+    "otlpEndpoint",
+    "path",
+    "protocol",
+    "otlpProtocol",
+    "format",
+];
+
 /// Within those settings, the maps of expressions whose values are written into logs, traces, or
 /// metric labels: fields added (`add`), span attributes and resources, and every standard
 /// attribute (`standardAttributes` itself). Addresses, protocols, and sampling or filter
@@ -319,7 +330,17 @@ fn walk(
                 path.pop();
             }
         }
-        Yaml::String(text) if within.telemetry_fields && reads_tool_payload(text) => {
+        // Every expression of the telemetry settings counts, filters and sampling included, since
+        // even a yes or no can reveal an argument; only addresses outside the field maps are not
+        // expressions.
+        Yaml::String(text)
+            if within.telemetry
+                && (within.telemetry_fields
+                    || !path
+                        .last()
+                        .is_some_and(|key| TELEMETRY_ADDRESSES.contains(&key.as_str())))
+                && reads_tool_payload(text) =>
+        {
             problems.push(problem(
                 &join(path),
                 "must not read MCP tool arguments or results: they can hold personal data and \
@@ -401,44 +422,48 @@ fn reads_tool_payload(text: &str) -> bool {
     false
 }
 
-/// `text` with the contents of every quoted string and every `//` comment replaced by nothing,
-/// keeping the quotes and line ends. A backslash in a string escapes the next character. An
-/// unclosed quote runs to the end.
+/// `text` with the contents of every CEL string literal and every `//` comment replaced by
+/// nothing, keeping the quotes and line ends. Strings are quoted with `'`, `"`, `'''`, or
+/// `"""`; a backslash escapes the next character except in a raw string (`r'...'`). An unclosed
+/// string runs to the end.
 fn without_string_literals(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
     let mut code = String::with_capacity(text.len());
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut comment = false;
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        if comment {
-            if character == '\n' {
-                comment = false;
-                code.push(character);
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '/' && characters.get(index + 1) == Some(&'/') {
+            while index < characters.len() && characters[index] != '\n' {
+                index += 1;
             }
             continue;
         }
-        match quote {
-            None => {
-                if character == '/' && characters.peek() == Some(&'/') {
-                    comment = true;
-                    continue;
-                }
-                if character == '\'' || character == '"' {
-                    quote = Some(character);
-                }
+        if character != '\'' && character != '"' {
+            code.push(character);
+            index += 1;
+            continue;
+        }
+        let raw = index > 0 && matches!(characters[index - 1], 'r' | 'R');
+        let triple = characters.get(index + 1) == Some(&character)
+            && characters.get(index + 2) == Some(&character);
+        let width = if triple { 3 } else { 1 };
+        code.push(character);
+        index += width;
+        while index < characters.len() {
+            if !raw && characters[index] == '\\' {
+                index += 2;
+                continue;
+            }
+            if characters[index] == character
+                && (!triple
+                    || (characters.get(index + 1) == Some(&character)
+                        && characters.get(index + 2) == Some(&character)))
+            {
+                index += width;
                 code.push(character);
+                break;
             }
-            Some(open) => {
-                if escaped {
-                    escaped = false;
-                } else if character == '\\' {
-                    escaped = true;
-                } else if character == open {
-                    quote = None;
-                    code.push(character);
-                }
-            }
+            index += 1;
         }
     }
     code
@@ -1337,6 +1362,19 @@ mod tests {
             0,
         );
         assert!(settings(&host_field).contains(&"frontendPolicies.accessLog.add.host".to_owned()));
+        // Sampling and filter expressions count too.
+        assert!(
+            settings("config:\n  tracing:\n    randomSampling: has(mcp.tool.arguments)\n")
+                .contains(&"config.tracing.randomSampling".to_owned())
+        );
+        // Triple-quoted and raw strings end where CEL ends them.
+        assert!(reads_tool_payload(
+            "\'\'\'caller's query \'\'\' + mcp.tool.arguments.query"
+        ));
+        assert!(reads_tool_payload("r'a\\' + mcp.tool.result"));
+        assert!(!reads_tool_payload(
+            "\"\"\"mcp.tool.result \" \"\"\" + jwt.sub"
+        ));
         // A comment ends at its line, whatever it holds.
         assert!(reads_tool_payload(
             "// the caller's query\nmcp.tool.arguments.query"
