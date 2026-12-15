@@ -129,6 +129,10 @@ const UNKNOWN_MODEL_BODY: &str = "no server group serves this model";
 /// of `PATHS_WITHOUT_A_MODEL`.
 const NO_MODEL_BODY: &str = "this request names no model";
 
+/// The body the gateway check refuses a request with when its body is larger than the gateway
+/// holds before choosing a route.
+const BODY_TOO_LARGE_BODY: &str = "the request body is too large";
+
 /// The exact paths a request may use without naming a model: the model lists and KServe's
 /// server-level health and metadata paths. Each has an exact-path route to the companion service.
 const PATHS_WITHOUT_A_MODEL: [&str; 5] = [
@@ -147,7 +151,8 @@ const KSERVE_MODEL_PREFIX: &str = "/v2/models/";
 ///
 /// It first requires a verified identity: an access token or a known API key, not both. A request
 /// without one, or with both, is refused with 401, and so is a verified token that is not an
-/// access token.
+/// access token. A request whose body was too large for the gateway to hold is then refused with
+/// 413.
 ///
 /// It then maps the requested model to its server group and names the group in a header,
 /// replacing any value the caller sent, and gives the request a new id; or refuses a model that
@@ -161,6 +166,12 @@ fn gateway_check(check: &CheckRequest) -> Decision {
         return Decision::Deny {
             status: 401,
             body: SIGN_IN_BODY.to_owned(),
+        };
+    }
+    if checked_metadata(check, METADATA_ENTRY).is_some_and(|entry| entry["bodyTooLarge"] == true) {
+        return Decision::Deny {
+            status: 413,
+            body: BODY_TOO_LARGE_BODY.to_owned(),
         };
     }
     let group = match requested_model(check).as_deref() {
@@ -252,12 +263,17 @@ fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
 /// Every check also gets the caller's verified identity: the gateway check to decide sign-in, and
 /// the server check to apply Cedar policies and budgets for that caller on each attempt.
 fn check_policy_at(host: &str, context: Value, model: &str) -> Value {
+    check_policy_with_entry(host, context, &format!("{{'model': {model}}}"))
+}
+
+/// Like [`check_policy_at`], with the whole model entry written as the CEL expression `entry`.
+fn check_policy_with_entry(host: &str, context: Value, entry: &str) -> Value {
     json!({
         "host": host,
         "protocol": {"grpc": {
             "context": context,
             "metadata": {
-                METADATA_ENTRY: format!("{{'model': {model}}}"),
+                METADATA_ENTRY: entry,
                 TOKEN_ENTRY: "{'claims': jwt}",
                 TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
                 KEY_ENTRY: "{'apiKey': apiKey}",
@@ -267,14 +283,16 @@ fn check_policy_at(host: &str, context: Value, model: &str) -> Value {
     })
 }
 
-/// The gateway-level `extAuthz` policy: it sends the model from the body and the verified
-/// identity, if any, in the check's metadata.
+/// The gateway check's model entry, as in the example configuration: the model from the body,
+/// or, when the body is larger than the gateway holds before choosing a route (`request.body` is
+/// then left out), a mark that the body is too large.
+const GATEWAY_MODEL_ENTRY: &str =
+    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}";
+
+/// The gateway-level `extAuthz` policy: it sends the model from the body, or the mark that the
+/// body is too large, and the verified identity, if any, in the check's metadata.
 fn gateway_check_policy(host: &str) -> Value {
-    check_policy_at(
-        host,
-        json!({"check": "gateway"}),
-        "json(request.body).model",
-    )
+    check_policy_with_entry(host, json!({"check": "gateway"}), GATEWAY_MODEL_ENTRY)
 }
 
 /// One OpenAI-compatible server in a group that serves chat completions, with the server check
@@ -988,13 +1006,13 @@ async fn embedding_requests_reach_their_group_with_a_server_check_and_a_cost() {
 
 /// The gateway check reads the model from the request body, which the gateway holds only up to
 /// its frontend buffer limit (`frontendPolicies.http.maxBufferSize`, 2 MiB by default) before a
-/// route is chosen. A larger body leaves the model unknown to the check, so the request is refused
-/// as one that names no model. The limit must therefore be at least the largest request body the
-/// deployment accepts. KServe requests name their model in the path, so a KServe body over the
-/// limit is still checked and passed on unchanged. This test uses a 64 KiB limit to keep the
-/// bodies small.
+/// route is chosen. That limit is the deployment's one body size limit: a larger body leaves
+/// `request.body` null, so the check's model entry marks the body as too large and the check
+/// refuses it with 413, whatever the path, before any server is reached. A KServe request, which
+/// names its model in the path, is refused the same way. A body-less request to a path that needs
+/// no model is not marked. This test uses a 64 KiB limit to keep the bodies small.
 #[tokio::test(flavor = "multi_thread")]
-async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
+async fn bodies_over_the_buffer_limit_are_refused_with_413() {
     const LIMIT: usize = 64 * 1024;
     let setup = Setup::start_with(json!({"http": {"maxBufferSize": LIMIT}})).await;
 
@@ -1009,26 +1027,26 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
         .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::PAYLOAD_TOO_LARGE,
         "body over the limit: {body}"
     );
-    assert_eq!(body, NO_MODEL_BODY);
-    let checked_models: Vec<_> = setup
+    assert_eq!(body, BODY_TOO_LARGE_BODY);
+    let entries: Vec<_> = setup
         .gateway_checks
         .checks()
         .iter()
-        .map(checked_model)
+        .map(|check| checked_metadata(check, METADATA_ENTRY))
         .collect();
     assert_eq!(
-        checked_models,
-        vec![Some(MODEL_A.to_owned()), None],
-        "the check should see the model only in the body within the limit"
+        entries,
+        vec![
+            Some(json!({"model": MODEL_A})),
+            Some(json!({"bodyTooLarge": true}))
+        ],
+        "the check should see the model within the limit and the mark beyond it"
     );
-    assert_eq!(setup.server_requests(), [1, 0, 0, 0]);
 
-    // A KServe request names its model in the path, so a body over the limit does not hide it:
-    // a binary inference request twice the limit is checked and reaches the KServe server
-    // unchanged.
+    // A KServe body over the limit is refused the same way and reaches no server.
     let mut large = vec![0x7f_u8; LIMIT * 2];
     large[..2].copy_from_slice(b"{}");
     let (status, body) = send(
@@ -1036,15 +1054,27 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
             .post(INFER_PATH)
             .header("content-type", "application/octet-stream")
             .header("inference-header-content-length", "2")
-            .body(large.clone()),
+            .body(large),
     )
     .await;
-    assert_inference_reply(status, &body, "a KServe body over the limit");
-    let received = setup.k_only.requests();
-    assert_eq!(received.len(), 1);
-    assert!(
-        received[0].body.as_ref() == large.as_slice(),
-        "the large body did not reach the KServe server unchanged"
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "KServe body over the limit: {body}"
+    );
+    assert!(setup.k_only.requests().is_empty());
+    assert_eq!(setup.server_requests(), [1, 0, 0, 0]);
+    assert_eq!(setup.server_checks.check_count(), 1);
+
+    // A request without a body is not marked: the model list path is still served.
+    let (status, body) = send(setup.get("/v1/models")).await;
+    assert_eq!(status, StatusCode::OK, "the model list: {body}");
+    let last = setup.gateway_checks.checks();
+    let last = last.last().expect("checked");
+    assert_ne!(
+        checked_metadata(last, METADATA_ENTRY),
+        Some(json!({"bodyTooLarge": true})),
+        "a request without a body is not marked as too large"
     );
 }
 

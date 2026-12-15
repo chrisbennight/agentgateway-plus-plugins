@@ -384,6 +384,8 @@ mod tests {
             path: "/v1/chat/completions".to_owned(),
             request_id: None,
             model: None,
+            body_too_large: false,
+            routed_model: None,
             token: token.map(|(claims, token_type)| Token {
                 claims: object(claims),
                 token_type: token_type.map(str::to_owned),

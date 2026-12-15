@@ -17,6 +17,11 @@
 //!   chat completion, so without this rule a request to an API this deployment does not support
 //!   (images, audio, files, the Responses API, and so on) could reach a server group. This holds
 //!   whichever policy the settings choose.
+//! - A request whose body is larger than agentgateway holds before choosing a route
+//!   (`frontendPolicies.http.maxBufferSize`, the deployment's one body size limit) is refused with
+//!   413 at the gateway check, before any server is reached.
+//! - A server check is refused unless its model, which agentgateway parsed from the request, is
+//!   the model the gateway check routed on (the routed model header that check set).
 //! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
 //!   at both checks: a server that accepted the switch would turn the connection into a tunnel
 //!   whose later traffic no check sees and nothing charges.
@@ -76,6 +81,14 @@ impl ModelRouting {
         if check.upgrade {
             return Route::Refuse(upgrade_refusal());
         }
+        if check.body_too_large {
+            return Route::Refuse(Refusal::new(
+                413,
+                "body_too_large",
+                "The request body is larger than this gateway accepts.",
+                "the request body is larger than the gateway's body size limit",
+            ));
+        }
         let path = check.path.as_str();
         // These paths are decided by the path alone, before any model the body names: they
         // never reach a server group, so whatever the body says, the routing headers go.
@@ -106,12 +119,21 @@ impl ModelRouting {
         }
     }
 
-    /// The route of a server check: the model the server's policy sent must be in a group.
+    /// The route of a server check: the model the server's policy sent must be in a group, and
+    /// must be the model the gateway check routed on.
     pub fn route_server_check(&self, check: &CheckInput) -> Route {
         if check.upgrade {
             return Route::Refuse(upgrade_refusal());
         }
         match check.model.as_deref() {
+            Some(model) if check.routed_model.as_deref() != Some(model) => {
+                Route::Refuse(Refusal::new(
+                    400,
+                    "model_mismatch",
+                    "The model in the request differs from the model it was routed on.",
+                    "the server check's model differs from the model the gateway check routed on",
+                ))
+            }
             Some(model) => self.group_of(model),
             None => Route::Refuse(Refusal::new(
                 400,
@@ -181,6 +203,9 @@ mod tests {
             path: path.to_owned(),
             request_id: None,
             model: model.map(str::to_owned),
+            body_too_large: false,
+            // The gateway check routed on the same model, unless a test says otherwise.
+            routed_model: model.map(str::to_owned),
             token: None,
             api_key: None,
             upgrade: false,
@@ -398,5 +423,41 @@ mod tests {
             status(routing.route_server_check(&check(server(), "/v1/chat/completions", Some("x")))),
             404
         );
+    }
+
+    #[test]
+    fn a_server_check_refuses_a_model_other_than_the_routed_one() {
+        let server = Point::Server {
+            label: "a-primary".to_owned(),
+        };
+        let routing = routing();
+        // Another model of a group, and a request the gateway check routed on no model at all.
+        for routed in [Some("fraud-detector"), None] {
+            let mut input = check(server.clone(), "/v1/chat/completions", Some("model-a"));
+            input.routed_model = routed.map(str::to_owned);
+            assert_eq!(
+                refusal(routing.route_server_check(&input)),
+                (400, "model_mismatch".to_owned()),
+                "routed on {routed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_refused_with_413_on_every_path() {
+        let routing = routing();
+        for (path, model) in [
+            ("/v1/chat/completions", None),
+            ("/v2/models/fraud-detector/infer", None),
+            ("/v1/models", None),
+        ] {
+            let mut input = check(Point::Gateway, path, model);
+            input.body_too_large = true;
+            assert_eq!(
+                refusal(routing.route_gateway_check(&input)),
+                (413, "body_too_large".to_owned()),
+                "{path}"
+            );
+        }
     }
 }

@@ -83,10 +83,12 @@ config:
 
 frontendPolicies:
   http:
-    # The gateway check reads the model from the request body, which the gateway holds before
-    # choosing a route only up to this size (2 MiB by default). A larger body leaves the model
-    # unknown, and the check refuses it. Set this to the largest body the deployment accepts,
-    # here 16 MiB for requests with images or large tensors.
+    # The deployment's one request body size limit. The gateway holds a body before choosing a
+    # route only up to this size (2 MiB by default); for a larger body the gateway check's model
+    # entry below marks the body as too large, and the companion service refuses the request
+    # with 413 before any model server is reached, on every path, KServe included. Set this to
+    # the largest body the deployment accepts, here 16 MiB for requests with images or large
+    # tensors.
     maxBufferSize: 16777216
   accessLog:
     # agentgateway already writes, for every model request, the cost in our prices
@@ -163,9 +165,11 @@ gateways:
     # service refuses a request with no verified identity or with both a token and a key (401),
     # a token whose type is not an access token, or an API key without a team; resolves the caller; asks the Cedar policy
     # service; writes the audit record; and allows the request with the model's server group and
-    # a new request id in headers that replace any the caller sent. A model in no group is
-    # refused, and a request that names no model is allowed only on the exact paths routed to the
-    # companion service below.
+    # a new request id in headers that replace any the caller sent, plus the model it routed on
+    # (x-agw-plus-model), which each server check compares with the model agentgateway parsed.
+    # A model in no group is refused, a body over `frontendPolicies.http.maxBufferSize` is
+    # refused with 413, and a request that names no model is allowed only on the exact paths
+    # routed to the companion service below.
     extAuthz:
       host: companion:9000
       # Refuse the request when the companion service cannot answer: unreachable, failing, or
@@ -180,12 +184,13 @@ gateways:
         grpc:
           context: {check: gateway}
           # Metadata entries are CEL expressions. The model comes from the body; for KServe the
-          # companion service reads it from the path instead. The other three entries carry the
+          # companion service reads it from the path instead. A body larger than the gateway holds
+          # is left out of `request.body`, and the entry then marks it as too large. The other three entries carry the
           # verified identity: the token's claims (null without a token), its type header (left
           # out when the token has none; `jwtAuth` has already verified the token), and the API
           # key's metadata (null without a key; the key itself is redacted).
           metadata:
-            agw-plus: "{'model': json(request.body).model}"
+            agw-plus: "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}"
             agw-plus-token: &token-entry "{'claims': jwt}"
             agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
             agw-plus-key: &key-entry "{'apiKey': apiKey}"
@@ -245,7 +250,8 @@ routes:
             # fallbacks: Cedar decides for this server, and every budget that applies must have
             # money left. Providers in one `ai` backend share a backend name, so each carries a
             # fixed server label. After a route is chosen the gateway has parsed the body, so the
-            # model comes from `llm.requestModel`.
+            # model comes from `llm.requestModel`; the companion service refuses it (400
+            # model_mismatch) unless it is the model the gateway check routed on.
             extAuthz:
               host: companion:9000
               failureMode: deny
