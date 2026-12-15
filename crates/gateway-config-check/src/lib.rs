@@ -449,12 +449,24 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     if let Yaml::Array(credentials) = credentials {
         for (index, credential) in credentials.iter().enumerate() {
             let here = format!("{base}.credentials[{index}]");
-            if !matches!(credential, Yaml::Hash(_)) {
+            let Yaml::Hash(fields) = credential else {
                 problems.push(problem(
                     &here,
                     "must be a credential's settings, with its key read from a file".to_owned(),
                 ));
                 continue;
+            };
+            // Only the fields agentgateway reads, so a value written under another name cannot
+            // slip past the file rule.
+            for field in fields.keys() {
+                let name = field.as_str().unwrap_or("(not text)");
+                if !matches!(name, "location" | "key" | "expression" | "gcp") {
+                    problems.push(problem(
+                        &format!("{here}.{name}"),
+                        "is not a credential setting; a credential's key is `key: {file: <path>}`"
+                            .to_owned(),
+                    ));
+                }
             }
             if !credential["expression"].is_badvalue() {
                 problems.push(problem(
@@ -1764,6 +1776,10 @@ mod tests {
             (
                 "backendAuth: {credentials: [inline-secret]}",
                 "routes[0].policies.backendAuth.credentials[0]",
+            ),
+            (
+                "backendAuth: {credentials: [{location: {header: {name: x-key}}, value: inline}]}",
+                "routes[0].policies.backendAuth.credentials[0].value",
             ),
         ] {
             let found = settings(&with_route_policy(policy));

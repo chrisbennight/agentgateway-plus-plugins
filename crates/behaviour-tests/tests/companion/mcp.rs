@@ -578,7 +578,11 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         "the stored key reached the gateway's log"
     );
     // Nor did any answer the callers received carry it.
+    // A fresh connection's answer to initialize too.
+    let mut fresh = McpClient::new(&slice.gateway, Some(&support));
+    let initialized = fresh.initialize().await;
     for answer in [
+        &initialized,
         &dave_list,
         &alice_list,
         &read,
