@@ -173,9 +173,22 @@ impl EvaluationsRequest {
                 items.len()
             ));
         }
-        // How many entries take the top-level context; it is shared only if several do.
+        // How many tool questions take the top-level context; it is shared only if several do.
+        // Other questions do not read it.
         let sharing = if self.context.is_some() {
-            items.iter().filter(|item| item.context.is_none()).count()
+            items
+                .iter()
+                .filter(|item| {
+                    item.context.is_none()
+                        && item
+                            .resource
+                            .as_ref()
+                            .or(self.resource.as_ref())
+                            .is_some_and(|resource| {
+                                resource.kind == crate::mapping::MCP_SERVER_RESOURCE_TYPE
+                            })
+                })
+                .count()
         } else {
             0
         };

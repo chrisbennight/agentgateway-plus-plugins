@@ -1055,12 +1055,17 @@ mod tests {
         assert!(decisions[1].decision);
         assert!(decisions[2].decision, "a question without arguments");
         assert!(!decisions[3].decision);
-        // One entry taking the top-level context reads it once.
+        // One tool question taking the top-level context reads it once; a model question does
+        // not read it.
         let single: crate::authzen::EvaluationsRequest = serde_json::from_value(json!({
             "subject": {"type": "user", "id": "issuer|someone"},
             "resource": {"type": "mcp_server", "id": "files"},
             "context": {"input": {"path": "/shared"}},
-            "evaluations": [{"action": {"name": "read"}}],
+            "evaluations": [
+                {"action": {"name": "read"}},
+                {"action": {"name": "chat"},
+                 "resource": {"type": "model", "id": "m", "properties": {"group": "g"}}},
+            ],
         }))
         .expect("request");
         let crate::authzen::ExpandedRequest::Batch { entries, .. } =
