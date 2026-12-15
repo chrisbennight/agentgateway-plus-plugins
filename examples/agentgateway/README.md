@@ -36,9 +36,9 @@ server group"), and every setting the project relies on is explained by a commen
   Each route retries 500, 502, 503, and 504 with `attempts: 2`. Where a route has a fallback
   priority group (`general`, `kserve-fraud`), a failing server fails over within the request; the
   single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`
-  (chat completions, embeddings, and Anthropic messages, which agentgateway translates to chat
-  completions for these servers; the gateway check refuses every other path before a route is
-  chosen); the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
+  (chat completions, the Responses API, embeddings, and Anthropic messages; agentgateway
+  translates the Responses API and Anthropic messages to chat completions for these servers; the
+  gateway check refuses every other path before a route is chosen); the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
   the path for KServe), and the same three identity entries. The `premium` group and each KServe
   group exchange the caller's token for one addressed to that group (`jwt.rawToken.unredacted()`,
