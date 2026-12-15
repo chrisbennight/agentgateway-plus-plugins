@@ -9,6 +9,7 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER};
+use behaviour_tests::metrics::samples;
 use behaviour_tests::otlp::{OtlpLogsReceiver, string_attribute};
 use behaviour_tests::recording::RecordedRequest;
 use reqwest::StatusCode;
@@ -412,23 +413,14 @@ async fn tool_calls_are_recorded_with_the_server_tool_session_and_caller() {
         .text()
         .await
         .expect("metrics are readable");
-    let counted = metrics.lines().any(|line| {
-        let Some(rest) = line.strip_prefix("agentgateway_mcp_requests_total{") else {
-            return false;
-        };
-        let Some((labels, value)) = rest.split_once("} ") else {
-            return false;
-        };
-        // Labels matched whole by name and value.
-        let labels: Vec<&str> = labels.split(',').collect();
-        value == "1"
-            && [
-                "method=\"tools/call\"",
-                "server=\"beta\"",
-                "resource=\"fetch\"",
-            ]
-            .iter()
-            .all(|label| labels.contains(label))
-    });
+    let counted = samples(&metrics, "agentgateway_mcp_requests_total")
+        .iter()
+        .any(|sample| {
+            let label = |name: &str| sample.labels.get(name).map(String::as_str);
+            label("method") == Some("tools/call")
+                && label("server") == Some("beta")
+                && label("resource") == Some("fetch")
+                && sample.value == 1.0
+        });
     assert!(counted, "no count of the call in:\n{metrics}");
 }

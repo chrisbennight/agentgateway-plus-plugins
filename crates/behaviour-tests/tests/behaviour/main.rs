@@ -15,6 +15,7 @@ mod examples;
 mod ext_authz_failure;
 mod kserve;
 mod mcp_client;
+mod mcp_conformance;
 mod mcp_guardrails;
 mod mcp_servers;
 mod mcp_sign_in;

@@ -23,9 +23,25 @@
         "(?<depName>[^\\s:@]+):(?<currentValue>[^\\s:@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The MCP conformance suite, pinned to a commit of its default branch in deploy/mcp-conformance.ref, written as repository URL, branch, and commit.",
+      "managerFilePatterns": ["/^deploy/mcp-conformance\\.ref$/"],
+      "matchStrings": [
+        "(?<depName>https://\\S+) (?<currentValue>\\S+) (?<currentDigest>[a-f0-9]{40})"
+      ],
+      "datasourceTemplate": "git-refs"
     }
   ],
   "packageRules": [
+    {
+      "description": "The MCP conformance suite in deploy/mcp-conformance.ref. A new commit on its branch has no release date Renovate can read, so it would wait forever for the seven-day age; it is proposed at once, never merged automatically, and merged by a person once CI's conformance job has run the new suite.",
+      "matchDatasources": ["git-refs"],
+      "matchFileNames": ["deploy/mcp-conformance.ref"],
+      "automerge": false,
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
     {
       "description": "Container images. The registries give Renovate no date for a digest (a new build of the same tag, such as a base image's security fixes) and none for many tags, and Renovate would hold every such update forever. Updates with a date still wait seven days; those without one are proposed at once, never merged automatically, and merged by a person only after the pull request's CI has built every image and run the behaviour and end-to-end tests with them. The agentgateway rule below comes later, so it still decides agentgateway's own updates.",
       "matchDatasources": ["docker"],

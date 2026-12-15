@@ -155,7 +155,7 @@ impl<'a> McpClient<'a> {
     }
 
     /// Starts a session: `initialize`, then `notifications/initialized`. Fails the test unless
-    /// the gateway accepts both.
+    /// the gateway accepts both and hands out a session id.
     pub async fn connect(gateway: &'a Gateway, token: Option<&str>) -> Self {
         let mut client = Self::new(gateway, token);
         let answer = client.initialize().await;
@@ -166,6 +166,10 @@ impl<'a> McpClient<'a> {
             answer.body
         );
         answer.result();
+        assert!(
+            client.session.as_deref().is_some_and(|id| !id.is_empty()),
+            "the gateway handed out no session id"
+        );
         let notified = client
             .post(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
