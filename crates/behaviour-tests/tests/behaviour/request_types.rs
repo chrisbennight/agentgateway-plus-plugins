@@ -15,8 +15,8 @@ use behaviour_tests::ext_authz::{ExtAuthzServer, checked_metadata, checked_path}
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::media_server::{
     IMAGE_INPUT_IMAGE_TOKENS, IMAGE_INPUT_TEXT_TOKENS, IMAGE_OUTPUT_TOKENS, MediaServer,
-    REALTIME_RESPONSES, RESPONSES_INPUT_TOKENS, RESPONSES_OUTPUT_TOKENS, RealtimeServer,
-    SPEECH_AUDIO, TRANSCRIPTION_SECONDS,
+    REALTIME_RESPONSES, RESPONSES_INPUT_TOKENS, RESPONSES_OUTPUT_TOKENS,
+    RESPONSES_STREAM_OUTPUT_TOKENS, RealtimeServer, SPEECH_AUDIO, TRANSCRIPTION_SECONDS,
 };
 use behaviour_tests::wait::poll_until;
 use futures_util::{SinkExt, StreamExt};
@@ -209,7 +209,19 @@ async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
         let (status, body) = send(setup.post("/v1/responses").json(&request)).await;
         assert_eq!(status, StatusCode::OK, "stream {stream}: {body}");
         if stream {
-            // The caller receives the server's events, in order and complete.
+            // The caller receives the server's events, in order and complete, each its own
+            // event block (an `event:` and a `data:` line, ended by a blank line).
+            let blocks: Vec<&str> = body.split_terminator("\n\n").collect();
+            assert_eq!(blocks.len(), 3, "{body}");
+            for block in &blocks {
+                let lines: Vec<&str> = block.lines().collect();
+                assert!(
+                    lines.len() == 2
+                        && lines[0].starts_with("event: ")
+                        && lines[1].starts_with("data: "),
+                    "{body}"
+                );
+            }
             let events: Vec<Value> = body
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
@@ -246,19 +258,21 @@ async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
             Some(RESPONSES_MODEL)
         );
     }
+    // One record per request, unary first: the streamed reply reports other output tokens.
     let entries = log_entries(&setup.gateway, "/v1/responses", 2).await;
-    for entry in &entries {
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for (entry, output) in entries
+        .iter()
+        .zip([RESPONSES_OUTPUT_TOKENS, RESPONSES_STREAM_OUTPUT_TOKENS])
+    {
         assert_eq!(entry["gen_ai.operation.name"], "chat", "{entry}");
         assert_eq!(entry["gen_ai.request.model"], RESPONSES_MODEL, "{entry}");
         assert_eq!(
             entry["gen_ai.usage.input_tokens"], RESPONSES_INPUT_TOKENS,
             "{entry}"
         );
-        assert_eq!(
-            entry["gen_ai.usage.output_tokens"], RESPONSES_OUTPUT_TOKENS,
-            "{entry}"
-        );
-        let expected = (RESPONSES_INPUT_TOKENS + 2 * RESPONSES_OUTPUT_TOKENS) as f64 / 1e6;
+        assert_eq!(entry["gen_ai.usage.output_tokens"], output, "{entry}");
+        let expected = (RESPONSES_INPUT_TOKENS + 2 * output) as f64 / 1e6;
         assert_cost(cost(entry), expected, "a Responses API request");
     }
 }

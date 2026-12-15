@@ -23,6 +23,9 @@ use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
 /// Token usage the Responses API replies report, unary and streaming alike.
 pub const RESPONSES_INPUT_TOKENS: u64 = 21;
 pub const RESPONSES_OUTPUT_TOKENS: u64 = 13;
+/// Output tokens a streamed Responses API reply reports instead, so a test can tell the records
+/// of a unary and a streamed request apart.
+pub const RESPONSES_STREAM_OUTPUT_TOKENS: u64 = 14;
 
 /// Token usage the image replies report, as `gpt-image-1` does: text and image input tokens, and
 /// image output tokens.
@@ -93,10 +96,15 @@ async fn handle(
     recorder.push(request);
 
     if path.ends_with("/responses") {
+        let output_tokens = if streaming {
+            RESPONSES_STREAM_OUTPUT_TOKENS
+        } else {
+            RESPONSES_OUTPUT_TOKENS
+        };
         let usage = json!({
             "input_tokens": RESPONSES_INPUT_TOKENS,
-            "output_tokens": RESPONSES_OUTPUT_TOKENS,
-            "total_tokens": RESPONSES_INPUT_TOKENS + RESPONSES_OUTPUT_TOKENS,
+            "output_tokens": output_tokens,
+            "total_tokens": RESPONSES_INPUT_TOKENS + output_tokens,
         });
         let response = json!({
             "id": "resp_fake", "object": "response", "status": "completed", "model": model,
