@@ -639,7 +639,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 - **MCP and agent-to-agent (A2A).** The configuration check refuses every MCP or A2A setting and
   the `mcp` section (`gateway-config-check` unit tests), and their usual paths (`/mcp`, `/sse`,
   `/`, `/.well-known/agent.json`, `/.well-known/agent-card.json`) are refused at the gateway
-  check and reach no backend (`compose::` stack test).
+  check and reach no backend (`compose::` stack test). Two MCP rules stay when MCP is served:
+  agentgateway's own MCP access rules (`mcpAuthorization`, and `mcpGuardrails` processors of
+  kind `expression`) are refused, because Cedar, asked by the companion service, is the only
+  place MCP access is decided; and no logging, tracing, or metrics expression may read a tool
+  call's arguments or result, only which method, server, and tool was called (same unit tests).
 - **Backends other than checked model servers.** The configuration check allows only `ai`
   backends whose every server has a server check, and a plain `host` backend only to the
   companion service. It refuses dynamic backends (whose target comes from the request; advisory
