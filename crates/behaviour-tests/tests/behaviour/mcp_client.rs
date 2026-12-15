@@ -257,13 +257,14 @@ impl<'a> McpClient<'a> {
 }
 
 /// Reads the JSON-RPC answer with `id` from a JSON body or from the `data` lines of an event
-/// stream.
+/// stream; a message with another id, or none, is not the answer.
 fn parse_message(body: &str, id: Option<&Value>) -> Option<Value> {
+    let answers = |message: &Value| id.is_none_or(|id| message.get("id") == Some(id));
     if let Ok(message) = serde_json::from_str::<Value>(body) {
-        return Some(message);
+        return answers(&message).then_some(message);
     }
     body.lines()
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-        .find(|message| id.is_none_or(|id| message.get("id") == Some(id)))
+        .find(answers)
 }

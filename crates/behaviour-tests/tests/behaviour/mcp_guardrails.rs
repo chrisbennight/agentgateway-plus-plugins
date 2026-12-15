@@ -161,12 +161,13 @@ async fn the_hook_can_filter_the_tool_list_but_hidden_tools_stay_callable() {
     assert_eq!(hidden.tool_text(), beta.result_text("fetch"));
 }
 
-/// When the policy service cannot answer, the default failure mode (`failClosed`) refuses the
-/// request with the JSON-RPC error -32603 `guardrail check failed` and calls no server: for an
+/// When the policy service cannot answer, the default failure mode (`failClosed`) refuses a tool
+/// call with the JSON-RPC error -32603 `guardrail check failed` and calls no server: for an
 /// unreachable service, a gRPC error, and an answer slower than the processor's `requestTimeout`
-/// (300 ms here; agentgateway's own default is 10 seconds), and for the tool list as well as tool
-/// calls. A service slower than one second but within the default timeout is waited for. With
-/// `failureMode: failOpen` an unreachable service lets the call through.
+/// (300 ms here; agentgateway's own default is 10 seconds). A failing tool-list hook, which runs
+/// on the servers' answers, gets the client the same error instead of the list. A two-second
+/// answer without that setting is waited for. With `failureMode: failOpen` an unreachable
+/// service lets the call through.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unavailable_hook_refuses_calls_unless_set_to_fail_open() {
     let alpha = McpServer::start("alpha", &["search"])
@@ -222,9 +223,17 @@ async fn an_unavailable_hook_refuses_calls_unless_set_to_fail_open() {
             &json!({"code": -32603, "message": "guardrail check failed"}),
             "{what}"
         );
-        if what == "unreachable" {
-            let list = client.list_tools().await;
-            assert_eq!(list.error()["message"], "guardrail check failed");
+        match what {
+            "unreachable" => {
+                let list = client.list_tools().await;
+                assert_eq!(list.error()["message"], "guardrail check failed");
+            }
+            // The call reached the service, so the refusal came from its error or its delay.
+            "failing" => assert_eq!(failing.requests().len(), 1, "{what}"),
+            _ => {
+                assert_eq!(slow.requests().len(), 1, "{what}");
+                assert!(started.elapsed() >= Duration::from_millis(300), "{what}");
+            }
         }
     }
     assert!(
@@ -255,8 +264,13 @@ async fn an_unavailable_hook_refuses_calls_unless_set_to_fail_open() {
         .await
         .expect("start gateway");
         let mut client = McpClient::connect(&gateway, None).await;
+        let started = Instant::now();
         let answer = client.call_tool("search", json!({})).await;
         assert_eq!(answer.tool_text(), alpha.result_text("search"), "{what}");
+        if what == "slow" {
+            assert_eq!(slow.requests().len(), 2, "{what}");
+            assert!(started.elapsed() >= Duration::from_secs(2), "{what}");
+        }
     }
     assert_eq!(alpha.tool_calls().len(), 2);
 }

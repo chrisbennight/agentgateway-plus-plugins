@@ -202,7 +202,7 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
 }
 
 /// A random 128-bit id written as 32 lowercase hexadecimal digits.
-fn new_id() -> std::result::Result<String, getrandom::Error> {
+pub(crate) fn new_id() -> std::result::Result<String, getrandom::Error> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())

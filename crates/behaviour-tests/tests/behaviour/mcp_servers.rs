@@ -195,8 +195,8 @@ async fn session_ids_with_a_session_key_are_opaque_and_cannot_be_made_up() {
 /// caller's own token reaches neither.
 ///
 /// A session is not bound to the caller who started it: another signed-in caller who presents
-/// the session id is served on it, and their call reaches the token-exchange server with the
-/// token exchanged for the first caller.
+/// the session id is served on it, and their call reaches the server within the first caller's
+/// server session, though with a token exchanged from their own token.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_server_gets_its_own_credential_and_sessions_are_not_bound_to_the_caller() {
     let issuer = TokenIssuer::start().await.expect("start issuer");
@@ -281,17 +281,28 @@ async fn each_server_gets_its_own_credential_and_sessions_are_not_bound_to_the_c
         beta.result_text("fetch")
     );
     let bob_call = beta.requests_for("tools/call").pop().expect("a call");
+    assert_eq!(bob_call.header(SESSION_HEADER), Some("beta-session-1"));
+    let bob_exchange = issuer
+        .exchanges()
+        .into_iter()
+        .find(|exchange| exchange.subject_token.as_deref() == Some(bob.as_str()))
+        .expect("bob's token was exchanged");
+    let bob_beta_token = format!(
+        "Bearer {}",
+        bob_exchange.issued_token.as_deref().expect("a token")
+    );
     assert!(
-        bob_call.header("authorization") == Some(alice_beta_token.as_str()),
-        "bob's call should reach beta with alice's exchanged token"
+        bob_call.header("authorization") == Some(bob_beta_token.as_str()),
+        "bob's call should reach beta with bob's exchanged token"
     );
 }
 
 /// What the gateway records about MCP calls. The access log record of a tool call, exported
 /// over OTLP, names the method (`mcp.method.name`), the server (`mcp.target`), the tool as the
 /// server knows it, without the prefix (`gen_ai.tool.name`), the session id the client holds
-/// (`mcp.session.id`), and the caller (`jwt.sub`). The record of `initialize` carries a different
-/// session id from the one the client receives. `agentgateway_mcp_requests_total` counts calls by
+/// (`mcp.session.id`), and the caller (`jwt.sub`); the record of a call the gateway refuses also
+/// carries `error`. The record of `initialize` carries a different session id from the one the
+/// client receives. `agentgateway_mcp_requests_total` counts calls by
 /// method, server, and tool.
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_calls_are_recorded_with_the_server_tool_session_and_caller() {
@@ -315,14 +326,29 @@ async fn tool_calls_are_recorded_with_the_server_tool_session_and_caller() {
     let token = issuer.access_token("alice").expect("mint token");
     let mut client = McpClient::connect(&gateway, Some(&token)).await;
     client.call_tool("beta_fetch", json!({})).await.tool_text();
+    // A name with no known server prefix, which the gateway refuses itself.
+    client.call_tool("unknown", json!({})).await.error();
     let session = client.session.clone().expect("a session id");
 
-    // initialize, notifications/initialized, and the call.
-    let records = wait_for_otlp_records(&otlp, 3).await;
-    let call = records
+    // initialize, notifications/initialized, and the two calls.
+    let records = wait_for_otlp_records(&otlp, 4).await;
+    let calls: Vec<_> = records
         .iter()
-        .find(|record| string_attribute(record, "mcp.method.name") == Some("tools/call"))
+        .filter(|record| string_attribute(record, "mcp.method.name") == Some("tools/call"))
+        .collect();
+    let call = calls
+        .iter()
+        .find(|record| string_attribute(record, "mcp.target") == Some("beta"))
         .expect("a record of the call");
+    assert_eq!(string_attribute(call, "error"), None);
+    let refused = calls
+        .iter()
+        .find(|record| string_attribute(record, "mcp.target").is_none())
+        .expect("a record of the refused call");
+    assert!(
+        string_attribute(refused, "error").is_some_and(|error| !error.is_empty()),
+        "the refused call's record has no error"
+    );
     for (key, expected) in [
         ("mcp.target", "beta"),
         ("gen_ai.tool.name", "fetch"),
@@ -336,9 +362,10 @@ async fn tool_calls_are_recorded_with_the_server_tool_session_and_caller() {
         .iter()
         .find(|record| string_attribute(record, "mcp.method.name") == Some("initialize"))
         .expect("a record of initialize");
-    assert_ne!(
-        string_attribute(initialize, "mcp.session.id"),
-        Some(session.as_str())
+    let initialize_session = string_attribute(initialize, "mcp.session.id");
+    assert!(
+        initialize_session.is_some_and(|id| !id.is_empty() && id != session),
+        "initialize's record should carry a session id other than the client's: {initialize_session:?}"
     );
 
     let metrics = gateway

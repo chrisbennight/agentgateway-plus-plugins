@@ -436,8 +436,9 @@ deployment supports them.
   Cedar must decide every `tools/call` as well as filter the list.
 - **The hook refuses requests when it cannot answer** (tested). With the default `failClosed`, an
   unreachable service, a gRPC error, or an answer slower than the processor's
-  `policies.http.requestTimeout` refuses the request with JSON-RPC error -32603
-  `guardrail check failed`, for the tool list as for tool calls, and no server is called. Without
+  `policies.http.requestTimeout` refuses a tool call with JSON-RPC error -32603
+  `guardrail check failed` before any server is called; a failing tool-list hook, which runs on
+  the servers' answers, gets the client the same error instead of the list. Without
   that setting agentgateway waits up to 10 seconds (its source sets this default), so the
   deployment sets a short timeout. `failOpen` lets requests through and must not be used.
 - **Each server can get its own credential** (tested). A target's `policies.backendAuth.key`
@@ -450,8 +451,9 @@ deployment supports them.
   a client can read and alter: a made-up id is accepted and its server session id sent on to the
   server. agentgateway generates and stores a key only when its configuration file is writable.
   With a key the id is encrypted and a made-up id is refused with 404. Either way, any signed-in
-  caller who presents a session id is served on it, and calls to a token-exchange server then
-  carry the token exchanged for the caller who started the session. After `DELETE`, the servers
+  caller who presents a session id is served on it: their calls reach the servers within the
+  sessions the first caller started, though a token-exchange server receives a token exchanged
+  from the second caller's own token. After `DELETE`, the servers
   are told the session ended, but the gateway still accepts the same id. So the deployment must
   set a session key, and the Cedar check must compare each call's caller with the caller who
   started the session, as the MCP security best practices require ("bind session IDs to
@@ -459,7 +461,7 @@ deployment supports them.
 - **Telemetry for MCP calls** (tested). The access log record of a tool call, also exported over
   OTLP, carries `mcp.method.name`, `mcp.target`, `gen_ai.tool.name` (without the prefix),
   `mcp.resource.type`, `mcp.session.id` (the id the client holds), and the caller's `jwt.sub`; a
-  refused call adds `error`. The record of `initialize` carries a different session id from the
+  call the gateway refuses adds `error`. The record of `initialize` carries a different session id from the
   one the client receives. `agentgateway_mcp_requests_total` counts calls by method, target, and
   tool.
 

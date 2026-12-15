@@ -100,9 +100,10 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
     let expired = issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &expired_claims)
         .expect("mint token");
-    let mut foreign_claims = other_issuer.standard_claims("alice");
-    foreign_claims["aud"] = json!(RESOURCE);
-    let foreign = other_issuer
+    // Signed with the trusted key, so only the issuer claim can refuse it.
+    let mut foreign_claims = claims.clone();
+    foreign_claims["iss"] = json!(other_issuer.issuer());
+    let foreign = issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &foreign_claims)
         .expect("mint token");
     // Signed by the other issuer's key but claiming to come from the trusted issuer.
@@ -112,7 +113,7 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
     for (token, what) in [
         (&other_audience, "another audience"),
         (&expired, "an expired token"),
-        (&foreign, "another issuer"),
+        (&foreign, "another issuer, signed with the trusted key"),
         (&unknown_key, "an unknown signing key"),
     ] {
         let answer = McpClient::new(&gateway, Some(token)).initialize().await;

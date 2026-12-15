@@ -434,8 +434,15 @@ async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> R
             .into_response();
     }
     let audience = request.audiences[0].clone();
-    let claims = standard_claims(&endpoint.issuer, &audience, "exchanged-subject");
-    let minted = mint_with(&endpoint.keys, Some(ACCESS_TOKEN_TYPE), &claims);
+    let mut claims = standard_claims(&endpoint.issuer, &audience, "exchanged-subject");
+    // A new token id makes every issued token different, even two issued within the same second
+    // for the same audience, so a test can tell which exchange a token came from.
+    let minted = crate::ext_authz::new_id()
+        .map_err(crate::Error::from)
+        .and_then(|id| {
+            claims["jti"] = json!(id);
+            mint_with(&endpoint.keys, Some(ACCESS_TOKEN_TYPE), &claims)
+        });
     match minted {
         Ok(token) => {
             request.issued_token = Some(token.clone());
