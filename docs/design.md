@@ -572,10 +572,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** The configuration check refuses a failure mode that allows requests, a
-  decision cache, `jwtAuth` or `apiKey` in any mode but `optional` (including the default, left
-  out), `jwtAuth` reading anything but `Authorization: Bearer`, `apiKey` reading anything but a
-  header of its own, a
-  missing gateway or server check, a check sent anywhere but the companion service, and identity
+  decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
+  default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
+  `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity
   metadata that does not come from agentgateway's own verification (`gateway-config-check` unit
   tests; `compose::the_configuration_check_refuses_each_forbidden_setting_by_name`). The Compose
   stack runs the check before agentgateway starts and never starts the gateway with a refused file
