@@ -62,6 +62,9 @@ pub const MCP_SERVER_RESOURCE_TYPE: &str = "mcp_server";
 /// What separates the server from the tool in a tool's action id, `<server>/<tool>`. A server name
 /// never contains it.
 pub const TOOL_SEPARATOR: char = '/';
+/// The longest tool name asked about. The MCP specification asks tool names to be at most 128
+/// characters; a longer one is denied.
+pub const MAX_TOOL_NAME_BYTES: usize = 128;
 /// The AuthZEN context member holding a tool call's arguments.
 pub const INPUT: &str = "input";
 /// The action names the companion service sends. Every one must be declared in the schema.
@@ -260,6 +263,9 @@ fn tool_query(
     if tool.is_empty() {
         return Err("action name is empty".into());
     }
+    if tool.len() > MAX_TOOL_NAME_BYTES {
+        return Err("a tool name is at most 128 bytes long".into());
+    }
     let action_uid = uid("Action", &format!("{server}{TOOL_SEPARATOR}{tool}"));
     if !tool_actions(schema).any(|declared| *declared == action_uid) {
         return Err("the tool is not declared in the schema as an action on McpServer".into());
@@ -277,12 +283,6 @@ fn tool_query(
             }
         },
     };
-    // A batch's top-level context is shared by every entry without its own: reading the same
-    // arguments for each of up to 1,000 entries would cost far more than the request's size
-    // suggests, so a tool call takes its arguments only from a context of its own.
-    if input.is_some() && request.shared_context {
-        return Err("a tool call in a batch must carry its own context".into());
-    }
 
     let server_uid = uid(MCP_SERVER, server);
     entities.push(Entity::new_no_attrs(server_uid.clone(), HashSet::new()));
@@ -385,7 +385,6 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
             action: &action,
             resource: &resource,
             context: None,
-            shared_context: false,
         };
         to_cedar(request, schema).map_err(|error| {
             let detail = error.schema_detail.unwrap_or_default();
@@ -413,7 +412,6 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
                 action: &action,
                 resource: &resource,
                 context: None,
-                shared_context: false,
             };
             to_cedar(request, schema).map_err(|error| {
                 let detail = error.schema_detail.unwrap_or_default();

@@ -14,8 +14,10 @@
 //!   top-level `&&`, and of an `unless`'s top-level `||`), so it applies whenever it could
 //!   apply for some arguments; should what is left fail to evaluate, because a term that guarded
 //!   it was left out, the permit is skipped;
-//! - a `forbid` with a condition that reads the context is left out, because some arguments may
-//!   avoid it.
+//! - a `forbid` loses the terms of its conditions that read the context (the terms of a
+//!   `when`'s top-level `||`, and of an `unless`'s top-level `&&`), so it applies only when it
+//!   applies for every argument; a forbid with a condition that is left empty is left out,
+//!   because some arguments may avoid it.
 //!
 //! So the answer is yes whenever some arguments could be permitted (it may also be yes when the
 //! conditions on the arguments can never all hold). It only decides what a caller is shown;
@@ -440,14 +442,21 @@ fn could_permit_policies(policies: &PolicySet) -> Result<CouldPermit, LoadError>
                 .map_err(|error| internal(&error))?;
             continue;
         }
-        if policy.effect() == Effect::Forbid {
+        let effect = policy.effect();
+        let before = conditions.len();
+        conditions.retain_mut(|condition| without_context(condition, effect));
+        // A forbid that lost a whole condition could be avoided by some arguments.
+        if effect == Effect::Forbid && conditions.len() != before {
             continue;
         }
-        conditions.retain_mut(without_context);
-        let loosened =
+        let changed_policy =
             Policy::from_json(Some(id.clone()), json).map_err(|error| internal(&error))?;
-        derived.add(loosened).map_err(|error| internal(&error))?;
-        changed.insert(id.clone());
+        derived
+            .add(changed_policy)
+            .map_err(|error| internal(&error))?;
+        if effect == Effect::Permit {
+            changed.insert(id.clone());
+        }
     }
     Ok(CouldPermit {
         policies: derived,
@@ -463,13 +472,15 @@ struct CouldPermit {
 }
 
 /// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so it reads nothing
-/// of the context, making the policy apply at least as often. A `when` keeps the parts of its
-/// top-level `&&` that do not read the context; an `unless` keeps the parts of its top-level
-/// `||` that do not. Returns false when nothing is left, so the condition goes.
-fn without_context(condition: &mut Value) -> bool {
-    let operator = match condition.get("kind").and_then(Value::as_str) {
-        Some("when") => "&&",
-        Some("unless") => "||",
+/// of the context: a permit's condition so the permit applies at least as often, a forbid's so
+/// the forbid applies at most as often. A permit's `when` and a forbid's `unless` keep the terms
+/// of their top-level `&&` that do not read the context; a permit's `unless` and a forbid's
+/// `when` keep those of their top-level `||`. Returns false when nothing is left: a permit then
+/// loses the condition, and a forbid is left out.
+fn without_context(condition: &mut Value, effect: Effect) -> bool {
+    let operator = match (effect, condition.get("kind").and_then(Value::as_str)) {
+        (Effect::Permit, Some("when")) | (Effect::Forbid, Some("unless")) => "&&",
+        (Effect::Permit, Some("unless")) | (Effect::Forbid, Some("when")) => "||",
         _ => return !reads_context(condition),
     };
     let Some(body) = condition.get_mut("body") else {
@@ -1028,52 +1039,45 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_call_in_a_batch_needs_a_context_of_its_own() {
+    fn a_forbid_is_narrowed_to_what_does_not_depend_on_the_arguments() {
+        let store = tool_store(
+            r#"
+            permit (principal, action, resource == McpServer::"files");
+            @id("suspended")
+            forbid (principal, action == Action::"files/write", resource)
+            when { principal.roles.contains("suspended") || context.input.path like "*secret*" };
+            @id("readers-unless-tmp")
+            forbid (principal, action == Action::"files/read", resource)
+            unless { principal.roles.contains("reader") && context.input.path like "/tmp/*" };
+            "#,
+        );
+        let ask = |roles: Value, tool: &str| {
+            let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
+                "subject": {"type": "user", "id": "issuer|someone", "properties": {"roles": roles}},
+                "action": {"name": tool},
+                "resource": {"type": "mcp_server", "id": "files"},
+            }))
+            .expect("request");
+            store.decide(request.view()).decision
+        };
+        // The role alone forbids every write, so a suspended caller is not shown write.
+        assert!(!ask(json!(["suspended"]), "write"));
+        assert!(ask(json!([]), "write"));
+        // A non-reader is forbidden every read; a reader may read /tmp.
+        assert!(!ask(json!([]), "read"));
+        assert!(ask(json!(["reader"]), "read"));
+    }
+
+    #[test]
+    fn overlong_tool_names_are_denied() {
         let store = tool_store(r#"permit (principal, action, resource == McpServer::"files");"#);
-        let batch: crate::authzen::EvaluationsRequest = serde_json::from_value(json!({
+        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
             "subject": {"type": "user", "id": "issuer|someone"},
+            "action": {"name": "r".repeat(129)},
             "resource": {"type": "mcp_server", "id": "files"},
-            "context": {"input": {"path": "/shared"}},
-            "evaluations": [
-                {"action": {"name": "read"}},
-                {"action": {"name": "read"}, "context": {"input": {"path": "/own"}}},
-                {"action": {"name": "read"}, "context": {}},
-                {"action": {"name": "write"}},
-            ],
         }))
         .expect("request");
-        let crate::authzen::ExpandedRequest::Batch { entries, .. } = batch.expand().expect("valid")
-        else {
-            panic!("a batch");
-        };
-        let decisions: Vec<Decision> = entries
-            .into_iter()
-            .map(|entry| store.decide(entry))
-            .collect();
-        assert!(!decisions[0].decision, "the shared context is not read");
-        assert_eq!(reason(&decisions[0]), "unmappable_request");
-        assert!(decisions[1].decision);
-        assert!(decisions[2].decision, "a question without arguments");
-        assert!(!decisions[3].decision);
-        // One tool question taking the top-level context reads it once; a model question does
-        // not read it.
-        let single: crate::authzen::EvaluationsRequest = serde_json::from_value(json!({
-            "subject": {"type": "user", "id": "issuer|someone"},
-            "resource": {"type": "mcp_server", "id": "files"},
-            "context": {"input": {"path": "/shared"}},
-            "evaluations": [
-                {"action": {"name": "read"}},
-                {"action": {"name": "chat"},
-                 "resource": {"type": "model", "id": "m", "properties": {"group": "g"}}},
-            ],
-        }))
-        .expect("request");
-        let crate::authzen::ExpandedRequest::Batch { entries, .. } =
-            single.expand().expect("valid")
-        else {
-            panic!("a batch");
-        };
-        assert!(store.decide(entries[0]).decision);
+        assert_eq!(reason(&store.decide(request.view())), "unmappable_request");
     }
 
     #[test]

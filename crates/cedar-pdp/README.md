@@ -193,15 +193,14 @@ A question with no `input` (no `context`, or an empty one) asks whether the tool
 permitted for some arguments, which is what a client needs to show a caller only the tools they
 may use. It is decided with the policies changed so that nothing depends on the arguments: a
 `permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
-`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` with a condition that
-reads `context` is left out. A permit whose remaining conditions fail to evaluate (because the
+`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` loses the terms that read
+it of a `when`'s top-level `||` or an `unless`'s top-level `&&`, so it still applies when the
+caller alone rules out every call; a forbid with a condition left empty is left out. A permit whose remaining conditions fail to evaluate (because the
 part that guarded them was left out) is skipped rather than denying the question. So a tool is
 shown if some arguments could be permitted, and also when the conditions on the arguments can
 never all hold. A context with anything else is denied.
 
-In a batch, a tool call must carry its own `context` when more than one tool question would take
-the batch's top-level `context`: such an entry is denied, because each would read the same arguments
-again. Questions without arguments may share it.
+A tool name longer than 128 bytes (the MCP specification's limit) is denied.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

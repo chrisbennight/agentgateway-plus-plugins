@@ -108,8 +108,6 @@ pub struct Evaluation<'a> {
     pub action: &'a Action,
     pub resource: &'a Resource,
     pub context: Option<&'a Map<String, Value>>,
-    /// Whether the context is the batch's top-level one, taken by more than one entry.
-    pub shared_context: bool,
 }
 
 impl EvaluationRequest {
@@ -120,7 +118,6 @@ impl EvaluationRequest {
             action: &self.action,
             resource: &self.resource,
             context: self.context.as_ref(),
-            shared_context: false,
         }
     }
 }
@@ -164,7 +161,6 @@ impl EvaluationsRequest {
                     .as_ref()
                     .ok_or("missing required field: resource")?,
                 context: self.context.as_ref(),
-                shared_context: false,
             }));
         }
         if items.len() > MAX_EVALUATIONS {
@@ -173,25 +169,6 @@ impl EvaluationsRequest {
                 items.len()
             ));
         }
-        // How many tool questions take the top-level context; it is shared only if several do.
-        // Other questions do not read it.
-        let sharing = if self.context.is_some() {
-            items
-                .iter()
-                .filter(|item| {
-                    item.context.is_none()
-                        && item
-                            .resource
-                            .as_ref()
-                            .or(self.resource.as_ref())
-                            .is_some_and(|resource| {
-                                resource.kind == crate::mapping::MCP_SERVER_RESOURCE_TYPE
-                            })
-                })
-                .count()
-        } else {
-            0
-        };
         let entries = items
             .iter()
             .enumerate()
@@ -218,7 +195,6 @@ impl EvaluationsRequest {
                         .or(self.resource.as_ref())
                         .ok_or_else(|| missing("resource"))?,
                     context: item.context.as_ref().or(self.context.as_ref()),
-                    shared_context: item.context.is_none() && sharing > 1,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
