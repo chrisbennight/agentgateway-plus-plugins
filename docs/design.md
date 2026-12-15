@@ -136,11 +136,12 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    reaches a policy check, a budget, or a model without sign-in. The route check is attached to
    the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
    requested model, read from the request body (or, for KServe, from the path). The
-   companion service allows the request with two headers, replacing any value the caller sent: a
-   new request id in `x-agw-plus-request-id`, and `x-agw-plus-model-group` naming the model's
-   server group. It refuses a model that belongs to no group. A request that names no model is
-   allowed only on the model list paths and KServe's server-level paths, with those headers
-   removed, and refused elsewhere
+   companion service allows the request with three headers, replacing any value the caller sent: a
+   new request id in `x-agw-plus-request-id`, `x-agw-plus-model-group` naming the model's server
+   group, and `x-agw-plus-model` naming the model it routed on. It refuses a model that belongs to
+   no group, and a body over the deployment's body size limit with 413 (see Limits below). A request that names no model is
+   allowed only on the model list paths and KServe's server-level paths, with the group and routed
+   model headers removed and a new request id, and refused elsewhere
    (tested; see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 3. The route matching that header sends the request to its server group: an `ai` backend that
    lists the group's servers in priority order. agentgateway selects a server. Before each
@@ -498,7 +499,7 @@ before it chooses a route, in this order: `jwtAuth`, `apiKey`, `extAuthz`, then 
 headers an allowing `extAuthz` answer sets. The configuration uses that:
 
 - The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
-  `protocol.grpc.metadata` set to `{'model': json(request.body).model}`, so the companion service
+  `protocol.grpc.metadata` set to `has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}` (the mark is described under Limits below), so the companion service
   receives the requested model without receiving the body. Three more metadata entries carry the
   identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
   key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
@@ -560,11 +561,23 @@ noisy. Moving the check to the listener costs nothing measurable.
 
 **Limits.**
 
-- The gateway holds the body before choosing a route only up to
-  `frontendPolicies.http.maxBufferSize`, 2 MiB by default. A larger body leaves the model unknown
-  to the route check, which refuses it (tested). Set the limit to the largest request body the
-  deployment accepts, for example one with images. KServe requests name their model in the path,
-  so a KServe body above the limit is still checked and passed on unchanged (tested).
+- **One request body size limit.** The gateway holds the body before choosing a route only up to
+  `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB, and the
+  configuration check requires it to be written out). A larger body is left out of
+  `request.body` in CEL, so the route check's model entry,
+  `has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}`, sends the
+  mark instead of the model, and the companion service refuses the request with 413
+  (`body_too_large`) before any server is reached, on every path, KServe included
+  (`model_groups::bodies_over_the_buffer_limit_are_refused_with_413`,
+  `gateway::a_body_over_the_size_limit_is_refused_with_413`). Set the limit to the largest request
+  body the deployment accepts, for example one with images.
+- **The server check sees the model the route check routed on.** The route check reads the model
+  with its own expression, and each server check gets agentgateway's parsed model
+  (`llm.requestModel`, or the path for KServe). The route check passes the model it routed on in
+  `x-agw-plus-model`, replacing any value the caller sent, and the server check refuses with 400
+  (`model_mismatch`) a request whose model differs, or that carries no routed model, so a request
+  cannot reach a server under a model other than the one Cedar was asked about
+  at the gateway (`gateway::a_model_other_than_the_routed_one_is_refused_at_the_server_check`).
 - Routes are chosen per request by header, so the model list served by the `llm` section is not
   available; the companion service serves `/v1/models` instead.
 
@@ -653,7 +666,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   service refuses any request with an `upgrade` header at both checks with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
-- **Unsafe settings.** The configuration check refuses a failure mode that allows requests, a
+- **Unsafe settings.** The configuration check refuses a missing body size limit
+  (`frontendPolicies.http.maxBufferSize`) or a gateway check model entry other than the one that
+  marks a body over it, a server check whose model entry is not agentgateway's own reading of
+  the model (`llm.requestModel`, or the KServe path), a failure mode that allows requests, a
   decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
   default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
   `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity

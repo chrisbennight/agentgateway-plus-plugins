@@ -22,7 +22,7 @@ use companion::check::pipeline::{
 use companion::check::service::CheckService;
 use companion::metrics::Metrics;
 use companion::server::ServicePipeline;
-use companion::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER};
+use companion::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
 use deadpool_postgres::Pool;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -137,12 +137,17 @@ impl<S: AuditStage> AuditStage for Breakable<S> {
 /// An `extAuthz` policy calling the companion service with the deployment's timeout, the static
 /// `context`, the model computed by the CEL expression `model`, and the verified identity.
 fn check_policy(host: &str, context: Value, model: &str) -> Value {
+    check_policy_with_entry(host, context, &format!("{{'model': {model}}}"))
+}
+
+/// Like [`check_policy`], with the whole model entry written as the CEL expression `entry`.
+fn check_policy_with_entry(host: &str, context: Value, entry: &str) -> Value {
     json!({
         "host": host,
         "protocol": {"grpc": {
             "context": context,
             "metadata": {
-                MODEL_ENTRY: format!("{{'model': {model}}}"),
+                MODEL_ENTRY: entry,
                 TOKEN_ENTRY: "{'claims': jwt}",
                 TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
                 KEY_ENTRY: "{'apiKey': apiKey}",
@@ -173,8 +178,22 @@ impl Drop for Setup {
     }
 }
 
+/// The gateway check's model entry, as in the example configuration: the model from the body, or
+/// a mark that the body is larger than the gateway holds before choosing a route.
+const GATEWAY_MODEL_ENTRY: &str =
+    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}";
+
+/// The gateway's body size limit in these tests (`frontendPolicies.http.maxBufferSize`).
+const BODY_LIMIT: usize = 64 * 1024;
+
 impl Setup {
     async fn start() -> Self {
+        Self::start_with_server_model("llm.requestModel").await
+    }
+
+    /// Like [`Setup::start`], with the server check's model computed by the CEL expression
+    /// `server_model` instead of agentgateway's parsed model.
+    async fn start_with_server_model(server_model: &str) -> Self {
         let database = Database::migrated().await;
         let pool = database.pool.clone();
         let metrics = Arc::new(Metrics::default());
@@ -227,7 +246,7 @@ impl Setup {
             }}}}}]},
             // Cost reports go straight to the service here; a deployment sends them through an
             // OpenTelemetry Collector with a disk-backed queue.
-            "frontendPolicies": {"accessLog": {
+            "frontendPolicies": {"http": {"maxBufferSize": BODY_LIMIT}, "accessLog": {
                 "add": {REQUEST_ID_ATTRIBUTE: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
                 "otlp": {"host": address_from_gateway(reports_port), "protocol": "grpc"},
             }},
@@ -247,10 +266,10 @@ impl Setup {
                         "metadata": {"team": API_KEY_TEAM},
                     }],
                 },
-                "extAuthz": check_policy(
+                "extAuthz": check_policy_with_entry(
                     &host,
                     json!({CHECK_CONTEXT: GATEWAY_CHECK}),
-                    "json(request.body).model",
+                    GATEWAY_MODEL_ENTRY,
                 ),
             }},
             "routes": [{
@@ -271,7 +290,7 @@ impl Setup {
                     "policies": {"extAuthz": check_policy(
                         &host,
                         json!({SERVER_CONTEXT: SERVER_LABEL}),
-                        "llm.requestModel",
+                        server_model,
                     )},
                 }]}]}}],
             }],
@@ -599,6 +618,7 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
         .post(setup.gateway.url("/v1/chat/completions"))
         .bearer_auth(&token)
         .header(MODEL_GROUP_HEADER, "group-forged")
+        .header(ROUTED_MODEL_HEADER, "model-forged")
         .header(REQUEST_ID_HEADER, FORGED_ID)
         .json(&json!({"model": MODEL, "messages": [{"role": "user", "content": "Hi"}]}))
         .send()
@@ -610,6 +630,10 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
     assert_eq!(
         header_values(&forwarded[0], MODEL_GROUP_HEADER),
         vec![GROUP]
+    );
+    assert_eq!(
+        header_values(&forwarded[0], ROUTED_MODEL_HEADER),
+        vec![MODEL]
     );
     let ids = header_values(&forwarded[0], REQUEST_ID_HEADER);
     assert_eq!(ids.len(), 1, "{ids:?}");
@@ -631,6 +655,7 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
         .get(setup.gateway.url("/v1/models"))
         .bearer_auth(&token)
         .header(MODEL_GROUP_HEADER, GROUP)
+        .header(ROUTED_MODEL_HEADER, MODEL)
         .header(REQUEST_ID_HEADER, FORGED_ID)
         .send()
         .await
@@ -639,6 +664,7 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
     let listed = setup.model_list.requests();
     assert_eq!(listed.len(), 1, "the model list route answered");
     assert!(header_values(&listed[0], MODEL_GROUP_HEADER).is_empty());
+    assert!(header_values(&listed[0], ROUTED_MODEL_HEADER).is_empty());
     // The model list route receives the service's own new request id, which names the caller in
     // the gateway check's audit record, never the forged one.
     let ids = header_values(&listed[0], REQUEST_ID_HEADER);
@@ -830,4 +856,57 @@ async fn a_first_request_creates_the_callers_records_and_a_blocked_user_is_refus
         ),
         ("gateway", Some(user.as_str()), 403, "the user is blocked")
     );
+}
+
+/// A body larger than the gateway's body size limit is refused with 413 by the gateway check,
+/// which records the refusal, and reaches no server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_over_the_size_limit_is_refused_with_413() {
+    let setup = Setup::start().await;
+    let token = setup.token("alice");
+    let response = setup
+        .gateway
+        .client()
+        .post(setup.gateway.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "x".repeat(BODY_LIMIT * 2)}],
+        }))
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = response.json().await.expect("a JSON refusal");
+    assert_eq!(body["error"]["type"], "body_too_large", "{body}");
+    assert_eq!(setup.model_server.request_count(), 0);
+    let records = setup.audit().await;
+    assert_eq!(records.len(), 1, "only the gateway check ran");
+    assert_eq!(
+        (
+            records[0].point.as_str(),
+            records[0].status,
+            records[0].allowed
+        ),
+        ("gateway", 413, false)
+    );
+}
+
+/// The server check refuses a request whose model, as the server's policy computes it, differs
+/// from the model the gateway check routed on. Here the server's policy names another model, as a
+/// body rewritten between the checks would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_other_than_the_routed_one_is_refused_at_the_server_check() {
+    let setup = Setup::start_with_server_model("'model-other'").await;
+    let token = setup.token("alice");
+    let (status, body) = setup.chat(MODEL, Some(&token)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "model_mismatch", "{body}");
+    assert_eq!(setup.model_server.request_count(), 0);
+    let records = setup.audit().await;
+    let points: Vec<(&str, i16)> = records
+        .iter()
+        .map(|record| (record.point.as_str(), record.status))
+        .collect();
+    assert_eq!(points, [("gateway", 200), ("server", 400)]);
 }
