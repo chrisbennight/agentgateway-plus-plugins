@@ -858,7 +858,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     expected.sort_unstable();
     assert_eq!(charges, expected, "the charges, by request id");
 
-    let sign_in_token =
+    let sign_in_credentials =
         sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
 
     // Callers are recorded when first seen, and a blocked caller is refused on the next request:
@@ -901,12 +901,9 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     model_servers_receive_tokens_issued_for_them(&stack, &gateway, &provider).await;
     skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &provider).await;
-    model_lists_are_filtered_and_no_token_is_recorded(
-        &stack,
-        &gateway,
-        &[&alice, &dave, &api_key, &sign_in_token],
-    )
-    .await;
+    let mut credentials = vec![alice.as_str(), dave.as_str(), api_key.as_str()];
+    credentials.extend(sign_in_credentials.iter().map(String::as_str));
+    model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &credentials).await;
     edits_reach_agentgateway_only_through_the_check(&stack, &configured).await;
 
     // `down -v` removes every container, network, and volume of the project.
@@ -1042,14 +1039,14 @@ async fn edits_reach_agentgateway_only_through_the_check(stack: &Stack, approved
 /// in the other's header is refused by agentgateway, and a valid token sent together with a known
 /// key is refused by the companion service. A known API key is accepted: it reaches the chat
 /// model, the example Cedar rule refuses it the KServe model with 403, and its checks are recorded
-/// under its team. Returns the access token of alice's it sent, also in the API key header, so the
-/// search for credentials in logs and the database covers it.
+/// under its team. Returns every token and key it sent besides the known API key, so the search
+/// for credentials in logs and the database covers them too.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
     provider: &IdentityProvider,
     api_key: &str,
-) -> String {
+) -> Vec<String> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
@@ -1210,7 +1207,17 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         records, expected,
         "the audit log after the sign-in requests"
     );
-    alice
+    vec![
+        alice,
+        untyped,
+        other_key,
+        public_key_as_secret,
+        expired,
+        not_yet_valid,
+        other_issuer,
+        other_audience,
+        made_up_key,
+    ]
 }
 
 /// Token exchange through the running stack. The premium chat server and the KServe server each
