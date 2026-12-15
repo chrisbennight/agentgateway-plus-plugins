@@ -9,6 +9,7 @@
 //! - [`callers`]: user, team, and organization records, created when first seen, and blocking.
 //! - [`charging`]: the cost report receiver, which also charges KServe calls per request.
 //! - [`ledger`]: budgets and charges in Postgres.
+//! - [`mcp`]: the MCP hook, through which Cedar decides every MCP request.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
 //! - [`http`]: health, readiness, metrics, the model list, KServe's server-level paths, and the
@@ -30,6 +31,7 @@ pub mod config;
 pub mod db;
 pub mod http;
 pub mod ledger;
+pub mod mcp;
 pub mod metrics;
 pub mod migrations;
 pub mod models;

@@ -199,7 +199,8 @@ impl CheckInput {
     }
 }
 
-fn struct_to_json(fields: &Struct) -> Map<String, Value> {
+/// A protocol buffer `Struct` as a JSON object.
+pub fn struct_to_json(fields: &Struct) -> Map<String, Value> {
     fields
         .fields
         .iter()

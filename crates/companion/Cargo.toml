@@ -27,6 +27,11 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 # Prometheus metrics, from the Prometheus project's own Rust client.
 prometheus-client = "0.26.0"
+# Writes out agentgateway's MCP policy service messages (`ext_mcp.proto`) and serves them over
+# gRPC, without a protocol buffer compiler. Both are already in the lockfile through the gRPC
+# crates.
+prost = { version = "0.14.6", default-features = false, features = ["derive"] }
+tonic-prost = "0.14.9"
 # Asks the Cedar policy service over plain HTTP on the private network, so no TLS backend is
 # compiled in. Already in the lockfile through the behaviour tests.
 reqwest = { version = "0.13.5", default-features = false }
@@ -46,7 +51,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-postgres = "0.7.19"
-tonic = { version = "0.14.9", default-features = false, features = ["router", "server", "transport", "gzip"] }
+tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "server", "transport", "gzip"] }
 # The settings file.
 toml = "1.2.3"
 tracing = "0.1.44"

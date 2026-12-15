@@ -35,6 +35,16 @@
 //! Requests that name no model (the model lists and KServe's server-level paths) reach no model
 //! server, so they are allowed without asking. The model list then asks about every model in one
 //! AuthZEN batch request (see [`ConfiguredPolicy::list`]).
+//!
+//! # MCP tools
+//!
+//! A tool call is asked about with the same subject, the tool as the action (its name as the
+//! server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
+//! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in one batch,
+//! whether each tool could be permitted: the same questions without a context (see
+//! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.
+//! Only the Cedar policy decides MCP requests: with the allow-signed-in policy every MCP question
+//! is an error, which refuses the request.
 
 use std::time::Duration;
 
@@ -61,6 +71,13 @@ pub const LIST_MODELS_ACTION: &str = "list_models";
 
 /// The action recorded for KServe's server-level health and metadata paths.
 pub const SERVER_STATUS_ACTION: &str = "server_status";
+
+/// The AuthZEN resource type of an MCP server.
+pub const MCP_SERVER_RESOURCE: &str = "mcp_server";
+
+/// The most tools one tool list may hold; a larger list is refused. It is the most questions the
+/// policy service answers in one batch.
+pub const MAX_TOOLS: usize = 1000;
 
 /// The prefix of the subject id of a caller with an API key; the team follows.
 pub const API_KEY_SUBJECT_PREFIX: &str = "apikey:";
@@ -142,6 +159,38 @@ impl ConfiguredPolicy {
         }
     }
 }
+
+impl ConfiguredPolicy {
+    /// May `caller` call `tool` of `server` with `arguments`? Only the Cedar policy answers.
+    pub async fn call_tool(
+        &self,
+        caller: &Caller,
+        server: &str,
+        tool: &str,
+        arguments: &Map<String, Value>,
+    ) -> Result<PolicyDecision, Error> {
+        match self {
+            Self::AllowSignedIn(_) => Err(ONLY_CEDAR.into()),
+            Self::Cedar(policy) => policy.call_tool(caller, server, tool, arguments).await,
+        }
+    }
+
+    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call. Only the
+    /// Cedar policy answers.
+    pub async fn list_tools(
+        &self,
+        caller: &Caller,
+        tools: &[(String, String)],
+    ) -> Result<Listing, Error> {
+        match self {
+            Self::AllowSignedIn(_) => Err(ONLY_CEDAR.into()),
+            Self::Cedar(policy) => policy.list_tools(caller, tools).await,
+        }
+    }
+}
+
+/// Why the allow-signed-in policy answers no MCP question.
+const ONLY_CEDAR: &str = "MCP requests are decided only by the Cedar policy";
 
 impl PolicyStage for ConfiguredPolicy {
     async fn authorize(
@@ -229,6 +278,67 @@ impl CedarAuthzen {
             }
         };
         read_listing(&body, models.len())
+    }
+
+    /// May `caller` call `tool` of `server` with `arguments`? One evaluation request within the
+    /// time limit; anything but a clear answer is an error.
+    pub async fn call_tool(
+        &self,
+        caller: &Caller,
+        server: &str,
+        tool: &str,
+        arguments: &Map<String, Value>,
+    ) -> Result<PolicyDecision, Error> {
+        let request = tool_call_request(caller, server, tool, arguments)?;
+        match tokio::time::timeout(self.timeout, self.ask(&request)).await {
+            Ok(decision) => decision,
+            Err(_) => Err(format!(
+                "the policy service did not answer within {} ms",
+                self.timeout.as_millis()
+            )
+            .into()),
+        }
+    }
+
+    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call, in one
+    /// batch request within the time limit. Anything but a clear answer for every tool is an
+    /// error.
+    pub async fn list_tools(
+        &self,
+        caller: &Caller,
+        tools: &[(String, String)],
+    ) -> Result<Listing, Error> {
+        if tools.is_empty() {
+            return Ok(Listing {
+                allowed: Vec::new(),
+                reasons: Vec::new(),
+                policy_version: None,
+            });
+        }
+        if tools.len() > MAX_TOOLS {
+            return Err(format!("the tool list holds more than {MAX_TOOLS} tools").into());
+        }
+        let request = tool_listing_request(caller, tools)?;
+        let body = match tokio::time::timeout(
+            self.timeout,
+            self.post(
+                self.batch_endpoint.clone(),
+                &request,
+                max_listing_bytes(tools.len()),
+            ),
+        )
+        .await
+        {
+            Ok(body) => body?,
+            Err(_) => {
+                return Err(format!(
+                    "the policy service did not answer within {} ms",
+                    self.timeout.as_millis()
+                )
+                .into());
+            }
+        };
+        read_listing(&body, tools.len())
     }
 
     /// Sends one evaluation request and reads the decision.
@@ -378,6 +488,41 @@ pub fn list_request(caller: &Caller, models: &[(String, String)]) -> Result<Valu
     Ok(json!({
         "subject": subject(caller)?,
         "action": {"name": LIST_ACTION},
+        "evaluations": evaluations,
+        "options": {"evaluations_semantic": "execute_all"},
+    }))
+}
+
+/// The AuthZEN evaluation request for `caller` calling `tool` of `server` with `arguments`.
+pub fn tool_call_request(
+    caller: &Caller,
+    server: &str,
+    tool: &str,
+    arguments: &Map<String, Value>,
+) -> Result<Value, Error> {
+    Ok(json!({
+        "subject": subject(caller)?,
+        "action": {"name": tool},
+        "resource": {"type": MCP_SERVER_RESOURCE, "id": server},
+        "context": {"input": arguments},
+    }))
+}
+
+/// The AuthZEN batch request asking whether `caller` could be permitted to call each of `tools`
+/// (each a server and a tool): no context, so the policy service answers whether some arguments
+/// could be permitted.
+pub fn tool_listing_request(caller: &Caller, tools: &[(String, String)]) -> Result<Value, Error> {
+    let evaluations: Vec<Value> = tools
+        .iter()
+        .map(|(server, tool)| {
+            json!({
+                "action": {"name": tool},
+                "resource": {"type": MCP_SERVER_RESOURCE, "id": server},
+            })
+        })
+        .collect();
+    Ok(json!({
+        "subject": subject(caller)?,
         "evaluations": evaluations,
         "options": {"evaluations_semantic": "execute_all"},
     }))
@@ -861,6 +1006,58 @@ mod tests {
         assert!(
             evaluation_request(&nobody, "chat", "m", "g", &Point::Gateway).is_err(),
             "a caller with nothing to name is an error, never a guess"
+        );
+    }
+
+    #[test]
+    fn tool_questions_name_the_server_and_tool_and_send_the_arguments_only_for_a_call() {
+        let arguments = json!({"path": "/tmp/a"})
+            .as_object()
+            .cloned()
+            .expect("object");
+        assert_eq!(
+            tool_call_request(&alice(), "files", "read", &arguments).expect("request"),
+            json!({
+                "subject": {"type": "user", "id": "https://issuer#alice", "properties": {
+                    "team": "ml-platform", "organization": "acme", "roles": ["researcher"],
+                }},
+                "action": {"name": "read"},
+                "resource": {"type": "mcp_server", "id": "files"},
+                "context": {"input": {"path": "/tmp/a"}},
+            })
+        );
+        let tools = vec![
+            ("files".to_owned(), "read".to_owned()),
+            ("docs".to_owned(), "search".to_owned()),
+        ];
+        let listing = tool_listing_request(&alice(), &tools).expect("request");
+        assert_eq!(
+            listing["evaluations"],
+            json!([
+                {"action": {"name": "read"}, "resource": {"type": "mcp_server", "id": "files"}},
+                {"action": {"name": "search"}, "resource": {"type": "mcp_server", "id": "docs"}},
+            ])
+        );
+        assert!(
+            listing.get("context").is_none(),
+            "a listing sends no arguments"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_cedar_policy_decides_mcp_requests() {
+        let policy = ConfiguredPolicy::AllowSignedIn(AllowSignedIn);
+        assert!(
+            policy
+                .call_tool(&alice(), "files", "read", &Map::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .list_tools(&alice(), &[("files".to_owned(), "read".to_owned())])
+                .await
+                .is_err()
         );
     }
 
