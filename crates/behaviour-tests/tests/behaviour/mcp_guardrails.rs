@@ -106,9 +106,12 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
             check.header("mcp-protocol-version").as_deref(),
             Some(PROTOCOL_VERSION)
         );
-        // Not assert_eq!, so a failure does not print the token.
+        // No header at all may carry the token; not assert_eq!, so a failure does not print it.
         assert!(
-            check.header("authorization").is_none(),
+            check
+                .headers
+                .iter()
+                .all(|header| !String::from_utf8_lossy(&header.value).contains(&token)),
             "the hook received the caller's token"
         );
     }

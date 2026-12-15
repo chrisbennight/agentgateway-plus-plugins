@@ -161,8 +161,9 @@ async fn session_ids_without_a_session_key_are_readable_and_can_be_made_up() {
     assert_eq!(after_delete.header(SESSION_HEADER), Some("alpha-session-1"));
 }
 
-/// With `config.session.key` set, session ids are encrypted: they do not reveal the servers'
-/// session ids, and a made-up id is refused with 404 before any server is called.
+/// With `config.session.key` set, session ids do not reveal the servers' session ids, and a
+/// made-up id, or the real id with one byte changed, is refused with 404 before any server is
+/// called.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_ids_with_a_session_key_are_opaque_and_cannot_be_made_up() {
     let alpha = McpServer::start("alpha", &["search"])
@@ -176,9 +177,7 @@ async fn session_ids_with_a_session_key_are_opaque_and_cannot_be_made_up() {
     let session = client.session.clone().expect("a session id");
     // Encrypted ids are standard base64; neither the id nor its decoded bytes may name the
     // server session.
-    let bytes = Base64::decode_vec(&session)
-        .or_else(|_| Base64UrlUnpadded::decode_vec(&session))
-        .expect("the id is base64");
+    let bytes = Base64::decode_vec(&session).expect("the id is base64");
     assert!(
         !session.contains("alpha-session")
             && !bytes
@@ -196,10 +195,18 @@ async fn session_ids_with_a_session_key_are_opaque_and_cannot_be_made_up() {
     forger.session = Some(encode_session(&made_up));
     let answer = forger.call_tool("search", json!({})).await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+
+    // The real id with one byte of its encrypted form changed.
+    let mut altered = Base64::decode_vec(&session).expect("the id is base64");
+    let last = altered.len() - 1;
+    altered[last] ^= 1;
+    forger.session = Some(Base64::encode_string(&altered));
+    let answer = forger.call_tool("search", json!({})).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
     assert_eq!(
         alpha.tool_calls().len(),
         1,
-        "the made-up session reached alpha"
+        "a made-up or altered session reached alpha"
     );
 }
 

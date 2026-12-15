@@ -144,10 +144,13 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
         server.result_text("search")
     );
     for request in server.requests() {
-        // Not assert_eq!, so a failure does not print the token.
+        // No header at all may carry the token; not assert_eq!, so a failure does not print it.
         assert!(
-            request.header("authorization").is_none(),
-            "a token reached the server"
+            request
+                .headers
+                .values()
+                .all(|value| !String::from_utf8_lossy(value.as_bytes()).contains(&valid)),
+            "the caller's token reached the server"
         );
     }
 }

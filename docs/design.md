@@ -451,7 +451,7 @@ deployment supports them.
   a client can read and alter: a made-up id is accepted and its server session id sent on to the
   server. agentgateway generates and stores a key only when its configuration file is writable.
   With a key the id no longer reveals the server sessions (agentgateway's source encrypts it
-  with AES-256-GCM) and a made-up id is refused with 404. Even with a key, any
+  with AES-256-GCM) and a made-up or altered id is refused with 404. Even with a key, any
   signed-in caller who presents a session id is served on it: their calls reach the servers
   within the sessions the first caller started, though a token-exchange server receives a token
   exchanged from the second caller's own token. Without a key, after `DELETE` the servers are
