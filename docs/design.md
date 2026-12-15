@@ -338,7 +338,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   variable not found", while the lowercase `$schema` in the usual `yaml-language-server` comment
   does not. `--validate-only` is stricter and also fails on `$schema` (both checked by hand on
   1.8.1). So a configuration check must not run `--validate-only` on a file with that comment,
-  and comments must not name other `$` references.
+  and comments must not name other `$` references. The configuration check refuses every
+  reference but `$schema`, because it reads the file as written and cannot know what a
+  reference becomes (`gateway-config-check` unit tests).
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
@@ -643,7 +645,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   agentgateway's own MCP access rules (`mcpAuthorization`, and `mcpGuardrails` processors of
   kind `expression`) are refused, because Cedar, asked by the companion service, is the only
   place MCP access is decided; and no logging, tracing, or metrics expression may read a tool
-  call's arguments or result, only which method, server, and tool was called (same unit tests).
+  call's arguments or result, nor the request or response body that carries them, only which
+  method, server, and tool was called (same unit tests).
 - **Backends other than checked model servers.** The configuration check allows only `ai`
   backends whose every server has a server check, and a plain `host` backend only to the
   companion service. It refuses dynamic backends (whose target comes from the request; advisory

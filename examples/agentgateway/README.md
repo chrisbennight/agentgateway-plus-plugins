@@ -120,7 +120,8 @@ other than `deny`, a decision cache, no `jwtAuth` or one not in `optional` mode 
 `Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, an admin address
 that is not loopback, MCP or A2A settings, and (for good, also once MCP is served)
 agentgateway's own MCP access rules and any logging, tracing, or metrics expression that reads an
-MCP tool call's arguments or result. Given our price list (`--prices FILE`), it also
+MCP tool call's arguments or result (or the request or response body), and environment
+references such as `${NAME}`, which agentgateway would replace before reading the file. Given our price list (`--prices FILE`), it also
 refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
 entry that differs, so the prices agentgateway charges are the list's. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it

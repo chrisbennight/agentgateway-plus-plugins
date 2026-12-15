@@ -31,7 +31,10 @@
 //!   (`mcpAuthorization`, or an `mcpGuardrails` processor of any kind but `remote`): Cedar, asked
 //!   by the companion service, is the only place MCP access is decided;
 //! - no logging, tracing, or metrics expression reads MCP tool arguments or results (see
-//!   [`MCP_NAMES`] for what such an expression may read);
+//!   [`MCP_NAMES`] for what such an expression may read, and never the request or response
+//!   body);
+//! - no environment references (`$NAME`), which agentgateway replaces before reading the file,
+//!   so this check could not know what they become;
 //! - every gateway serves HTTP on its own port, with no `listeners` (whose routes and sign-in
 //!   settings this check does not read) and no TCP or TLS protocol (which carries TCP routes
 //!   that no check sees);
@@ -118,6 +121,7 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
     };
 
     let mut problems = Vec::new();
+    check_environment_references(text, &mut problems);
     walk(
         root,
         &mut Vec::new(),
@@ -185,7 +189,13 @@ struct Within {
 }
 
 /// The settings whose expressions write values into logs, traces, or metric labels.
-const TELEMETRY_SECTIONS: [&str; 4] = ["accessLog", "logging", "tracing", "metrics"];
+const TELEMETRY_SECTIONS: [&str; 5] = [
+    "accessLog",
+    "logging",
+    "tracing",
+    "metrics",
+    "standardAttributes",
+];
 
 /// Applies the rules that hold anywhere in the file: failure modes, decision caches, where checks
 /// are sent, merge keys, MCP or A2A settings, and MCP tool arguments and results in telemetry.
@@ -295,13 +305,19 @@ fn walk(
                 path.pop();
             }
         }
-        Yaml::String(text) if within.telemetry && reads_tool_payload(text) => {
+        // A `host` is an address, never an expression.
+        Yaml::String(text)
+            if within.telemetry
+                && path.last().map(String::as_str) != Some("host")
+                && reads_tool_payload(text) =>
+        {
             problems.push(problem(
                 &join(path),
                 "must not read MCP tool arguments or results: they can hold personal data and \
-                 secrets, so they are kept out of logs, traces, and metrics; read only \
+                 secrets, so they are kept out of logs, traces, and metrics; of `mcp` read only \
                  mcp.methodName, mcp.sessionId, mcp.target, mcp.tool.name, mcp.tool.target, \
-                 mcp.prompt, mcp.resource, or mcp.task"
+                 mcp.prompt, mcp.resource, or mcp.task, and never request.body or \
+                 response.body"
                     .to_owned(),
             ));
         }
@@ -324,54 +340,124 @@ const MCP_NAMES: [&str; 8] = [
     "mcp.task",
 ];
 
-/// Whether an expression may read an MCP tool call's arguments or result: it mentions the `mcp`
-/// variable other than through one of [`MCP_NAMES`], followed only by more field names. Any other
-/// use, such as `mcp['tool']` or `json(mcp)`, counts, because this check cannot tell what it
-/// reads. A word `mcp` inside a longer name, such as `x-mcp-route` or `mcpTarget`, does not count.
+/// Whether an expression may read an MCP tool call's arguments or result. String literals are
+/// set aside first, since they read nothing. Then every name path (`a.b.c`) counts:
+///
+/// - one starting at the `mcp` variable unless it starts with one of [`MCP_NAMES`]: any other use,
+///   such as `mcp`, `mcp.tool`, `mcp['tool']`, or `json(mcp)`, may read them;
+/// - `request.body` and `response.body`, which carry them, and `request` or `response` used whole.
+///
+/// This reads expression text rather than parsed CEL, so it refuses whatever it cannot place.
 fn reads_tool_payload(text: &str) -> bool {
+    let code = without_string_literals(text);
+    let bytes = code.as_bytes();
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while let Some(found) = text[start..].find("mcp") {
-        let at = start + found;
-        start = at + 3;
-        let before = at.checked_sub(1).map(|index| bytes[index]);
-        if before.is_some_and(|byte| is_name_byte(byte) || byte == b'.' || byte == b'-') {
+    let mut index = 0;
+    while index < bytes.len() {
+        if !is_name_byte(bytes[index]) || (index > 0 && is_name_byte(bytes[index - 1])) {
+            index += 1;
             continue;
         }
-        if bytes
-            .get(at + 3)
-            .is_some_and(|&byte| is_name_byte(byte) || byte == b'-')
-        {
-            continue;
-        }
-        // The field path that follows, such as `mcp.tool.name`.
-        let mut end = at + 3;
-        while bytes.get(end) == Some(&b'.') {
-            let field_end = bytes[end + 1..]
-                .iter()
-                .position(|&byte| !is_name_byte(byte))
-                .map_or(bytes.len(), |length| end + 1 + length);
-            if field_end == end + 1 {
+        // A name path: names joined by dots, with no space between.
+        let start = index;
+        let mut parts = Vec::new();
+        loop {
+            let part_start = index;
+            while index < bytes.len() && is_name_byte(bytes[index]) {
+                index += 1;
+            }
+            parts.push(&code[part_start..index]);
+            let more = bytes.get(index) == Some(&b'.')
+                && bytes.get(index + 1).is_some_and(|&byte| is_name_byte(byte));
+            if !more {
                 break;
             }
-            end = field_end;
+            index += 1;
         }
-        let path = &text[at..end];
-        let named = MCP_NAMES.iter().any(|name| {
-            path == *name
-                || path
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        });
-        // A call such as `mcp.tool.name.size()` is still only the name; an index such as
-        // `mcp.tool['arguments']` is not.
-        let next = bytes.get(end).copied();
-        if !named || next == Some(b'[') {
+        let path = &code[start..index];
+        let unsafe_path = match parts.as_slice() {
+            ["mcp", ..] => !MCP_NAMES.iter().any(|name| {
+                path == *name
+                    || path
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }),
+            ["request" | "response"] | ["request" | "response", "body", ..] => true,
+            _ => false,
+        };
+        if unsafe_path {
             return true;
         }
     }
     false
+}
+
+/// `text` with the contents of every quoted string replaced by nothing, keeping the quotes. A
+/// backslash escapes the next character. An unclosed quote runs to the end.
+fn without_string_literals(text: &str) -> String {
+    let mut code = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in text.chars() {
+        match quote {
+            None => {
+                if character == '\'' || character == '"' {
+                    quote = Some(character);
+                }
+                code.push(character);
+            }
+            Some(open) => {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == open {
+                    quote = None;
+                    code.push(character);
+                }
+            }
+        }
+    }
+    code
+}
+
+/// agentgateway replaces environment references (`$NAME`, `${NAME}`, `$1`) anywhere in the file,
+/// comments included, before reading it. This check reads the file as written, so it cannot know
+/// what such a reference becomes: a key or value that passes here could turn into a setting it
+/// refuses. Only `$schema`, the usual editor comment, which agentgateway leaves alone, is allowed.
+fn check_environment_references(text: &str, problems: &mut Vec<Problem>) {
+    let mut lines = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let mut rest = line;
+        while let Some(at) = rest.find('$') {
+            let after = &rest[at + 1..];
+            let reference = after
+                .chars()
+                .next()
+                .is_some_and(|next| next == '{' || next == '_' || next.is_ascii_alphanumeric());
+            let schema = after.starts_with("schema")
+                && !after["schema".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next == '_' || next.is_ascii_alphanumeric());
+            if reference && !schema {
+                lines.push((number + 1).to_string());
+                break;
+            }
+            rest = after;
+        }
+    }
+    if !lines.is_empty() {
+        problems.push(problem(
+            "(file)",
+            format!(
+                "has environment references (line {}), which agentgateway replaces before \
+                 reading the file, so this check cannot know what they become; write the values \
+                 out",
+                lines.join(", ")
+            ),
+        ));
+    }
 }
 
 /// agentgateway's `expression` guardrail processors refuse or rewrite MCP calls with CEL rules in
@@ -1149,6 +1235,12 @@ mod tests {
             "mcp.tool.name + string(mcp.tool.result)",
             "has(mcp.tool.arguments) ? 'yes' : 'no'",
             "mcp.toolsList",
+            "0-mcp.tool.arguments.amount",
+            ".mcp.tool.result",
+            "'mcp.tool.name' + mcp.tool.result",
+            "json(request.body).params.arguments.query",
+            "string(response.body)",
+            "json(request)",
         ] {
             assert!(reads_tool_payload(expression), "{expression}");
             for (section, setting) in [
@@ -1169,6 +1261,10 @@ mod tests {
                         "config:\n  metrics:\n    fields:\n      add:\n        field: \"{expression}\"\n"
                     ),
                     "config.metrics.fields.add.field",
+                ),
+                (
+                    format!("config:\n  standardAttributes:\n    user: \"{expression}\"\n"),
+                    "config.standardAttributes.user",
                 ),
             ] {
                 let found = settings(&section);
@@ -1191,9 +1287,21 @@ mod tests {
             "mcpTarget",
             "llm.mcp",
             "'mcp-servers'",
+            "\"mcp.tool.arguments\" + jwt.sub",
+            "'it\\'s mcp' + jwt.sub",
+            "mcp.resource ['name']",
+            "request.headers['x-request-id']",
+            "response.code",
         ] {
             assert!(!reads_tool_payload(expression), "{expression}");
         }
+        // An address is not an expression.
+        let collector = edit(
+            "      host: otel-collector:4317",
+            "      host: mcp.example.org:4317",
+            0,
+        );
+        assert_eq!(settings(&collector), Vec::<String>::new());
         assert_eq!(
             settings("routes:\n- name: mcp\n  matches: [{path: {exact: \"/mcp\"}}]\n")
                 .iter()
@@ -1202,6 +1310,36 @@ mod tests {
             0,
             "only telemetry settings are read for tool arguments"
         );
+    }
+
+    /// agentgateway replaces environment references before reading the file, so the check cannot
+    /// know what they become, wherever they are written.
+    #[test]
+    fn environment_references_are_refused() {
+        for (from, to) in [
+            (
+                "agw_plus.api_key.team: 'apiKey.team'",
+                "field: '${LOG_FIELD}'",
+            ),
+            ("- name: companion-paths", "- name: $ROUTE"),
+            ("- name: companion-paths", "- name: companion-$1"),
+            ("    port: 3000", "    port: 3000\n    ${POLICY}: {}"),
+            ("    port: 3000", "    port: 3000 # $PORT"),
+        ] {
+            let problems = check(&edit(from, to, 0), DEFAULT_COMPANION_CHECK);
+            assert!(
+                problems
+                    .iter()
+                    .any(|found| found.setting == "(file)" && found.rule.contains("environment")),
+                "{to}: {problems:?}"
+            );
+        }
+        // The usual editor comment, and a dollar sign that starts no reference.
+        let text = format!(
+            "# yaml-language-server: $schema=https://example.test/schema.json\n{}",
+            edit("agw_plus.api_key.team: 'apiKey.team'", "price: '$ 5'", 0)
+        );
+        assert_eq!(check(&text, DEFAULT_COMPANION_CHECK), vec![]);
     }
 
     #[test]
