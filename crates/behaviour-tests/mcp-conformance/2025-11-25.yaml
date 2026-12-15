@@ -1,0 +1,9 @@
+# Checks of the MCP conformance suite that fail through agentgateway for protocol revision
+# 2025-11-25. Each entry names one check as <scenario>:<check-id>, so every other check of the
+# scenario must still pass. The suite fails the run when a listed check starts passing; remove
+# the entry then.
+server:
+  # agentgateway sends its own Host header to the MCP server and does not check the client's
+  # Host or Origin unless the backend sets `dnsRebindingProtection: true`, which accepts only
+  # localhost names.
+  - dns-rebinding-protection:localhost-host-rebinding-rejected
