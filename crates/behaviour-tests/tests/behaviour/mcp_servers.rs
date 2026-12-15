@@ -406,11 +406,22 @@ async fn tool_calls_are_recorded_with_the_server_tool_session_and_caller() {
         .await
         .expect("metrics are readable");
     let counted = metrics.lines().any(|line| {
-        line.starts_with("agentgateway_mcp_requests_total{")
-            && line.contains("method=\"tools/call\"")
-            && line.contains("server=\"beta\"")
-            && line.contains("resource=\"fetch\"")
-            && line.ends_with(" 1")
+        let Some(rest) = line.strip_prefix("agentgateway_mcp_requests_total{") else {
+            return false;
+        };
+        let Some((labels, value)) = rest.split_once("} ") else {
+            return false;
+        };
+        // Labels matched whole by name and value.
+        let labels: Vec<&str> = labels.split(',').collect();
+        value == "1"
+            && [
+                "method=\"tools/call\"",
+                "server=\"beta\"",
+                "resource=\"fetch\"",
+            ]
+            .iter()
+            .all(|label| labels.contains(label))
     });
     assert!(counted, "no count of the call in:\n{metrics}");
 }
