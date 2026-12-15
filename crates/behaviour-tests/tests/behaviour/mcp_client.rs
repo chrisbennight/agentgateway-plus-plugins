@@ -167,7 +167,7 @@ impl<'a> McpClient<'a> {
         );
         answer.result();
         assert!(
-            client.session.is_some(),
+            client.session.as_deref().is_some_and(|id| !id.is_empty()),
             "the gateway handed out no session id"
         );
         let notified = client

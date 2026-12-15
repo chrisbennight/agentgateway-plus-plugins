@@ -5,7 +5,7 @@
 //! The suite and its reference server are Node.js programs, so this test needs Node.js and a
 //! checkout of the suite at the commit named in `deploy/mcp-conformance.ref`, with
 //! `npm ci --ignore-scripts` and `npm run build` run in the checkout and
-//! `npm ci --ignore-scripts` in `examples/servers/typescript`. Its path goes in
+//! `npm ci --ignore-scripts` in `examples/servers/typescript`. Its absolute path goes in
 //! `MCP_CONFORMANCE_DIR`. Without them the test cannot run, so it is ignored by default and CI's
 //! conformance job runs it with `--ignored`. See the crate README for how to run it locally.
 //!
@@ -176,6 +176,12 @@ async fn the_official_conformance_suite_passes_through_the_gateway() {
         PathBuf::from(std::env::var(CONFORMANCE_DIR_VARIABLE).unwrap_or_else(|_| {
             panic!("{CONFORMANCE_DIR_VARIABLE} must name the suite's checkout")
         }));
+    // Cargo runs tests from the crate's directory, not the caller's, so a relative path would
+    // name the wrong place.
+    assert!(
+        checkout.is_absolute(),
+        "{CONFORMANCE_DIR_VARIABLE} must be an absolute path"
+    );
     let port = unused_port();
     let _server = start_reference_server(&checkout, port);
     let listening = poll_until(SERVER_START_TIMEOUT, Duration::from_millis(200), || async {
