@@ -19,6 +19,9 @@
 //!   token's claims, that token's type header, the API key) and no metadata besides the model;
 //! - every `extAuthz`, anywhere in the file, calls the companion service's check address (by
 //!   default `companion:9000`, the address in the example configuration);
+//! - the request body size limit, `frontendPolicies.http.maxBufferSize`, is written out, and the
+//!   gateway check's model entry is exactly the expression that marks a body over it, so such a
+//!   body is refused with 413;
 //! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
 //! - no `extAuthz` has a `cache`, which would skip both the decision and the audit record;
 //! - the admin interface, which has no sign-in, listens on a loopback address only;
@@ -130,6 +133,7 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
         }
     }
     check_admin_address(root, &mut problems);
+    check_body_limit(root, &mut problems);
     // The companion service's HTTP routes are on the same host as its check, on another port.
     let companion_host = host_name(Some(companion_check));
     check_gateways(root, companion_host.as_deref(), &mut problems);
@@ -314,6 +318,27 @@ fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>
     }
 }
 
+/// The gateway check's model entry: the model from the body, or, when the body is larger than the
+/// gateway holds before choosing a route (`request.body` is then left out), a mark that the
+/// companion service refuses with 413.
+const GATEWAY_MODEL_EXPRESSION: &str =
+    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}";
+
+/// The deployment's request body size limit is `frontendPolicies.http.maxBufferSize`, the most
+/// the gateway holds before choosing a route. It must be written out, so the limit is a decision
+/// in the file rather than agentgateway's default, which may change between releases.
+fn check_body_limit(root: &Yaml, problems: &mut Vec<Problem>) {
+    let limit = &root["frontendPolicies"]["http"]["maxBufferSize"];
+    if !limit.as_i64().is_some_and(|bytes| bytes > 0) {
+        problems.push(problem(
+            "frontendPolicies.http.maxBufferSize",
+            "must be set to a positive number of bytes: it is the request body size limit, and a \
+             larger body is refused with 413"
+                .to_owned(),
+        ));
+    }
+}
+
 /// The admin interface has no sign-in, so it must listen on a loopback address. Left out,
 /// agentgateway's default is the loopback address.
 fn check_admin_address(root: &Yaml, problems: &mut Vec<Problem>) {
@@ -414,6 +439,16 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
                 Some("gateway"),
                 problems,
             );
+            let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
+            if !model.is_badvalue() && model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
+                problems.push(problem(
+                    &format!("{base}.extAuthz.protocol.grpc.metadata.{MODEL_METADATA}"),
+                    format!(
+                        "must be exactly `{GATEWAY_MODEL_EXPRESSION}`, so a body over the size \
+                         limit is refused with 413"
+                    ),
+                ));
+            }
         } else {
             problems.push(problem(
                 &format!("{base}.extAuthz"),
@@ -665,6 +700,20 @@ mod tests {
     fn each_forbidden_setting_is_refused_by_name() {
         let gateway_check = "    extAuthz:\n      host: companion:9000\n      # Refuse";
         let cases = [
+            // No explicit body size limit.
+            (
+                edit("    maxBufferSize: 16777216\n", "", 0),
+                "frontendPolicies.http.maxBufferSize",
+            ),
+            // A gateway check model entry that does not mark a body over the limit.
+            (
+                edit(
+                    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+                    "{'model': json(request.body).model}",
+                    0,
+                ),
+                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+            ),
             // A gateway check that allows requests when the companion service fails.
             (
                 edit("failureMode: deny", "failureMode: allow", 0),

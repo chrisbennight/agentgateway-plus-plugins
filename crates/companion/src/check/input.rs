@@ -5,7 +5,9 @@
 //! - which check this is, in `protocol.grpc.context` (the check request's `context_extensions`):
 //!   `check: gateway` for the gateway-level check, and `server: <label>` for the check before
 //!   each attempt at that server;
-//! - the requested model, in the metadata entry [`MODEL_ENTRY`] as `{'model': ...}`;
+//! - the requested model, in the metadata entry [`MODEL_ENTRY`] as `{'model': ...}`; at the
+//!   gateway check, `{'bodyTooLarge': true}` instead when the body is larger than agentgateway
+//!   holds before choosing a route (`frontendPolicies.http.maxBufferSize`);
 //! - the verified identity, in three metadata entries: [`TOKEN_ENTRY`] (`{'claims': jwt}`, null
 //!   without a verified token), [`TOKEN_TYPE_ENTRY`] (`{'typ': ...}`, left out when the token has
 //!   no type), and [`KEY_ENTRY`] (`{'apiKey': apiKey}`, null without a verified API key);
@@ -20,7 +22,7 @@ use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
 use serde_json::{Map, Value};
 
-use crate::REQUEST_ID_HEADER;
+use crate::{REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
 
 /// The metadata entry carrying the requested model.
 pub const MODEL_ENTRY: &str = "agw-plus";
@@ -80,6 +82,11 @@ pub struct CheckInput {
     pub request_id: Option<String>,
     /// The model the policy's expression computed, when it is text.
     pub model: Option<String>,
+    /// Whether the policy's expression marked the body as larger than the gateway holds.
+    pub body_too_large: bool,
+    /// The routed model header as the gateway passed it on, if any. Only the server check trusts
+    /// it, because the gateway check replaces any value the caller sent.
+    pub routed_model: Option<String>,
     pub token: Option<Token>,
     /// A verified API key's metadata.
     pub api_key: Option<Map<String, Value>>,
@@ -143,6 +150,9 @@ impl CheckInput {
         let request_id = http
             .and_then(|http| http.headers.get(REQUEST_ID_HEADER))
             .cloned();
+        let routed_model = http
+            .and_then(|http| http.headers.get(ROUTED_MODEL_HEADER))
+            .cloned();
         let upgrade = http.is_some_and(|http| http.headers.contains_key(UPGRADE_HEADER));
         let metadata = |entry: &str| {
             attributes
@@ -155,6 +165,10 @@ impl CheckInput {
             Some(Kind::StringValue(model)) => Some(model.clone()),
             _ => None,
         };
+        let body_too_large = matches!(
+            field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),
+            Some(Kind::BoolValue(true))
+        );
         let token = match field(TOKEN_ENTRY, "claims").and_then(|value| value.kind.as_ref()) {
             Some(Kind::StructValue(claims)) => Some(Token {
                 claims: struct_to_json(claims),
@@ -176,6 +190,8 @@ impl CheckInput {
             path,
             request_id,
             model,
+            body_too_large,
+            routed_model,
             token,
             api_key,
             upgrade,
@@ -311,6 +327,31 @@ mod tests {
         assert_eq!(token.token_type.as_deref(), Some("at+jwt"));
         assert_eq!(input.api_key, None);
         assert!(!input.upgrade);
+    }
+
+    #[test]
+    fn reads_the_body_size_mark_and_the_routed_model() {
+        let request = check_request(
+            &[(SERVER_CONTEXT, "a-primary")],
+            "/v1/chat/completions",
+            &[(ROUTED_MODEL_HEADER, "model-a")],
+            &[(MODEL_ENTRY, json!({"model": "model-b"}))],
+        );
+        let input = CheckInput::read(&request).expect("readable");
+        assert_eq!(input.routed_model.as_deref(), Some("model-a"));
+        assert_eq!(input.model.as_deref(), Some("model-b"));
+        assert!(!input.body_too_large);
+
+        let request = check_request(
+            &[(CHECK_CONTEXT, GATEWAY_CHECK)],
+            "/v1/chat/completions",
+            &[],
+            &[(MODEL_ENTRY, json!({"bodyTooLarge": true}))],
+        );
+        let input = CheckInput::read(&request).expect("readable");
+        assert!(input.body_too_large);
+        assert_eq!(input.model, None);
+        assert_eq!(input.routed_model, None);
     }
 
     #[test]

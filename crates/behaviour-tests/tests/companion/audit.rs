@@ -359,11 +359,11 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use companion::REQUEST_ID_HEADER;
     use companion::check::input::build::check_request;
     use companion::check::input::{
         CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
     };
+    use companion::{REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
     use envoy_types::ext_authz::v3::pb::{CheckRequest, HttpResponse};
     use envoy_types::pb::envoy::service::auth::v3::authorization_client::AuthorizationClient;
     use serde_json::json;
@@ -383,7 +383,13 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
 
     /// A chat check by alice at `context`, carrying request id `id` if given, for `model`.
     fn request(context: (&str, &str), id: Option<&str>, model: &str) -> CheckRequest {
-        let headers: Vec<(&str, &str)> = id.map(|id| (REQUEST_ID_HEADER, id)).into_iter().collect();
+        // A server check carries the request id and the model the gateway check routed on
+        // (always model-a here), as the gateway check's answer set them.
+        let headers: Vec<(&str, &str)> = id
+            .map(|id| [(REQUEST_ID_HEADER, id), (ROUTED_MODEL_HEADER, "model-a")])
+            .into_iter()
+            .flatten()
+            .collect();
         let metadata = [
             (
                 TOKEN_ENTRY,
@@ -528,7 +534,7 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
         "the restart interrupted checks while the server was down"
     );
     assert!(
-        answered.iter().any(|check| check.status == 404),
+        answered.iter().any(|check| check.status == 400),
         "refusals are among the answers"
     );
     // A pool connected after the restart: the test's own connections were lost with it.

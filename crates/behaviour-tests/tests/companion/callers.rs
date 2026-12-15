@@ -207,6 +207,8 @@ fn token_check(point: Point, claims: Value) -> CheckInput {
         path: "/v1/chat/completions".to_owned(),
         request_id: None,
         model: Some("model-a".to_owned()),
+        body_too_large: false,
+        routed_model: Some("model-a".to_owned()),
         token: Some(Token {
             claims,
             token_type: Some("at+jwt".to_owned()),
