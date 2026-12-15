@@ -1,8 +1,9 @@
 # cedar-pdp: the Cedar policy service
 
-Answers access questions such as "may this user chat with this model?" by evaluating
-[Cedar](https://www.cedarpolicy.com/) policies. The companion service asks it before every model
-call and again before each server attempt, using the
+Answers access questions such as "may this user chat with this model?" or "may this user call
+this MCP tool with these arguments?" by evaluating [Cedar](https://www.cedarpolicy.com/) policies.
+The companion service asks it before every model call and again before each server attempt, and
+before every MCP tool call, using the
 [OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html), so the
 policy engine can be swapped later without changing the companion service.
 
@@ -42,6 +43,8 @@ policy id:
 - a schema that does not accept the entities the service builds from requests, for example one
   that requires a `Model` attribute the mapping never sets (checked for every action, with and
   without the optional team, organization, roles, and server);
+- a schema action applying to `User` and `McpServer` (a tool) whose name is not
+  `<server>/<tool>`;
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
@@ -144,7 +147,7 @@ default supplies, an unknown semantic, or more than 1000 entries is `400`.
 | `resource.properties.server` (string) | attribute `Model.server`; absent on the route check, set to the server about to be tried on each server check |
 
 An empty string counts as absent. Other properties, `action.properties`, and the AuthZEN
-`context` are ignored for now; the Cedar context is empty.
+`context` are ignored; the Cedar context of a model question is empty.
 
 `team`, `organization`, and `server` are optional attributes (`team?: String`), so strict
 validation makes policies test for them first, for example
@@ -155,13 +158,50 @@ usually easier to write with `in`:
 permit (principal in Team::"ml-platform", action == Action::"chat", resource == Model::"frontier-large");
 ```
 
+### MCP tools
+
+A question about an MCP tool call names the MCP server as the resource and the tool as the
+action, following Cedar's own MCP schema generator
+([`cedar-policy/cedar-for-agents`](https://github.com/cedar-policy/cedar-for-agents)) and Amazon
+Bedrock AgentCore: each tool is a Cedar action, and the call's arguments are its context's
+`input`, with the types the schema declares for that action. The subject is mapped as above.
+
+| AuthZEN | Cedar |
+|---|---|
+| `resource.type` `"mcp_server"`, `resource.id` | `McpServer::"<server>"`, the target name in the gateway configuration; it must not contain `/` |
+| `action.name` | `Action::"<server>/<tool>"`, the tool as its server names it; it must be declared in the schema for `User` and `McpServer` |
+| `context.input` (object) | context `{input: ...}`, read with the schema's types for that action |
+
+```cedarschema
+entity McpServer;
+action "tickets";
+action "tickets/close" in [Action::"tickets"] appliesTo {
+  principal: User,
+  resource: McpServer,
+  context: { input: { id: String, reason?: String } },
+};
+```
+
+A tool not declared in the schema is always denied, and so is a call whose arguments do not
+match the declared `input`: an argument not declared, a value of another type, or a number with
+a fraction (Cedar has no such numbers). An action with no `appliesTo`, such as `tickets` above,
+groups a server's tools so a policy can name them all (`action in Action::"tickets"`). Cedar's
+generator can write the `input` types from a server's tool list.
+
+A question with no `input` (no `context`, or an empty one) asks whether the tool could be
+permitted for some arguments; the companion service shows a caller only those tools. It is
+decided with the policies changed so that nothing depends on the arguments: a `permit` loses its
+conditions that read `context`, and a `forbid` with such a condition is left out. So a tool is
+shown if some arguments could be permitted, and also when the conditions on the arguments can
+never all hold. A context with anything else is denied.
+
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:
 everyone may use the general models, only the `ml-platform` team may use an expensive model, and
 only users with the `researcher` role may run inference on a KServe model.
 
 The examples in [`examples/cedar`](../../examples/cedar/README.md) are a fuller version, written
-for the example Keycloak users; `tests/examples.rs` checks them.
+for the example Keycloak users and with two example MCP servers; `tests/examples.rs` checks them.
 
 ### Example
 
