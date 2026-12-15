@@ -71,15 +71,15 @@ fn check_policy(host: &str, context: Value, model: &str) -> Value {
 }
 
 /// The Cedar policy service, serving the example policies on a loopback port.
-struct PolicyService {
-    address: SocketAddr,
-    version: String,
+pub(crate) struct PolicyService {
+    pub(crate) address: SocketAddr,
+    pub(crate) version: String,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl PolicyService {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let examples = repository().join("examples/cedar");
         let store = PolicyStore::load(
             &examples.join("schema.cedarschema"),
@@ -114,7 +114,7 @@ impl PolicyService {
 
     /// Stops the service and waits until its connections are closed, so nothing answers on its
     /// address any more.
-    async fn stop(&mut self) {
+    pub(crate) async fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

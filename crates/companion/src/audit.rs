@@ -362,7 +362,9 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut roles = Vec::with_capacity(batch.len());
     let mut price_versions = Vec::with_capacity(batch.len());
     let mut budget_ids = Vec::with_capacity(batch.len());
+    let mut tools = Vec::with_capacity(batch.len());
     for record in batch {
+        tools.push(record.tool.as_deref());
         recorded_at.push(record.recorded_at);
         request_ids.push(record.request_id.as_deref());
         points.push(record.point);
@@ -402,19 +404,20 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason, action, roles, price_version, budget_ids)
+                  policy_reason, action, roles, price_version, budget_ids, tool)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
-                    policy_reason, action, roles::jsonb, price_version, budget_ids::bigint[]
+                    policy_reason, action, roles::jsonb, price_version, budget_ids::bigint[],
+                    tool
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
                          $14::text[], $15::text[], $16::text[], $17::text[], $18::text[],
-                         $19::text[])
+                         $19::text[], $20::text[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
                             policy_version, policy_reason, action, roles, price_version,
-                            budget_ids)",
+                            budget_ids, tool)",
         )
         .await?;
     client
@@ -440,6 +443,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &roles,
                 &price_versions,
                 &budget_ids,
+                &tools,
             ],
         )
         .await?;

@@ -102,10 +102,7 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
     assert_eq!(servers, [["alpha"], ["alpha"], ["beta"]]);
     for check in &checks {
         assert_eq!(check.metadata(), json!({"subject": "alice"}));
-        assert_eq!(
-            check.header("mcp-protocol-version").as_deref(),
-            Some(PROTOCOL_VERSION)
-        );
+        assert_eq!(check.header("mcp-protocol-version"), Some(PROTOCOL_VERSION));
         // No header at all may carry the token; not assert_eq!, so a failure does not print it.
         assert!(
             check

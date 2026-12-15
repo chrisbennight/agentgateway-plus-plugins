@@ -267,17 +267,19 @@ id, one record per model it asked about, or one record saying why the list was r
 | `decision_id` | A random id (a UUID) for this record alone, to name it outside the database. |
 | `recorded_at` | When the decision was made. |
 | `request_id` | The request id; empty only for a check that carried no id the gateway check handed out. |
-| `point` | `gateway`, `server` (a server attempt), or `list` (a model list). |
-| `server_label` | The server about to be tried, at a server check. |
-| `action` | What the request asked to do: the policy action (`chat`, `embeddings`, `messages`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. |
+| `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (whether one tool was shown in a tool list). |
+| `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call or a tool in a tool list. |
+| `tool` | The MCP tool called or listed, as its server names it. |
+| `action` | What the request asked to do: the policy action (`chat`, `embeddings`, `messages`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
 | `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. A charge records the version of its request's last allowed server check. |
 
-No record holds a token, an API key, or a request or response body: identity comes from the
-verified claims agentgateway sends, and only the claims named above are kept.
+No record holds a token, an API key, or a request or response body, and so no MCP tool argument
+or result: identity comes from the verified claims agentgateway sends, and only the claims named
+above are kept.
 `compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed` searches every
 service's log and the whole database for the credentials it used.
 
@@ -387,6 +389,76 @@ Each server of a group's `ai` backend has the same policy with `context: {server
 `"{'model': request.path.split('/')[3]}"`). The tested configuration is in
 [`crates/behaviour-tests/tests/companion/gateway.rs`](../behaviour-tests/tests/companion/gateway.rs)
 and, with every group and path rule, in the behaviour tests' `model_groups`.
+
+## The MCP hook
+
+The service also answers agentgateway's MCP policy hook: an `mcpGuardrails` processor of kind
+`remote` calls the `ExtMcp` gRPC service (agentgateway's `ext_mcp.proto`) on the check address.
+Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs)):
+
+- **Who is calling.** agentgateway's MCP sign-in (`mcpAuthentication`) verifies the token,
+  including its audience, which is the MCP server's own resource; the processor sends the claims
+  and the type header, and the sign-in rule applies as for a model request (accepted token types,
+  an issuer URL, a user, storable values). MCP sign-in has no API keys. A blocked user or team is
+  refused.
+- **Whose session.** agentgateway serves anyone who presents a session id, so the hook binds
+  each session to the first caller whose request carries its id and refuses anyone else on it
+  (the MCP security best practices: bind session ids to the user from the verified token). The
+  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest (so agentgateway must
+  have a session key, `config.session.key` or `SESSION_KEY`: without one it accepts ids a client
+  made up, and two ids can name the same server sessions) and never deleted by the
+  service, since agentgateway accepts an id for as long as its session key is unchanged (after
+  changing that key, the rows may be deleted). `initialize` carries no session id and the hook
+  does not see the id agentgateway hands out, so the session is bound by the client's next
+  checked request, not at its start; and `DELETE`, which ends a session, does not pass the hook.
+- **Tool calls.** Every `tools/call` is asked about with the caller, the server, the tool, and the
+  arguments (see [MCP tools](../cedar-pdp/README.md#mcp-tools)); a hidden tool is decided like any
+  other. A refused call, a call to a hidden or unknown tool, and a call from another caller's
+  session all get the same tool error, `This request is not allowed.`, so a caller cannot tell
+  them apart.
+- **Tool lists.** Each tool in a `tools/list` result is kept only if some arguments could be
+  permitted. With several servers behind one endpoint, names carry the server's name and `_`;
+  a name naming none of the servers is hidden.
+- **Everything else.** `initialize`, `ping`, `tools/list`, and `logging/setLevel` reach no tool
+  and are allowed. Every other request (prompts, resources, completions, tasks) is refused: no
+  policy can permit it yet. agentgateway checks `resources/subscribe`, `resources/unsubscribe`,
+  and `completion/complete` only once the server has answered, so their answers are refused
+  instead, after the server has acted on them. Notifications and `GET` streams do not pass the
+  hook either.
+- **Records and failures.** Every decision is in the audit log: one record (point `mcp`) per
+  request and one (point `mcp_list`) per tool of a tool list, with no argument or result. Only
+  the Cedar policy decides: with `kind = "allow-signed-in"` every tool call and every tool list
+  fails, though `initialize`, `ping`, and `logging/setLevel` still pass. When the
+  caller's records, the session store, the policy service, or the audit log fails, the hook
+  answers with a gRPC error, and agentgateway's default failure mode refuses the request with
+  the JSON-RPC error -32603 `guardrail check failed`.
+
+The processor runs on every request, again on the tool list, and on the answers of the three
+requests agentgateway checks only afterwards; it sends the identity as metadata,
+and keeps agentgateway's default failure mode, `failClosed`; set a short timeout, because
+agentgateway otherwise waits up to 10 seconds:
+
+```yaml
+mcpGuardrails:
+  processors:
+  - kind: remote
+    host: companion:9000
+    methods:
+      "*": request
+      tools/list: full
+      resources/subscribe: response
+      resources/unsubscribe: response
+      completion/complete: response
+    metadata:
+      claims: jwt
+      tokenType: >-
+        unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
+    policies: {http: {requestTimeout: 300ms}}
+```
+
+The tested configuration is in
+[`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs). The
+configuration check does not accept MCP settings yet.
 
 ## Budgets
 
@@ -790,7 +862,7 @@ was recorded under:
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `companion_checks_total` | `point` (`gateway`, `server`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered. `failed` means a stage failed or the audit record could not be written, and the request was refused with 503. |
+| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP a gRPC error). |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
 | `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
 | `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |

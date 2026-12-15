@@ -10,6 +10,11 @@ mod charging;
 mod first_slice;
 mod gateway;
 mod ledger;
+mod mcp;
+// The MCP client of the behaviour tests, shared rather than copied.
+#[allow(dead_code)]
+#[path = "../behaviour/mcp_client.rs"]
+mod mcp_client;
 mod migrations;
 mod model_list;
 mod prices;

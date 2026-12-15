@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 
 use crate::Error;
-use crate::check::input::CheckInput;
+use crate::check::input::{CheckInput, Token};
 use crate::check::pipeline::{Identified, IdentityStage, Refusal};
 use crate::config::{AdminClaim, AdminRole, Claims, DEFAULT_TOKEN_TYPES, SignIn};
 
@@ -193,44 +193,7 @@ impl SignInRule {
             return refused("the request carries both an access token and an API key");
         }
         if let Some(token) = &check.token {
-            let issuer = text(&token.claims, "iss");
-            let accepted = issuer
-                .and_then(|issuer| self.issuers.get(issuer))
-                .unwrap_or(&self.default);
-            if !accepted.accepts(token.token_type.as_deref()) {
-                return refused("the token's type is not accepted from its issuer");
-            }
-            let claims = &self.claims;
-            let (Some(issuer), Some(subject)) = (issuer, text(&token.claims, &claims.user)) else {
-                return refused("the token names no issuer or no user");
-            };
-            // Issuers are URLs, also those not named in the settings. Refusing any other issuer
-            // keeps a token user's policy subject (`issuer#subject`) from ever taking the form
-            // reserved for API-key teams (`apikey:<team>`).
-            if !is_http_url(issuer) {
-                return refused(
-                    "the token's issuer is not an http or https URL with a host and no query or fragment",
-                );
-            }
-            if !self.valid_audience(issuer, token.claims.get("aud"), false) {
-                return refused("the token audience is not valid for the model API");
-            }
-            let user = format!("{issuer}#{subject}");
-            return match (
-                storable(Some(&user)),
-                storable(first_text(&token.claims, &claims.team)),
-                storable(first_text(&token.claims, &claims.organization)),
-                roles(&token.claims, &claims.roles),
-            ) {
-                (Ok(user), Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
-                    kind: CallerKind::Token,
-                    user,
-                    team,
-                    org,
-                    roles,
-                }),
-                _ => refused("an identity value in the token is too long or not storable text"),
-            };
+            return self.identify_token(token, true);
         }
         if let Some(key) = &check.api_key {
             let claims = &self.claims;
@@ -253,6 +216,61 @@ impl SignInRule {
             };
         }
         refused("no verified access token or API key")
+    }
+}
+
+impl SignInRule {
+    /// Applies the token part of the rule to a verified MCP caller's token. agentgateway's MCP
+    /// sign-in checks the token's audience against the MCP server's own resource, so the model
+    /// API's audience is not required here; everything else is as for a model request. An MCP
+    /// caller always has a token: MCP sign-in has no API keys.
+    pub fn identify_mcp(&self, token: Option<&Token>) -> Identified {
+        match token {
+            Some(token) => self.identify_token(token, false),
+            None => refused("no verified access token"),
+        }
+    }
+
+    /// The rule for a verified token; `model_audience` says whether it must name the model API.
+    fn identify_token(&self, token: &Token, model_audience: bool) -> Identified {
+        let issuer = text(&token.claims, "iss");
+        let accepted = issuer
+            .and_then(|issuer| self.issuers.get(issuer))
+            .unwrap_or(&self.default);
+        if !accepted.accepts(token.token_type.as_deref()) {
+            return refused("the token's type is not accepted from its issuer");
+        }
+        let claims = &self.claims;
+        let (Some(issuer), Some(subject)) = (issuer, text(&token.claims, &claims.user)) else {
+            return refused("the token names no issuer or no user");
+        };
+        // Issuers are URLs, also those not named in the settings. Refusing any other issuer
+        // keeps a token user's policy subject (`issuer#subject`) from ever taking the form
+        // reserved for API-key teams (`apikey:<team>`).
+        if !is_http_url(issuer) {
+            return refused(
+                "the token's issuer is not an http or https URL with a host and no query or fragment",
+            );
+        }
+        if model_audience && !self.valid_audience(issuer, token.claims.get("aud"), false) {
+            return refused("the token audience is not valid for the model API");
+        }
+        let user = format!("{issuer}#{subject}");
+        match (
+            storable(Some(&user)),
+            storable(first_text(&token.claims, &claims.team)),
+            storable(first_text(&token.claims, &claims.organization)),
+            roles(&token.claims, &claims.roles),
+        ) {
+            (Ok(user), Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
+                kind: CallerKind::Token,
+                user,
+                team,
+                org,
+                roles,
+            }),
+            _ => refused("an identity value in the token is too long or not storable text"),
+        }
     }
 }
 
