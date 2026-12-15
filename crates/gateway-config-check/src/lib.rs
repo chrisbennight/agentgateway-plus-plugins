@@ -1330,6 +1330,12 @@ mod tests {
                     format!("config:\n  standardAttributes:\n    user: \"{expression}\"\n"),
                     "config.standardAttributes.user",
                 ),
+                (
+                    format!(
+                        "config:\n  logging:\n    fields:\n      add:\n        field: \"{expression}\"\n"
+                    ),
+                    "config.logging.fields.add.field",
+                ),
             ] {
                 let found = settings(&section);
                 assert!(
