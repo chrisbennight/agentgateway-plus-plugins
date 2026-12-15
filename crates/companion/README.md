@@ -425,7 +425,8 @@ Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs))
   hook either.
 - **Records and failures.** Every decision is in the audit log: one record (point `mcp`) per
   request and one (point `mcp_list`) per tool of a tool list, with no argument or result. Only
-  the Cedar policy decides: with `kind = "allow-signed-in"` every MCP request fails. When the
+  the Cedar policy decides: with `kind = "allow-signed-in"` every tool call and every tool list
+  fails, though `initialize`, `ping`, and `logging/setLevel` still pass. When the
   caller's records, the session store, the policy service, or the audit log fails, the hook
   answers with a gRPC error, and agentgateway's default failure mode refuses the request with
   the JSON-RPC error -32603 `guardrail check failed`.

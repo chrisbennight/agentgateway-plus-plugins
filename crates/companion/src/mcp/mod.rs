@@ -260,8 +260,8 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let call = (request.method == "tools/call")
             .then(|| tool_call(request.mcp_request.as_deref()))
             .flatten();
-        if let Some((tool, _)) = &call {
-            record.tool = Some(tool.clone());
+        if request.method == "tools/call" {
+            record.tool = tool_name(request.mcp_request.as_deref());
         }
         let caller = match self.identify(request.metadata_context.as_ref()) {
             Identified::Caller(caller) => caller,
@@ -373,6 +373,12 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let Some(Value::Array(tools)) = result.get_mut("tools") else {
             return Err(failed(Stage::Request)("the tool list has no tools".into()));
         };
+        // Every entry gets a record, so the whole list is bounded, not only the names asked about.
+        if tools.len() > crate::check::policy::MAX_TOOLS {
+            return Err(failed(Stage::Request)(
+                "the tool list holds more tools than the hook decides at once".into(),
+            ));
+        }
         let names: Vec<Option<(String, String)>> = tools
             .iter()
             .map(|tool| {
@@ -468,10 +474,20 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         };
         self.metrics
             .count_check(Point::Mcp, outcome, started.elapsed().as_secs_f64());
+        if outcome == CheckOutcome::Failed {
+            return Err(Status::unavailable("the decision could not be recorded"));
+        }
         Ok(McpResponseResult {
             result: Some(wire::refusal(REFUSED)),
         })
     }
+}
+
+/// The tool name of a `tools/call`'s params, if it is non-empty text, whatever the arguments.
+fn tool_name(params: Option<&[u8]>) -> Option<String> {
+    let params: Value = serde_json::from_slice(params?).ok()?;
+    let tool = params.get("name")?.as_str()?;
+    (!tool.is_empty()).then(|| tool.to_owned())
 }
 
 /// The tool name and arguments of a `tools/call`'s params: the name must be text and the
@@ -910,6 +926,11 @@ mod tests {
                 .iter()
                 .all(|record| !record.allowed && record.status == 403)
         );
+        assert_eq!(
+            records[2].tool.as_deref(),
+            Some("write"),
+            "a call with malformed arguments still names its tool"
+        );
         assert_eq!(records[0].reason, "the policy does not allow the call");
     }
 
@@ -1176,6 +1197,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        let names: Vec<String> = (0..=crate::check::policy::MAX_TOOLS)
+            .map(|index| format!("unknown_{index}"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let healthy = self::world(|_| {});
+        assert!(
+            hook(&healthy)
+                .check_response(list(&["files", "docs"], &names))
+                .await
+                .is_err(),
+            "an oversized list is refused before anything is recorded per tool"
+        );
         let mut anonymous = list(&["files"], &["read"]);
         anonymous.metadata_context = None;
         assert!(hook(&world).check_response(anonymous).await.is_err());
@@ -1195,6 +1228,13 @@ mod tests {
             let refused = hook(&world).check_response(answer).await.expect("answered");
             assert_eq!(refused.result, Some(wire::refusal(REFUSED)), "{method}");
         }
+        let failing = self::world(|world| world.audit_fails = true);
+        let mut answer = list(&["files"], &[]);
+        answer.method = ANSWER_ONLY[0].to_owned();
+        assert!(
+            hook(&failing).check_response(answer).await.is_err(),
+            "an unrecorded refusal answers with an error"
+        );
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 3);
         assert!(records.iter().all(|record| !record.allowed
