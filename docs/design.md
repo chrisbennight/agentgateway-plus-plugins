@@ -476,6 +476,17 @@ deployment supports them.
   call the gateway refuses adds `error`. The record of `initialize` carries a different session id from the
   one the client receives. `agentgateway_mcp_requests_total` counts calls by method, target, and
   tool.
+- **The official MCP conformance suite passes through the gateway, with known gaps** (tested in
+  CI's `mcp-conformance` job against the suite's reference server). For revision 2025-11-25 every
+  required check passes except DNS-rebinding protection: agentgateway sends its own `Host` to the
+  server and checks the client's `Host` and `Origin` only with `dnsRebindingProtection`, which
+  accepts only localhost names, so a public deployment must not rely on the MCP server for this.
+  For 2026-07-28 the stateless protocol mostly passes, but `subscriptions/listen` streams deliver
+  nothing, a tool call that streams a request back to the client is refused, invalid request
+  metadata gets HTTP 200 and the wrong error code, and the unsupported-version error lists
+  revisions the server does not support. agentgateway also adds an empty `_meta` object to every
+  request it forwards, which the reference server takes as a 2026-07-28 request. The exact
+  checks are listed in `crates/behaviour-tests/mcp-conformance/`.
 
 ## Sending each model to its own server group
 

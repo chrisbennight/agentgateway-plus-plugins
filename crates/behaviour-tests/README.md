@@ -63,6 +63,35 @@ Each container's configuration directory is created under `target/behaviour-test
 checkout, because Docker on macOS (Docker Desktop or Colima) can only mount some host directories
 into its virtual machine, and the project checkout is normally one of them.
 
+### The MCP conformance suite
+
+`mcp_conformance` runs the official [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
+through the gateway against the suite's own reference server, for each protocol revision the
+suite has requirements for (2025-11-25 and 2026-07-28). Both are Node.js programs, so the test is
+ignored by default and CI's `mcp-conformance` job runs it. To run it locally, with Node.js 24:
+
+```sh
+read -r repository _ commit < deploy/mcp-conformance.ref
+checkout="$(mktemp -d)"
+git init --quiet "$checkout"
+git -C "$checkout" fetch --quiet --depth 1 "$repository" "$commit"
+git -C "$checkout" checkout --quiet FETCH_HEAD
+(cd "$checkout" && npm ci --ignore-scripts && npm run build)
+(cd "$checkout/examples/servers/typescript" && npm ci --ignore-scripts)
+MCP_CONFORMANCE_DIR="$checkout" cargo test -p behaviour-tests --locked --test behaviour \
+  mcp_conformance -- --ignored --nocapture
+```
+
+The reference server runs on the test machine and the gateway reaches it through a relay in the
+test process, which changes only two things: it sets `Host: localhost`, because the reference
+server refuses other host names and agentgateway does not let an MCP target's `Host` be changed,
+and it removes the empty `_meta` object agentgateway adds to every request, which the reference
+server would otherwise take as a 2026-07-28 request (see the comments in the test). The checks
+agentgateway is known to fail are listed, each with its reason, in
+[`mcp-conformance/`](mcp-conformance/), one file per revision. The suite fails the test for any
+other failure and for a listed check that passes, so the lists stay current; scenarios the suite
+only reports (extensions such as tasks, and pending ones) never fail it.
+
 ## What is tested
 
 Item numbers refer to the list of agentgateway behaviours in issue #2; rows without a number were
@@ -124,6 +153,7 @@ added later. Tests are in [`tests/behaviour/`](tests/behaviour/).
 | | The `mcpGuardrails` request hook sees each `tools/call` with the unprefixed tool name, its one server, the arguments, the caller's headers without the token, and its `metadata` values (such as `jwt.sub`); a refusal reaches the caller as a tool result with `isError: true` and the server is not called; the hook can replace the arguments or set headers on the request to the server. | `mcp_guardrails::the_hook_sees_every_tool_call_and_can_refuse_or_change_it` |
 | | The `tools/list` response hook runs once on the combined list (prefixed names, every server) and its replacement is what the client sees; a tool hidden from the list can still be called by name. | `mcp_guardrails::the_hook_can_filter_the_tool_list_but_hidden_tools_stay_callable` |
 | | With the default `failClosed`, an unreachable hook service, a gRPC error, or an answer slower than the processor's 300 ms `requestTimeout` refuses the call with JSON-RPC error -32603 `guardrail check failed` within 1.5 s and calls no server (the failing and slow services did receive the check); a failing tool-list hook gives the client the same error instead of the list; a 2-second answer without that setting is waited for; `failOpen` lets the call through when the service is unreachable. | `mcp_guardrails::an_unavailable_hook_refuses_calls_unless_set_to_fail_open` |
+| | The official MCP conformance suite, through the gateway to its reference server, passes every check revisions 2025-11-25 and 2026-07-28 require, apart from the checks listed in `mcp-conformance/` (run by CI's `mcp-conformance` job). | `mcp_conformance::the_official_conformance_suite_passes_through_the_gateway` (ignored by default) |
 
 ### Matching a cost report to its checks
 

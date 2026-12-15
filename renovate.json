@@ -23,6 +23,15 @@
         "(?<depName>[^\\s:@]+):(?<currentValue>[^\\s:@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The MCP conformance suite, pinned to a commit of its default branch in deploy/mcp-conformance.ref, written as repository URL, branch, and commit.",
+      "managerFilePatterns": ["/^deploy/mcp-conformance\\.ref$/"],
+      "matchStrings": [
+        "(?<depName>https://\\S+) (?<currentValue>\\S+) (?<currentDigest>[a-f0-9]{40})"
+      ],
+      "datasourceTemplate": "git-refs"
     }
   ],
   "packageRules": [

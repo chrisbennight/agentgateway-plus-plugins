@@ -68,6 +68,51 @@ jobs:
       - run: docker pull "$(cat deploy/test-firewall.image)"
       - run: cargo test -p behaviour-tests --locked
 
+  mcp-conformance:
+    name: Official MCP conformance suite through the pinned agentgateway image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify the agentgateway image signature
+        run: |
+          image="$(cat deploy/agentgateway.image)"
+          version="${image%@*}"
+          version="${version##*:}"
+          cosign verify "$image" \
+            --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - run: docker pull "$(cat deploy/agentgateway.image)"
+      - run: docker pull "$(cat deploy/test-network-holder.image)"
+      - run: docker pull "$(cat deploy/test-firewall.image)"
+      # The suite and its reference server, at the commit pinned in deploy/mcp-conformance.ref,
+      # installed from their lockfiles without running the packages' install scripts.
+      - name: Fetch and build the conformance suite
+        run: |
+          read -r repository _ commit < deploy/mcp-conformance.ref
+          checkout="$RUNNER_TEMP/mcp-conformance"
+          git init --quiet "$checkout"
+          git -C "$checkout" fetch --quiet --depth 1 "$repository" "$commit"
+          git -C "$checkout" checkout --quiet FETCH_HEAD
+          cd "$checkout"
+          npm ci --ignore-scripts
+          npm run build
+          cd examples/servers/typescript
+          npm ci --ignore-scripts
+      - run: cargo test -p behaviour-tests --locked --test behaviour mcp_conformance -- --ignored --nocapture
+        env:
+          MCP_CONFORMANCE_DIR: ${{ runner.temp }}/mcp-conformance
+
   agentgateway-release-age:
     name: The pinned agentgateway release is at least seven days old
     runs-on: ubuntu-24.04
