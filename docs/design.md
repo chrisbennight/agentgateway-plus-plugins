@@ -140,8 +140,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    new request id in `x-agw-plus-request-id`, `x-agw-plus-model-group` naming the model's server
    group, and `x-agw-plus-model` naming the model it routed on. It refuses a model that belongs to
    no group, and a body over the deployment's body size limit with 413 (see Limits below). A request that names no model is
-   allowed only on the model list paths and KServe's server-level paths, with those headers
-   removed, and refused elsewhere
+   allowed only on the model list paths and KServe's server-level paths, with the group and routed
+   model headers removed and a new request id, and refused elsewhere
    (tested; see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 3. The route matching that header sends the request to its server group: an `ai` backend that
    lists the group's servers in priority order. agentgateway selects a server. Before each
@@ -576,7 +576,7 @@ noisy. Moving the check to the listener costs nothing measurable.
   (`llm.requestModel`, or the path for KServe). The route check passes the model it routed on in
   `x-agw-plus-model`, replacing any value the caller sent, and the server check refuses with 400
   (`model_mismatch`) a request whose model differs, or that carries no routed model, so a request
-  cannot reach a server under a model other than the one Cedar and the budgets were asked about
+  cannot reach a server under a model other than the one Cedar was asked about
   at the gateway (`gateway::a_model_other_than_the_routed_one_is_refused_at_the_server_check`).
 - Routes are chosen per request by header, so the model list served by the `llm` section is not
   available; the companion service serves `/v1/models` instead.
