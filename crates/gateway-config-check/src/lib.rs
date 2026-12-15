@@ -410,18 +410,20 @@ fn reads_tool_payload(text: &str) -> bool {
             }
             index += 1;
         }
-        // A path may join names CEL reads apart, such as `x in.mcp.tool`, so the `mcp`, `request`,
-        // and `response` variables count wherever they appear in the path.
-        let (path, parts) = match parts
-            .iter()
-            .position(|part| matches!(*part, "mcp" | "request" | "response"))
-        {
-            Some(at) if at > 0 => {
-                let offset: usize = parts[..at].iter().map(|part| part.len() + 1).sum();
-                (&code[start + offset..index], parts[at..].to_vec())
-            }
-            _ => (&code[start..index], parts),
-        };
+        // A path may join names CEL reads apart, such as `x in.mcp.tool` (the operator `in` and
+        // the absolute name `.mcp.tool`), so a path continues as a new one after `in`. The `mcp`
+        // variable also counts anywhere further in, since this check cannot tell a field named
+        // `mcp` from it.
+        let after_in = parts
+            .windows(2)
+            .position(|pair| pair[0] == "in" && matches!(pair[1], "mcp" | "request" | "response"))
+            .map(|at| at + 1);
+        let first = after_in
+            .or_else(|| parts.iter().position(|part| *part == "mcp"))
+            .unwrap_or(0);
+        let offset: usize = parts[..first].iter().map(|part| part.len() + 1).sum();
+        let path = &code[start + offset..index];
+        let parts = parts[first..].to_vec();
         let unsafe_path = match parts.as_slice() {
             ["mcp", ..] => !MCP_NAMES.iter().any(|name| {
                 path == *name
@@ -1453,6 +1455,7 @@ mod tests {
             "'it\\'s mcp' + jwt.sub",
             "mcp.resource ['name']",
             "request.headers['x-request-id']",
+            "apiKey.request",
             "response.code",
         ] {
             assert!(!reads_tool_payload(expression), "{expression}");
