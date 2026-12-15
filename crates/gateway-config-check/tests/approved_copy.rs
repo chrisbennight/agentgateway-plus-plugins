@@ -87,10 +87,10 @@ const LOCK: &str = ".config.yaml.lock";
 fn an_approved_file_is_copied_byte_for_byte_and_readable_by_all() {
     let directory = directory("approved");
     let config = directory.join("config.yaml");
-    // The example, with a variable reference agentgateway expands when it loads the file and
-    // carriage returns: the copy keeps both exactly.
+    // The example, with the editor's `$schema` comment and carriage returns: the copy keeps both
+    // exactly. (Environment references, which agentgateway would expand, are refused.)
     let mut contents = example();
-    contents.extend_from_slice(b"# ${NOT_EXPANDED_BY_THE_CHECK}\r\n");
+    contents.extend_from_slice(b"# yaml-language-server: $schema=https://example.test/s.json\r\n");
     fs::write(&config, &contents).expect("configuration");
     let copies = directory.join("approved");
     fs::create_dir(&copies).expect("copy directory");
