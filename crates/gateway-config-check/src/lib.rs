@@ -183,12 +183,14 @@ fn join(path: &[String]) -> String {
 struct Within {
     /// Inside an `extAuthz` mapping.
     ext_authz: bool,
-    /// Inside logging, tracing, or metrics settings, whose expressions write values into logs,
-    /// traces, or metric labels.
+    /// Inside logging, tracing, or metrics settings (see [`TELEMETRY_SECTIONS`]).
     telemetry: bool,
+    /// Inside one of their maps of expressions whose values are written into logs, traces, or
+    /// metric labels (see [`TELEMETRY_FIELDS`]).
+    telemetry_fields: bool,
 }
 
-/// The settings whose expressions write values into logs, traces, or metric labels.
+/// The logging, tracing, and metrics settings, each under `config` or `frontendPolicies`.
 const TELEMETRY_SECTIONS: [&str; 5] = [
     "accessLog",
     "logging",
@@ -196,6 +198,12 @@ const TELEMETRY_SECTIONS: [&str; 5] = [
     "metrics",
     "standardAttributes",
 ];
+
+/// Within those settings, the maps of expressions whose values are written into logs, traces, or
+/// metric labels: fields added (`add`), span attributes and resources, and every standard
+/// attribute (`standardAttributes` itself). Addresses, protocols, and sampling or filter
+/// expressions write no value.
+const TELEMETRY_FIELDS: [&str; 4] = ["add", "attributes", "resources", "standardAttributes"];
 
 /// Applies the rules that hold anywhere in the file: failure modes, decision caches, where checks
 /// are sent, merge keys, MCP or A2A settings, and MCP tool arguments and results in telemetry.
@@ -286,9 +294,15 @@ fn walk(
                 if name == "mcpGuardrails" {
                     check_guardrail_kinds(value, &here, problems);
                 }
+                let telemetry = within.telemetry
+                    || (TELEMETRY_SECTIONS.contains(&name)
+                        && path.len() == 2
+                        && matches!(path[0].as_str(), "config" | "frontendPolicies"));
                 let inner = Within {
                     ext_authz: name == "extAuthz",
-                    telemetry: within.telemetry || TELEMETRY_SECTIONS.contains(&name),
+                    telemetry,
+                    telemetry_fields: within.telemetry_fields
+                        || (telemetry && TELEMETRY_FIELDS.contains(&name)),
                 };
                 walk(value, path, inner, companion_check, problems);
                 path.pop();
@@ -305,12 +319,7 @@ fn walk(
                 path.pop();
             }
         }
-        // A `host` is an address, never an expression.
-        Yaml::String(text)
-            if within.telemetry
-                && path.last().map(String::as_str) != Some("host")
-                && reads_tool_payload(text) =>
-        {
+        Yaml::String(text) if within.telemetry_fields && reads_tool_payload(text) => {
             problems.push(problem(
                 &join(path),
                 "must not read MCP tool arguments or results: they can hold personal data and \
@@ -392,15 +401,29 @@ fn reads_tool_payload(text: &str) -> bool {
     false
 }
 
-/// `text` with the contents of every quoted string replaced by nothing, keeping the quotes. A
-/// backslash escapes the next character. An unclosed quote runs to the end.
+/// `text` with the contents of every quoted string and every `//` comment replaced by nothing,
+/// keeping the quotes and line ends. A backslash in a string escapes the next character. An
+/// unclosed quote runs to the end.
 fn without_string_literals(text: &str) -> String {
     let mut code = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for character in text.chars() {
+    let mut comment = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if comment {
+            if character == '\n' {
+                comment = false;
+                code.push(character);
+            }
+            continue;
+        }
         match quote {
             None => {
+                if character == '/' && characters.peek() == Some(&'/') {
+                    comment = true;
+                    continue;
+                }
                 if character == '\'' || character == '"' {
                     quote = Some(character);
                 }
@@ -1295,13 +1318,39 @@ mod tests {
         ] {
             assert!(!reads_tool_payload(expression), "{expression}");
         }
-        // An address is not an expression.
+        // Addresses and other settings are not expressions written into logs.
         let collector = edit(
             "      host: otel-collector:4317",
             "      host: mcp.example.org:4317",
             0,
         );
         assert_eq!(settings(&collector), Vec::<String>::new());
+        assert!(
+            !settings("config:\n  tracing:\n    otlpEndpoint: mcp.example.org:4317\n")
+                .iter()
+                .any(|found| found.starts_with("config.tracing")),
+        );
+        // A field may be called anything, `host` included.
+        let host_field = edit(
+            "agw_plus.api_key.team: 'apiKey.team'",
+            "host: mcp.tool.arguments.query",
+            0,
+        );
+        assert!(settings(&host_field).contains(&"frontendPolicies.accessLog.add.host".to_owned()));
+        // A comment ends at its line, whatever it holds.
+        assert!(reads_tool_payload(
+            "// the caller's query\nmcp.tool.arguments.query"
+        ));
+        assert!(!reads_tool_payload("// mcp.tool.arguments\njwt.sub"));
+        // A gateway or route named after a telemetry section is not one.
+        let named = edit("  default:\n", "  metrics:\n", 0);
+        assert!(
+            !settings(&named)
+                .iter()
+                .any(|found| found.contains("metadata.agw-plus") && !found.contains("token")),
+            "{:?}",
+            settings(&named)
+        );
         assert_eq!(
             settings("routes:\n- name: mcp\n  matches: [{path: {exact: \"/mcp\"}}]\n")
                 .iter()
