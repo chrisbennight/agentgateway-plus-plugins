@@ -858,7 +858,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     expected.sort_unstable();
     assert_eq!(charges, expected, "the charges, by request id");
 
-    sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
+    let sign_in_token =
+        sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
 
     // Callers are recorded when first seen, and a blocked caller is refused on the next request:
     // dave chatted earlier, so he has a user record; once it is blocked, his next chat is refused
@@ -900,8 +901,12 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     model_servers_receive_tokens_issued_for_them(&stack, &gateway, &provider).await;
     skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &provider).await;
-    model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &[&alice, &dave, &api_key])
-        .await;
+    model_lists_are_filtered_and_no_token_is_recorded(
+        &stack,
+        &gateway,
+        &[&alice, &dave, &api_key, &sign_in_token],
+    )
+    .await;
     edits_reach_agentgateway_only_through_the_check(&stack, &configured).await;
 
     // `down -v` removes every container, network, and volume of the project.
@@ -1037,13 +1042,14 @@ async fn edits_reach_agentgateway_only_through_the_check(stack: &Stack, approved
 /// in the other's header is refused by agentgateway, and a valid token sent together with a known
 /// key is refused by the companion service. A known API key is accepted: it reaches the chat
 /// model, the example Cedar rule refuses it the KServe model with 403, and its checks are recorded
-/// under its team.
+/// under its team. Returns the access token of alice's it sent, also in the API key header, so the
+/// search for credentials in logs and the database covers it.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
     provider: &IdentityProvider,
     api_key: &str,
-) {
+) -> String {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
@@ -1204,6 +1210,7 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         records, expected,
         "the audit log after the sign-in requests"
     );
+    alice
 }
 
 /// Token exchange through the running stack. The premium chat server and the KServe server each
@@ -1334,7 +1341,8 @@ fn logged_field(line: &str, name: &str) -> String {
 /// filtered alike. Each list leaves a
 /// gateway record and one list record per model, shown or hidden, with the same request id.
 ///
-/// Then no credential the test used (`credentials`: access tokens and the API key) appears,
+/// Then no credential the test used (`credentials`: alice's, dave's, and the API key, which the
+/// lists use, then any other the test sent) appears,
 /// whole or as its signature, in any service's log or anywhere in the companion service's
 /// database, audit log included. The messages never show a credential.
 async fn model_lists_are_filtered_and_no_token_is_recorded(
@@ -1342,8 +1350,8 @@ async fn model_lists_are_filtered_and_no_token_is_recorded(
     gateway: &str,
     credentials: &[&str],
 ) {
-    let [alice, dave, api_key] = credentials else {
-        panic!("alice's token, dave's token, and the API key");
+    let [alice, dave, api_key, ..] = credentials else {
+        panic!("alice's token, dave's token, and the API key first");
     };
     for (who, credential, expected) in [
         (

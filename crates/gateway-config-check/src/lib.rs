@@ -449,13 +449,18 @@ fn check_api_keys(keys: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     let location = &keys["location"];
     let own_header = matches!(location, Yaml::Hash(entries) if entries.len() == 1)
         && location["header"]["name"].as_str().is_some_and(|name| {
-            !name.trim().is_empty() && !name.eq_ignore_ascii_case("authorization")
+            // Only letters, digits, and hyphens, so the name is the one agentgateway reads: a
+            // dollar sign would be replaced by an environment variable when agentgateway loads
+            // the file, which this check never sees.
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !name.eq_ignore_ascii_case("authorization")
         });
     if !own_header {
         problems.push(problem(
             &format!("{base}.location"),
-            "must be exactly a `header` with a name other than Authorization, so API keys never \
-             share a header with access tokens"
+            "must be exactly a `header` whose name, of letters, digits, and hyphens, is not \
+             Authorization, so API keys never share a header with access tokens"
                 .to_owned(),
         ));
     }
@@ -857,6 +862,11 @@ mod tests {
             ),
             (
                 edit("      location:\n", "      locationRemoved:\n", 0),
+                "gateways.default.apiKey.location",
+            ),
+            // A header name agentgateway would take from an environment variable.
+            (
+                edit("name: x-api-key", "name: x-${KEY_HEADER}", 0),
                 "gateways.default.apiKey.location",
             ),
             (
