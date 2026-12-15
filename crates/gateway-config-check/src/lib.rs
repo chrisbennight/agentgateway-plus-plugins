@@ -351,16 +351,15 @@ fn walk(
         // Every expression of the telemetry settings counts, filters and sampling included, since
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
-        Yaml::String(text) => {
+        Yaml::String(text)
             if within.telemetry
                 && (within.telemetry_fields
                     || !path
                         .last()
                         .is_some_and(|key| TELEMETRY_ADDRESSES.contains(&key.as_str())))
-                && reads_tool_payload(text)
-            {
-                telemetry_problem(path, problems);
-            }
+                && reads_tool_payload(text) =>
+        {
+            telemetry_problem(path, problems);
         }
         _ => {}
     }
