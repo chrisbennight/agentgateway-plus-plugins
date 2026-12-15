@@ -344,6 +344,29 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             && issued_for(&support).contains(&docs_calls[1]),
         "a docs call did not carry its own caller's exchanged token"
     );
+    // Every docs request, not only the calls, carries its own caller's token: within each of
+    // docs' sessions, which agentgateway keeps for one client session, all tokens are exchanged
+    // from one caller's token.
+    let (alice_tokens, dave_tokens) = (issued_for(&platform), issued_for(&support));
+    let mut sessions: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for request in slice.docs.requests() {
+        if let Some(session) = request.header("mcp-session-id") {
+            sessions.entry(session.to_owned()).or_default().push(
+                request
+                    .header("authorization")
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
+    }
+    assert!(!sessions.is_empty(), "docs saw no session");
+    for tokens in sessions.values() {
+        assert!(
+            tokens.iter().all(|token| alice_tokens.contains(token))
+                || tokens.iter().all(|token| dave_tokens.contains(token)),
+            "a docs session carried another caller's token"
+        );
+    }
     for (token, user) in [(&docs_calls[0], "alice"), (&docs_calls[1], "dave")] {
         assert_eq!(
             subject_of(token.trim_start_matches("Bearer ")).as_deref(),
