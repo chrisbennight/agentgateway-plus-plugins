@@ -1,5 +1,5 @@
-//! The prices agentgateway applies must be exactly our price list's token prices
-//! (`crates/price-list`).
+//! The prices agentgateway applies must be exactly our price list's token and audio-minute
+//! prices (`crates/price-list`): each rate, including `per_audio_minute` as `perAudioMinute`.
 //!
 //! agentgateway reads custom prices from `config.modelCatalog`: a list of sources, each a file,
 //! a JSON text, or a catalog written inline as YAML, laid over its built-in prices in order. This
@@ -480,6 +480,36 @@ mod tests {
         assert_eq!(
             settings(EXAMPLE, &list),
             vec!["config.modelCatalog[0].inline.providers.openai.models.gpt-4o-mini".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_per_audio_minute_rate_must_match_the_catalog() {
+        let list = EXAMPLE_PRICES.replace(
+            "input = \"0.15\"\noutput = \"0.60\"",
+            "input = \"0.15\"\noutput = \"0.60\"\nper_audio_minute = \"0.006\"",
+        );
+        assert_ne!(list, EXAMPLE_PRICES);
+        // Missing from the configuration.
+        assert_eq!(
+            settings(EXAMPLE, &list),
+            vec![format!("{MODELS}.general-chat.rates.perAudioMinute")]
+        );
+        let config = EXAMPLE.replace(
+            "input: \"0.15\", output: \"0.60\"",
+            "input: \"0.15\", output: \"0.60\", perAudioMinute: \"0.006\"",
+        );
+        assert_ne!(config, EXAMPLE);
+        assert_eq!(settings(&config, &list), Vec::<String>::new());
+        // A different minute rate, and one the price list does not have.
+        let other = config.replace("perAudioMinute: \"0.006\"", "perAudioMinute: \"0.007\"");
+        assert_eq!(
+            settings(&other, &list),
+            vec![format!("{MODELS}.general-chat.rates.perAudioMinute")]
+        );
+        assert_eq!(
+            settings(&config, EXAMPLE_PRICES),
+            vec![format!("{MODELS}.general-chat.rates.perAudioMinute")]
         );
     }
 

@@ -242,6 +242,18 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     per request, the other model APIs a token price, so a KServe model listed only with token
     prices is refused rather than run uncharged (tested end to end for token prices; both kinds
     in `companion::prices`).
+  - **Audio-minute rates.** A `[tokens.<provider>.<model>]` entry may also give
+    `per_audio_minute`, in dollars per minute of input audio, for transcription models that
+    report the audio's length rather than tokens (such as `whisper-1`); the configuration check
+    requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
+    applies (tested on 1.8.1, see "Request types beyond chat and embeddings"). Each path needs one
+    kind of rate: KServe paths a price per request, `/v1/audio/transcriptions` a per-audio-minute
+    rate, the other model APIs token rates. A transcription for a model without a minute rate is
+    refused (403, `model_not_priced`) from its first request at both checks, strict mode or not,
+    because agentgateway reports a cost of zero rather than no cost for audio it has no minute rate
+    for, so no report could reveal the missing price (`companion::prices` test). Transcription
+    itself is served from #91; per-image and per-character prices, which agentgateway cannot apply,
+    are part of #90 and #91.
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does
     not copy into agentgateway. A model is priced by tokens or per request, never both.

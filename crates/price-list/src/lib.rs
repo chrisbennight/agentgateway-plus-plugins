@@ -13,7 +13,7 @@
 //! cache_read = "0.5"
 //! ```
 //!
-//! **Token prices** (`[tokens.<provider>.<model>]`) are prices agentgateway applies. The provider
+//! **Token and audio prices** (`[tokens.<provider>.<model>]`) are prices agentgateway applies. The provider
 //! is the name agentgateway looks prices up under: `custom` for a `custom` provider, `openai` for
 //! `openAI`, and so on. Each entry must be copied into the agentgateway configuration as a
 //! `config.modelCatalog` entry for that provider and model; the configuration check
@@ -22,7 +22,19 @@
 //! and its cost metric already use them.
 //!
 //! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
-//! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional. Each
+//! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional, and so
+//! is `per_audio_minute`: US dollars per minute of input audio, for transcription models that
+//! report the audio's length rather than tokens (such as `whisper-1`), which agentgateway applies
+//! as `rates.perAudioMinute`. A transcription request needs it: the companion service refuses a
+//! transcription request for a model without one, because agentgateway reports a cost of zero,
+//! not a missing cost, for audio it has no minute rate for.
+//!
+//! ```toml
+//! [tokens.openai.whisper-1]
+//! input = "0"
+//! output = "0"
+//! per_audio_minute = "0.006"
+//! ``` Each
 //! rate given replaces agentgateway's built-in rate for that model; a rate left out keeps the
 //! built-in one, if agentgateway has one, so write every rate the model is billed for.
 //!
@@ -101,7 +113,8 @@ impl fmt::Display for PriceListError {
 
 impl std::error::Error for PriceListError {}
 
-/// A token rate in US dollars per million tokens, counted in millionths of a dollar, so that
+/// A rate in US dollars per million tokens (or, for [`RateKind::AudioMinute`], per minute of
+/// audio), counted in millionths of a dollar, so that
 /// two rates written differently (`"0.6"` and `"0.60"`) compare equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rate {
@@ -160,7 +173,8 @@ impl fmt::Display for Rate {
     }
 }
 
-/// Which tokens a rate applies to.
+/// What a rate applies to: a kind of token (in dollars per million tokens), or a minute of input
+/// audio (in dollars per minute).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RateKind {
     Input,
@@ -168,15 +182,18 @@ pub enum RateKind {
     CacheRead,
     CacheWrite,
     Reasoning,
+    /// Dollars per minute of input audio, for models billed by duration, such as `whisper-1`.
+    AudioMinute,
 }
 
 impl RateKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Input,
         Self::Output,
         Self::CacheRead,
         Self::CacheWrite,
         Self::Reasoning,
+        Self::AudioMinute,
     ];
 
     /// The name in the price list file.
@@ -187,6 +204,7 @@ impl RateKind {
             Self::CacheRead => "cache_read",
             Self::CacheWrite => "cache_write",
             Self::Reasoning => "reasoning",
+            Self::AudioMinute => "per_audio_minute",
         }
     }
 
@@ -198,6 +216,7 @@ impl RateKind {
             Self::CacheRead => "cacheRead",
             Self::CacheWrite => "cacheWrite",
             Self::Reasoning => "reasoning",
+            Self::AudioMinute => "perAudioMinute",
         }
     }
 
@@ -289,6 +308,7 @@ struct TokenEntry {
     cache_read: Option<String>,
     cache_write: Option<String>,
     reasoning: Option<String>,
+    per_audio_minute: Option<String>,
 }
 
 impl TokenEntry {
@@ -299,6 +319,7 @@ impl TokenEntry {
             RateKind::CacheRead => self.cache_read.as_deref(),
             RateKind::CacheWrite => self.cache_write.as_deref(),
             RateKind::Reasoning => self.reasoning.as_deref(),
+            RateKind::AudioMinute => self.per_audio_minute.as_deref(),
         }
     }
 }
@@ -349,8 +370,12 @@ impl PriceList {
                         PriceListError(format!(
                             "{place}.{}: a rate must be a non-negative decimal such as \"0.15\", \
                              with at most {MAX_RATE_DECIMALS} decimal places, of at most \
-                             {MAX_RATE_DOLLARS} dollars per million tokens",
-                            kind.file_name()
+                             {MAX_RATE_DOLLARS} dollars per {}",
+                            kind.file_name(),
+                            match kind {
+                                RateKind::AudioMinute => "minute of audio",
+                                _ => "million tokens",
+                            }
                         ))
                     })?;
                     rates.insert(kind, rate);
@@ -426,6 +451,13 @@ impl PriceList {
     /// True if the list has token prices for `model`, for any provider.
     pub fn prices_tokens(&self, model: &str) -> bool {
         self.tokens.keys().any(|key| key.model == model)
+    }
+
+    /// True if the list has a per-audio-minute rate for `model`, for any provider.
+    pub fn prices_audio_minutes(&self, model: &str) -> bool {
+        self.tokens
+            .iter()
+            .any(|(key, rates)| key.model == model && rates.contains_key(&RateKind::AudioMinute))
     }
 
     /// True if the list prices `model`: by tokens for any provider, or per request.
@@ -506,6 +538,38 @@ mod tests {
             list.models().collect::<Vec<_>>(),
             ["general-chat", "gpt-4.1"]
         );
+    }
+
+    #[test]
+    fn reads_a_per_audio_minute_rate() {
+        let list = PriceList::parse(
+            br#"
+            [tokens.openai.whisper-1]
+            input = "0"
+            output = "0"
+            per_audio_minute = "0.006"
+            "#,
+        )
+        .expect("valid");
+        let rates = &list.tokens()[&ModelKey {
+            provider: "openai".to_owned(),
+            model: "whisper-1".to_owned(),
+        }];
+        assert_eq!(rates[&RateKind::AudioMinute].to_string(), "0.006");
+        assert!(list.prices_audio_minutes("whisper-1"));
+        assert!(list.prices_tokens("whisper-1"));
+        let without = PriceList::parse(EXAMPLE.as_bytes()).expect("valid");
+        assert!(!without.prices_audio_minutes("general-chat"));
+        let bad = PriceList::parse(
+            br#"
+            [tokens.openai.whisper-1]
+            input = "0"
+            output = "0"
+            per_audio_minute = "-1"
+            "#,
+        )
+        .expect_err("a negative rate");
+        assert!(bad.to_string().contains("per minute of audio"), "{bad}");
     }
 
     #[test]
