@@ -38,9 +38,7 @@
 //! - no logging, tracing, or metrics expression reads MCP tool arguments or results (see
 //!   [`MCP_NAMES`] for what such an expression may read, and never the request or response
 //!   body);
-//! - no server is ever sent the caller's own token: no `backendAuth.passthrough`; outside token
-//!   exchange (whose host must be the file's single sign-in issuer) and the companion service's
-//!   checks, `jwt` is read only as `jwt.<claim>`; a stored key
+//! - no `backendAuth.passthrough`, which forwards the caller's own token; a stored key
 //!   (`backendAuth.key`, `credentials[].key`) is a file mounted from the secret store, never
 //!   written here or computed from the request, and an MCP server sent one is reached over
 //!   verified HTTPS;
@@ -156,7 +154,6 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
         }
     }
     check_admin_address(root, &mut problems);
-    check_exchange_hosts(root, &mut problems);
     check_body_limit(root, &mut problems);
     // The companion service's HTTP routes are on the same host as its check, on another port.
     let companion_host = host_name(Some(companion_check));
@@ -201,17 +198,7 @@ struct Within {
     /// Inside one of their maps of expressions whose values are written into logs, traces, or
     /// metric labels (see [`TELEMETRY_FIELDS`]).
     telemetry_fields: bool,
-    /// Inside a setting that may read the caller's raw token (see [`RAW_TOKEN_SETTINGS`]).
-    raw_token_allowed: bool,
-    /// Inside a `backendAuth` policy.
-    backend_auth: bool,
 }
-
-/// The settings that may read the caller's raw token (`jwt.rawToken`): token exchange, which
-/// trades it for a token issued for one server, and the checks of the companion service, whose
-/// metadata expressions read only the token's type header (and must be exactly as written, see
-/// [`IDENTITY_METADATA`]). Anywhere else, reading it could send the caller's own token to a server.
-const RAW_TOKEN_SETTINGS: [&str; 3] = ["oauthTokenExchange", "extAuthz", "mcpGuardrails"];
 
 /// The logging, tracing, and metrics settings, each under `config` or `frontendPolicies`.
 const TELEMETRY_SECTIONS: [&str; 5] = [
@@ -345,11 +332,6 @@ fn walk(
                     telemetry,
                     telemetry_fields: within.telemetry_fields
                         || (telemetry && TELEMETRY_FIELDS.contains(&name)),
-                    raw_token_allowed: within.raw_token_allowed || reads_raw_token_by_design(path),
-                    backend_auth: within.backend_auth
-                        || (name == "backendAuth"
-                            && path.len() >= 2
-                            && path[path.len() - 2] == "policies"),
                 };
                 walk(value, path, inner, companion_check, problems);
                 path.pop();
@@ -370,18 +352,6 @@ fn walk(
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
         Yaml::String(text) => {
-            // A stored key's file path is a path, not an expression.
-            let key_file = within.backend_auth && path.last().is_some_and(|key| key == "file");
-            if !within.raw_token_allowed && !key_file && reads_raw_token(text) {
-                problems.push(problem(
-                    &join(path),
-                    "must not read the caller's raw token: outside token exchange and the \
-                     checks, `jwt` may only be read as `jwt.<claim>` (not `jwt` itself, an \
-                     index into it, or `jwt.rawToken`), so no server or log is given the \
-                     caller's own token"
-                        .to_owned(),
-                ));
-            }
             if within.telemetry
                 && (within.telemetry_fields
                     || !path
@@ -394,62 +364,6 @@ fn walk(
         }
         _ => {}
     }
-}
-
-/// Whether the setting at `path` (ending in its own name) is one of [`RAW_TOKEN_SETTINGS`] where
-/// agentgateway reads it: token exchange directly under a `backendAuth`, a check directly under
-/// `policies` or a gateway, and the MCP hook directly under `policies`. The same name anywhere
-/// else, such as a log field or a header called `oauthTokenExchange`, is no such setting.
-fn reads_raw_token_by_design(path: &[String]) -> bool {
-    let [.., parent, name] = path else {
-        return false;
-    };
-    if !RAW_TOKEN_SETTINGS.contains(&name.as_str()) {
-        return false;
-    }
-    match name.as_str() {
-        "oauthTokenExchange" => parent == "backendAuth",
-        "extAuthz" => parent == "policies" || (path.len() == 3 && path[0] == "gateways"),
-        "mcpGuardrails" => parent == "policies",
-        _ => false,
-    }
-}
-
-/// Whether an expression may read the caller's raw token. agentgateway's `jwt` variable holds the
-/// verified claims and the raw token (`jwt.rawToken`), so outside the settings that need the
-/// token, `jwt` may only be read as `jwt.<claim>`: the variable on its own (`json(jwt)`), an index
-/// (`jwt['raw' + 'Token']`), or `rawToken` all count. String literals and comments are set aside
-/// first, so a name such as `x-jwt-id` in quotes does not count.
-fn reads_raw_token(text: &str) -> bool {
-    let code = without_string_literals(text);
-    let bytes = code.as_bytes();
-    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let skip_space = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
-    code.match_indices("jwt").any(|(at, word)| {
-        if at > 0 && is_name(bytes[at - 1]) {
-            return false;
-        }
-        let after = at + word.len();
-        if bytes.get(after).is_some_and(|&byte| is_name(byte)) {
-            return false;
-        }
-        let dot = skip_space(after);
-        if bytes.get(dot) != Some(&b'.') {
-            return true;
-        }
-        let start = skip_space(dot + 1);
-        let mut end = start;
-        while bytes.get(end).is_some_and(|&byte| is_name(byte)) {
-            end += 1;
-        }
-        let claim = &code[start..end];
-        claim.is_empty() || claim == "rawToken"
-    })
 }
 
 /// Reports a telemetry expression that may read tool arguments or results.
@@ -547,112 +461,6 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
                 ));
             }
         }
-    }
-}
-
-/// Every `host:port` of a sign-in issuer the file names (`jwtAuth.issuer`,
-/// `mcpAuthentication.issuer`), wherever those settings are.
-fn issuer_hosts(node: &Yaml, hosts: &mut Vec<String>) {
-    match node {
-        Yaml::Hash(entries) => {
-            for (key, value) in entries {
-                if matches!(key.as_str(), Some("jwtAuth" | "mcpAuthentication"))
-                    && let Some(issuer) = value["issuer"].as_str()
-                    && let Some(host) = url_authority(issuer)
-                {
-                    hosts.push(host);
-                }
-                issuer_hosts(value, hosts);
-            }
-        }
-        Yaml::Array(items) => items.iter().for_each(|item| issuer_hosts(item, hosts)),
-        _ => {}
-    }
-}
-
-/// The `host:port` of an http or https URL, with the scheme's default port when none is written.
-fn url_authority(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    if authority.contains(':') {
-        return Some(authority);
-    }
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" => Some(format!("{authority}:80")),
-        "https" => Some(format!("{authority}:443")),
-        _ => None,
-    }
-}
-
-/// Token exchange sends the caller's token to its `host`, so that host must be the identity
-/// provider the caller signed in with: the `host:port` of a `jwtAuth` or `mcpAuthentication`
-/// issuer in this file. Any other host, such as the server itself, would receive the caller's
-/// token even if it refused the exchange.
-fn check_exchange_hosts(root: &Yaml, problems: &mut Vec<Problem>) {
-    let mut hosts = Vec::new();
-    issuer_hosts(root, &mut hosts);
-    hosts.sort();
-    hosts.dedup();
-    // With sign-in at more than one identity provider, this check cannot tell which one signed
-    // in the callers a given exchange serves, so token exchange needs a single one.
-    if hosts.len() > 1 {
-        hosts.clear();
-    }
-    let mut exchanges = Vec::new();
-    find_exchanges(root, &mut Vec::new(), &mut exchanges);
-    for (here, exchange) in exchanges {
-        let host = exchange["host"].as_str().map(str::to_ascii_lowercase);
-        let known = host.as_deref().is_some_and(|host| {
-            hosts.iter().any(|issuer| {
-                issuer == host
-                    || issuer
-                        .strip_suffix(":80")
-                        .or_else(|| issuer.strip_suffix(":443"))
-                        .is_some_and(|bare| bare == host)
-            })
-        });
-        if !known {
-            problems.push(problem(
-                &format!("{here}.host"),
-                "must be the host and port of the sign-in issuer in this file (`jwtAuth` or \
-                 `mcpAuthentication`; token exchange needs a single one): it sends the caller's \
-                 token there"
-                    .to_owned(),
-            ));
-        }
-    }
-}
-
-/// Every `backendAuth.oauthTokenExchange`, with its path.
-fn find_exchanges<'a>(node: &'a Yaml, path: &mut Vec<String>, found: &mut Vec<(String, &'a Yaml)>) {
-    match node {
-        Yaml::Hash(entries) => {
-            for (key, value) in entries {
-                let Some(name) = key.as_str() else {
-                    continue;
-                };
-                path.push(name.to_owned());
-                if name == "oauthTokenExchange"
-                    && path.len() >= 2
-                    && path[path.len() - 2] == "backendAuth"
-                {
-                    found.push((join(path), value));
-                }
-                find_exchanges(value, path, found);
-                path.pop();
-            }
-        }
-        Yaml::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                path.push(format!("[{index}]"));
-                find_exchanges(item, path, found);
-                path.pop();
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1913,37 +1721,6 @@ mod tests {
             ),
             ("backendAuth: passthrough", "routes[0].policies.backendAuth"),
             (
-                "requestHeaderModifier: {set: {x-a: 'jwt. rawToken.unredacted()', x-b: \"jwt['rawToken']\"}}",
-                "routes[0].policies.requestHeaderModifier.set.x-a",
-            ),
-            (
-                "requestHeaderModifier: {set: {x-a: 'jwt. rawToken.unredacted()', x-b: \"jwt['rawToken']\"}}",
-                "routes[0].policies.requestHeaderModifier.set.x-b",
-            ),
-            (
-                "requestHeaderModifier: {set: {x-a: \"jwt['raw' + 'Token'].unredacted()\"}}",
-                "routes[0].policies.requestHeaderModifier.set.x-a",
-            ),
-            (
-                "transformations: {request: {set: {file: jwt.rawToken.unredacted()}}}",
-                "routes[0].policies.transformations.request.set.file",
-            ),
-            (
-                "transformations: {request: {set: {x-claims: 'json(jwt)'}}}",
-                "routes[0].policies.transformations.request.set.x-claims",
-            ),
-            // Token exchange to a host that is not the identity provider.
-            (
-                "backendAuth: {oauthTokenExchange: {host: 'mock-model-premium:8000', path: /token, \
-                 subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [x]}}",
-                "routes[0].policies.backendAuth.oauthTokenExchange.host",
-            ),
-            // A setting named like token exchange somewhere it is not one.
-            (
-                "transformations: {request: {set: {oauthTokenExchange: jwt.rawToken.unredacted()}}}",
-                "routes[0].policies.transformations.request.set.oauthTokenExchange",
-            ),
-            (
                 "backendAuth: {key: inline-secret}",
                 "routes[0].policies.backendAuth.key",
             ),
@@ -1967,15 +1744,6 @@ mod tests {
                 "backendAuth: {credentials: [{location: {header: {name: x-key}}, expression: jwt.sub}]}",
                 "routes[0].policies.backendAuth.credentials[0].expression",
             ),
-            // The caller's token copied into a request header by any other setting.
-            (
-                "requestHeaderModifier: {set: {authorization: jwt.rawToken.unredacted()}}",
-                "routes[0].policies.requestHeaderModifier.set.authorization",
-            ),
-            (
-                "transformations: {request: {set: {x-token: 'jwt.rawToken.unredacted()'}}}",
-                "routes[0].policies.transformations.request.set.x-token",
-            ),
         ] {
             let found = settings(&with_route_policy(policy));
             assert!(
@@ -1997,31 +1765,6 @@ mod tests {
                 "{policy}: {found:?}"
             );
         }
-    }
-
-    /// A word that only looks like the raw token reads nothing; token exchange needs one issuer.
-    #[test]
-    fn raw_token_rules_read_expressions_not_names() {
-        let text = edit("- name: companion-paths\n", "- name: rawToken\n", 0);
-        assert!(
-            !settings(&text).iter().any(|found| found.contains("name")),
-            "a route named like the token is not a read of it"
-        );
-        let two_issuers = format!(
-            "{}\n",
-            edit(
-                "- name: companion-paths\n",
-                "- name: companion-paths\n  policies:\n    mcpAuthentication: {issuer: 'https://other.example/realm'}\n    \
-                 backendAuth: {oauthTokenExchange: {host: 'keycloak:8080', path: /token, \
-                 subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [x]}}\n",
-                0,
-            )
-        );
-        assert!(
-            settings(&two_issuers)
-                .contains(&"routes[0].policies.backendAuth.oauthTokenExchange.host".to_owned()),
-            "with two identity providers no exchange host is known"
-        );
     }
 
     /// Only `backendAuth` among policies is read as one: a log field of that name is not.

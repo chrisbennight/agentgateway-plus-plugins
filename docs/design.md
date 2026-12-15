@@ -541,10 +541,7 @@ end in `companion::mcp`, which runs one server of each kind):
 
 - **Token exchange** (RFC 8693) for a server that trusts the same identity provider: the target's
   `backendAuth.oauthTokenExchange` exchanges the caller's token for one issued for the server's
-  audience, which names the user. The configuration check requires the exchange's host to be
-  the host and port of the sign-in issuer in the file (and allows exchange only when the file
-  has a single one), since the caller's token is sent there.
-  Delegation (`act`) follows #84.
+  audience, which names the user. Delegation (`act`) follows #84.
 - **Stored key** for an external server that accepts only a bearer token or API key: the
   target's `backendAuth.key` reads it from a file, which the deployment mounts from its secret
   store. agentgateway removes the caller's token before forwarding, sends the key only to that
@@ -552,10 +549,10 @@ end in `companion::mcp`, which runs one server of each kind):
   approved copy any local user can read) or computed from the request, and refuses a target
   sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
   skipping certificate checks.
-- **Never the caller's token.** The configuration check refuses `backendAuth.passthrough` on
-  every backend; and outside token exchange and the companion service's checks, `jwt` may only
-  be read as `jwt.<claim>` (never `jwt` itself, an index into it, or `jwt.rawToken`), so no
-  header, transformation, or log can copy the caller's token.
+- **Never the caller's token.** agentgateway removes the caller's token before forwarding, and
+  the configuration check refuses `backendAuth.passthrough` on every backend. Keeping other
+  settings (header changes, transformations, log fields) from copying the token, and tying token
+  exchange to the sign-in issuer, is tracked in #118.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any
 server (refusing any call no policy permits), and the audit log records the caller of each call.
