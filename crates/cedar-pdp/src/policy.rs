@@ -21,6 +21,7 @@
 //! conditions on the arguments can never all hold). It only decides what a caller is shown;
 //! every call is decided with the loaded policies and its own arguments.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -142,6 +143,8 @@ pub struct PolicyStore {
     policies: PolicySet,
     /// The policies that decide whether a tool could be permitted (see the module documentation).
     could_permit: PolicySet,
+    /// The permits among them that lost conditions.
+    loosened: HashSet<PolicyId>,
     version: String,
     authorizer: Authorizer,
     warnings: Vec<String>,
@@ -261,12 +264,16 @@ impl PolicyStore {
         if !problems.is_empty() {
             return Err(LoadError(problems.join("\n")));
         }
-        let could_permit = could_permit_policies(&policies)?;
+        let CouldPermit {
+            policies: could_permit,
+            loosened,
+        } = could_permit_policies(&policies)?;
 
         Ok(Self {
             schema,
             policies,
             could_permit,
+            loosened,
             version,
             authorizer: Authorizer::new(),
             warnings,
@@ -292,16 +299,7 @@ impl PolicyStore {
     /// request that cannot be mapped, a policy that fails to evaluate, or no permitting policy.
     /// Every decision carries the policy version and a reason code.
     pub fn decide(&self, request: Evaluation<'_>) -> Decision {
-        self.decide_asked(request, mapping::Asked::Alone)
-    }
-
-    /// Answers one entry of a batch, as [`Self::decide`] does a question asked alone.
-    pub fn decide_in_batch(&self, request: Evaluation<'_>) -> Decision {
-        self.decide_asked(request, mapping::Asked::InBatch)
-    }
-
-    fn decide_asked(&self, request: Evaluation<'_>, asked: mapping::Asked) -> Decision {
-        let query = match mapping::to_cedar_asked(request, &self.schema, asked) {
+        let query = match mapping::to_cedar(request, &self.schema) {
             Ok(query) => query,
             // Only the fixed message is returned; Cedar's detail can quote request values.
             Err(error) => {
@@ -320,9 +318,9 @@ impl PolicyStore {
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. That could
         // turn a failing forbid into an allow, so any evaluation error denies the request. When
-        // asking whether a tool could be permitted, a permit that lost the conditions guarding
-        // the rest can fail where the policy as written would not; skipping it, as Cedar does,
-        // only leaves the question to the other permits, so only a failing forbid denies.
+        // asking whether a tool could be permitted, a permit that lost conditions can fail where
+        // the policy as written would not (the part guarding the rest was left out); skipping
+        // it, as Cedar does, only leaves the question to the other permits.
         let mut failed: Vec<String> = diagnostics
             .errors()
             .map(|error| match error {
@@ -330,12 +328,7 @@ impl PolicyStore {
                     error.policy_id().clone()
                 }
             })
-            .filter(|id| {
-                !query.could_permit
-                    || policies
-                        .policy(id)
-                        .is_none_or(|policy| policy.effect() == Effect::Forbid)
-            })
+            .filter(|id| !(query.could_permit && self.loosened.contains(id)))
             .map(|id| id.to_string())
             .collect();
         if !failed.is_empty() {
@@ -425,8 +418,9 @@ pub fn policy_version(schema: &SourceFile, policies: &[SourceFile]) -> String {
 
 /// The policies that decide whether a tool could be permitted for some arguments (see the module
 /// documentation).
-fn could_permit_policies(policies: &PolicySet) -> Result<PolicySet, LoadError> {
+fn could_permit_policies(policies: &PolicySet) -> Result<CouldPermit, LoadError> {
     let mut derived = PolicySet::new();
+    let mut changed = HashSet::new();
     for policy in policies.policies() {
         let id = policy.id();
         let internal = |what: &dyn fmt::Display| {
@@ -438,9 +432,9 @@ fn could_permit_policies(policies: &PolicySet) -> Result<PolicySet, LoadError> {
         let Some(Value::Array(conditions)) = json.get_mut("conditions") else {
             return Err(internal(&"its JSON form has no conditions list"));
         };
-        let before = conditions.clone();
-        conditions.retain_mut(without_context);
-        if *conditions == before {
+        // Decided on what the policy says, never on how its JSON form is grouped: a policy that
+        // does not read the context is kept exactly as written.
+        if !conditions.iter().any(reads_context) {
             derived
                 .add(policy.clone())
                 .map_err(|error| internal(&error))?;
@@ -449,11 +443,23 @@ fn could_permit_policies(policies: &PolicySet) -> Result<PolicySet, LoadError> {
         if policy.effect() == Effect::Forbid {
             continue;
         }
+        conditions.retain_mut(without_context);
         let loosened =
             Policy::from_json(Some(id.clone()), json).map_err(|error| internal(&error))?;
         derived.add(loosened).map_err(|error| internal(&error))?;
+        changed.insert(id.clone());
     }
-    Ok(derived)
+    Ok(CouldPermit {
+        policies: derived,
+        loosened: changed,
+    })
+}
+
+/// The policies that decide whether a tool could be permitted, and which of them are permits
+/// that lost conditions.
+struct CouldPermit {
+    policies: PolicySet,
+    loosened: HashSet<PolicyId>,
 }
 
 /// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so it reads nothing
@@ -1005,8 +1011,8 @@ mod tests {
             !decide(&body).decision,
             "a caller without the role is not shown"
         );
-        // `team-write` keeps `principal.team == "eng"` without its guard: for a caller with no
-        // team it fails, which only leaves the question to the other permits.
+        // A caller with no team: `team-write` keeps its guard `principal has team`, which only
+        // reads the caller, so it does not apply.
         body["action"]["name"] = json!("write");
         body["subject"]["properties"] = json!({"roles": []});
         let decision = decide(&body);
@@ -1022,22 +1028,31 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_call_with_arguments_is_asked_alone() {
+    fn a_tool_call_in_a_batch_needs_a_context_of_its_own() {
         let store = tool_store(r#"permit (principal, action, resource == McpServer::"files");"#);
-        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
+        let batch: crate::authzen::EvaluationsRequest = serde_json::from_value(json!({
             "subject": {"type": "user", "id": "issuer|someone"},
-            "action": {"name": "read"},
             "resource": {"type": "mcp_server", "id": "files"},
-            "context": {"input": {"path": "/a"}},
+            "context": {"input": {"path": "/shared"}},
+            "evaluations": [
+                {"action": {"name": "read"}},
+                {"action": {"name": "read"}, "context": {"input": {"path": "/own"}}},
+                {"action": {"name": "read"}, "context": {}},
+            ],
         }))
         .expect("request");
-        assert!(store.decide(request.view()).decision);
-        let in_batch = store.decide_in_batch(request.view());
-        assert!(!in_batch.decision);
-        assert_eq!(reason(&in_batch), "unmappable_request");
-        let mut listing = request.clone();
-        listing.context = None;
-        assert!(store.decide_in_batch(listing.view()).decision);
+        let crate::authzen::ExpandedRequest::Batch { entries, .. } = batch.expand().expect("valid")
+        else {
+            panic!("a batch");
+        };
+        let decisions: Vec<Decision> = entries
+            .into_iter()
+            .map(|entry| store.decide(entry))
+            .collect();
+        assert!(!decisions[0].decision, "the shared context is not read");
+        assert_eq!(reason(&decisions[0]), "unmappable_request");
+        assert!(decisions[1].decision);
+        assert!(decisions[2].decision, "a question without arguments");
     }
 
     #[test]
@@ -1344,5 +1359,37 @@ mod tests {
         assert_eq!(line_and_column("ab\ncd", 0), (1, 1));
         assert_eq!(line_and_column("ab\ncd", 4), (2, 2));
         assert_eq!(line_and_column("ab", 99), (1, 3));
+    }
+}
+
+#[cfg(test)]
+mod derived_tests {
+    use super::*;
+
+    /// A policy that reads no context is kept exactly as written, however its conditions are
+    /// grouped, so a forbid on the caller alone always hides the tool.
+    #[test]
+    fn a_policy_without_context_is_kept_as_written() {
+        let policies: PolicySet = r#"
+            @id("deny-contractors")
+            forbid (principal, action, resource)
+            when { principal has team && (principal.team == "x" && principal.roles.contains("c")) };
+            @id("broken")
+            permit (principal, action, resource) when { 1 + 9223372036854775807 > 0 };
+        "#
+        .parse()
+        .expect("policies");
+        let derived = could_permit_policies(&policies).expect("derived");
+        assert_eq!(derived.policies.policies().count(), 2);
+        assert!(derived.loosened.is_empty());
+        for policy in policies.policies() {
+            assert_eq!(
+                derived
+                    .policies
+                    .policy(policy.id())
+                    .map(ToString::to_string),
+                Some(policy.to_string())
+            );
+        }
     }
 }

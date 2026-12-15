@@ -43,6 +43,7 @@
 //! denial.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use cedar_policy::{
     Context, Entities, Entity, EntityId, EntityTypeName, EntityUid, Request, RestrictedExpression,
@@ -121,25 +122,6 @@ fn schema_mismatch(message: &str, error: &dyn std::error::Error) -> MappingError
 
 /// Maps an AuthZEN request to Cedar and checks the result against the schema.
 pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, MappingError> {
-    to_cedar_asked(request, schema, Asked::Alone)
-}
-
-/// How a question was asked: alone, or as one entry of a batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asked {
-    Alone,
-    /// One entry of a batch. A tool call (a tool question with arguments) must be asked alone:
-    /// entries can share one context, and reading the same large arguments for each of up to
-    /// 1,000 entries would cost far more than the request's size suggests.
-    InBatch,
-}
-
-/// Maps a question asked as `asked` (see [`to_cedar`]).
-pub fn to_cedar_asked(
-    request: Evaluation<'_>,
-    schema: &Schema,
-    asked: Asked,
-) -> Result<CedarQuery, MappingError> {
     let subject = request.subject;
     if subject.kind != SUBJECT_TYPE {
         return Err("subject type must be \"user\"".into());
@@ -154,7 +136,7 @@ pub fn to_cedar_asked(
 
     let (user_uid, mut entities) = user_entities(subject, team, organization, &roles)?;
     if request.resource.kind == MCP_SERVER_RESOURCE_TYPE {
-        return tool_query(request, schema, user_uid, entities, asked);
+        return tool_query(request, schema, user_uid, entities);
     }
 
     let action_name = request.action.name.as_str();
@@ -266,7 +248,6 @@ fn tool_query(
     schema: &Schema,
     user_uid: EntityUid,
     mut entities: Vec<Entity>,
-    asked: Asked,
 ) -> Result<CedarQuery, MappingError> {
     let server = request.resource.id.as_str();
     if server.is_empty() {
@@ -296,8 +277,11 @@ fn tool_query(
             }
         },
     };
-    if input.is_some() && asked == Asked::InBatch {
-        return Err("a tool call with arguments must be asked alone, not in a batch".into());
+    // A batch's top-level context is shared by every entry without its own: reading the same
+    // arguments for each of up to 1,000 entries would cost far more than the request's size
+    // suggests, so a tool call takes its arguments only from a context of its own.
+    if input.is_some() && request.shared_context {
+        return Err("a tool call in a batch must carry its own context".into());
     }
 
     let server_uid = uid(MCP_SERVER, server);
@@ -333,17 +317,15 @@ fn tool_query(
 /// The actions the schema declares for principal `User` and resource `McpServer`: one per tool.
 pub fn tool_actions(schema: &Schema) -> impl Iterator<Item = &EntityUid> {
     // The type names are fixed identifiers defined in this module, so parsing cannot fail.
-    let user: EntityTypeName = USER.parse().expect("valid Cedar type name");
-    let server: EntityTypeName = MCP_SERVER.parse().expect("valid Cedar type name");
-    let declared = schema.entity_types().any(|name| *name == server);
-    let actions: Vec<&EntityUid> = if declared {
-        schema
-            .actions_for_principal_and_resource(&user, &server)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    actions.into_iter()
+    static USER_TYPE: LazyLock<EntityTypeName> =
+        LazyLock::new(|| USER.parse().expect("valid Cedar type name"));
+    static SERVER_TYPE: LazyLock<EntityTypeName> =
+        LazyLock::new(|| MCP_SERVER.parse().expect("valid Cedar type name"));
+    let declared = schema.entity_types().any(|name| *name == *SERVER_TYPE);
+    declared
+        .then(|| schema.actions_for_principal_and_resource(&USER_TYPE, &SERVER_TYPE))
+        .into_iter()
+        .flatten()
 }
 
 /// Checks at startup that the schema accepts every shape of request the mapping can produce.
@@ -403,6 +385,7 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
             action: &action,
             resource: &resource,
             context: None,
+            shared_context: false,
         };
         to_cedar(request, schema).map_err(|error| {
             let detail = error.schema_detail.unwrap_or_default();
@@ -430,6 +413,7 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
                 action: &action,
                 resource: &resource,
                 context: None,
+                shared_context: false,
             };
             to_cedar(request, schema).map_err(|error| {
                 let detail = error.schema_detail.unwrap_or_default();

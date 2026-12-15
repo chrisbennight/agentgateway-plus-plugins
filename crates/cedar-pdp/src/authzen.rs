@@ -108,6 +108,8 @@ pub struct Evaluation<'a> {
     pub action: &'a Action,
     pub resource: &'a Resource,
     pub context: Option<&'a Map<String, Value>>,
+    /// Whether the context is the batch's top-level one, shared by every entry without its own.
+    pub shared_context: bool,
 }
 
 impl EvaluationRequest {
@@ -118,6 +120,7 @@ impl EvaluationRequest {
             action: &self.action,
             resource: &self.resource,
             context: self.context.as_ref(),
+            shared_context: false,
         }
     }
 }
@@ -161,6 +164,7 @@ impl EvaluationsRequest {
                     .as_ref()
                     .ok_or("missing required field: resource")?,
                 context: self.context.as_ref(),
+                shared_context: false,
             }));
         }
         if items.len() > MAX_EVALUATIONS {
@@ -195,6 +199,7 @@ impl EvaluationsRequest {
                         .or(self.resource.as_ref())
                         .ok_or_else(|| missing("resource"))?,
                     context: item.context.as_ref().or(self.context.as_ref()),
+                    shared_context: item.context.is_none() && self.context.is_some(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
