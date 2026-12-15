@@ -408,6 +408,34 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   or unreachable service gets every request refused with 403, signed in or not; tested), and must
   never be configured with a failure mode that allows them; the configuration check must require it rather than strict
   mode. The admin port is bound to localhost.
+- **Request types beyond chat and embeddings** (tested in `request_types`, behaviour tests, with
+  a `custom` provider in the routes form and `policies.ai.routes` naming each path's API type;
+  `detect` for images, speech and transcription, which have no API type of their own). Each
+  request reaches the server with the same body, uploads byte for byte, and the server check sees
+  agentgateway's parsed model (`llm.requestModel`) from the JSON body or, for multipart uploads,
+  the `model` form field. Choosing the server group stays with the gateway check (see
+  [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)),
+  which reads the model of a JSON body as for chat; a multipart field it cannot read yet. What
+  agentgateway reports and prices differs by type:
+  - **Responses API**, unary and streaming: passed through to `/v1/responses`; the token usage is
+    read from the reply (from `response.completed` when streaming) and priced at the token rates.
+    To a provider that accepts only chat completions (as the example's `custom` providers do)
+    agentgateway translates it into a chat completion and the reply back into the Responses
+    format, unary and streaming, and prices the chat completion's usage. A translated stream names
+    every event `event` in its `event:` lines instead of the event's type; the type is still in
+    each `data:` line, which is what the OpenAI SDKs read.
+  - **Image generation and edits**: the token usage the reply reports (as `gpt-image-1` reports
+    it) is priced at the input and output token rates, image tokens included. agentgateway's
+    price list has no per-image rate.
+  - **Speech**: the reply is audio with no usage, so agentgateway reports a cost of zero even for
+    a priced model. Speech can only be priced by counting the input text.
+  - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
+    does) is priced per minute of audio (`rates.perAudioMinute`).
+  - **Realtime** over WebSocket: the upgrade passes through with the model in the query string,
+    which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
+    check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
+    writes the session's one record when the connection closes, so a session with several
+    responses is under-reported, and nothing is reported while it runs.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first and follows
