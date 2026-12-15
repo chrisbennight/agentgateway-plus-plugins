@@ -533,6 +533,29 @@ companion service, and the example Cedar policies: `companion::mcp`).
   telemetry expression may read tool arguments or results. The companion service records the
   caller, server, tool, and decision, never arguments or results.
 
+
+## Credentials for MCP servers
+
+Each MCP server receives a credential issued for it, never the caller's own token (tested end to
+end in `companion::mcp`, which runs one server of each kind):
+
+- **Token exchange** (RFC 8693) for a server that trusts the same identity provider: the target's
+  `backendAuth.oauthTokenExchange` exchanges the caller's token for one issued for the server's
+  audience, which names the user. Delegation (`act`) follows #84.
+- **Stored key** for an external server that accepts only a bearer token or API key: the
+  target's `backendAuth.key` reads it from a file, which the deployment mounts from its secret
+  store. agentgateway removes the caller's token before forwarding, sends the key only to that
+  server, and never logs it. The configuration check refuses a key written into the file (whose
+  approved copy any local user can read) or computed from the request, and refuses a target
+  sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
+  skipping certificate checks.
+- **Never the caller's token.** The configuration check refuses `backendAuth.passthrough` on
+  every backend, and any setting that reads `jwt.rawToken` other than token exchange and the
+  companion service's checks, so no header or transformation can copy the caller's token.
+
+A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any
+server (refusing any call no policy permits), and the audit log records the caller of each call.
+
 ## Sending each model to its own server group
 
 All model requests use one address. agentgateway runs listener-level (gateway-phase) policies

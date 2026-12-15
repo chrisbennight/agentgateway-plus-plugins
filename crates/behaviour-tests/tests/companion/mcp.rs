@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::McpServer;
 use behaviour_tests::wait::poll_until;
 use companion::config::{CedarSettings, Policy};
@@ -36,7 +36,21 @@ struct Slice {
     issuer: TokenIssuer,
     docs: McpServer,
     tickets: McpServer,
+    /// The stored key the tickets server is sent.
+    tickets_key: String,
     gateway: Gateway,
+}
+
+/// The audience docs' exchanged tokens are issued for.
+const DOCS_AUDIENCE: &str = "docs-audience";
+/// The file, in the gateway's configuration directory, holding the tickets server's key.
+const TICKETS_KEY_FILE: &str = "tickets.key";
+
+/// 32 random bytes as hexadecimal: a session key or a stored key for a throwaway gateway.
+fn random_hex() -> String {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).expect("random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Drop for Slice {
@@ -102,14 +116,31 @@ impl Slice {
         });
         // A session key, as a deployment must set: without one agentgateway accepts session ids
         // the client made up. A fresh random key for this throwaway gateway.
-        let mut key = [0_u8; 32];
-        getrandom::fill(&mut key).expect("random key");
-        let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-        let gateway = Gateway::start(json!({
-            "config": {"session": {"key": key}},
-            "gateways": {"default": {"port": LISTENER_PORT}},
-            "routes": [mcp_route(&[&docs, &tickets], Value::Null, policies)],
-        }))
+        let key = random_hex();
+        // Each server gets a credential of its own: docs trusts the same identity provider and
+        // gets a token exchanged for its audience; tickets gets a stored key, read from a file
+        // as a deployment mounts it from its secret store (a fresh random one here).
+        let mut route = mcp_route(&[&docs, &tickets], Value::Null, policies);
+        route["backends"][0]["mcp"]["targets"][0]["policies"] = json!({"backendAuth": {
+            "oauthTokenExchange": {
+                "host": issuer.address_from_gateway(),
+                "path": TOKEN_PATH,
+                "subjectToken": {"source": {"expression": "jwt.rawToken.unredacted()"}},
+                "audiences": [DOCS_AUDIENCE],
+            },
+        }});
+        route["backends"][0]["mcp"]["targets"][1]["policies"] = json!({"backendAuth": {
+            "key": {"file": format!("/etc/agentgateway/{TICKETS_KEY_FILE}")},
+        }});
+        let tickets_key = random_hex();
+        let gateway = Gateway::start_with_files(
+            json!({
+                "config": {"session": {"key": key}},
+                "gateways": {"default": {"port": LISTENER_PORT}},
+                "routes": [route],
+            }),
+            &[(TICKETS_KEY_FILE, tickets_key.as_bytes())],
+        )
         .await
         .expect("gateway");
         Self {
@@ -120,6 +151,7 @@ impl Slice {
             issuer,
             docs,
             tickets,
+            tickets_key,
             gateway,
         }
     }
@@ -246,6 +278,67 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         slice.docs.result_text("search")
     );
 
+    // Each server got its own credential on every request, never a caller's token: tickets its
+    // stored key, docs a token exchanged for its audience from the caller's token. Compared
+    // without assert_eq!, so a failure does not print credentials.
+    let authorizations = |server: &McpServer| -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|request| {
+                let values: Vec<_> = request.headers.get_all("authorization").iter().collect();
+                assert!(values.len() == 1, "{} got one credential", server.name());
+                values[0].to_str().unwrap_or_default().to_owned()
+            })
+            .collect()
+    };
+    let stored = format!("Bearer {}", slice.tickets_key);
+    assert!(
+        authorizations(&slice.tickets)
+            .iter()
+            .all(|value| *value == stored),
+        "tickets did not get exactly its stored key"
+    );
+    let exchanges = slice.issuer.exchanges();
+    assert!(
+        exchanges
+            .iter()
+            .all(|exchange| exchange.audiences == [DOCS_AUDIENCE]),
+        "an exchange asked for another audience"
+    );
+    let issued: Vec<String> = exchanges
+        .iter()
+        .filter_map(|exchange| exchange.issued_token.as_deref())
+        .map(|token| format!("Bearer {token}"))
+        .collect();
+    assert!(
+        authorizations(&slice.docs)
+            .iter()
+            .all(|value| issued.contains(value)),
+        "docs got a credential that was not exchanged for it"
+    );
+    for caller in [&support, &platform] {
+        assert!(
+            exchanges
+                .iter()
+                .any(|exchange| exchange.subject_token.as_deref() == Some(caller.as_str())),
+            "a caller's token was not exchanged"
+        );
+        for server in [&slice.docs, &slice.tickets] {
+            for request in server.requests() {
+                assert!(
+                    request
+                        .headers
+                        .values()
+                        .all(|value| !String::from_utf8_lossy(value.as_bytes())
+                            .contains(caller.as_str())),
+                    "a caller's token reached {}",
+                    server.name()
+                );
+            }
+        }
+    }
+
     // Every decision is recorded, naming the caller, server, and tool, without the arguments.
     let records = slice.audit().await;
     let calls: Vec<(Option<&str>, Option<&str>, bool)> = records
@@ -267,6 +360,20 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             (Some("docs"), Some("search"), false),
             (Some("docs"), Some("search"), true),
         ]
+    );
+    // Calls to the stored-key server are recorded under the caller who made them, though the
+    // server only ever sees the gateway's key.
+    let ticket_callers: Vec<&str> = records
+        .iter()
+        .filter(|row| {
+            row.action.as_deref() == Some("tools/call") && row.server.as_deref() == Some("tickets")
+        })
+        .filter_map(|row| row.user.as_deref())
+        .map(|user| user.rsplit('#').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        ticket_callers,
+        ["dave", "dave", "dave", "dave", "dave", "alice"]
     );
     let hijacked: Vec<&AuditRow> = records
         .iter()

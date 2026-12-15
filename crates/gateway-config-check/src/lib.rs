@@ -38,6 +38,11 @@
 //! - no logging, tracing, or metrics expression reads MCP tool arguments or results (see
 //!   [`MCP_NAMES`] for what such an expression may read, and never the request or response
 //!   body);
+//! - no server is ever sent the caller's own token: no `backendAuth.passthrough`, and no setting
+//!   reads `jwt.rawToken` except token exchange and the companion service's checks; a stored key
+//!   (`backendAuth.key`, `credentials[].key`) is a file mounted from the secret store, never
+//!   written here or computed from the request, and an MCP server sent one is reached over
+//!   verified HTTPS;
 //! - no environment references (`$NAME`), which agentgateway replaces before reading the file,
 //!   so this check could not know what they become;
 //! - every gateway serves HTTP on its own port, with no `listeners` (whose routes and sign-in
@@ -194,7 +199,20 @@ struct Within {
     /// Inside one of their maps of expressions whose values are written into logs, traces, or
     /// metric labels (see [`TELEMETRY_FIELDS`]).
     telemetry_fields: bool,
+    /// Inside a setting that may read the caller's raw token (see [`RAW_TOKEN_SETTINGS`]).
+    raw_token_allowed: bool,
 }
+
+/// The settings that may read the caller's raw token (`jwt.rawToken`): token exchange, which
+/// trades it for a token issued for one server, and the checks of the companion service, whose
+/// metadata expressions read only the token's type header (and must be exactly as written, see
+/// [`IDENTITY_METADATA`]). Anywhere else, reading it could send the caller's own token to a server.
+const RAW_TOKEN_SETTINGS: [&str; 4] = [
+    "oauthTokenExchange",
+    "crossAppAccess",
+    "extAuthz",
+    "mcpGuardrails",
+];
 
 /// The logging, tracing, and metrics settings, each under `config` or `frontendPolicies`.
 const TELEMETRY_SECTIONS: [&str; 5] = [
@@ -311,6 +329,12 @@ fn walk(
                 if name == "mcpGuardrails" {
                     check_guardrail_kinds(value, &here, problems);
                 }
+                if name == "backendAuth" {
+                    check_backend_auth(value, &here, problems);
+                }
+                if name == "mcp" {
+                    check_mcp_target_transport(value, &here, problems);
+                }
                 let telemetry = within.telemetry
                     || (TELEMETRY_SECTIONS.contains(&name)
                         && path.len() == 2
@@ -320,6 +344,8 @@ fn walk(
                     telemetry,
                     telemetry_fields: within.telemetry_fields
                         || (telemetry && TELEMETRY_FIELDS.contains(&name)),
+                    raw_token_allowed: within.raw_token_allowed
+                        || RAW_TOKEN_SETTINGS.contains(&name),
                 };
                 walk(value, path, inner, companion_check, problems);
                 path.pop();
@@ -339,25 +365,161 @@ fn walk(
         // Every expression of the telemetry settings counts, filters and sampling included, since
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
-        Yaml::String(text)
+        Yaml::String(text) => {
+            if !within.raw_token_allowed && text.contains("rawToken") {
+                problems.push(problem(
+                    &join(path),
+                    "must not read the caller's raw token (`jwt.rawToken`): outside token \
+                     exchange it could send the caller's own token to a server, which gets a \
+                     credential issued for it instead"
+                        .to_owned(),
+                ));
+            }
             if within.telemetry
                 && (within.telemetry_fields
                     || !path
                         .last()
                         .is_some_and(|key| TELEMETRY_ADDRESSES.contains(&key.as_str())))
-                && reads_tool_payload(text) =>
-        {
+                && reads_tool_payload(text)
+            {
+                telemetry_problem(path, problems);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Reports a telemetry expression that may read tool arguments or results.
+fn telemetry_problem(path: &[String], problems: &mut Vec<Problem>) {
+    problems.push(problem(
+        &join(path),
+        "must not read MCP tool arguments or results: they can hold personal data and secrets, \
+         so they are kept out of logs, traces, and metrics; of `mcp` read only mcp.methodName, \
+         mcp.sessionId, mcp.target, mcp.tool.name, mcp.tool.target, mcp.prompt, mcp.resource, \
+         or mcp.task, and never request.body or response.body"
+            .to_owned(),
+    ));
+}
+
+/// A stored credential is a file (`{file: <path>}`), which the deployment mounts from its secret
+/// store, so no usable secret is ever written in this file (whose approved copy any local user
+/// may read).
+fn is_file_reference(value: &Yaml) -> bool {
+    matches!(value, Yaml::Hash(entries) if entries.len() == 1)
+        && value["file"].as_str().is_some_and(|path| !path.is_empty())
+}
+
+/// What a server is sent: never the caller's own token (`passthrough`), and a stored key only
+/// from a file, never written in this file or computed from the request (an `expression`, which
+/// could copy a credential the caller sent). Token exchange and the cloud providers' own sign-in
+/// are left as they are.
+fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let Yaml::Hash(_) = auth else {
+        return;
+    };
+    if !auth["passthrough"].is_badvalue() {
+        problems.push(problem(
+            &format!("{base}.passthrough"),
+            "must not be set: it forwards the caller's own token to the server, which must \
+             receive a credential issued for it (token exchange) or a stored key"
+                .to_owned(),
+        ));
+    }
+    let key = &auth["key"];
+    match key {
+        Yaml::BadValue => {}
+        Yaml::Hash(_) if is_file_reference(key) => {}
+        Yaml::Hash(_) => {
+            if !key["expression"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{base}.key.expression"),
+                    "must not be set: a stored key comes from a file in the secret store, not \
+                     from the request"
+                        .to_owned(),
+                ));
+            }
+            if !is_file_reference(&key["value"]) && key["expression"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{base}.key.value"),
+                    "must be a file (`{file: <path>}`) mounted from the secret store, so no \
+                     usable key is written in this file"
+                        .to_owned(),
+                ));
+            }
+        }
+        _ => problems.push(problem(
+            &format!("{base}.key"),
+            "must be a file (`{file: <path>}`) mounted from the secret store, so no usable key \
+             is written in this file"
+                .to_owned(),
+        )),
+    }
+    if let Yaml::Array(credentials) = &auth["credentials"] {
+        for (index, credential) in credentials.iter().enumerate() {
+            let here = format!("{base}.credentials[{index}]");
+            if !credential["expression"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{here}.expression"),
+                    "must not be set: a stored credential comes from a file in the secret store, \
+                     not from the request"
+                        .to_owned(),
+                ));
+            }
+            let key = &credential["key"];
+            if !key.is_badvalue() && !is_file_reference(key) {
+                problems.push(problem(
+                    &format!("{here}.key"),
+                    "must be a file (`{file: <path>}`) mounted from the secret store, so no \
+                     usable key is written in this file"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// Whether a `backendAuth` sends a stored key.
+fn sends_stored_key(auth: &Yaml) -> bool {
+    !auth["key"].is_badvalue()
+        || matches!(&auth["credentials"], Yaml::Array(credentials)
+            if credentials.iter().any(|credential| !credential["key"].is_badvalue()))
+}
+
+/// An MCP server that is sent a stored key is reached only over HTTPS with its certificate
+/// checked: its host starts with `https://` or its policies set `backendTLS`, and that TLS does
+/// not skip verification (`insecure` or `insecureHost`).
+fn check_mcp_target_transport(mcp: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    let Yaml::Array(targets) = &mcp["targets"] else {
+        return;
+    };
+    for (index, target) in targets.iter().enumerate() {
+        let policies = &target["policies"];
+        if !sends_stored_key(&policies["backendAuth"]) {
+            continue;
+        }
+        let here = format!("{base}.targets[{index}]");
+        let tls = &policies["backendTLS"];
+        let https = ["mcp", "sse"].iter().any(|kind| {
+            target[*kind]["host"]
+                .as_str()
+                .is_some_and(|host| host.to_ascii_lowercase().starts_with("https://"))
+        });
+        if !https && tls.is_badvalue() {
             problems.push(problem(
-                &join(path),
-                "must not read MCP tool arguments or results: they can hold personal data and \
-                 secrets, so they are kept out of logs, traces, and metrics; of `mcp` read only \
-                 mcp.methodName, mcp.sessionId, mcp.target, mcp.tool.name, mcp.tool.target, \
-                 mcp.prompt, mcp.resource, or mcp.task, and never request.body or \
-                 response.body"
+                &here,
+                "sends a stored key, so it must be reached over HTTPS: write its host as \
+                 `https://...` or set `policies.backendTLS`"
                     .to_owned(),
             ));
         }
-        _ => {}
+        for insecure in ["insecure", "insecureHost"] {
+            if tls[insecure].as_bool() == Some(true) {
+                problems.push(problem(
+                    &format!("{here}.policies.backendTLS.{insecure}"),
+                    "must not be set: a server sent a stored key must prove who it is".to_owned(),
+                ));
+            }
+        }
     }
 }
 
@@ -1552,6 +1714,127 @@ mod tests {
             0,
             "only telemetry settings are read for tool arguments"
         );
+    }
+
+    fn with_route_policy(policy: &str) -> String {
+        edit(
+            "- name: companion-paths\n",
+            &format!("- name: companion-paths\n  policies:\n    {policy}\n"),
+            0,
+        )
+    }
+
+    /// A server never receives the caller's own token, and a stored key is a file from the
+    /// secret store, never written in the configuration or computed from the request.
+    #[test]
+    fn servers_get_their_own_credential_never_the_callers_token() {
+        for (policy, setting) in [
+            (
+                "backendAuth: {passthrough: {}}",
+                "routes[0].policies.backendAuth.passthrough",
+            ),
+            (
+                "backendAuth: {key: inline-secret}",
+                "routes[0].policies.backendAuth.key",
+            ),
+            (
+                "backendAuth: {key: {value: inline-secret}}",
+                "routes[0].policies.backendAuth.key.value",
+            ),
+            (
+                "backendAuth: {key: {expression: 'request.headers[\"x-key\"]'}}",
+                "routes[0].policies.backendAuth.key.expression",
+            ),
+            (
+                "backendAuth: {key: {expression: jwt.rawToken.unredacted()}}",
+                "routes[0].policies.backendAuth.key.expression",
+            ),
+            (
+                "backendAuth: {credentials: [{location: {header: {name: x-key}}, key: inline}]}",
+                "routes[0].policies.backendAuth.credentials[0].key",
+            ),
+            (
+                "backendAuth: {credentials: [{location: {header: {name: x-key}}, expression: jwt.sub}]}",
+                "routes[0].policies.backendAuth.credentials[0].expression",
+            ),
+            // The caller's token copied into a request header by any other setting.
+            (
+                "requestHeaderModifier: {set: {authorization: jwt.rawToken.unredacted()}}",
+                "routes[0].policies.requestHeaderModifier.set.authorization",
+            ),
+            (
+                "transformations: {request: {set: {x-token: 'jwt.rawToken.unredacted()'}}}",
+                "routes[0].policies.transformations.request.set.x-token",
+            ),
+        ] {
+            let found = settings(&with_route_policy(policy));
+            assert!(
+                found.iter().any(|found| found == setting),
+                "{policy}: {found:?}"
+            );
+        }
+        for policy in [
+            "backendAuth: {key: {file: /run/secrets/server-key}}",
+            "backendAuth: {key: {value: {file: /run/secrets/server-key}, location: {header: {name: x-api-key}}}}",
+            "backendAuth: {credentials: [{location: {header: {name: x-key}}, key: {file: /run/secrets/k}}]}",
+            "backendAuth: {oauthTokenExchange: {host: idp:8080, path: /token, \
+             subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [server]}}",
+        ] {
+            let found = settings(&with_route_policy(policy));
+            assert!(
+                !found.iter().any(|found| found.contains("backendAuth")),
+                "{policy}: {found:?}"
+            );
+        }
+    }
+
+    /// An MCP server sent a stored key is reached only over verified HTTPS.
+    #[test]
+    fn a_stored_key_goes_to_an_mcp_server_only_over_https() {
+        let backend = |target: &str| {
+            let text = edit(
+                "  - host: companion:9100",
+                &format!("  - mcp: {{targets: [{target}]}}"),
+                0,
+            );
+            settings(&text)
+        };
+        let key = "backendAuth: {key: {file: /run/secrets/k}}";
+        let plain = backend(&format!(
+            "{{name: tickets, mcp: {{host: 'http://tickets:8080/mcp'}}, policies: {{{key}}}}}"
+        ));
+        assert!(
+            plain.contains(&"routes[0].backends[0].mcp.targets[0]".to_owned()),
+            "{plain:?}"
+        );
+        let insecure = backend(&format!(
+            "{{name: tickets, mcp: {{host: 'https://tickets/mcp'}}, \
+             policies: {{{key}, backendTLS: {{insecure: true}}}}}}"
+        ));
+        assert!(
+            insecure.contains(
+                &"routes[0].backends[0].mcp.targets[0].policies.backendTLS.insecure".to_owned()
+            ),
+            "{insecure:?}"
+        );
+        for target in [
+            format!("{{name: tickets, mcp: {{host: 'https://tickets/mcp'}}, policies: {{{key}}}}}"),
+            format!(
+                "{{name: tickets, mcp: {{host: 'tickets:443'}}, policies: {{{key}, backendTLS: {{}}}}}}"
+            ),
+            // Token exchange may use plain HTTP inside the deployment's network.
+            "{name: docs, mcp: {host: 'http://docs:8080/mcp'}}".to_owned(),
+        ] {
+            let found = backend(&target);
+            assert!(
+                // Only the refusal of every MCP setting, until MCP is served.
+                !found.iter().any(|found| {
+                    found.starts_with("routes[0].backends[0].mcp.targets")
+                        && !found.ends_with("].mcp")
+                }),
+                "{target}: {found:?}"
+            );
+        }
     }
 
     /// agentgateway replaces environment references before reading the file, so the check cannot
