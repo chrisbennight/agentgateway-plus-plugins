@@ -115,21 +115,7 @@ async fn handle(
         if !streaming {
             return Json(response).into_response();
         }
-        let events = [
-            json!({"type": "response.created",
-                "response": {"id": "resp_fake", "status": "in_progress", "model": model}}),
-            json!({"type": "response.output_text.delta", "delta": "Hello"}),
-            json!({"type": "response.completed", "response": response}),
-        ];
-        let stream: String = events
-            .iter()
-            .map(|event| {
-                format!(
-                    "event: {}\ndata: {event}\n\n",
-                    event["type"].as_str().unwrap_or("")
-                )
-            })
-            .collect();
+        let stream = responses_stream(&model, &response);
         return ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response();
     }
     if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
@@ -159,6 +145,42 @@ async fn handle(
         .into_response();
     }
     Json(json!({"server": "fake media server", "path": path})).into_response()
+}
+
+/// The server-sent events of a streamed Responses API reply for `model` ending in `response`,
+/// exactly as the server sends them.
+fn responses_stream(model: &str, response: &Value) -> String {
+    let events = [
+        json!({"type": "response.created",
+            "response": {"id": "resp_fake", "status": "in_progress", "model": model}}),
+        json!({"type": "response.output_text.delta", "delta": "Hello"}),
+        json!({"type": "response.completed", "response": response}),
+    ];
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+/// The server-sent events the server streams for a Responses API request for `model`, byte for
+/// byte.
+pub fn expected_responses_stream(model: &str) -> String {
+    let response = json!({
+        "id": "resp_fake", "object": "response", "status": "completed", "model": model,
+        "output": [{"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello"}]}],
+        "usage": {
+            "input_tokens": RESPONSES_INPUT_TOKENS,
+            "output_tokens": RESPONSES_STREAM_OUTPUT_TOKENS,
+            "total_tokens": RESPONSES_INPUT_TOKENS + RESPONSES_STREAM_OUTPUT_TOKENS,
+        },
+    });
+    responses_stream(model, &response)
 }
 
 /// The token usage of one `response.done` event a [`RealtimeServer`] sends.

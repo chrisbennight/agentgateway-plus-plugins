@@ -17,6 +17,7 @@ use behaviour_tests::media_server::{
     IMAGE_INPUT_IMAGE_TOKENS, IMAGE_INPUT_TEXT_TOKENS, IMAGE_OUTPUT_TOKENS, MediaServer,
     REALTIME_RESPONSES, RESPONSES_INPUT_TOKENS, RESPONSES_OUTPUT_TOKENS,
     RESPONSES_STREAM_OUTPUT_TOKENS, RealtimeServer, SPEECH_AUDIO, TRANSCRIPTION_SECONDS,
+    expected_responses_stream,
 };
 use behaviour_tests::wait::poll_until;
 use futures_util::{SinkExt, StreamExt};
@@ -209,42 +210,8 @@ async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
         let (status, body) = send(setup.post("/v1/responses").json(&request)).await;
         assert_eq!(status, StatusCode::OK, "stream {stream}: {body}");
         if stream {
-            // The caller receives the server's events, in order and complete, each its own
-            // event block (an `event:` and a `data:` line, ended by a blank line).
-            let blocks: Vec<&str> = body.split_terminator("\n\n").collect();
-            assert_eq!(blocks.len(), 3, "{body}");
-            for block in &blocks {
-                let lines: Vec<&str> = block.lines().collect();
-                assert!(
-                    lines.len() == 2
-                        && lines[0].starts_with("event: ")
-                        && lines[1].starts_with("data: "),
-                    "{body}"
-                );
-            }
-            let events: Vec<Value> = body
-                .lines()
-                .filter_map(|line| line.strip_prefix("data: "))
-                .map(|data| serde_json::from_str(data).expect("JSON event"))
-                .collect();
-            let types: Vec<&str> = events
-                .iter()
-                .filter_map(|event| event["type"].as_str())
-                .collect();
-            assert_eq!(
-                types,
-                [
-                    "response.created",
-                    "response.output_text.delta",
-                    "response.completed"
-                ],
-                "{body}"
-            );
-            assert_eq!(events[1]["delta"], "Hello", "{body}");
-            assert_eq!(
-                events[2]["response"]["usage"]["input_tokens"], RESPONSES_INPUT_TOKENS,
-                "{body}"
-            );
+            // The caller receives the server's events byte for byte.
+            assert_eq!(body, expected_responses_stream(RESPONSES_MODEL));
         } else {
             let reply: Value = serde_json::from_str(&body).expect("JSON reply");
             assert_eq!(reply["output"][0]["content"][0]["text"], "Hello", "{body}");
@@ -489,8 +456,17 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
     // Both responses are done, but the session is still open: no record yet. The other
     // requests' records arrive within a moment (see the other tests); this waits a little longer.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let open: Vec<Value> = access_log(&setup.gateway)
-        .await
+    let log = access_log(&setup.gateway).await;
+    // An empty result only means "no record yet" if the log was read at all.
+    assert!(
+        setup
+            .gateway
+            .logs_now()
+            .await
+            .contains("loaded config from"),
+        "the gateway's log could not be read"
+    );
+    let open: Vec<Value> = log
         .into_iter()
         .filter(|entry| {
             entry["http.path"]
