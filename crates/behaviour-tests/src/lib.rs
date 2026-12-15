@@ -8,6 +8,8 @@
 //! - [`gateway::Gateway`] runs one agentgateway container per test and removes it afterwards.
 //! - [`model_server::ModelServer`] is an OpenAI-compatible model server that reports token usage.
 //! - [`kserve::KServeServer`] is a minimal KServe v2 inference server.
+//! - [`media_server::MediaServer`] answers the Responses API, images, speech, and transcription,
+//!   and [`media_server::RealtimeServer`] the realtime API over WebSocket.
 //! - [`issuer::TokenIssuer`] publishes signing keys and mints signed access tokens.
 //! - [`ext_authz::ExtAuthzServer`] answers Envoy external authorization checks over gRPC.
 //! - [`mcp_server::McpServer`] is an MCP server that offers a few tools over Streamable HTTP.
@@ -25,6 +27,7 @@ pub mod gateway;
 pub mod issuer;
 pub mod kserve;
 pub mod mcp_server;
+pub mod media_server;
 pub mod metrics;
 pub mod model_server;
 pub mod network;

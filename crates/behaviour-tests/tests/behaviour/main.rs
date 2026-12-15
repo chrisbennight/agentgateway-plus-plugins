@@ -21,6 +21,7 @@ mod mcp_servers;
 mod mcp_sign_in;
 mod model_groups;
 mod report_support;
+mod request_types;
 mod routing;
 mod support;
 mod token_checks;
