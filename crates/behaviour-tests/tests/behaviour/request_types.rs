@@ -19,6 +19,7 @@ use behaviour_tests::media_server::{
     RESPONSES_STREAM_OUTPUT_TOKENS, RealtimeServer, SPEECH_AUDIO, TRANSCRIPTION_SECONDS,
     expected_responses_stream,
 };
+use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS, REPLY_TEXT};
 use behaviour_tests::wait::poll_until;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
@@ -38,6 +39,9 @@ const IMAGE_MODEL: &str = "image-model";
 const SPEECH_MODEL: &str = "speech-model";
 const TRANSCRIPTION_MODEL: &str = "transcription-model";
 const REALTIME_MODEL: &str = "realtime-model";
+
+/// The header that sends a request to the route whose provider accepts only chat completions.
+const TRANSLATE_HEADER: &str = "x-test-chat-only";
 
 /// The multipart boundary of the uploads the tests send.
 const BOUNDARY: &str = "agw-plus-test-boundary";
@@ -80,6 +84,8 @@ fn multipart(parts: &[Part<'_>]) -> Vec<u8> {
 /// The gateway in front of the fakes, and the server check before each server.
 struct Setup {
     media: MediaServer,
+    /// A chat-completions-only server, as the example's `custom` providers are.
+    chat: ModelServer,
     realtime: RealtimeServer,
     server_checks: ExtAuthzServer,
     gateway: Gateway,
@@ -88,6 +94,7 @@ struct Setup {
 impl Setup {
     async fn start() -> Self {
         let media = MediaServer::start().await.expect("start media server");
+        let chat = ModelServer::start().await.expect("start chat server");
         let realtime = RealtimeServer::start()
             .await
             .expect("start realtime server");
@@ -123,6 +130,20 @@ impl Setup {
                     }}],
                 },
                 {
+                    // A provider that accepts only chat completions, as the example's are.
+                    "name": "chat-only",
+                    "matches": [{
+                        "path": {"pathPrefix": "/v1/"},
+                        "headers": [{"name": TRANSLATE_HEADER, "value": {"exact": "yes"}}],
+                    }],
+                    "policies": {"ai": {"routes": {"/v1/responses": "responses"}}},
+                    "backends": [{"ai": {
+                        "name": "chat-server",
+                        "provider": {"custom": {"formats": [{"type": "completions"}]}},
+                        "hostOverride": chat.address_from_gateway(),
+                    }}],
+                },
+                {
                     "name": "media",
                     "matches": [{"path": {"pathPrefix": "/v1/"}}],
                     // Images, speech and transcription have no API type of their own: `detect`
@@ -147,6 +168,7 @@ impl Setup {
         .expect("start gateway");
         Self {
             media,
+            chat,
             realtime,
             server_checks,
             gateway,
@@ -244,6 +266,79 @@ async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
     }
 }
 
+/// To a provider that accepts only chat completions, as the example's `custom` providers are,
+/// agentgateway translates a Responses API request into a chat completion at
+/// `/v1/chat/completions`, unary and streaming, translates the reply back into the Responses
+/// format, and reports and prices the chat completion's token usage.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_api_requests_are_translated_for_a_chat_completions_provider() {
+    let setup = Setup::start().await;
+    for stream in [false, true] {
+        let request = json!({"model": RESPONSES_MODEL, "input": "Hello", "stream": stream});
+        let (status, body) = send(
+            setup
+                .post("/v1/responses")
+                .header(TRANSLATE_HEADER, "yes")
+                .json(&request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}: {body}");
+        let received = setup.chat.requests();
+        let last = received.last().expect("the server received the request");
+        assert_eq!(last.path, "/v1/chat/completions", "stream {stream}");
+        let sent = last.json().expect("a JSON chat completion");
+        assert_eq!(sent["model"], RESPONSES_MODEL, "{sent}");
+        assert_eq!(sent["messages"][0]["role"], "user", "{sent}");
+        assert_eq!(sent["messages"][0]["content"][0]["text"], "Hello", "{sent}");
+        if stream {
+            // The translated stream carries the Responses events in its `data:` lines, ending in
+            // `response.completed` with the usage, but agentgateway v1.8.1 names every event
+            // `event` in its `event:` lines instead of the event's type. Clients that read the
+            // type from the data, as the OpenAI SDKs do, are unaffected.
+            let data: Vec<Value> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).expect("JSON event"))
+                .collect();
+            let last = data.last().expect("events");
+            assert_eq!(last["type"], "response.completed", "{body}");
+            assert_eq!(
+                last["response"]["output"][0]["content"][0]["text"], REPLY_TEXT,
+                "{body}"
+            );
+            assert_eq!(
+                last["response"]["usage"]["input_tokens"], INPUT_TOKENS,
+                "{body}"
+            );
+            let names: Vec<&str> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("event: "))
+                .collect();
+            assert_eq!(names.len(), data.len(), "{body}");
+            assert!(names.iter().all(|name| *name == "event"), "{body}");
+        } else {
+            let reply: Value = serde_json::from_str(&body).expect("JSON reply");
+            assert_eq!(reply["object"], "response", "{body}");
+            assert_eq!(
+                reply["output"][0]["content"][0]["text"], REPLY_TEXT,
+                "{body}"
+            );
+        }
+    }
+    let entries = log_entries(&setup.gateway, "/v1/responses", 2).await;
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for entry in &entries {
+        assert_eq!(entry["gen_ai.request.model"], RESPONSES_MODEL, "{entry}");
+        assert_eq!(entry["gen_ai.usage.input_tokens"], INPUT_TOKENS, "{entry}");
+        assert_eq!(
+            entry["gen_ai.usage.output_tokens"], OUTPUT_TOKENS,
+            "{entry}"
+        );
+        let expected = (INPUT_TOKENS + 2 * OUTPUT_TOKENS) as f64 / 1e6;
+        assert_cost(cost(entry), expected, "a translated Responses API request");
+    }
+}
+
 /// Image generation (JSON) and edits (a multipart upload) reach the server with the same body,
 /// the upload byte for byte. agentgateway reads the model from the JSON body or the multipart
 /// `model` field, which the server check sees, and prices the token usage the reply reports
@@ -257,7 +352,9 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
     });
     let (status, body) = send(setup.post("/v1/images/generations").json(&generation)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(setup.media.requests()[0].json(), Some(generation));
+    let received = &setup.media.requests()[0];
+    assert_eq!(received.path, "/v1/images/generations");
+    assert_eq!(received.json(), Some(generation));
     assert_eq!(
         setup.checked_model(1, "/v1/images/generations").as_deref(),
         Some(IMAGE_MODEL)
@@ -456,23 +553,15 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
     // Both responses are done, but the session is still open: no record yet. The other
     // requests' records arrive within a moment (see the other tests); this waits a little longer.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let log = access_log(&setup.gateway).await;
-    // An empty result only means "no record yet" if the log was read at all.
+    // One read of the log: an empty result only means "no record yet" if this read worked.
+    let log = setup.gateway.logs_now().await;
     assert!(
-        setup
-            .gateway
-            .logs_now()
-            .await
-            .contains("loaded config from"),
-        "the gateway's log could not be read"
+        log.contains("loaded config from"),
+        "the gateway's log could not be read: {log}"
     );
-    let open: Vec<Value> = log
-        .into_iter()
-        .filter(|entry| {
-            entry["http.path"]
-                .as_str()
-                .is_some_and(|path| path.starts_with("/v1/realtime"))
-        })
+    let open: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("\"scope\":\"request\"") && line.contains("/v1/realtime"))
         .collect();
     assert!(
         open.is_empty(),

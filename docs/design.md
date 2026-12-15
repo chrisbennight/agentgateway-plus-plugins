@@ -416,6 +416,11 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   agentgateway reports and prices differs by type:
   - **Responses API**, unary and streaming: passed through to `/v1/responses`; the token usage is
     read from the reply (from `response.completed` when streaming) and priced at the token rates.
+    To a provider that accepts only chat completions (as the example's `custom` providers do)
+    agentgateway translates it into a chat completion and the reply back into the Responses
+    format, unary and streaming, and prices the chat completion's usage. A translated stream names
+    every event `event` in its `event:` lines instead of the event's type; the type is still in
+    each `data:` line, which is what the OpenAI SDKs read.
   - **Image generation and edits**: the token usage the reply reports (as `gpt-image-1` reports
     it) is priced at the input and output token rates, image tokens included. agentgateway's
     price list has no per-image rate.
