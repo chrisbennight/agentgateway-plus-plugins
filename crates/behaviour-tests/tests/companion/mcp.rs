@@ -278,7 +278,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             .as_deref()
             .is_some_and(|user| user.ends_with("#alice"))
     }));
-    let listed: Vec<(&str, Option<&str>, bool)> = records
+    let mut listed: Vec<(&str, Option<&str>, bool)> = records
         .iter()
         .filter(|row| {
             row.point == "mcp_list"
@@ -295,13 +295,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             )
         })
         .collect();
+    // The gateway may merge the servers' lists in either order.
+    listed.sort();
     assert_eq!(
         listed,
         [
             ("docs", Some("search"), true),
-            ("tickets", Some("read"), false),
             ("tickets", Some("close"), false),
             ("tickets", Some("delete"), false),
+            ("tickets", Some("read"), false),
         ]
     );
     assert!(

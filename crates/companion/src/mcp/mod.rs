@@ -382,9 +382,12 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let raw_names: Vec<Option<String>> = tools
             .iter()
             .map(|tool| {
+                // The limit applies to the tool's own name once the prefix is split off.
                 tool.get("name")
                     .and_then(Value::as_str)
-                    .filter(|name| storable_name(name))
+                    .filter(|name| {
+                        !name.is_empty() && name.len() <= 2 * MAX_NAME_BYTES && !name.contains('\0')
+                    })
                     .map(str::to_owned)
             })
             .collect();
@@ -542,10 +545,10 @@ fn tool_call(params: Option<&[u8]>) -> Option<(String, Map<String, Value>)> {
 /// name, and splits a called name at its first `_`. `None` if the name names none of `servers`.
 fn server_and_tool(name: &str, servers: &[String]) -> Option<(String, String)> {
     match servers {
-        [server] => Some((server.clone(), name.to_owned())),
+        [server] => storable_name(name).then(|| (server.clone(), name.to_owned())),
         _ => {
             let (server, tool) = name.split_once('_')?;
-            (servers.iter().any(|known| known == server) && !tool.is_empty())
+            (servers.iter().any(|known| known == server) && storable_name(tool))
                 .then(|| (server.to_owned(), tool.to_owned()))
         }
     }
@@ -976,6 +979,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_with_malformed_arguments_is_refused_without_asking() {
+        let world = world(|world| {
+            world.permitted.insert("files/read".to_owned());
+        });
+        let hook = hook(&world);
+        for arguments in [Value::Null, json!("text"), json!([1])] {
+            let answer = hook
+                .check_request(call("read", arguments.clone()))
+                .await
+                .expect("answered");
+            assert_eq!(answer.result, Some(wire::refusal(REFUSED)), "{arguments}");
+        }
+        assert!(
+            world.asked.lock().unwrap().is_empty(),
+            "the policy is never asked about other arguments than the call's"
+        );
+    }
+
+    #[tokio::test]
     async fn callers_without_a_usable_token_or_blocked_are_refused_and_recorded() {
         let world = world(|_| {});
         let anonymous_hook = hook(&world);
@@ -1256,7 +1278,7 @@ mod tests {
         );
         let mut anonymous = list(&["files"], &["read"]);
         anonymous.metadata_context = None;
-        assert!(hook(&world).check_response(anonymous).await.is_err());
+        assert!(hook(&healthy).check_response(anonymous).await.is_err());
         // Other results pass untouched.
         let mut other = list(&["files"], &["read"]);
         other.method = "tools/call".to_owned();
