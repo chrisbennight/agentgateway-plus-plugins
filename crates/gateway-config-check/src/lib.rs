@@ -445,8 +445,14 @@ fn reads_tool_payload(text: &str) -> bool {
             .windows(2)
             .position(|pair| pair[0] == "in" && matches!(pair[1], "mcp" | "request" | "response"))
             .map(|at| at + 1);
+        // A path that starts at `request` or `response` is read from there, so a field called
+        // `mcp` inside the body does not hide the body read.
         let first = after_in
-            .or_else(|| parts.iter().position(|part| *part == "mcp"))
+            .or_else(|| {
+                (!matches!(parts.first(), Some(&("request" | "response"))))
+                    .then(|| parts.iter().position(|part| *part == "mcp"))
+                    .flatten()
+            })
             .unwrap_or(0);
         let offset: usize = parts[..first].iter().map(|part| part.len() + 1).sum();
         let path = &code[start + offset..index];
@@ -1421,6 +1427,7 @@ mod tests {
             "'x' in.request.body.split(',')",
             "0in.request.body.split(',').size() > 0",
             "0x1in.request.body",
+            "has(request.body.mcp.methodName)",
             "1uin.response.body",
             "1e3in.mcp.tool.result",
             // A field named `mcp` of something else counts too: this check cannot tell.
