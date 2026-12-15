@@ -183,7 +183,7 @@ async fn the_official_conformance_suite_passes_through_the_gateway() {
         "{CONFORMANCE_DIR_VARIABLE} must be an absolute path"
     );
     let port = unused_port();
-    let _server = start_reference_server(&checkout, port);
+    let mut server = start_reference_server(&checkout, port);
     let listening = poll_until(SERVER_START_TIMEOUT, Duration::from_millis(200), || async {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -192,6 +192,12 @@ async fn the_official_conformance_suite_passes_through_the_gateway() {
     })
     .await;
     assert!(listening.is_some(), "the reference server did not start");
+    // Something listens on the port; make sure it is the reference server, which would have
+    // exited had another process taken the port first.
+    assert!(
+        matches!(server.try_wait(), Ok(None)),
+        "the reference server exited; was port {port} taken?"
+    );
 
     let (relay_port, relay_task) = start_relay(port).await;
     let target = format!("http://{}/mcp", address_from_gateway(relay_port));

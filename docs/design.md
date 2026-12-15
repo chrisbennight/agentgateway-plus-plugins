@@ -485,8 +485,11 @@ deployment supports them.
   nothing, a tool call that streams a request back to the client is refused, invalid request
   metadata gets HTTP 200 and the wrong error code, and the unsupported-version error lists
   revisions the server does not support. agentgateway also adds an empty `_meta` object to every
-  request it forwards, which the reference server takes as a 2026-07-28 request. The exact
-  checks are listed in `crates/behaviour-tests/mcp-conformance/`.
+  request it forwards, which the reference server takes as a 2026-07-28 request, so it refuses
+  every 2025-11-25 `initialize` through the gateway; the test's relay removes the empty object,
+  and the 2025-11-25 results above hold only with it removed. Servers that treat an empty
+  `_meta` as meaningless are not affected. The exact checks are listed in
+  `crates/behaviour-tests/mcp-conformance/`.
 
 ## Sending each model to its own server group
 
