@@ -156,14 +156,17 @@ impl Setup {
         self.gateway.client().post(self.gateway.url(path))
     }
 
-    /// The model the server check saw for the most recent request to `path`.
-    fn checked_model(&self, path: &str) -> Option<String> {
-        self.server_checks
-            .checks()
-            .iter()
-            .rev()
-            .find(|check| checked_path(check).is_some_and(|checked| checked.starts_with(path)))
-            .and_then(|check| checked_metadata(check, MODEL_ENTRY))
+    /// The model the server check saw for the request just sent to `path`, after checking that
+    /// it was the `count`th check, so each request had its own.
+    fn checked_model(&self, count: usize, path: &str) -> Option<String> {
+        let checks = self.server_checks.checks();
+        assert_eq!(checks.len(), count, "one server check per request");
+        let check = checks.last().expect("a server check");
+        assert!(
+            checked_path(check).is_some_and(|checked| checked.starts_with(path)),
+            "the last server check was not for {path}"
+        );
+        checked_metadata(check, MODEL_ENTRY)
             .and_then(|entry| entry["model"].as_str().map(str::to_owned))
     }
 }
@@ -201,12 +204,35 @@ fn cost(entry: &Value) -> f64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
     let setup = Setup::start().await;
-    for stream in [false, true] {
+    for (count, stream) in [(1, false), (2, true)] {
         let request = json!({"model": RESPONSES_MODEL, "input": "Hello", "stream": stream});
         let (status, body) = send(setup.post("/v1/responses").json(&request)).await;
         assert_eq!(status, StatusCode::OK, "stream {stream}: {body}");
         if stream {
-            assert!(body.contains("event: response.completed"), "{body}");
+            // The caller receives the server's events, in order and complete.
+            let events: Vec<Value> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).expect("JSON event"))
+                .collect();
+            let types: Vec<&str> = events
+                .iter()
+                .filter_map(|event| event["type"].as_str())
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    "response.created",
+                    "response.output_text.delta",
+                    "response.completed"
+                ],
+                "{body}"
+            );
+            assert_eq!(events[1]["delta"], "Hello", "{body}");
+            assert_eq!(
+                events[2]["response"]["usage"]["input_tokens"], RESPONSES_INPUT_TOKENS,
+                "{body}"
+            );
         } else {
             let reply: Value = serde_json::from_str(&body).expect("JSON reply");
             assert_eq!(reply["output"][0]["content"][0]["text"], "Hello", "{body}");
@@ -216,7 +242,7 @@ async fn responses_api_requests_pass_through_and_are_priced_by_tokens() {
         assert_eq!(last.path, "/v1/responses");
         assert_eq!(last.json(), Some(request), "stream {stream}");
         assert_eq!(
-            setup.checked_model("/v1/responses").as_deref(),
+            setup.checked_model(count, "/v1/responses").as_deref(),
             Some(RESPONSES_MODEL)
         );
     }
@@ -252,7 +278,7 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(setup.media.requests()[0].json(), Some(generation));
     assert_eq!(
-        setup.checked_model("/v1/images/generations").as_deref(),
+        setup.checked_model(1, "/v1/images/generations").as_deref(),
         Some(IMAGE_MODEL)
     );
 
@@ -285,7 +311,12 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
         "the upload changed on the way"
     );
     assert_eq!(
-        setup.checked_model("/v1/images/edits").as_deref(),
+        received.header("content-type"),
+        Some(format!("multipart/form-data; boundary={BOUNDARY}").as_str()),
+        "the boundary changed on the way"
+    );
+    assert_eq!(
+        setup.checked_model(2, "/v1/images/edits").as_deref(),
         Some(IMAGE_MODEL)
     );
 
@@ -331,7 +362,7 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     );
     assert_eq!(setup.media.requests()[0].json(), Some(speech));
     assert_eq!(
-        setup.checked_model("/v1/audio/speech").as_deref(),
+        setup.checked_model(1, "/v1/audio/speech").as_deref(),
         Some(SPEECH_MODEL)
     );
 
@@ -355,19 +386,36 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let received = &setup.media.requests()[1];
     assert!(
-        setup.media.requests()[1].body == upload.as_slice(),
+        received.body == upload.as_slice(),
         "the upload changed on the way"
     );
     assert_eq!(
-        setup.checked_model("/v1/audio/transcriptions").as_deref(),
+        received.header("content-type"),
+        Some(format!("multipart/form-data; boundary={BOUNDARY}").as_str()),
+        "the boundary changed on the way"
+    );
+    assert_eq!(
+        setup
+            .checked_model(2, "/v1/audio/transcriptions")
+            .as_deref(),
         Some(TRANSCRIPTION_MODEL)
     );
 
     let entry = &log_entries(&setup.gateway, "/v1/audio/speech", 1).await[0];
     assert_eq!(entry["gen_ai.operation.name"], "speech", "{entry}");
     assert_eq!(entry["gen_ai.request.model"], SPEECH_MODEL, "{entry}");
-    assert!(entry.get("gen_ai.usage.input_tokens").is_none(), "{entry}");
+    for usage in [
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.audio_seconds",
+    ] {
+        assert!(
+            entry.get(usage).is_none(),
+            "speech reports no usage: {entry}"
+        );
+    }
     assert_eq!(cost(entry), 0.0, "speech is not priced: {entry}");
 
     let entry = &log_entries(&setup.gateway, "/v1/audio/transcriptions", 1).await[0];
@@ -405,8 +453,7 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
         setup.realtime.targets(),
         [format!("/v1/realtime?model={REALTIME_MODEL}")]
     );
-    assert_eq!(setup.checked_model("/v1/realtime"), None);
-    assert_eq!(setup.server_checks.check_count(), 1);
+    assert_eq!(setup.checked_model(1, "/v1/realtime"), None);
 
     socket
         .send(Message::text(

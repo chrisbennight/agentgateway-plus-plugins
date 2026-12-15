@@ -217,9 +217,10 @@ async fn serve_connection(stream: tokio::net::TcpStream, targets: Recorder<Strin
         if event["type"] != "response.create" {
             continue;
         }
-        for (input, output) in REALTIME_RESPONSES {
+        for (index, (input, output)) in REALTIME_RESPONSES.into_iter().enumerate() {
+            // Each response has its own id, as separate responses of a session do.
             let done = json!({"type": "response.done", "response": {
-                "id": "resp_fake", "status": "completed",
+                "id": format!("resp_realtime_{index}"), "status": "completed",
                 "usage": {
                     "total_tokens": input + output,
                     "input_tokens": input,

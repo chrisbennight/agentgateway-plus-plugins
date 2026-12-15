@@ -410,7 +410,10 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   `detect` for images, speech and transcription, which have no API type of their own). Each
   request reaches the server with the same body, uploads byte for byte, and the server check sees
   agentgateway's parsed model (`llm.requestModel`) from the JSON body or, for multipart uploads,
-  the `model` form field. What agentgateway reports and prices differs by type:
+  the `model` form field. Choosing the server group stays with the gateway check (see
+  [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)),
+  which reads the model of a JSON body as for chat; a multipart field it cannot read yet. What
+  agentgateway reports and prices differs by type:
   - **Responses API**, unary and streaming: passed through to `/v1/responses`; the token usage is
     read from the reply (from `response.completed` when streaming) and priced at the token rates.
   - **Image generation and edits**: the token usage the reply reports (as `gpt-image-1` reports
