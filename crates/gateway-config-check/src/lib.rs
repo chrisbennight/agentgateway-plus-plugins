@@ -404,7 +404,15 @@ fn reads_tool_payload(text: &str) -> bool {
             }
             index += 1;
         }
-        let path = &code[start..index];
+        // A path may join names CEL reads apart, such as `x in.mcp.tool`, so the `mcp` variable
+        // counts wherever it appears in the path.
+        let (path, parts) = match parts.iter().position(|part| *part == "mcp") {
+            Some(at) if at > 0 => {
+                let offset: usize = parts[..at].iter().map(|part| part.len() + 1).sum();
+                (&code[start + offset..index], parts[at..].to_vec())
+            }
+            _ => (&code[start..index], parts),
+        };
         let unsafe_path = match parts.as_slice() {
             ["mcp", ..] => !MCP_NAMES.iter().any(|name| {
                 path == *name
@@ -501,7 +509,7 @@ fn check_environment_references(text: &str, problems: &mut Vec<Problem>) {
             format!(
                 "has environment references (line {}), which agentgateway replaces before \
                  reading the file, so this check cannot know what they become; write the values \
-                 out",
+                 out (API keys only as their hash, `keyHash`)",
                 lines.join(", ")
             ),
         ));
@@ -1283,6 +1291,9 @@ mod tests {
             "mcp.tool.name + string(mcp.tool.result)",
             "has(mcp.tool.arguments) ? 'yes' : 'no'",
             "mcp.toolsList",
+            "'query' in.mcp.tool.arguments",
+            // A field named `mcp` of something else counts too: this check cannot tell.
+            "llm.mcp",
             "0-mcp.tool.arguments.amount",
             ".mcp.tool.result",
             "'mcp.tool.name' + mcp.tool.result",
@@ -1333,7 +1344,6 @@ mod tests {
             "jwt.sub",
             "request.headers['x-mcp-route']",
             "mcpTarget",
-            "llm.mcp",
             "'mcp-servers'",
             "\"mcp.tool.arguments\" + jwt.sub",
             "'it\\'s mcp' + jwt.sub",
