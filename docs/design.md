@@ -512,7 +512,8 @@ companion service, and the example Cedar policies: `companion::mcp`).
   tool error, so a caller cannot tell them apart.
 - **Tool lists.** A tool is shown when some arguments could be permitted: the policy service
   decides that with its policies changed so nothing depends on the arguments (a `permit` drops
-  its conditions on `context`; a `forbid` with such a condition is left out).
+  the terms of its conditions that read `context`; a `forbid` keeps only the terms that do not,
+  and is left out when a condition has none left).
 - **Sessions.** agentgateway serves anyone who presents a session id, so the hook binds each
   session to the first caller whose request carries it, keyed by the user from the verified
   token, and refuses anyone else. The MCP 2026-07-28 revision has no sessions; this applies to

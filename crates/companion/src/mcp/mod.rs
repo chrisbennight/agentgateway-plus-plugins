@@ -379,11 +379,19 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the tool list holds more tools than the hook decides at once".into(),
             ));
         }
-        let names: Vec<Option<(String, String)>> = tools
+        let raw_names: Vec<Option<String>> = tools
             .iter()
             .map(|tool| {
                 tool.get("name")
                     .and_then(Value::as_str)
+                    .filter(|name| storable_name(name))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let names: Vec<Option<(String, String)>> = raw_names
+            .iter()
+            .map(|name| {
+                name.as_deref()
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
@@ -401,7 +409,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let mut answers = listing.allowed.iter().zip(listing.reasons.iter());
         let mut records = Vec::with_capacity(names.len());
         let mut keep = Vec::with_capacity(names.len());
-        for name in &names {
+        for (name, raw) in names.iter().zip(raw_names.iter()) {
             let (shown, reason) = match name {
                 Some(_) => match answers.next() {
                     Some((shown, reason)) => (*shown, reason.clone()),
@@ -411,18 +419,32 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 None => (false, None),
             };
             keep.push(shown);
+            let (server_label, tool, policy_version, reason_text) = match name {
+                Some((server, tool)) => (
+                    Some(server.clone()),
+                    Some(tool.clone()),
+                    listing.policy_version.clone(),
+                    if shown {
+                        "shown in the tool list"
+                    } else {
+                        "hidden from the tool list"
+                    },
+                ),
+                // Decided here, without the policy: the name as listed, if it can be stored.
+                None => (
+                    None,
+                    raw.clone(),
+                    None,
+                    "hidden from the tool list: it names no server of the list",
+                ),
+            };
             records.push(AuditRecord {
-                server_label: name.as_ref().map(|(server, _)| server.clone()),
-                tool: name.as_ref().map(|(_, tool)| tool.clone()),
+                server_label,
+                tool,
                 allowed: shown,
                 status: 200,
-                reason: if shown {
-                    "shown in the tool list"
-                } else {
-                    "hidden from the tool list"
-                }
-                .to_owned(),
-                policy_version: listing.policy_version.clone(),
+                reason: reason_text.to_owned(),
+                policy_version,
                 policy_reason: reason,
                 ..record.clone()
             });
@@ -487,7 +509,15 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
 fn tool_name(params: Option<&[u8]>) -> Option<String> {
     let params: Value = serde_json::from_slice(params?).ok()?;
     let tool = params.get("name")?.as_str()?;
-    (!tool.is_empty()).then(|| tool.to_owned())
+    storable_name(tool).then(|| tool.to_owned())
+}
+
+/// The longest tool or server name the hook handles, in bytes; longer ones are refused or hidden.
+const MAX_NAME_BYTES: usize = 512;
+
+/// A non-empty name short enough to record, without the NUL character Postgres text cannot hold.
+fn storable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.contains('\0')
 }
 
 /// The tool name and arguments of a `tools/call`'s params: the name must be text and the
@@ -495,11 +525,12 @@ fn tool_name(params: Option<&[u8]>) -> Option<String> {
 fn tool_call(params: Option<&[u8]>) -> Option<(String, Map<String, Value>)> {
     let params: Value = serde_json::from_slice(params?).ok()?;
     let tool = params.get("name")?.as_str()?.to_owned();
-    if tool.is_empty() {
+    if !storable_name(&tool) {
         return None;
     }
+    // Absent arguments are none; any other value but an object, `null` included, is malformed.
     let arguments = match params.get("arguments") {
-        None | Some(Value::Null) => Map::new(),
+        None => Map::new(),
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => return None,
     };
@@ -917,6 +948,16 @@ mod tests {
             .check_request(call("write", json!("not an object")))
             .await
             .expect("answered");
+        let null_arguments = hook
+            .check_request(call("write", Value::Null))
+            .await
+            .expect("answered");
+        assert_eq!(null_arguments.result, Some(wire::refusal(REFUSED)));
+        let nul_name = hook
+            .check_request(call("wri\u{0}te", json!({})))
+            .await
+            .expect("answered");
+        assert_eq!(nul_name.result, Some(wire::refusal(REFUSED)));
         assert_eq!(refused.result, Some(wire::refusal(REFUSED)));
         assert_eq!(hidden, refused);
         assert_eq!(malformed, refused);
@@ -1140,6 +1181,10 @@ mod tests {
             ])
         );
         assert_eq!(result["nextCursor"], "page-2");
+        assert!(
+            world.records.lock().unwrap()[3].policy_version.is_none(),
+            "a name decided without the policy names no policy version"
+        );
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 5);
         assert!(records.iter().all(|record| record.point == MCP_LIST_POINT
@@ -1161,8 +1206,8 @@ mod tests {
                 (Some("files"), Some("read"), true),
                 (Some("files"), Some("write"), false),
                 (Some("docs"), Some("search"), true),
-                (None, None, false),
-                (None, None, false),
+                (None, Some("other_search"), false),
+                (None, Some("nounderscore"), false),
             ]
         );
 

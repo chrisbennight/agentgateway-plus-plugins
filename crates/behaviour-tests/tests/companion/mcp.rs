@@ -100,7 +100,13 @@ impl Slice {
                 "policies": {"http": {"requestTimeout": "300ms"}},
             }]},
         });
+        // A session key, as a deployment must set: without one agentgateway accepts session ids
+        // the client made up. A fresh random key for this throwaway gateway.
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).expect("random key");
+        let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
         let gateway = Gateway::start(json!({
+            "config": {"session": {"key": key}},
             "gateways": {"default": {"port": LISTENER_PORT}},
             "routes": [mcp_route(&[&docs, &tickets], Value::Null, policies)],
         }))
@@ -318,8 +324,13 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
+    let logs = slice.gateway.logs_now().await;
     assert!(
-        !slice.gateway.logs_now().await.contains(SECRET_ARGUMENT),
+        logs.contains("tools/call"),
+        "the gateway's log of the tool calls was not read: {logs}"
+    );
+    assert!(
+        !logs.contains(SECRET_ARGUMENT),
         "an argument reached the gateway's log"
     );
 

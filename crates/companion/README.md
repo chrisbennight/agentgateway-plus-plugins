@@ -404,7 +404,9 @@ Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs))
 - **Whose session.** agentgateway serves anyone who presents a session id, so the hook binds
   each session to the first caller whose request carries its id and refuses anyone else on it
   (the MCP security best practices: bind session ids to the user from the verified token). The
-  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest and never deleted by the
+  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest (so agentgateway must
+  have a session key, `config.session.key` or `SESSION_KEY`: without one it accepts ids a client
+  made up, and two ids can name the same server sessions) and never deleted by the
   service, since agentgateway accepts an id for as long as its session key is unchanged (after
   changing that key, the rows may be deleted). `initialize` carries no session id and the hook
   does not see the id agentgateway hands out, so the session is bound by the client's next
