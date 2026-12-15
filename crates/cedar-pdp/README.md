@@ -194,8 +194,9 @@ permitted for some arguments, which is what a client needs to show a caller only
 may use. It is decided with the policies changed so that nothing depends on the arguments: a
 `permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
 `&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` loses the terms that read
-it of a `when`'s top-level `||` or an `unless`'s top-level `&&`, so it still applies when the
-caller alone rules out every call; a forbid with a condition left empty is left out. A policy whose remaining conditions fail to evaluate (because a
+it of a `when`'s top-level `||` or an `unless`'s top-level `&&`, so a forbid on the caller
+alone still applies when written as its own term; a forbid with a condition left empty is left
+out, even if part of that condition was about the caller. A policy whose remaining conditions fail to evaluate (because a
 term that was left out decided first) is skipped rather than denying the question. So a tool is
 shown if some arguments could be permitted, and also when the conditions on the arguments can
 never all hold. A context with anything else is denied.
