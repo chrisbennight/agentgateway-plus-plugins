@@ -28,7 +28,7 @@ use crate::check::identity::Caller;
 use crate::check::input::{CheckInput, Point};
 use crate::check::routing::{ModelRouting, Route};
 use crate::metrics::{CheckOutcome, Stage};
-use crate::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER, is_request_id};
+use crate::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER, is_request_id};
 
 /// A refusal: the HTTP status, body, and headers the caller receives, and the reason recorded in
 /// the audit log.
@@ -447,6 +447,10 @@ where
                 set: vec![
                     (MODEL_GROUP_HEADER.to_owned(), group),
                     (
+                        ROUTED_MODEL_HEADER.to_owned(),
+                        model.clone().unwrap_or_default(),
+                    ),
+                    (
                         REQUEST_ID_HEADER.to_owned(),
                         record.request_id.clone().unwrap_or_default(),
                     ),
@@ -461,7 +465,10 @@ where
                     REQUEST_ID_HEADER.to_owned(),
                     record.request_id.clone().unwrap_or_default(),
                 )],
-                remove: vec![MODEL_GROUP_HEADER.to_owned()],
+                remove: vec![
+                    MODEL_GROUP_HEADER.to_owned(),
+                    ROUTED_MODEL_HEADER.to_owned(),
+                ],
             },
             (Point::Server { .. }, _) => Answer::Allow {
                 set: Vec::new(),
@@ -628,6 +635,8 @@ mod tests {
             path: path.to_owned(),
             request_id: Some("chosen-by-the-caller".to_owned()),
             model: model.map(str::to_owned),
+            body_too_large: false,
+            routed_model: None,
             token: None,
             api_key: None,
             upgrade: false,
@@ -640,6 +649,7 @@ mod tests {
                 label: "a-primary".to_owned(),
             },
             request_id: request_id.map(str::to_owned),
+            routed_model: Some("model-a".to_owned()),
             ..gateway_check("/v1/chat/completions", Some("model-a"))
         }
     }
@@ -675,11 +685,15 @@ mod tests {
             set[0],
             (MODEL_GROUP_HEADER.to_owned(), "group-a".to_owned())
         );
-        assert_eq!(set[1].0, REQUEST_ID_HEADER);
-        assert!(is_request_id(&set[1].1), "{set:?}");
+        assert_eq!(
+            set[1],
+            (ROUTED_MODEL_HEADER.to_owned(), "model-a".to_owned())
+        );
+        assert_eq!(set[2].0, REQUEST_ID_HEADER);
+        assert!(is_request_id(&set[2].1), "{set:?}");
         assert_eq!(log.stages(), ["identity", "policy", "budget", "audit"]);
         let record = &log.records()[0];
-        assert_eq!(record.request_id.as_deref(), Some(set[1].1.as_str()));
+        assert_eq!(record.request_id.as_deref(), Some(set[2].1.as_str()));
         assert_eq!(record.point, "gateway");
         assert_eq!(record.caller_kind, Some("token"));
         assert_eq!(record.user.as_deref(), Some("https://issuer#alice"));
@@ -705,7 +719,13 @@ mod tests {
         let Answer::Allow { set, remove } = &outcome.answer else {
             panic!("refused");
         };
-        assert_eq!(remove, &[MODEL_GROUP_HEADER.to_owned()]);
+        assert_eq!(
+            remove,
+            &[
+                MODEL_GROUP_HEADER.to_owned(),
+                ROUTED_MODEL_HEADER.to_owned()
+            ]
+        );
         assert_eq!(set.len(), 1, "{set:?}");
         assert_eq!(set[0].0, REQUEST_ID_HEADER);
         let record = &log.records()[0];

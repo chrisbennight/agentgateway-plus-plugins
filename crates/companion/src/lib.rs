@@ -51,6 +51,11 @@ pub const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
 /// the caller sent. Each group's route matches it.
 pub const MODEL_GROUP_HEADER: &str = "x-agw-plus-model-group";
 
+/// The header the gateway check sets to the model it routed on, replacing any value the caller
+/// sent. Each server check compares it with the model agentgateway parsed from the request, so a
+/// request cannot reach a server under a model other than the one the gateway check decided on.
+pub const ROUTED_MODEL_HEADER: &str = "x-agw-plus-model";
+
 /// True for text that can be a request id the gateway check handed out: 32 lowercase hexadecimal
 /// digits. Anything else (including text Postgres cannot store, such as a NUL character) cannot
 /// belong to a request this service checked.

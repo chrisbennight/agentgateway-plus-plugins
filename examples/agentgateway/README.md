@@ -18,10 +18,10 @@ server group"), and every setting the project relies on is explained by a commen
   as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
   timeout, the default failure mode (refuse), and no decision cache. Its metadata carries the
-  model (`json(request.body).model`) and the caller's identity in three entries:
+  model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
-  access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group` and
+  access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
   `x-agw-plus-request-id`.
 - **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service.
@@ -46,8 +46,9 @@ server group"), and every setting the project relies on is explained by a commen
   `transformations` policy that turns a failed exchange into a JSON error saying whether the
   identity provider refused it or could not be reached. See [Configure token exchange with
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
-- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB) so the gateway check sees the
-  model in every accepted body; access log export over OpenTelemetry, which carries the cost,
+- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the one request body size
+  limit: the gateway check sees the model in every accepted body, and a larger body is refused
+  with 413; access log export over OpenTelemetry, which carries the cost,
   token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
   default, plus `agw_plus.request_id` and an API key's name and team (`agw_plus.api_key.name`,
   `agw_plus.api_key.team`);
@@ -117,7 +118,9 @@ reads this file without the network or the secret file, and refuses settings tha
 checks: a missing gateway or server check, a check that does not call the companion service's
 check address (`companion:9000` unless `--companion-check HOST:PORT` gives another), a failure mode
 other than `deny`, a decision cache, no `jwtAuth` or one not in `optional` mode or not reading
-`Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, an admin address
+`Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, no
+written-out `frontendPolicies.http.maxBufferSize` or a gateway check model entry other than the one
+that marks a body over it, an admin address
 that is not loopback, MCP or A2A settings, and (for good, also once MCP is served)
 agentgateway's own MCP access rules and any logging, tracing, or metrics expression that reads an
 MCP tool call's arguments or result (or the request or response body), and environment
