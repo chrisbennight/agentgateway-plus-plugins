@@ -226,12 +226,14 @@ dependencies = [
  "mock-model-server",
  "opentelemetry-proto",
  "price-list",
+ "prost",
  "reqwest",
  "rsa",
  "serde_json",
  "sha2",
  "tokio",
  "tonic",
+ "tonic-prost",
  "yaml-rust2",
 ]
 

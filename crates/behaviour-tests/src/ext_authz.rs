@@ -202,7 +202,7 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
 }
 
 /// A random 128-bit id written as 32 lowercase hexadecimal digits.
-fn new_id() -> std::result::Result<String, getrandom::Error> {
+pub(crate) fn new_id() -> std::result::Result<String, getrandom::Error> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -333,7 +333,7 @@ pub fn checked_metadata(check: &CheckRequest, namespace: &str) -> Option<serde_j
     metadata.filter_metadata.get(namespace).map(struct_to_json)
 }
 
-fn struct_to_json(fields: &Struct) -> serde_json::Value {
+pub(crate) fn struct_to_json(fields: &Struct) -> serde_json::Value {
     serde_json::Value::Object(
         fields
             .fields
