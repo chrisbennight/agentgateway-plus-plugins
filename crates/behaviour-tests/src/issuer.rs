@@ -5,8 +5,8 @@
 //! and retired so tests can check how the gateway follows key rotation.
 //!
 //! It also answers OAuth token exchange requests (RFC 8693) at [`TOKEN_PATH`]: each request is
-//! recorded, and the reply is a new access token whose audience is the one requested, unless the
-//! test has told the issuer to refuse every exchange.
+//! recorded, and the reply is a new access token whose audience is the one requested and whose
+//! subject is the exchanged token's, unless the test has told the issuer to refuse every exchange.
 //!
 //! It describes itself with authorization server metadata (RFC 8414) at [`METADATA_PATH`],
 //! naming only what it really serves: its key set, its token endpoint, and the token exchange
@@ -434,7 +434,13 @@ async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> R
             .into_response();
     }
     let audience = request.audiences[0].clone();
-    let mut claims = standard_claims(&endpoint.issuer, &audience, "exchanged-subject");
+    // The issued token names the user of the token exchanged, as a real issuer's does.
+    let subject = request
+        .subject_token
+        .as_deref()
+        .and_then(subject_of)
+        .unwrap_or_else(|| "exchanged-subject".to_owned());
+    let mut claims = standard_claims(&endpoint.issuer, &audience, &subject);
     // A new token id makes every issued token different, even two issued within the same second
     // for the same audience, so a test can tell which exchange a token came from.
     let minted = crate::ext_authz::new_id()
@@ -464,6 +470,15 @@ async fn exchange_token(State(endpoint): State<EndpointState>, body: Bytes) -> R
                 .into_response()
         }
     }
+}
+
+/// The `sub` claim of a token, read without checking its signature (the fake issuer only needs
+/// to name the same user in the token it issues in exchange).
+fn subject_of(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = Base64UrlUnpadded::decode_vec(payload).ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims["sub"].as_str().map(str::to_owned)
 }
 
 #[cfg(test)]

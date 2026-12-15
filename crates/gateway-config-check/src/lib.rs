@@ -344,8 +344,7 @@ fn walk(
                     telemetry,
                     telemetry_fields: within.telemetry_fields
                         || (telemetry && TELEMETRY_FIELDS.contains(&name)),
-                    raw_token_allowed: within.raw_token_allowed
-                        || RAW_TOKEN_SETTINGS.contains(&name),
+                    raw_token_allowed: within.raw_token_allowed || reads_raw_token_by_design(path),
                 };
                 walk(value, path, inner, companion_check, problems);
                 path.pop();
@@ -366,7 +365,7 @@ fn walk(
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
         Yaml::String(text) => {
-            if !within.raw_token_allowed && text.contains("rawToken") {
+            if !within.raw_token_allowed && reads_raw_token(text) {
                 problems.push(problem(
                     &join(path),
                     "must not read the caller's raw token (`jwt.rawToken`): outside token \
@@ -387,6 +386,38 @@ fn walk(
         }
         _ => {}
     }
+}
+
+/// Whether the setting at `path` (ending in its own name) is one of [`RAW_TOKEN_SETTINGS`] where
+/// agentgateway reads it: token exchange directly under a `backendAuth`, a check directly under
+/// `policies` or a gateway, and the MCP hook directly under `policies`. The same name anywhere
+/// else, such as a log field or a header called `oauthTokenExchange`, is no such setting.
+fn reads_raw_token_by_design(path: &[String]) -> bool {
+    let [.., parent, name] = path else {
+        return false;
+    };
+    if !RAW_TOKEN_SETTINGS.contains(&name.as_str()) {
+        return false;
+    }
+    match name.as_str() {
+        "oauthTokenExchange" | "crossAppAccess" => parent == "backendAuth",
+        "extAuthz" => parent == "policies" || (path.len() == 3 && path[0] == "gateways"),
+        "mcpGuardrails" => parent == "policies",
+        _ => false,
+    }
+}
+
+/// Whether an expression reads a raw token: the field name `rawToken` after a dot, as in
+/// `jwt.rawToken`. A file path or a name that merely contains the word does not count.
+fn reads_raw_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices("rawToken").any(|(at, word)| {
+        at > 0
+            && bytes[at - 1] == b'.'
+            && !bytes
+                .get(at + word.len())
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    })
 }
 
 /// Reports a telemetry expression that may read tool arguments or results.
@@ -415,6 +446,15 @@ fn is_file_reference(value: &Yaml) -> bool {
 /// are left as they are.
 fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     let Yaml::Hash(_) = auth else {
+        // A word in place of the settings, such as `backendAuth: passthrough`.
+        if !auth.is_null() {
+            problems.push(problem(
+                base,
+                "must be written as settings (token exchange or a stored key read from a file), \
+                 never `passthrough`, which forwards the caller's own token"
+                    .to_owned(),
+            ));
+        }
         return;
     };
     if !auth["passthrough"].is_badvalue() {
@@ -504,7 +544,7 @@ fn check_mcp_target_transport(mcp: &Yaml, base: &str, problems: &mut Vec<Problem
                 .as_str()
                 .is_some_and(|host| host.to_ascii_lowercase().starts_with("https://"))
         });
-        if !https && tls.is_badvalue() {
+        if !https && !matches!(tls, Yaml::Hash(_)) {
             problems.push(problem(
                 &here,
                 "sends a stored key, so it must be reached over HTTPS: write its host as \
@@ -1733,6 +1773,12 @@ mod tests {
                 "backendAuth: {passthrough: {}}",
                 "routes[0].policies.backendAuth.passthrough",
             ),
+            ("backendAuth: passthrough", "routes[0].policies.backendAuth"),
+            // A setting named like token exchange somewhere it is not one.
+            (
+                "transformations: {request: {set: {oauthTokenExchange: jwt.rawToken.unredacted()}}}",
+                "routes[0].policies.transformations.request.set.oauthTokenExchange",
+            ),
             (
                 "backendAuth: {key: inline-secret}",
                 "routes[0].policies.backendAuth.key",
@@ -1774,6 +1820,7 @@ mod tests {
             );
         }
         for policy in [
+            "backendAuth: {key: {file: /run/secrets/rawToken}}",
             "backendAuth: {key: {file: /run/secrets/server-key}}",
             "backendAuth: {key: {value: {file: /run/secrets/server-key}, location: {header: {name: x-api-key}}}}",
             "backendAuth: {credentials: [{location: {header: {name: x-key}}, key: {file: /run/secrets/k}}]}",
@@ -1806,6 +1853,13 @@ mod tests {
         assert!(
             plain.contains(&"routes[0].backends[0].mcp.targets[0]".to_owned()),
             "{plain:?}"
+        );
+        let null_tls = backend(&format!(
+            "{{name: tickets, mcp: {{host: 'http://tickets/mcp'}}, policies: {{{key}, backendTLS: null}}}}"
+        ));
+        assert!(
+            null_tls.contains(&"routes[0].backends[0].mcp.targets[0]".to_owned()),
+            "{null_tls:?}"
         );
         let insecure = backend(&format!(
             "{{name: tickets, mcp: {{host: 'https://tickets/mcp'}}, \

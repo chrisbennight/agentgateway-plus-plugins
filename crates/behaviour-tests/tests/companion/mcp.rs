@@ -46,6 +46,15 @@ const DOCS_AUDIENCE: &str = "docs-audience";
 /// The file, in the gateway's configuration directory, holding the tickets server's key.
 const TICKETS_KEY_FILE: &str = "tickets.key";
 
+/// The `sub` claim of a token, read without checking its signature.
+fn subject_of(token: &str) -> Option<String> {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let payload = token.split('.').nth(1)?;
+    let claims: Value =
+        serde_json::from_slice(&Base64UrlUnpadded::decode_vec(payload).ok()?).ok()?;
+    claims["sub"].as_str().map(str::to_owned)
+}
+
 /// 32 random bytes as hexadecimal: a session key or a stored key for a throwaway gateway.
 fn random_hex() -> String {
     let mut bytes = [0_u8; 32];
@@ -306,6 +315,39 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             .all(|exchange| exchange.audiences == [DOCS_AUDIENCE]),
         "an exchange asked for another audience"
     );
+    // Each call to docs carries a token exchanged from the token of the caller who made it,
+    // naming that caller: alice's search first, then dave's.
+    let issued_for = |caller: &str| -> Vec<String> {
+        exchanges
+            .iter()
+            .filter(|exchange| exchange.subject_token.as_deref() == Some(caller))
+            .filter_map(|exchange| exchange.issued_token.as_deref())
+            .map(|token| format!("Bearer {token}"))
+            .collect()
+    };
+    let docs_calls: Vec<String> = slice
+        .docs
+        .requests_for("tools/call")
+        .iter()
+        .map(|request| {
+            request
+                .header("authorization")
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        docs_calls.len() == 2
+            && issued_for(&platform).contains(&docs_calls[0])
+            && issued_for(&support).contains(&docs_calls[1]),
+        "a docs call did not carry its own caller's exchanged token"
+    );
+    for (token, user) in [(&docs_calls[0], "alice"), (&docs_calls[1], "dave")] {
+        assert_eq!(
+            subject_of(token.trim_start_matches("Bearer ")).as_deref(),
+            Some(user)
+        );
+    }
     let issued: Vec<String> = exchanges
         .iter()
         .filter_map(|exchange| exchange.issued_token.as_deref())
@@ -433,6 +475,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
+    let stored_key: i64 = client
+        .query_one(
+            "SELECT count(*) FROM audit_log WHERE row_to_json(audit_log)::text LIKE $1",
+            &[&format!("%{}%", slice.tickets_key)],
+        )
+        .await
+        .expect("search")
+        .get(0);
+    assert!(stored_key == 0, "the stored key reached the audit log");
     let logs = slice.gateway.logs_now().await;
     assert!(
         logs.contains("tools/call"),
@@ -442,6 +493,18 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         !logs.contains(SECRET_ARGUMENT),
         "an argument reached the gateway's log"
     );
+    assert!(
+        !logs.contains(&slice.tickets_key),
+        "the stored key reached the gateway's log"
+    );
+    // Nor did any answer the callers received carry it.
+    for answer in [&read, &close].into_iter().chain(refused.iter()) {
+        let headers = format!("{:?}", answer.headers);
+        assert!(
+            !answer.body.contains(&slice.tickets_key) && !headers.contains(&slice.tickets_key),
+            "an answer carried the stored key"
+        );
+    }
 
     // With the companion service stopped, calls and lists are refused and reach no server.
     if let Some(stop) = slice.stop_companion.take() {
