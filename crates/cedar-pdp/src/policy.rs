@@ -833,7 +833,9 @@ mod tests {
         assert_eq!(reason(&d), "unmappable_request");
         assert_eq!(
             d.context["message"],
-            json!("action is not supported; expected chat, embeddings, messages, infer, or list")
+            json!(
+                "action is not supported; expected chat, responses, embeddings, messages, infer, or list"
+            )
         );
     }
 

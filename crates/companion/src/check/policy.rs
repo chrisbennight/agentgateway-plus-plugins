@@ -20,7 +20,8 @@
 //!   URL. The properties are `team` and `organization` when the caller has them, and `roles`
 //!   (possibly empty).
 //! - **Action**, from the request path (see [`action_for_path`]): `/v1/chat/completions` is
-//!   `chat`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, a KServe inference
+//!   `chat`, `/v1/responses` (the Responses API) is `responses`, `/v1/embeddings` is
+//!   `embeddings`, `/v1/messages` is `messages`, a KServe inference
 //!   call (`/v2/models/{name}/infer`, optionally with `/versions/{version}` before `infer`) is
 //!   `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}` and
 //!   `/v2/models/{name}/ready`, with the same optional version) are `list`, because they only
@@ -420,6 +421,7 @@ impl PolicyStage for CedarAuthzen {
 pub fn action_for_path(path: &str) -> Option<&'static str> {
     match path {
         "/v1/chat/completions" => Some("chat"),
+        "/v1/responses" => Some("responses"),
         "/v1/embeddings" => Some("embeddings"),
         "/v1/messages" => Some("messages"),
         _ => kserve_action(path),
@@ -709,6 +711,7 @@ mod tests {
             ("/v1/chat/completions", Some("chat")),
             ("/v1/embeddings", Some("embeddings")),
             ("/v1/messages", Some("messages")),
+            ("/v1/responses", Some("responses")),
             ("/v2/models/fraud-detector/infer", Some("infer")),
             ("/v2/models/fraud-detector/versions/2/infer", Some("infer")),
             ("/v2/models/fraud-detector", Some("list")),
@@ -716,7 +719,7 @@ mod tests {
             ("/v2/models/fraud-detector/versions/2", Some("list")),
             ("/v2/models/fraud-detector/versions/2/ready", Some("list")),
             ("/v1/completions", None),
-            ("/v1/responses", None),
+            ("/v1/responses/compact", None),
             ("/v1/chat/completions/extra", None),
             ("/v2/models/fraud-detector/generate", None),
             ("/v2/models/fraud-detector/", None),

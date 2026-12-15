@@ -11,11 +11,11 @@
 //!   request id, by which the model list finds the caller. Any other request that names no model
 //!   is refused.
 //! - A request to any other path is refused unless the path is one of the model APIs the
-//!   policies have an action for ([`action_for_path`]): chat completions, embeddings, Anthropic
-//!   messages, and KServe's inference, model metadata, and readiness paths. The group routes match
+//!   policies have an action for ([`action_for_path`]): chat completions, the Responses API,
+//!   embeddings, Anthropic messages, and KServe's inference, model metadata, and readiness paths. The group routes match
 //!   every path under `/v1/` and `/v2/`, and agentgateway reads a path it has no API type for as a
 //!   chat completion, so without this rule a request to an API this deployment does not support
-//!   (images, audio, files, the Responses API, and so on) could reach a server group. This holds
+//!   (images, audio, files, and so on) could reach a server group. This holds
 //!   whichever policy the settings choose.
 //! - A request whose body is larger than agentgateway holds before choosing a route
 //!   (`frontendPolicies.http.maxBufferSize`, the deployment's one body size limit) is refused with
@@ -290,7 +290,7 @@ mod tests {
             "/v1/images/edits",
             "/v1/audio/speech",
             "/v1/audio/transcriptions",
-            "/v1/responses",
+            "/v1/responses/compact",
             "/v1/completions",
             "/v1/moderations",
             "/v1/files",
@@ -316,7 +316,12 @@ mod tests {
                 "{path}"
             );
         }
-        for path in ["/v1/chat/completions", "/v1/embeddings", "/v1/messages"] {
+        for path in [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/embeddings",
+            "/v1/messages",
+        ] {
             assert_eq!(
                 gateway(path, Some("model-a")),
                 group("model-a", "group-a"),
