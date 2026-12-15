@@ -450,11 +450,12 @@ deployment supports them.
   `config.session.key` (or `SESSION_KEY`) the id is the servers' session ids in base64url, which
   a client can read and alter: a made-up id is accepted and its server session id sent on to the
   server. agentgateway generates and stores a key only when its configuration file is writable.
-  With a key the id is encrypted and a made-up id is refused with 404. Either way, any signed-in
-  caller who presents a session id is served on it: their calls reach the servers within the
-  sessions the first caller started, though a token-exchange server receives a token exchanged
-  from the second caller's own token. After `DELETE`, the servers
-  are told the session ended, but the gateway still accepts the same id. So the deployment must
+  With a key the id is encrypted and a made-up id is refused with 404. Even with a key, any
+  signed-in caller who presents a session id is served on it: their calls reach the servers
+  within the sessions the first caller started, though a token-exchange server receives a token
+  exchanged from the second caller's own token. Without a key, after `DELETE` the servers are
+  told the session ended, but the gateway still accepts the same id (the other combinations are
+  not tested). So the deployment must
   set a session key, and the Cedar check must compare each call's caller with the caller who
   started the session, as the MCP security best practices require ("bind session IDs to
   user-specific information").

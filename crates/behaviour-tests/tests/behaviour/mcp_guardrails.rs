@@ -151,7 +151,9 @@ async fn the_hook_can_filter_the_tool_list_but_hidden_tools_stay_callable() {
     let lists = policy.responses();
     assert_eq!(lists.len(), 1, "{lists:?}");
     assert_eq!(lists[0].method, "tools/list");
-    assert_eq!(lists[0].service_names, ["alpha", "beta"]);
+    let mut servers = lists[0].service_names.clone();
+    servers.sort();
+    assert_eq!(servers, ["alpha", "beta"]);
     let mut seen: Vec<String> = lists[0].result()["tools"]
         .as_array()
         .expect("a tool list")

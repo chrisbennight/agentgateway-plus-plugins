@@ -4,12 +4,13 @@
 //!
 //! Every server is a fake MCP server in the test process, reached over Streamable HTTP.
 
-use base64ct::{Base64UrlUnpadded, Encoding};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER};
 use behaviour_tests::otlp::{OtlpLogsReceiver, string_attribute};
+use behaviour_tests::recording::RecordedRequest;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -172,8 +173,18 @@ async fn session_ids_with_a_session_key_are_opaque_and_cannot_be_made_up() {
 
     let mut client = McpClient::connect(&gateway, None).await;
     let session = client.session.clone().expect("a session id");
-    assert!(decode_session(&session).is_none(), "the id is readable");
-    assert!(!session.contains("alpha-session"), "the id is readable");
+    // Encrypted ids are standard base64; neither the id nor its decoded bytes may name the
+    // server session.
+    let bytes = Base64::decode_vec(&session)
+        .or_else(|_| Base64UrlUnpadded::decode_vec(&session))
+        .expect("the id is base64");
+    assert!(
+        !session.contains("alpha-session")
+            && !bytes
+                .windows(b"alpha-session".len())
+                .any(|window| window == b"alpha-session"),
+        "the id reveals the server session"
+    );
     assert_eq!(
         client.call_tool("search", json!({})).await.tool_text(),
         alpha.result_text("search")
@@ -235,10 +246,15 @@ async fn each_server_gets_its_own_credential_and_sessions_are_not_bound_to_the_c
         beta.result_text("fetch")
     );
 
+    // Every request carries exactly one credential: its server's own.
+    let only = |request: &RecordedRequest, expected: &str| {
+        let values: Vec<_> = request.headers.get_all("authorization").iter().collect();
+        values.len() == 1 && values[0].to_str().ok() == Some(expected)
+    };
     for request in alpha.requests() {
-        assert_eq!(
-            request.header("authorization"),
-            Some("Bearer alpha-static-key")
+        assert!(
+            only(&request, "Bearer alpha-static-key"),
+            "alpha did not receive exactly its key"
         );
     }
     let exchanges = issuer.exchanges();
@@ -254,8 +270,8 @@ async fn each_server_gets_its_own_credential_and_sessions_are_not_bound_to_the_c
     for request in beta.requests() {
         // Compared without assert_eq!, so a failure does not print tokens.
         assert!(
-            request.header("authorization") == Some(alice_beta_token.as_str()),
-            "beta did not receive alice's exchanged token on {} {:?}",
+            only(&request, &alice_beta_token),
+            "beta did not receive exactly alice's exchanged token on {} {:?}",
             request.method,
             request.json().map(|body| body["method"].clone())
         );
