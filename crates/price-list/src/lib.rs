@@ -454,11 +454,18 @@ impl PriceList {
         self.tokens.keys().any(|key| key.model == model)
     }
 
-    /// True if the list has a per-audio-minute rate for `model`, for any provider.
+    /// True if the list has a per-audio-minute rate for `model` under every provider that names
+    /// it. Requests are matched to prices by model name alone, so a model one provider prices by
+    /// the minute and another by tokens only counts as without a minute rate: under the second,
+    /// agentgateway would report a transcription at a cost of zero.
     pub fn prices_audio_minutes(&self, model: &str) -> bool {
-        self.tokens
+        let mut entries = self
+            .tokens
             .iter()
-            .any(|(key, rates)| key.model == model && rates.contains_key(&RateKind::AudioMinute))
+            .filter(|(key, _)| key.model == model)
+            .peekable();
+        entries.peek().is_some()
+            && entries.all(|(_, rates)| rates.contains_key(&RateKind::AudioMinute))
     }
 
     /// True if the list prices `model`: by tokens for any provider, or per request.
@@ -561,6 +568,21 @@ mod tests {
         assert!(list.prices_tokens("whisper-1"));
         let without = PriceList::parse(EXAMPLE.as_bytes()).expect("valid");
         assert!(!without.prices_audio_minutes("general-chat"));
+        // One provider by the minute, another by tokens only: not priced by the minute.
+        let mixed = PriceList::parse(
+            br#"
+            [tokens.openai.whisper-1]
+            input = "0"
+            output = "0"
+            per_audio_minute = "0.006"
+
+            [tokens.custom.whisper-1]
+            input = "1"
+            output = "1"
+            "#,
+        )
+        .expect("valid");
+        assert!(!mixed.prices_audio_minutes("whisper-1"));
         let bad = PriceList::parse(
             br#"
             [tokens.openai.whisper-1]
