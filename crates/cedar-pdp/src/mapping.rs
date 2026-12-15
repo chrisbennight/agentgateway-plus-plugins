@@ -62,9 +62,6 @@ pub const MCP_SERVER_RESOURCE_TYPE: &str = "mcp_server";
 /// What separates the server from the tool in a tool's action id, `<server>/<tool>`. A server name
 /// never contains it.
 pub const TOOL_SEPARATOR: char = '/';
-/// The longest tool name asked about. The MCP specification asks tool names to be at most 128
-/// characters; a longer one is denied.
-pub const MAX_TOOL_NAME_BYTES: usize = 128;
 /// The AuthZEN context member holding a tool call's arguments.
 pub const INPUT: &str = "input";
 /// The action names the companion service sends. Every one must be declared in the schema.
@@ -262,9 +259,6 @@ fn tool_query(
     let tool = request.action.name.as_str();
     if tool.is_empty() {
         return Err("action name is empty".into());
-    }
-    if tool.len() > MAX_TOOL_NAME_BYTES {
-        return Err("a tool name is at most 128 bytes long".into());
     }
     let action_uid = uid("Action", &format!("{server}{TOOL_SEPARATOR}{tool}"));
     if !tool_actions(schema).any(|declared| *declared == action_uid) {

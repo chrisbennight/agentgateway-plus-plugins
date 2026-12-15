@@ -12,12 +12,13 @@
 //! - a policy with no condition that reads the context is kept as it is;
 //! - a `permit` loses the parts of its conditions that read the context (the terms of a `when`'s
 //!   top-level `&&`, and of an `unless`'s top-level `||`), so it applies whenever it could
-//!   apply for some arguments; should what is left fail to evaluate, because a term that guarded
-//!   it was left out, the permit is skipped;
+//!   apply for some arguments;
 //! - a `forbid` loses the terms of its conditions that read the context (the terms of a
 //!   `when`'s top-level `||`, and of an `unless`'s top-level `&&`), so it applies only when it
 //!   applies for every argument; a forbid with a condition that is left empty is left out,
-//!   because some arguments may avoid it.
+//!   because some arguments may avoid it;
+//! - a policy that lost terms and then fails to evaluate (a term that was left out decided
+//!   first) is skipped, which can only show a tool.
 //!
 //! So the answer is yes whenever some arguments could be permitted (it may also be yes when the
 //! conditions on the arguments can never all hold). It only decides what a caller is shown;
@@ -145,7 +146,7 @@ pub struct PolicyStore {
     policies: PolicySet,
     /// The policies that decide whether a tool could be permitted (see the module documentation).
     could_permit: PolicySet,
-    /// The permits among them that lost conditions.
+    /// The policies among them that lost terms of their conditions.
     loosened: HashSet<PolicyId>,
     version: String,
     authorizer: Authorizer,
@@ -320,9 +321,9 @@ impl PolicyStore {
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. That could
         // turn a failing forbid into an allow, so any evaluation error denies the request. When
-        // asking whether a tool could be permitted, a permit that lost conditions can fail where
-        // the policy as written would not (the part guarding the rest was left out); skipping
-        // it, as Cedar does, only leaves the question to the other permits.
+        // asking whether a tool could be permitted, a policy that lost terms can fail where the
+        // policy as written would not (a term that was left out decided first); skipping it, as
+        // Cedar does, can only show a tool, never hide one a caller could call.
         let mut failed: Vec<String> = diagnostics
             .errors()
             .map(|error| match error {
@@ -454,9 +455,7 @@ fn could_permit_policies(policies: &PolicySet) -> Result<CouldPermit, LoadError>
         derived
             .add(changed_policy)
             .map_err(|error| internal(&error))?;
-        if effect == Effect::Permit {
-            changed.insert(id.clone());
-        }
+        changed.insert(id.clone());
     }
     Ok(CouldPermit {
         policies: derived,
@@ -464,8 +463,8 @@ fn could_permit_policies(policies: &PolicySet) -> Result<CouldPermit, LoadError>
     })
 }
 
-/// The policies that decide whether a tool could be permitted, and which of them are permits
-/// that lost conditions.
+/// The policies that decide whether a tool could be permitted, and which of them lost terms of
+/// their conditions.
 struct CouldPermit {
     policies: PolicySet,
     loosened: HashSet<PolicyId>,
@@ -1066,18 +1065,6 @@ mod tests {
         // A non-reader is forbidden every read; a reader may read /tmp.
         assert!(!ask(json!([]), "read"));
         assert!(ask(json!(["reader"]), "read"));
-    }
-
-    #[test]
-    fn overlong_tool_names_are_denied() {
-        let store = tool_store(r#"permit (principal, action, resource == McpServer::"files");"#);
-        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
-            "subject": {"type": "user", "id": "issuer|someone"},
-            "action": {"name": "r".repeat(129)},
-            "resource": {"type": "mcp_server", "id": "files"},
-        }))
-        .expect("request");
-        assert_eq!(reason(&store.decide(request.view())), "unmappable_request");
     }
 
     #[test]
