@@ -442,7 +442,9 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
         SPEECH_AUDIO,
         "the audio changed on the way"
     );
-    assert_eq!(setup.media.requests()[0].json(), Some(speech));
+    let received = &setup.media.requests()[0];
+    assert_eq!(received.path, "/v1/audio/speech");
+    assert_eq!(received.json(), Some(speech));
     assert_eq!(
         setup.checked_model(1, "/v1/audio/speech").as_deref(),
         Some(SPEECH_MODEL)
@@ -469,6 +471,7 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let received = &setup.media.requests()[1];
+    assert_eq!(received.path, "/v1/audio/transcriptions");
     assert!(
         received.body == upload.as_slice(),
         "the upload changed on the way"
