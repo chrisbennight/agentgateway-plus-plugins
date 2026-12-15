@@ -333,7 +333,7 @@ pub fn checked_metadata(check: &CheckRequest, namespace: &str) -> Option<serde_j
     metadata.filter_metadata.get(namespace).map(struct_to_json)
 }
 
-fn struct_to_json(fields: &Struct) -> serde_json::Value {
+pub(crate) fn struct_to_json(fields: &Struct) -> serde_json::Value {
     serde_json::Value::Object(
         fields
             .fields

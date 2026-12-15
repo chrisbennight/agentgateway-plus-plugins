@@ -8,6 +8,10 @@
 //! recorded, and the reply is a new access token whose audience is the one requested, unless the
 //! test has told the issuer to refuse every exchange.
 //!
+//! It describes itself with authorization server metadata (RFC 8414) at [`METADATA_PATH`],
+//! naming only what it really serves: its key set, its token endpoint, and the token exchange
+//! grant. It has no authorization endpoint, so it cannot sign a person in.
+//!
 //! The signing keys are generated fresh in memory for each issuer and never written anywhere.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,6 +37,10 @@ pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 
 /// The path of the token endpoint, which answers token exchange requests.
 pub const TOKEN_PATH: &str = "/token";
+
+/// The path at which the issuer publishes its authorization server metadata (RFC 8414), which an
+/// MCP client reads after finding the issuer in a resource's protected resource metadata.
+pub const METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
 
 /// The `grant_type` value of an RFC 8693 token exchange request.
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -141,6 +149,7 @@ impl TokenIssuer {
                 let app = Router::new()
                     .route(JWKS_PATH, get(serve_key_set))
                     .route(TOKEN_PATH, post(exchange_token))
+                    .route(METADATA_PATH, get(serve_metadata))
                     .with_state(state);
                 // The server only stops when the test drops it, so a serve error means the
                 // gateway cannot fetch keys and the test reports that.
@@ -154,6 +163,11 @@ impl TokenIssuer {
     /// The issuer identifier (`iss` claim) as the gateway sees it.
     pub fn issuer(&self) -> String {
         issuer_for_port(self.port)
+    }
+
+    /// The URL of the issuer's authorization server metadata as the test process reaches it.
+    pub fn metadata_url_from_test(&self) -> String {
+        format!("http://127.0.0.1:{}{METADATA_PATH}", self.port)
     }
 
     /// The `host:port` address at which the gateway container reaches the issuer.
@@ -320,6 +334,21 @@ fn lock_keys(keys: &Mutex<KeyState>) -> std::sync::MutexGuard<'_, KeyState> {
     // Every update to the key state is a single push, retain, or assignment, so a panic while
     // holding the lock cannot leave it half changed.
     keys.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Answers with the issuer's authorization server metadata (RFC 8414). `issuer` is the same
+/// identifier tokens carry, so a client can check that the metadata belongs to the issuer it
+/// looked up (RFC 8414, section 3.3).
+async fn serve_metadata(State(endpoint): State<EndpointState>) -> Response {
+    let issuer = &endpoint.issuer;
+    Json(json!({
+        "issuer": issuer,
+        "jwks_uri": format!("{issuer}{JWKS_PATH}"),
+        "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
+        "grant_types_supported": [TOKEN_EXCHANGE_GRANT],
+        "response_types_supported": [],
+    }))
+    .into_response()
 }
 
 /// Serves the published keys. The `Cache-Control` header asks clients to fetch the key set again

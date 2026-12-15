@@ -10,6 +10,8 @@
 //! - [`kserve::KServeServer`] is a minimal KServe v2 inference server.
 //! - [`issuer::TokenIssuer`] publishes signing keys and mints signed access tokens.
 //! - [`ext_authz::ExtAuthzServer`] answers Envoy external authorization checks over gRPC.
+//! - [`mcp_server::McpServer`] is an MCP server that offers a few tools over Streamable HTTP.
+//! - [`ext_mcp::ExtMcpServer`] answers agentgateway's MCP policy checks (`mcpGuardrails`) over gRPC.
 //! - [`otlp::OtlpLogsReceiver`] stores OpenTelemetry log records sent to it.
 //! - [`postgres::Postgres`] runs the official Postgres image for tests that need a database.
 //! - [`metrics`] reads the gateway's Prometheus metrics.
@@ -18,9 +20,11 @@
 //! request it receives, and stops when it is dropped.
 
 pub mod ext_authz;
+pub mod ext_mcp;
 pub mod gateway;
 pub mod issuer;
 pub mod kserve;
+pub mod mcp_server;
 pub mod metrics;
 pub mod model_server;
 pub mod network;

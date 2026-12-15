@@ -399,6 +399,70 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   Every upgrade runs the behaviour tests first and follows
   [the upgrade procedure](upgrading-agentgateway.md).
 
+## agentgateway's MCP features
+
+The plan for MCP tool calls (sign-in, a Cedar decision for every call, and a credential for each
+MCP server) builds on these agentgateway 1.8.1 features. The behaviour tests in `mcp_servers`,
+`mcp_sign_in`, and `mcp_guardrails` check each point marked "tested" against fake MCP servers and
+a fake policy service; the configuration check still refuses every MCP setting until the
+deployment supports them.
+
+- **Several MCP servers behind one endpoint** (tested). With more than one target, the default
+  `prefixMode` puts the target name and `_` before every tool name, so two servers can offer a
+  tool with the same name; a call goes only to the named server, which sees its own tool name.
+  A name without a known prefix is refused (JSON-RPC error -32603) and reaches no server. With one
+  target, names are not prefixed. According to its source, agentgateway splits a name at its
+  first `_`, so a target name must not contain `_`.
+- **Sign-in follows the MCP authorization specification** (tested with a standards-only
+  authorization server and no `provider` setting). Without a valid token, `mcpAuthentication`
+  answers 401 with `WWW-Authenticate: Bearer resource_metadata="..."`, adding
+  `error="invalid_token"` for a token with the wrong audience, an expiry in the past, another
+  issuer, or an unknown signing key. The route must also match
+  `/.well-known/oauth-protected-resource/<path>`, where the metadata (RFC 9728) names the
+  resource and the issuer as its authorization server. Without `resourceMetadata.resource`, the
+  resource and the metadata URL are built from the request's `Host` header, so a deployment must
+  always set the resource. The metadata also carries a fixed `mcp_protocol_version: 2025-06-18`,
+  which is not part of RFC 9728. The caller's token does not reach the MCP servers.
+- **The policy hook sees every tool call** (tested). An `mcpGuardrails` processor of kind
+  `remote` calls the `ExtMcp` gRPC service (`ext_mcp.proto`) before each `tools/call`, with the
+  tool name as the server knows it (without the prefix), the one target in `service_names`, the
+  arguments, the caller's request headers (without the token, which sign-in removes), and the
+  values of its `metadata` CEL expressions, such as `jwt.sub`. It can pass, replace the
+  arguments, set headers on the request to the server, or refuse. A refusal reaches the client as
+  a tool result with `isError: true` and the reason as its text, not as a JSON-RPC error.
+- **The tool list can be filtered, but filtering does not authorize** (tested). A response
+  processor on `tools/list` runs once on the combined list, with prefixed names and every target,
+  and its replacement is what the client sees. A hidden tool can still be called by name, so
+  Cedar must decide every `tools/call` as well as filter the list.
+- **The hook refuses requests when it cannot answer** (tested). With the default `failClosed`, an
+  unreachable service, a gRPC error, or an answer slower than the processor's
+  `policies.http.requestTimeout` refuses the request with JSON-RPC error -32603
+  `guardrail check failed`, for the tool list as for tool calls, and no server is called. Without
+  that setting agentgateway waits up to 10 seconds (its source sets this default), so the
+  deployment sets a short timeout. `failOpen` lets requests through and must not be used.
+- **Each server can get its own credential** (tested). A target's `policies.backendAuth.key`
+  sends a fixed key as a bearer token on every request to that server, and
+  `oauthTokenExchange` with `jwt.rawToken.unredacted()` sends a token exchanged for the server's
+  audience (RFC 8693).
+- **Sessions are not bound to the caller and need a session key** (tested). The gateway hands out
+  one session id for all targets, and a request without it is refused with 400. Without
+  `config.session.key` (or `SESSION_KEY`) the id is the servers' session ids in base64url, which
+  a client can read and alter: a made-up id is accepted and its server session id sent on to the
+  server. agentgateway generates and stores a key only when its configuration file is writable.
+  With a key the id is encrypted and a made-up id is refused with 404. Either way, any signed-in
+  caller who presents a session id is served on it, and calls to a token-exchange server then
+  carry the token exchanged for the caller who started the session. After `DELETE`, the servers
+  are told the session ended, but the gateway still accepts the same id. So the deployment must
+  set a session key, and the Cedar check must compare each call's caller with the caller who
+  started the session, as the MCP security best practices require ("bind session IDs to
+  user-specific information").
+- **Telemetry for MCP calls** (tested). The access log record of a tool call, also exported over
+  OTLP, carries `mcp.method.name`, `mcp.target`, `gen_ai.tool.name` (without the prefix),
+  `mcp.resource.type`, `mcp.session.id` (the id the client holds), and the caller's `jwt.sub`; a
+  refused call adds `error`. The record of `initialize` carries a different session id from the
+  one the client receives. `agentgateway_mcp_requests_total` counts calls by method, target, and
+  tool.
+
 ## Sending each model to its own server group
 
 All model requests use one address. agentgateway runs listener-level (gateway-phase) policies
