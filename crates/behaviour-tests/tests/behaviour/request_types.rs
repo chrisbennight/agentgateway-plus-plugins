@@ -38,6 +38,8 @@ const RESPONSES_MODEL: &str = "responses-model";
 const IMAGE_MODEL: &str = "image-model";
 const SPEECH_MODEL: &str = "speech-model";
 const TRANSCRIPTION_MODEL: &str = "transcription-model";
+/// A transcription model priced by tokens only, with no per-minute rate.
+const TRANSCRIPTION_TOKEN_MODEL: &str = "transcription-token-model";
 const REALTIME_MODEL: &str = "realtime-model";
 
 /// The header that sends a request to the route whose provider accepts only chat completions.
@@ -113,6 +115,7 @@ impl Setup {
                     IMAGE_MODEL: {"rates": {"input": "5", "output": "40"}},
                     SPEECH_MODEL: {"rates": {"input": "15", "output": "15"}},
                     TRANSCRIPTION_MODEL: {"rates": {"perAudioMinute": "0.006"}},
+                    TRANSCRIPTION_TOKEN_MODEL: {"rates": {"input": "2.5", "output": "10"}},
                     REALTIME_MODEL: {"rates": {"input": "1", "output": "2"}},
                 }}}}}],
             },
@@ -425,7 +428,8 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
 /// `model` field. A speech reply is audio with no usage, so agentgateway reports a cost of zero
 /// even for a priced model: it cannot price speech, whose real price is per input character or
 /// per audio token. A transcription reply that reports its length (`usage.type: duration`, as
-/// `whisper-1` does) is priced per minute of audio (`perAudioMinute`).
+/// `whisper-1` does) is priced per minute of audio (`perAudioMinute`); for a model priced by
+/// tokens but with no minute rate it is reported with a cost of zero, not without a cost.
 #[tokio::test(flavor = "multi_thread")]
 async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     let setup = Setup::start().await;
@@ -516,6 +520,36 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     );
     let expected = TRANSCRIPTION_SECONDS as f64 / 60.0 * 0.006;
     assert_cost(cost(entry), expected, "a transcription");
+
+    // The same reply for a model priced by tokens but with no per-minute rate is reported with
+    // its audio seconds and a cost of zero, not without a cost, so no report shows that the
+    // model lacks the rate a transcription needs.
+    let upload = multipart(&[
+        Part::File("file", "hello.wav", "audio/wav", b"RIFFnot really audio"),
+        Part::Field("model", TRANSCRIPTION_TOKEN_MODEL),
+    ]);
+    let (status, body) = send(
+        setup
+            .post("/v1/audio/transcriptions")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(upload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = &log_entries(&setup.gateway, "/v1/audio/transcriptions", 2).await[1];
+    assert_eq!(
+        entry["gen_ai.request.model"], TRANSCRIPTION_TOKEN_MODEL,
+        "{entry}"
+    );
+    assert_eq!(
+        entry["gen_ai.usage.audio_seconds"].as_f64(),
+        Some(TRANSCRIPTION_SECONDS as f64),
+        "{entry}"
+    );
+    assert_eq!(cost(entry), 0.0, "no minute rate, cost zero: {entry}");
 }
 
 /// A realtime session: the WebSocket upgrade passes through to the server with the model in the

@@ -34,8 +34,9 @@
 //! input = "0"
 //! output = "0"
 //! per_audio_minute = "0.006"
-//! ``` Each
-//! rate given replaces agentgateway's built-in rate for that model; a rate left out keeps the
+//! ```
+//!
+//! Each rate given replaces agentgateway's built-in rate for that model; a rate left out keeps the
 //! built-in one, if agentgateway has one, so write every rate the model is billed for.
 //!
 //! agentgateway also keeps a built-in model's price tiers (other rates above a context length,

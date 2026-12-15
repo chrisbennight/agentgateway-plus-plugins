@@ -442,7 +442,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   - **Speech**: the reply is audio with no usage, so agentgateway reports a cost of zero even for
     a priced model. Speech can only be priced by counting the input text.
   - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
-    does) is priced per minute of audio (`rates.perAudioMinute`).
+    does) is priced per minute of audio (`rates.perAudioMinute`); for a model with token rates
+    but no minute rate it is reported with a cost of zero rather than none.
   - **Realtime** over WebSocket: the upgrade passes through with the model in the query string,
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
