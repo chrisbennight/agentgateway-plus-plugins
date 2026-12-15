@@ -85,7 +85,11 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
         checks[0].header("mcp-protocol-version").as_deref(),
         Some(PROTOCOL_VERSION)
     );
-    assert_eq!(checks[0].header("authorization"), None);
+    // Not assert_eq!, so a failure does not print the token.
+    assert!(
+        checks[0].header("authorization").is_none(),
+        "the hook received the caller's token"
+    );
 
     let allowed = client.call_tool("alpha_other", json!({})).await;
     assert_eq!(allowed.tool_text(), alpha.result_text("other"));
@@ -226,7 +230,11 @@ async fn an_unavailable_hook_refuses_calls_unless_set_to_fail_open() {
         match what {
             "unreachable" => {
                 let list = client.list_tools().await;
-                assert_eq!(list.error()["message"], "guardrail check failed");
+                assert_eq!(
+                    list.error(),
+                    &json!({"code": -32603, "message": "guardrail check failed"}),
+                    "tool list"
+                );
             }
             // The call reached the service, so the refusal came from its error or its delay.
             "failing" => assert_eq!(failing.requests().len(), 1, "{what}"),

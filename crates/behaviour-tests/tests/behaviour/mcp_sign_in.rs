@@ -120,9 +120,9 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
         let challenge = answer.header("www-authenticate").unwrap_or_default();
         assert!(
-            challenge.starts_with(&format!(
-                "Bearer resource_metadata=\"{RESOURCE_METADATA_URL}\""
-            )) && challenge.contains("error=\"invalid_token\""),
+            challenge.starts_with("Bearer ")
+                && challenge.contains(&format!("resource_metadata=\"{RESOURCE_METADATA_URL}\""))
+                && challenge.contains("error=\"invalid_token\""),
             "{what}: {challenge}"
         );
     }
@@ -137,7 +137,11 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
         server.result_text("search")
     );
     for request in server.requests() {
-        assert_eq!(request.header("authorization"), None);
+        // Not assert_eq!, so a failure does not print the token.
+        assert!(
+            request.header("authorization").is_none(),
+            "a token reached the server"
+        );
     }
 }
 

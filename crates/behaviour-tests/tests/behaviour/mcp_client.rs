@@ -75,8 +75,8 @@ impl Answer {
             .as_ref()
             .unwrap_or_else(|| panic!("no JSON-RPC message in {} {}", self.status, self.body));
         assert!(
-            message.get("result").is_some(),
-            "expected a result, got {message}"
+            message.get("result").is_some() && message.get("error").is_none(),
+            "expected a result and no error, got {message}"
         );
         &message["result"]
     }
@@ -88,8 +88,8 @@ impl Answer {
             .as_ref()
             .unwrap_or_else(|| panic!("no JSON-RPC message in {} {}", self.status, self.body));
         assert!(
-            message.get("error").is_some(),
-            "expected an error, got {message}"
+            message.get("error").is_some() && message.get("result").is_none(),
+            "expected an error and no result, got {message}"
         );
         &message["error"]
     }

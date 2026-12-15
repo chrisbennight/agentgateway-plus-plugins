@@ -139,18 +139,19 @@ async fn session_ids_without_a_session_key_are_readable_and_can_be_made_up() {
     assert_eq!(forged_call.header(SESSION_HEADER), Some("made-up-session"));
 
     assert_eq!(client.delete().await, StatusCode::ACCEPTED);
-    for server in [&alpha, &beta] {
-        let deletes = server
+    for (server, own_session) in [(&alpha, "alpha-session-1"), (&beta, "beta-session-1")] {
+        let deletes: Vec<_> = server
             .requests()
-            .iter()
+            .into_iter()
             .filter(|request| request.method == "DELETE")
-            .count();
+            .collect();
         assert_eq!(
-            deletes,
+            deletes.len(),
             1,
             "{} should be told the session ended",
             server.name()
         );
+        assert_eq!(deletes[0].header(SESSION_HEADER), Some(own_session));
     }
     let answer = client.call_tool("alpha_search", json!({})).await;
     assert_eq!(answer.tool_text(), alpha.result_text("search"));
@@ -291,10 +292,20 @@ async fn each_server_gets_its_own_credential_and_sessions_are_not_bound_to_the_c
         "Bearer {}",
         bob_exchange.issued_token.as_deref().expect("a token")
     );
+    assert_eq!(bob_exchange.audiences, ["beta-audience"]);
+    let authorizations: Vec<_> = bob_call.headers.get_all("authorization").iter().collect();
+    // Compared without assert_eq!, so a failure does not print tokens.
     assert!(
-        bob_call.header("authorization") == Some(bob_beta_token.as_str()),
-        "bob's call should reach beta with bob's exchanged token"
+        authorizations.len() == 1
+            && authorizations[0].to_str().ok() == Some(bob_beta_token.as_str()),
+        "bob's call should reach beta with exactly one authorization header, bob's exchanged token"
     );
+    for value in bob_call.headers.values() {
+        assert!(
+            !String::from_utf8_lossy(value.as_bytes()).contains(&bob),
+            "bob's own token reached beta"
+        );
+    }
 }
 
 /// What the gateway records about MCP calls. The access log record of a tool call, exported
