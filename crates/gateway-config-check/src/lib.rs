@@ -458,15 +458,20 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
             };
             // Only the fields agentgateway reads, so a value written under another name cannot
             // slip past the file rule.
-            for field in fields.keys() {
-                let name = field.as_str().unwrap_or("(not text)");
-                if !matches!(name, "location" | "key" | "expression" | "gcp") {
-                    problems.push(problem(
-                        &format!("{here}.{name}"),
-                        "is not a credential setting; a credential's key is `key: {file: <path>}`"
-                            .to_owned(),
-                    ));
-                }
+            // The unknown name itself is not repeated: it could be the secret.
+            let unknown = fields.keys().any(|field| {
+                !matches!(
+                    field.as_str(),
+                    Some("location" | "key" | "expression" | "gcp")
+                )
+            });
+            if unknown {
+                problems.push(problem(
+                    &here,
+                    "has a field that is not a credential setting (only location, key, \
+                     expression, and gcp); a credential's key is `key: {file: <path>}`"
+                        .to_owned(),
+                ));
             }
             if !credential["expression"].is_badvalue() {
                 problems.push(problem(
@@ -1779,7 +1784,7 @@ mod tests {
             ),
             (
                 "backendAuth: {credentials: [{location: {header: {name: x-key}}, value: inline}]}",
-                "routes[0].policies.backendAuth.credentials[0].value",
+                "routes[0].policies.backendAuth.credentials[0]",
             ),
         ] {
             let found = settings(&with_route_policy(policy));
@@ -1857,7 +1862,10 @@ mod tests {
                 "{{name: tickets, mcp: {{host: 'tickets:443'}}, policies: {{{key}, backendTLS: {{}}}}}}"
             ),
             // Token exchange may use plain HTTP inside the deployment's network.
-            "{name: docs, mcp: {host: 'http://docs:8080/mcp'}}".to_owned(),
+            "{name: docs, mcp: {host: 'http://docs:8080/mcp'}, policies: {backendAuth: \
+             {oauthTokenExchange: {host: 'keycloak:8080', path: /token, subjectToken: \
+             {source: {expression: jwt.rawToken.unredacted()}}, audiences: [docs]}}}}"
+                .to_owned(),
         ] {
             let found = backend(&target);
             assert!(

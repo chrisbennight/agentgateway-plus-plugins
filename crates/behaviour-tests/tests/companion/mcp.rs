@@ -581,6 +581,13 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // A fresh connection's answer to initialize too.
     let mut fresh = McpClient::new(&slice.gateway, Some(&support));
     let initialized = fresh.initialize().await;
+    assert_eq!(
+        initialized.status,
+        reqwest::StatusCode::OK,
+        "{}",
+        initialized.body
+    );
+    initialized.result();
     for answer in [
         &initialized,
         &dave_list,
