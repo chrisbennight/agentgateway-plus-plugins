@@ -291,6 +291,10 @@ async fn responses_api_requests_are_translated_for_a_chat_completions_provider()
         assert_eq!(sent["messages"][0]["role"], "user", "{sent}");
         assert_eq!(sent["messages"][0]["content"][0]["text"], "Hello", "{sent}");
         if stream {
+            // agentgateway asks for the usage chunk, without which a stream reports no usage.
+            assert_eq!(sent["stream_options"]["include_usage"], true, "{sent}");
+        }
+        if stream {
             // The translated stream carries the Responses events in its `data:` lines, ending in
             // `response.completed` with the usage, but agentgateway v1.8.1 names every event
             // `event` in its `event:` lines instead of the event's type. Clients that read the
