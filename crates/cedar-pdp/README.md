@@ -2,8 +2,8 @@
 
 Answers access questions such as "may this user chat with this model?" or "may this user call
 this MCP tool with these arguments?" by evaluating [Cedar](https://www.cedarpolicy.com/) policies.
-The companion service asks it before every model call and again before each server attempt, and
-before every MCP tool call, using the
+The companion service asks it before every model call and again before each server attempt, using
+the
 [OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html), so the
 policy engine can be swapped later without changing the companion service.
 
@@ -44,7 +44,8 @@ policy id:
   that requires a `Model` attribute the mapping never sets (checked for every action, with and
   without the optional team, organization, roles, and server);
 - a schema action applying to `User` and `McpServer` (a tool) whose name is not
-  `<server>/<tool>`;
+  `<server>/<tool>`, or a schema that does not accept the `McpServer` entity the service builds
+  (it has no attributes);
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
@@ -189,11 +190,18 @@ groups a server's tools so a policy can name them all (`action in Action::"ticke
 generator can write the `input` types from a server's tool list.
 
 A question with no `input` (no `context`, or an empty one) asks whether the tool could be
-permitted for some arguments; the companion service shows a caller only those tools. It is
-decided with the policies changed so that nothing depends on the arguments: a `permit` loses its
-conditions that read `context`, and a `forbid` with such a condition is left out. So a tool is
+permitted for some arguments, which is what a client needs to show a caller only the tools they
+may use. It is decided with the policies changed so that nothing depends on the arguments: a
+`permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
+`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` with a condition that
+reads `context` is left out. A permit whose remaining conditions fail to evaluate (because the
+part that guarded them was left out) is skipped rather than denying the question. So a tool is
 shown if some arguments could be permitted, and also when the conditions on the arguments can
 never all hold. A context with anything else is denied.
+
+A tool call with arguments must be asked alone, at `/access/v1/evaluation`; in a batch it is
+denied, because batch entries can share one context and each would read the same arguments
+again. Questions without arguments may be batched.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

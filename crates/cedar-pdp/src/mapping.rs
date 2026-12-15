@@ -121,6 +121,25 @@ fn schema_mismatch(message: &str, error: &dyn std::error::Error) -> MappingError
 
 /// Maps an AuthZEN request to Cedar and checks the result against the schema.
 pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, MappingError> {
+    to_cedar_asked(request, schema, Asked::Alone)
+}
+
+/// How a question was asked: alone, or as one entry of a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Alone,
+    /// One entry of a batch. A tool call (a tool question with arguments) must be asked alone:
+    /// entries can share one context, and reading the same large arguments for each of up to
+    /// 1,000 entries would cost far more than the request's size suggests.
+    InBatch,
+}
+
+/// Maps a question asked as `asked` (see [`to_cedar`]).
+pub fn to_cedar_asked(
+    request: Evaluation<'_>,
+    schema: &Schema,
+    asked: Asked,
+) -> Result<CedarQuery, MappingError> {
     let subject = request.subject;
     if subject.kind != SUBJECT_TYPE {
         return Err("subject type must be \"user\"".into());
@@ -135,7 +154,7 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
 
     let (user_uid, mut entities) = user_entities(subject, team, organization, &roles)?;
     if request.resource.kind == MCP_SERVER_RESOURCE_TYPE {
-        return tool_query(request, schema, user_uid, entities);
+        return tool_query(request, schema, user_uid, entities, asked);
     }
 
     let action_name = request.action.name.as_str();
@@ -247,6 +266,7 @@ fn tool_query(
     schema: &Schema,
     user_uid: EntityUid,
     mut entities: Vec<Entity>,
+    asked: Asked,
 ) -> Result<CedarQuery, MappingError> {
     let server = request.resource.id.as_str();
     if server.is_empty() {
@@ -276,6 +296,9 @@ fn tool_query(
             }
         },
     };
+    if input.is_some() && asked == Asked::InBatch {
+        return Err("a tool call with arguments must be asked alone, not in a batch".into());
+    }
 
     let server_uid = uid(MCP_SERVER, server);
     entities.push(Entity::new_no_attrs(server_uid.clone(), HashSet::new()));
@@ -354,6 +377,38 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
             ]),
         ),
     ];
+    // Every declared tool, asked whether it could be permitted, so the schema must accept the
+    // McpServer entity the mapping builds (with no attributes).
+    let subject = Subject {
+        kind: SUBJECT_TYPE.to_owned(),
+        id: "example-user".to_owned(),
+        properties: None,
+    };
+    for tool in tool_actions(schema) {
+        let name = tool.id().unescaped();
+        let Some((server, tool)) = name.split_once(TOOL_SEPARATOR) else {
+            continue;
+        };
+        let action = Action {
+            name: tool.to_owned(),
+            properties: None,
+        };
+        let resource = Resource {
+            kind: MCP_SERVER_RESOURCE_TYPE.to_owned(),
+            id: server.to_owned(),
+            properties: None,
+        };
+        let request = Evaluation {
+            subject: &subject,
+            action: &action,
+            resource: &resource,
+            context: None,
+        };
+        to_cedar(request, schema).map_err(|error| {
+            let detail = error.schema_detail.unwrap_or_default();
+            format!("tool action {name:?}: {}: {detail}", error.message)
+        })?;
+    }
     for (description, subject_properties, resource_properties) in cases {
         let subject = Subject {
             kind: SUBJECT_TYPE.to_owned(),

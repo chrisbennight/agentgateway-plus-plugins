@@ -118,7 +118,7 @@ async fn evaluations(
             // Entries are evaluated one at a time, stopping as soon as the semantic allows.
             let mut evaluations = Vec::with_capacity(entries.len());
             for request in entries {
-                let decision = store.decide(request);
+                let decision = store.decide_in_batch(request);
                 log_decision(decision.decision, &decision.context);
                 let allowed = decision.decision;
                 evaluations.push(decision);

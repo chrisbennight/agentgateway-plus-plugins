@@ -43,5 +43,6 @@ This validates the schema and policies exactly as the service does at startup, p
 version, and exits 0. CI runs it, and the test `crates/cedar-pdp/tests/examples.rs` also checks
 that the rules decide as the table says for the demo users. The end-to-end test
 `cedar_policies_decide_who_uses_which_model_and_server` in
-[`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) checks each of those decisions
-again through the running Compose stack, with real Keycloak tokens.
+[`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) checks each model decision
+again through the running Compose stack, with real Keycloak tokens; the MCP rules are checked
+only by `tests/examples.rs`.

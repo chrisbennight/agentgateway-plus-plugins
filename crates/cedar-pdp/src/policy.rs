@@ -10,8 +10,10 @@
 //! arguments (the context):
 //!
 //! - a policy with no condition that reads the context is kept as it is;
-//! - a `permit` loses each `when` or `unless` condition that reads the context, so it applies
-//!   whenever it could apply for some arguments;
+//! - a `permit` loses the parts of its conditions that read the context (the terms of a `when`'s
+//!   top-level `&&`, and of an `unless`'s top-level `||`), so it applies whenever it could
+//!   apply for some arguments; should what is left fail to evaluate, because a term that guarded
+//!   it was left out, the permit is skipped;
 //! - a `forbid` with a condition that reads the context is left out, because some arguments may
 //!   avoid it.
 //!
@@ -290,7 +292,16 @@ impl PolicyStore {
     /// request that cannot be mapped, a policy that fails to evaluate, or no permitting policy.
     /// Every decision carries the policy version and a reason code.
     pub fn decide(&self, request: Evaluation<'_>) -> Decision {
-        let query = match mapping::to_cedar(request, &self.schema) {
+        self.decide_asked(request, mapping::Asked::Alone)
+    }
+
+    /// Answers one entry of a batch, as [`Self::decide`] does a question asked alone.
+    pub fn decide_in_batch(&self, request: Evaluation<'_>) -> Decision {
+        self.decide_asked(request, mapping::Asked::InBatch)
+    }
+
+    fn decide_asked(&self, request: Evaluation<'_>, asked: mapping::Asked) -> Decision {
+        let query = match mapping::to_cedar_asked(request, &self.schema, asked) {
             Ok(query) => query,
             // Only the fixed message is returned; Cedar's detail can quote request values.
             Err(error) => {
@@ -308,14 +319,24 @@ impl PolicyStore {
         let diagnostics = response.diagnostics();
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. That could
-        // turn a failing forbid into an allow, so any evaluation error denies the request.
+        // turn a failing forbid into an allow, so any evaluation error denies the request. When
+        // asking whether a tool could be permitted, a permit that lost the conditions guarding
+        // the rest can fail where the policy as written would not; skipping it, as Cedar does,
+        // only leaves the question to the other permits, so only a failing forbid denies.
         let mut failed: Vec<String> = diagnostics
             .errors()
             .map(|error| match error {
                 cedar_policy::AuthorizationError::PolicyEvaluationError(error) => {
-                    error.policy_id().to_string()
+                    error.policy_id().clone()
                 }
             })
+            .filter(|id| {
+                !query.could_permit
+                    || policies
+                        .policy(id)
+                        .is_none_or(|policy| policy.effect() == Effect::Forbid)
+            })
+            .map(|id| id.to_string())
             .collect();
         if !failed.is_empty() {
             failed.sort();
@@ -417,9 +438,9 @@ fn could_permit_policies(policies: &PolicySet) -> Result<PolicySet, LoadError> {
         let Some(Value::Array(conditions)) = json.get_mut("conditions") else {
             return Err(internal(&"its JSON form has no conditions list"));
         };
-        let before = conditions.len();
-        conditions.retain(|condition| !reads_context(condition));
-        if conditions.len() == before {
+        let before = conditions.clone();
+        conditions.retain_mut(without_context);
+        if *conditions == before {
             derived
                 .add(policy.clone())
                 .map_err(|error| internal(&error))?;
@@ -433,6 +454,51 @@ fn could_permit_policies(policies: &PolicySet) -> Result<PolicySet, LoadError> {
         derived.add(loosened).map_err(|error| internal(&error))?;
     }
     Ok(derived)
+}
+
+/// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so it reads nothing
+/// of the context, making the policy apply at least as often. A `when` keeps the parts of its
+/// top-level `&&` that do not read the context; an `unless` keeps the parts of its top-level
+/// `||` that do not. Returns false when nothing is left, so the condition goes.
+fn without_context(condition: &mut Value) -> bool {
+    let operator = match condition.get("kind").and_then(Value::as_str) {
+        Some("when") => "&&",
+        Some("unless") => "||",
+        _ => return !reads_context(condition),
+    };
+    let Some(body) = condition.get_mut("body") else {
+        return !reads_context(condition);
+    };
+    let mut parts = Vec::new();
+    split(body.take(), operator, &mut parts);
+    parts.retain(|part| !reads_context(part));
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    *body = parts.fold(first, |left, right| {
+        let mut joined = Map::new();
+        let mut operands = Map::new();
+        operands.insert("left".to_owned(), left);
+        operands.insert("right".to_owned(), right);
+        joined.insert(operator.to_owned(), Value::Object(operands));
+        Value::Object(joined)
+    });
+    true
+}
+
+/// The operands of `expression` joined by `operator` at its top level, in order.
+fn split(expression: Value, operator: &str, parts: &mut Vec<Value>) {
+    match expression {
+        Value::Object(mut fields) if fields.len() == 1 && fields.contains_key(operator) => {
+            let operands = fields.remove(operator).unwrap_or_default();
+            let left = operands.get("left").cloned().unwrap_or_default();
+            let right = operands.get("right").cloned().unwrap_or_default();
+            split(left, operator, parts);
+            split(right, operator, parts);
+        }
+        other => parts.push(other),
+    }
 }
 
 /// Whether a policy condition, in Cedar's JSON policy format, reads the `context` variable.
@@ -905,6 +971,84 @@ mod tests {
         );
         // Another team is shown nothing.
         assert!(!ask_tool(&store, "sales", "read", None).decision);
+    }
+
+    #[test]
+    fn only_the_parts_of_a_condition_that_read_the_arguments_are_left_out() {
+        let store = tool_store(
+            r#"
+            @id("readers-tmp")
+            permit (principal, action == Action::"files/read", resource)
+            when { principal.roles.contains("reader") && context.input.path like "/tmp/*" };
+            @id("team-write")
+            permit (principal, action == Action::"files/write", resource)
+            when { principal has team && context.input.path like "/w/*" }
+            when { principal.team == "eng" };
+            @id("not-secret")
+            permit (principal in Team::"eng", action == Action::"files/write", resource)
+            unless { principal.roles.contains("reader") || context.input.path like "*secret*" };
+            "#,
+        );
+        // The role check in the same condition as the path still applies.
+        assert!(ask_tool(&store, "eng", "read", None).decision);
+        let mut body = json!({
+            "subject": {"type": "user", "id": "issuer|nobody", "properties": {"team": "eng"}},
+            "action": {"name": "read"},
+            "resource": {"type": "mcp_server", "id": "files"},
+        });
+        let decide = |body: &Value| {
+            let request: crate::authzen::EvaluationRequest =
+                serde_json::from_value(body.clone()).expect("request");
+            store.decide(request.view())
+        };
+        assert!(
+            !decide(&body).decision,
+            "a caller without the role is not shown"
+        );
+        // `team-write` keeps `principal.team == "eng"` without its guard: for a caller with no
+        // team it fails, which only leaves the question to the other permits.
+        body["action"]["name"] = json!("write");
+        body["subject"]["properties"] = json!({"roles": []});
+        let decision = decide(&body);
+        assert!(!decision.decision);
+        assert_eq!(reason(&decision), "no_permitting_policy");
+        // The `unless` keeps the role part: a reader in eng is not shown write by `not-secret`,
+        // but `team-write` shows it to everyone in eng.
+        assert!(ask_tool(&store, "eng", "write", None).decision);
+        assert_eq!(
+            ask_tool(&store, "eng", "write", None).context["policies"],
+            json!(["team-write"])
+        );
+    }
+
+    #[test]
+    fn a_tool_call_with_arguments_is_asked_alone() {
+        let store = tool_store(r#"permit (principal, action, resource == McpServer::"files");"#);
+        let request: crate::authzen::EvaluationRequest = serde_json::from_value(json!({
+            "subject": {"type": "user", "id": "issuer|someone"},
+            "action": {"name": "read"},
+            "resource": {"type": "mcp_server", "id": "files"},
+            "context": {"input": {"path": "/a"}},
+        }))
+        .expect("request");
+        assert!(store.decide(request.view()).decision);
+        let in_batch = store.decide_in_batch(request.view());
+        assert!(!in_batch.decision);
+        assert_eq!(reason(&in_batch), "unmappable_request");
+        let mut listing = request.clone();
+        listing.context = None;
+        assert!(store.decide_in_batch(listing.view()).decision);
+    }
+
+    #[test]
+    fn a_schema_whose_mcp_server_needs_attributes_stops_loading() {
+        let mut schema = tool_schema();
+        schema.text = schema
+            .text
+            .replace("entity McpServer;", "entity McpServer { tier: String };");
+        let error =
+            PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
+        assert!(error.0.contains("McpServer"), "{error}");
     }
 
     #[test]
