@@ -57,6 +57,10 @@ fn model(name: &str) -> Value {
 }
 
 async fn decide(subject: &Value, action: &str, resource: &Value) -> bool {
+    decide_body(json!({"subject": subject, "action": {"name": action}, "resource": resource})).await
+}
+
+async fn decide_body(body: Value) -> bool {
     let store = PolicyStore::load(
         &examples().join("schema.cedarschema"),
         &examples().join("policies"),
@@ -64,7 +68,6 @@ async fn decide(subject: &Value, action: &str, resource: &Value) -> bool {
     .expect("example policies load");
     let metadata = Metadata::new("https://pdp.example.com").expect("valid URL");
     let app = router(Arc::new(AppState::new(store, metadata)));
-    let body = json!({"subject": subject, "action": {"name": action}, "resource": resource});
     let request = Request::builder()
         .method(Method::POST)
         .uri("/access/v1/evaluation")
@@ -107,6 +110,62 @@ async fn example_rules_decide_as_documented() {
             decide(subject, action, &model(name)).await,
             expected,
             "{action} {name} for {subject}"
+        );
+    }
+}
+
+/// A call to an example MCP tool with these arguments, or, with `None`, the question whether the
+/// tool could be permitted (which decides whether the caller is shown it).
+async fn tool(subject: &Value, server: &str, tool: &str, arguments: Option<Value>) -> bool {
+    let mut body = json!({
+        "subject": subject,
+        "action": {"name": tool},
+        "resource": {"type": "mcp_server", "id": server},
+    });
+    if let Some(arguments) = arguments {
+        body["context"] = json!({"input": arguments});
+    }
+    decide_body(body).await
+}
+
+#[tokio::test]
+async fn example_tool_rules_decide_as_documented() {
+    let alice = user("ml-platform", "acme", &["researcher"]);
+    let dave = user("support", "globex", &[]);
+
+    // Everyone may search the docs server.
+    assert!(tool(&alice, "docs", "search", Some(json!({"query": "budgets"}))).await);
+    assert!(tool(&dave, "docs", "search", None).await);
+    // Only support may use the tickets server.
+    assert!(tool(&dave, "tickets", "read", Some(json!({"id": "T-1"}))).await);
+    assert!(!tool(&alice, "tickets", "read", Some(json!({"id": "T-1"}))).await);
+    assert!(!tool(&alice, "tickets", "read", None).await);
+    // Security tickets are never closed, but support is still shown the close tool.
+    assert!(
+        tool(
+            &dave,
+            "tickets",
+            "close",
+            Some(json!({"id": "T-1", "reason": "done"}))
+        )
+        .await
+    );
+    assert!(!tool(&dave, "tickets", "close", Some(json!({"id": "SEC-1"}))).await);
+    assert!(tool(&dave, "tickets", "close", None).await);
+    // A tool the schema does not declare, or one of another server, is refused.
+    assert!(!tool(&dave, "tickets", "delete", Some(json!({"id": "T-1"}))).await);
+    assert!(!tool(&dave, "tickets", "delete", None).await);
+    assert!(!tool(&dave, "docs", "read", Some(json!({"id": "T-1"}))).await);
+    // Arguments that do not match the declared types are refused.
+    for arguments in [
+        json!({}),
+        json!({"id": 7}),
+        json!({"id": "T-1", "extra": true}),
+        json!({"id": "T-1", "reason": 1.5}),
+    ] {
+        assert!(
+            !tool(&dave, "tickets", "close", Some(arguments.clone())).await,
+            "{arguments}"
         );
     }
 }
