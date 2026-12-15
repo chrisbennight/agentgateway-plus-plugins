@@ -401,9 +401,21 @@ fn reads_tool_payload(text: &str) -> bool {
             index += 1;
             continue;
         }
-        // A number ends at its last digit, and a name may follow at once, as CEL reads `0in`.
+        // A number (decimal, `0x` hexadecimal, with an exponent, or unsigned with `u`) ends at
+        // its last digit, and a name may follow at once, as CEL reads `0in` or `0x1in`.
         if bytes[index].is_ascii_digit() {
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
+            let hex = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
+            if hex {
+                index += 2;
+            }
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit()
+                    || (hex && bytes[index].is_ascii_hexdigit())
+                    || (!hex && matches!(bytes[index], b'e' | b'E')))
+            {
+                index += 1;
+            }
+            if matches!(bytes.get(index), Some(b'u' | b'U')) {
                 index += 1;
             }
             continue;
@@ -1408,6 +1420,9 @@ mod tests {
             "'query' in.mcp.tool.arguments",
             "'x' in.request.body.split(',')",
             "0in.request.body.split(',').size() > 0",
+            "0x1in.request.body",
+            "1uin.response.body",
+            "1e3in.mcp.tool.result",
             // A field named `mcp` of something else counts too: this check cannot tell.
             "llm.mcp",
             "0-mcp.tool.arguments.amount",
