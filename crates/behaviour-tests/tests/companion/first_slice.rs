@@ -217,7 +217,7 @@ impl Slice {
             "gateways": {"default": {
                 "port": LISTENER_PORT,
                 "jwtAuth": {
-                    "mode": "permissive",
+                    "mode": "optional",
                     "issuer": issuer.issuer(),
                     "audiences": [MODEL_RESOURCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},

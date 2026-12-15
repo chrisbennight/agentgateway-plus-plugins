@@ -12,7 +12,7 @@ gateways:
   default:
     port: 3000
     jwtAuth:
-      mode: permissive
+      mode: optional
       issuer: http://ledger-bench
       audiences: [ledger-bench-gateway]
       jwks:

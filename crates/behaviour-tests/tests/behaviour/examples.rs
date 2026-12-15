@@ -7,7 +7,7 @@
 //! must refuse credentials it cannot verify, and the gateway check, which cannot be made, must
 //! refuse everything else.
 
-use behaviour_tests::gateway::Gateway;
+use behaviour_tests::gateway::{API_KEY_HEADER, Gateway};
 use behaviour_tests::issuer::TokenIssuer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -77,15 +77,15 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
         problems.join("\n")
     );
 
-    let chat = |authorization: Option<String>| {
+    let chat = |header: Option<(&str, String)>| {
         let mut request = gateway
             .client()
             .post(gateway.url("/v1/chat/completions"))
             .json(
                 &json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}),
             );
-        if let Some(authorization) = authorization {
-            request = request.header("authorization", authorization);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
         }
         send(request)
     };
@@ -96,14 +96,21 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
     let (status, body) = chat(None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "no credential; body: {body}");
 
-    // A credential that is neither a valid token nor a known API key is refused with 401 by
-    // sign-in itself, before the check.
-    let (status, body) = chat(Some("Bearer not-a-configured-key".to_owned())).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "unknown API key; body: {body}"
-    );
+    // An unknown API key in the key header, and something that is not a valid token in the
+    // Authorization header, are each refused with 401 by sign-in itself, before the check.
+    for (what, header) in [
+        (
+            "unknown API key",
+            (API_KEY_HEADER, "not-a-configured-key".to_owned()),
+        ),
+        (
+            "invalid token",
+            ("authorization", "Bearer not-a-configured-key".to_owned()),
+        ),
+    ] {
+        let (status, body) = chat(Some(header)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}; body: {body}");
+    }
 
     // A valid access token passes sign-in, but the gateway check cannot be made, so the model
     // request is refused and no route is chosen.
@@ -111,7 +118,7 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
     claims["iss"] = json!(EXAMPLE_ISSUER);
     claims["aud"] = json!(EXAMPLE_AUDIENCE);
     let token = issuer.mint(Some("at+jwt"), &claims).expect("mint token");
-    let (status, body) = chat(Some(format!("Bearer {token}"))).await;
+    let (status, body) = chat(Some(("authorization", format!("Bearer {token}")))).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,

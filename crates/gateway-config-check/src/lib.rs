@@ -1,14 +1,18 @@
 //! Checks an agentgateway configuration file for settings that would weaken the project's checks.
 //!
-//! Sign-in at the gateway cannot be strict, because access tokens and API keys share the
-//! `Authorization` header: `jwtAuth` runs in permissive mode and `apiKey` in optional mode, and the
-//! companion service's gateway check is what refuses a request without a verified identity. So the
-//! configuration is only safe if that check and the check before every model server are always
-//! there, always refuse a request when the companion service cannot answer, and never answer
-//! from a cache. This crate refuses a file that breaks any of these rules:
+//! Sign-in at the gateway cannot be strict, because it applies to every request and a caller signs
+//! in with either an access token or an API key: a strict `jwtAuth` would refuse every API key,
+//! and a strict `apiKey` every token. So both run in optional mode, each reading its own header,
+//! and refuse a credential they cannot verify; the companion service's gateway check is what
+//! refuses a request with no credential (or with both). So the configuration is only safe if that
+//! check and the check before every model server are always there, always refuse a request when
+//! the companion service cannot answer, and never answer from a cache. This crate refuses a file
+//! that breaks any of these rules:
 //!
-//! - every gateway has `jwtAuth` in `permissive` mode, and an `extAuthz` gateway check with a
-//!   request timeout whose context is exactly `{check: gateway}`;
+//! - every gateway has `jwtAuth` in `optional` mode reading the default `Authorization: Bearer`
+//!   header, any `apiKey` is in `optional` mode reading only its own header (not
+//!   `Authorization`), and every gateway has an `extAuthz` gateway check with a request timeout
+//!   whose context is exactly `{check: gateway}`;
 //! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout
 //!   whose context is exactly `{server: <label>}`, so the companion service applies budgets to it;
 //! - every `extAuthz` sends the caller's identity exactly as agentgateway verified it (the
@@ -381,16 +385,25 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
                  be identified"
                     .to_owned(),
             ));
-        } else if sign_in["mode"].as_str() != Some("permissive") {
-            // Left out, agentgateway's default is not permissive either.
-            problems.push(problem(
-                &format!("{base}.jwtAuth.mode"),
-                "must be permissive: API keys share the Authorization header with access \
-                 tokens, so any other mode refuses every API key (or every request without a \
-                 token) before the companion service's check"
-                    .to_owned(),
-            ));
+        } else {
+            if sign_in["mode"].as_str() != Some("optional") {
+                problems.push(problem(
+                    &format!("{base}.jwtAuth.mode"),
+                    "must be written out as optional: a token that is sent must be valid, and \
+                     strict would refuse every API key before the companion service's check"
+                        .to_owned(),
+                ));
+            }
+            if !sign_in["location"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{base}.jwtAuth.location"),
+                    "must be left out, so tokens are read only from `Authorization: Bearer` and \
+                     never from the API key's header"
+                        .to_owned(),
+                ));
+            }
         }
+        check_api_keys(&gateway["apiKey"], &format!("{base}.apiKey"), problems);
         let check = &gateway["extAuthz"];
         if matches!(check, Yaml::Hash(_)) {
             require_timeout(check, &format!("{base}.extAuthz"), problems);
@@ -415,6 +428,36 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
             companion_host,
             problems,
         );
+    }
+}
+
+/// API keys, when the gateway accepts them, must be checked by agentgateway apart from tokens:
+/// in optional mode (strict would refuse every token, permissive would let an unknown key through)
+/// and read from a header of their own, so agentgateway refuses an unknown key itself.
+fn check_api_keys(keys: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    if keys.is_badvalue() {
+        return;
+    }
+    if keys["mode"].as_str() != Some("optional") {
+        problems.push(problem(
+            &format!("{base}.mode"),
+            "must be written out as optional: a key that is sent must be known, and strict \
+             would refuse every access token before the companion service's check"
+                .to_owned(),
+        ));
+    }
+    let location = &keys["location"];
+    let own_header = matches!(location, Yaml::Hash(entries) if entries.len() == 1)
+        && location["header"]["name"].as_str().is_some_and(|name| {
+            !name.trim().is_empty() && !name.eq_ignore_ascii_case("authorization")
+        });
+    if !own_header {
+        problems.push(problem(
+            &format!("{base}.location"),
+            "must be exactly a `header` with a name other than Authorization, so API keys never \
+             share a header with access tokens"
+                .to_owned(),
+        ));
     }
 }
 
@@ -772,18 +815,57 @@ mod tests {
             ),
             // Sign-in that refuses API keys.
             (
-                edit("mode: permissive", "mode: strict", 0),
+                edit("mode: optional", "mode: strict", 0),
                 "gateways.default.jwtAuth.mode",
             ),
-            // Sign-in with agentgateway's default mode, which is not permissive.
+            // Sign-in relying on agentgateway's default mode instead of stating it.
             (
-                edit("      mode: permissive\n", "", 0),
+                edit("      mode: optional\n", "", 0),
                 "gateways.default.jwtAuth.mode",
             ),
             // Sign-in that lets a request with an invalid token through without its claims.
             (
-                edit("mode: permissive", "mode: optional", 0),
+                edit("mode: optional", "mode: permissive", 0),
                 "gateways.default.jwtAuth.mode",
+            ),
+            // Tokens read from somewhere other than the Authorization header.
+            (
+                edit(
+                    "      mode: optional\n",
+                    "      mode: optional\n      location: {header: {name: x-token}}\n",
+                    0,
+                ),
+                "gateways.default.jwtAuth.location",
+            ),
+            // API key checks that refuse every token, or let an unknown key through.
+            (
+                edit("mode: optional", "mode: strict", 1),
+                "gateways.default.apiKey.mode",
+            ),
+            (
+                edit("mode: optional", "mode: permissive", 1),
+                "gateways.default.apiKey.mode",
+            ),
+            (
+                edit("      mode: optional\n", "", 1),
+                "gateways.default.apiKey.mode",
+            ),
+            // API keys read from the token's header, or from the default location (also it).
+            (
+                edit("name: x-api-key", "name: Authorization", 0),
+                "gateways.default.apiKey.location",
+            ),
+            (
+                edit("      location:\n", "      locationRemoved:\n", 0),
+                "gateways.default.apiKey.location",
+            ),
+            (
+                edit(
+                    "          name: x-api-key\n",
+                    "          name: x-api-key\n        queryParameter: {name: key}\n",
+                    0,
+                ),
+                "gateways.default.apiKey.location",
             ),
         ];
         for (text, setting) in cases {
@@ -951,7 +1033,7 @@ mod tests {
     fn values_are_never_repeated() {
         let text = edit("failureMode: deny", "failureMode: FakeSecret123", 0)
             .replace("companion:9000", "FakeSecret123:9000")
-            .replace("mode: permissive", "mode: FakeSecret123");
+            .replace("mode: optional", "mode: FakeSecret123");
         let problems = check(&text, DEFAULT_COMPANION_CHECK);
         assert!(problems.len() > 2, "{problems:?}");
         for problem in problems {

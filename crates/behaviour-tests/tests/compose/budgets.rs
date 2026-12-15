@@ -9,7 +9,9 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::provider::IdentityProvider;
-use crate::{EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, write_config};
+use crate::{
+    Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, write_config,
+};
 
 /// India: five and a half hours ahead of UTC all year, so its hours start at half past in UTC
 /// and its days at 18:30 UTC.
@@ -77,7 +79,11 @@ limit = "0.0001"
 
 /// Sends a chat or a KServe inference through `gateway` with `credential`, and returns the
 /// status, the `retry-after` header, and the JSON body (null if the body is not JSON).
-async fn send(gateway: &str, credential: &str, kserve: bool) -> (StatusCode, Option<i64>, Value) {
+async fn send(
+    gateway: &str,
+    credential: &Credential<'_>,
+    kserve: bool,
+) -> (StatusCode, Option<i64>, Value) {
     let (path, body) = if kserve {
         (
             "/v2/models/fraud-detector/infer",
@@ -91,9 +97,8 @@ async fn send(gateway: &str, credential: &str, kserve: bool) -> (StatusCode, Opt
             json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]}),
         )
     };
-    let response = client()
-        .post(format!("http://{gateway}{path}"))
-        .bearer_auth(credential)
+    let response = credential
+        .add_to(client().post(format!("http://{gateway}{path}")))
         .json(&body)
         .send()
         .await
@@ -108,7 +113,7 @@ async fn send(gateway: &str, credential: &str, kserve: bool) -> (StatusCode, Opt
 }
 
 /// Sends one request that must be allowed.
-async fn allowed(gateway: &str, credential: &str, kserve: bool, what: &str) {
+async fn allowed(gateway: &str, credential: &Credential<'_>, kserve: bool, what: &str) {
     let (status, _, body) = send(gateway, credential, kserve).await;
     assert_eq!(status, StatusCode::OK, "{what}: {body}");
 }
@@ -117,7 +122,7 @@ async fn allowed(gateway: &str, credential: &str, kserve: bool, what: &str) {
 /// returns the seconds until it resets and when, as the refusal says.
 async fn refused(
     gateway: &str,
-    credential: &str,
+    credential: &Credential<'_>,
     kserve: bool,
     (owner, period): (&str, &str),
     what: &str,
@@ -294,8 +299,10 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     let gateway = stack.published("agentgateway", "3000");
     let second_gateway = stack.published("agentgateway-2", "3000");
     let provider = IdentityProvider::discover(&stack).await;
-    let alice = provider.user_token("alice").await;
-    let dave = provider.user_token("dave").await;
+    let alice_token = provider.user_token("alice").await;
+    let alice = Credential::Token(&alice_token);
+    let dave_token = provider.user_token("dave").await;
+    let dave = Credential::Token(&dave_token);
 
     // The scenarios below take about two minutes and must not see a real hour, day, or week
     // end in India.
@@ -372,9 +379,11 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         u64::try_from(CUSTOM_LENGTH - into_period + 1).expect("positive"),
     ))
     .await;
-    allowed(&gateway, &batch_key, false, "the batch key's chat").await;
+    let batch = Credential::Key(&batch_key);
+    let burst = Credential::Key(&burst_key);
+    allowed(&gateway, &batch, false, "the batch key's chat").await;
     charged(&stack, 7).await;
-    let (status, retry_after, body) = send(&gateway, &batch_key, false).await;
+    let (status, retry_after, body) = send(&gateway, &batch, false).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     let budget = &body["error"]["budget"];
     assert_eq!(budget["owner"], "team", "{body}");
@@ -395,7 +404,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     .await;
     allowed(
         &gateway,
-        &batch_key,
+        &batch,
         false,
         "the batch key once its period reset",
     )
@@ -405,13 +414,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     // A burst near a limit, across both gateways. The burst team has a daily $0.0001; fifteen
     // chats bring it close, then fifty concurrent requests arrive, half at each gateway.
     for index in 0..15 {
-        allowed(
-            &gateway,
-            &burst_key,
-            false,
-            &format!("burst warm-up {index}"),
-        )
-        .await;
+        allowed(&gateway, &burst, false, &format!("burst warm-up {index}")).await;
     }
     charged(&stack, 23).await;
     let requests: Vec<_> = (0..50)
@@ -422,7 +425,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
                 second_gateway.clone()
             };
             let key = burst_key.clone();
-            tokio::spawn(async move { send(&gateway, &key, false).await.0 })
+            tokio::spawn(async move { send(&gateway, &Credential::Key(&key), false).await.0 })
         })
         .collect();
     let mut allowed_in_burst = 0;
@@ -501,7 +504,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     assert_eq!(late_allows, 0, "allowed after the budget ran out");
     // Further requests are refused, at both gateways.
     for gateway in [&gateway, &second_gateway] {
-        let (status, _, body) = send(gateway, &burst_key, false).await;
+        let (status, _, body) = send(gateway, &burst, false).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     }
 
@@ -530,7 +533,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         "-",
         "http://companion:9100/metrics",
     ]);
-    let alice_user = provider.user_id(&alice);
+    let alice_user = provider.user_id(&alice_token);
     let alice_labels = format!(
         "user=\"{alice_user}\",team=\"ml-platform\",organization=\"acme\",model=\"general-chat\""
     );

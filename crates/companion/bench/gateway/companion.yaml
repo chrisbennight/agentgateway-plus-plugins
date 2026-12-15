@@ -34,13 +34,16 @@ gateways:
   default:
     port: 3000
     jwtAuth:
-      mode: permissive
+      mode: optional
       issuer: http://ledger-bench
       audiences: [ledger-bench-gateway]
       jwks:
         file: /keys/jwks.json
     apiKey:
       mode: optional
+      location:
+        header:
+          name: x-api-key
       keys: []
     extAuthz:
       host: companion:9000

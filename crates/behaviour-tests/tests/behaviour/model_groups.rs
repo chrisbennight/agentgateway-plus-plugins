@@ -14,19 +14,19 @@
 //! servers with a backend-level check carrying the server's label.
 //!
 //! Sign-in also happens at the gateway level, before the check, so the check sees the caller's
-//! verified identity. `jwtAuth` runs in `permissive` mode and `apiKey` in `optional` mode, both
-//! reading the `Authorization` header: a valid token is accepted by `jwtAuth` and removed, so
-//! `apiKey` sees nothing; anything else is tried as an API key, and a credential that is neither a
-//! valid token nor a known key is refused with 401 before the check. A request with no
-//! credential at all reaches the check, which refuses it with 401, as it refuses a token that is
-//! not an access token.
+//! verified identity. `jwtAuth` and `apiKey` both run in `optional` mode, each reading its own
+//! header (`Authorization: Bearer` for tokens, `x-api-key` for keys): a credential that is sent
+//! must be valid, so an invalid token or an unknown key is refused with 401 before the check.
+//! Neither can be strict, because each would then refuse every request signed in the other way. A
+//! request with no credential at all, or with both a token and a key, reaches the check, which
+//! refuses it with 401, as it refuses a token that is not an access token.
 
 use std::time::Duration;
 
 use behaviour_tests::ext_authz::{
     Decision, ExtAuthzServer, checked_header, checked_metadata, checked_path, context_value,
 };
-use behaviour_tests::gateway::{ADMIN_PORT, Gateway, LISTENER_PORT};
+use behaviour_tests::gateway::{ADMIN_PORT, API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{
     ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret,
 };
@@ -145,8 +145,9 @@ const KSERVE_MODEL_PREFIX: &str = "/v2/models/";
 
 /// What the gateway check does.
 ///
-/// It first requires a verified identity: an access token or a known API key. A request without
-/// one is refused with 401, and so is a verified token that is not an access token.
+/// It first requires a verified identity: an access token or a known API key, not both. A request
+/// without one, or with both, is refused with 401, and so is a verified token that is not an
+/// access token.
 ///
 /// It then maps the requested model to its server group and names the group in a header,
 /// replacing any value the caller sent, and gives the request a new id; or refuses a model that
@@ -192,18 +193,22 @@ fn gateway_check(check: &CheckRequest) -> Decision {
     }
 }
 
-/// True when the check carries a verified access token or a verified API key with a team.
+/// True when the check carries either a verified access token or a verified API key with a
+/// team, but not both.
 fn has_verified_identity(check: &CheckRequest) -> bool {
+    let key = checked_metadata(check, KEY_ENTRY).filter(|key| key["apiKey"].is_object());
     if let Some(token) = verified_token(check) {
-        // A verified token decides on its own: one whose type its issuer is not configured to
-        // accept is refused.
+        // A token whose type its issuer is not configured to accept is refused.
+        if key.is_some() {
+            return false;
+        }
         let issuer = token["claims"]["iss"].as_str().unwrap_or_default();
         let typ = checked_metadata(check, TOKEN_TYPE_ENTRY);
         let typ = typ.as_ref().and_then(|entry| entry["typ"].as_str());
         return accepted_token_types(issuer).contains(&typ);
     }
     // A key counts only with a non-empty team, because every charge needs a team to attribute.
-    checked_metadata(check, KEY_ENTRY).is_some_and(|key| {
+    key.is_some_and(|key| {
         key["apiKey"]["team"]
             .as_str()
             .is_some_and(|team| !team.is_empty())
@@ -440,13 +445,14 @@ impl Setup {
                 // Sign-in runs before the check, which then sees the verified identity. See the
                 // module comment for why these modes.
                 "jwtAuth": {
-                    "mode": "permissive",
+                    "mode": "optional",
                     "issuer": issuer.issuer(),
                     "audiences": [DEFAULT_AUDIENCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},
                 },
                 "apiKey": {
                     "mode": "optional",
+                    "location": {"header": {"name": API_KEY_HEADER}},
                     "keys": [
                         {
                             "keyHash": sha256_reference(API_KEY),
@@ -930,7 +936,7 @@ async fn server_check_runs_before_every_attempt_including_retries_and_failover()
     setup.b_only.fail_next(1, StatusCode::SERVICE_UNAVAILABLE);
     let request = setup
         .anonymous(reqwest::Method::POST, "/v1/chat/completions")
-        .bearer_auth(API_KEY);
+        .header(API_KEY_HEADER, API_KEY);
     let (status, body) = setup.chat_as(request, MODEL_B).await;
     assert_reply(status, &body, "model B with an API key after a retry");
     let attempts = &setup.server_checks.checks()[checks_before..];
@@ -1043,9 +1049,10 @@ async fn gateway_check_sees_the_model_only_in_bodies_within_the_buffer_limit() {
 }
 
 /// Sign-in happens before the gateway check, which sees the verified identity and refuses a
-/// request without one. A credential that is neither a valid token nor a known API key is
-/// refused by agentgateway before the check; a request with no credential, or with a verified
-/// token that is not an access token, is refused by the check. Nothing refused reaches a server
+/// request without one. An invalid token or an unknown API key, including a credential sent in
+/// the other's header, is refused by agentgateway before the check; a request with no
+/// credential, with both a token and a key, or with a verified token that is not an access
+/// token, is refused by the check. Nothing refused reaches a server
 /// check or a server.
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_check_requires_a_verified_token_or_api_key() {
@@ -1109,64 +1116,77 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
             &setup.issuer.standard_claims("alice"),
         )
         .expect("mint token of type application/at+jwt");
-    let post = |credential: Option<&str>| {
-        let request = setup.anonymous(reqwest::Method::POST, "/v1/chat/completions");
-        match credential {
-            Some(credential) => request.bearer_auth(credential),
-            None => request,
+    // Tokens go in `Authorization: Bearer`, keys in their own header; either may be left out.
+    let post = |token: Option<&str>, key: Option<&str>| {
+        let mut request = setup.anonymous(reqwest::Method::POST, "/v1/chat/completions");
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
         }
+        if let Some(key) = key {
+            request = request.header(API_KEY_HEADER, key);
+        }
+        request
     };
+    let token = |token: &str| post(Some(token), None);
+    let key = |key: &str| post(None, Some(key));
 
-    // (what, credential, refused before the check by agentgateway)
+    // (what, request, refused before the check by agentgateway)
     let refused = [
-        ("no credential", None, false),
-        ("an expired token", Some(expired.as_str()), true),
-        (
-            "a token that is not yet valid",
-            Some(not_yet_valid.as_str()),
-            true,
-        ),
-        ("a malformed token", Some("aaa.bbb.ccc"), true),
+        ("no credential", post(None, None), false),
+        ("an expired token", token(&expired), true),
+        ("a token that is not yet valid", token(&not_yet_valid), true),
+        ("a malformed token", token("aaa.bbb.ccc"), true),
         (
             "a token signed with the public key as a shared secret",
-            Some(public_key_as_secret.as_str()),
+            token(&public_key_as_secret),
             true,
         ),
-        // Permissive `jwtAuth` does not verify these, so `apiKey` tries them as keys and refuses
-        // them; their claims never reach the check.
         (
             "a token signed by an untrusted key",
-            Some(foreign_key.as_str()),
+            token(&foreign_key),
+            true,
+        ),
+        ("a token from another issuer", token(&wrong_issuer), true),
+        ("a token for another audience", token(&wrong_audience), true),
+        ("an unknown API key", key("not-a-known-key"), true),
+        // Each credential is checked only in its own header, so one sent in the other's header
+        // is refused rather than tried the other way.
+        ("a known API key sent as a token", token(API_KEY), true),
+        ("a valid token sent as an API key", key(&setup.token), true),
+        // Both verify, so both reach the check, which refuses a request signed in two ways.
+        (
+            "a valid token and a known API key",
+            post(Some(&setup.token), Some(API_KEY)),
+            false,
+        ),
+        // A bad credential is refused before the check even when the other one is valid.
+        (
+            "an expired token and a known API key",
+            post(Some(&expired), Some(API_KEY)),
             true,
         ),
         (
-            "a token from another issuer",
-            Some(wrong_issuer.as_str()),
+            "a valid token and an unknown API key",
+            post(Some(&setup.token), Some("not-a-known-key")),
             true,
         ),
-        (
-            "a token for another audience",
-            Some(wrong_audience.as_str()),
-            true,
-        ),
-        ("an unknown API key", Some("not-a-known-key"), true),
         // The default accepted types, which every issuer in these tests uses.
-        ("a token of type JWT", Some(id_token.as_str()), false),
-        ("a token without a type", Some(untyped.as_str()), false),
+        ("a token of type JWT", token(&id_token), false),
+        ("a token without a type", token(&untyped), false),
         (
             "a known API key without a team",
-            Some(API_KEY_WITHOUT_TEAM),
+            key(API_KEY_WITHOUT_TEAM),
             false,
         ),
         (
             "a known API key with an empty team",
-            Some(API_KEY_WITH_EMPTY_TEAM),
+            key(API_KEY_WITH_EMPTY_TEAM),
             false,
         ),
     ];
-    for (what, credential, before_the_check) in refused {
+    for (what, request, before_the_check) in refused {
         let checks_before = setup.gateway_checks.check_count();
-        let (status, body) = setup.chat_as(post(credential), MODEL_B).await;
+        let (status, body) = setup.chat_as(request, MODEL_B).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}; body: {body}");
         let checked = setup.gateway_checks.check_count() - checks_before;
         if before_the_check {
@@ -1180,7 +1200,7 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
     assert_eq!(setup.server_checks.check_count(), 0);
 
     // Both access token types in the default list are accepted.
-    let (status, body) = setup.chat_as(post(Some(&application_type)), MODEL_B).await;
+    let (status, body) = setup.chat_as(token(&application_type), MODEL_B).await;
     assert_reply(status, &body, "an application/at+jwt token");
     let typ = setup
         .gateway_checks
@@ -1192,7 +1212,7 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
 
     // A valid at+jwt access token: both the gateway check and the server check see its claims
     // and type, and the token does not go upstream.
-    let (status, body) = setup.chat_as(post(Some(&setup.token)), MODEL_B).await;
+    let (status, body) = setup.chat_as(token(&setup.token), MODEL_B).await;
     assert_reply(status, &body, "a valid access token");
     let gateway_checks = setup.gateway_checks.checks();
     let server_checks = setup.server_checks.checks();
@@ -1208,7 +1228,7 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
     }
 
     // A known API key: both checks see its team, and the key does not go upstream.
-    let (status, body) = setup.chat_as(post(Some(API_KEY)), MODEL_B).await;
+    let (status, body) = setup.chat_as(key(API_KEY), MODEL_B).await;
     assert_reply(status, &body, "a known API key");
     let gateway_checks = setup.gateway_checks.checks();
     let server_checks = setup.server_checks.checks();
@@ -1230,7 +1250,8 @@ async fn gateway_check_requires_a_verified_token_or_api_key() {
             .b_only
             .requests()
             .iter()
-            .all(|request| request.header("authorization").is_none()),
+            .all(|request| request.header("authorization").is_none()
+                && request.header(API_KEY_HEADER).is_none()),
         "a caller's credential reached the model server"
     );
 }

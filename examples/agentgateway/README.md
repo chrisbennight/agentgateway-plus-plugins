@@ -11,15 +11,17 @@ server group"), and every setting the project relies on is explained by a commen
 ## Structure
 
 - **Sign-in at the gateway** (`gateways.default`), before any route is chosen: `jwtAuth` in
-  `permissive` mode for the example Keycloak issuer, then `apiKey` in `optional` mode with keys
-  written as `keyHash` and a `team` in their metadata. Both read the `Authorization` header. A
-  credential that is neither a valid token nor a known key is refused with 401.
+  `optional` mode for the example Keycloak issuer, reading `Authorization: Bearer <token>`, then
+  `apiKey` in `optional` mode reading only the `x-api-key` header, with keys written as `keyHash`
+  and a `team` in their metadata. An invalid token or an unknown key is refused with 401, also
+  when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
+  as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
   timeout, the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
-  access token or a key with a team, and answers with `x-agw-plus-model-group` and
+  access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group` and
   `x-agw-plus-request-id`.
 - **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service.
@@ -114,7 +116,8 @@ The configuration check in [`crates/gateway-config-check`](../../crates/gateway-
 reads this file without the network or the secret file, and refuses settings that would weaken the
 checks: a missing gateway or server check, a check that does not call the companion service's
 check address (`companion:9000` unless `--companion-check HOST:PORT` gives another), a failure mode
-other than `deny`, a decision cache, no `jwtAuth` or one not in `permissive` mode, an admin address
+other than `deny`, a decision cache, no `jwtAuth` or one not in `optional` mode or not reading
+`Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, an admin address
 that is not loopback, and MCP or A2A settings. Given our price list (`--prices FILE`), it also
 refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
 entry that differs, so the prices agentgateway charges are the list's. The Compose stack
@@ -135,7 +138,8 @@ The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_
 this file, changing only the signing key address to the test's fake token issuer, and leaves the
 companion service unreachable. It checks that the gateway becomes ready with no warnings or errors
 in its log; that a request with no credential is refused with 403 (the gateway check cannot be
-made); that an unknown API key is refused with 401 by sign-in; and that a chat request with a
+made); that an unknown API key in `x-api-key` and an invalid token in `Authorization` are each
+refused with 401 by sign-in; and that a chat request with a
 valid access token is refused with 403 and reaches no model group route.
 
 It was also run by hand on 2026-12-09 next to the example Keycloak image on one Docker network:

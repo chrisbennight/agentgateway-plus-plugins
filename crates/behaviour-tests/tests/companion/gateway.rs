@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use behaviour_tests::address_from_gateway;
-use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
+use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TokenIssuer};
 use behaviour_tests::model_server::ModelServer;
 use behaviour_tests::wait::poll_until;
@@ -234,15 +234,19 @@ impl Setup {
             "gateways": {"default": {
                 "port": LISTENER_PORT,
                 "jwtAuth": {
-                    "mode": "permissive",
+                    "mode": "optional",
                     "issuer": issuer.issuer(),
                     "audiences": [DEFAULT_AUDIENCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},
                 },
-                "apiKey": {"mode": "optional", "keys": [{
-                    "keyHash": sha256_reference(API_KEY),
-                    "metadata": {"team": API_KEY_TEAM},
-                }]},
+                "apiKey": {
+                    "mode": "optional",
+                    "location": {"header": {"name": API_KEY_HEADER}},
+                    "keys": [{
+                        "keyHash": sha256_reference(API_KEY),
+                        "metadata": {"team": API_KEY_TEAM},
+                    }],
+                },
                 "extAuthz": check_policy(
                     &host,
                     json!({CHECK_CONTEXT: GATEWAY_CHECK}),
@@ -300,6 +304,17 @@ impl Setup {
 
     /// Sends a chat request for `model`, with `token` if given; returns the status and body.
     async fn chat(&self, model: &str, token: Option<&str>) -> (StatusCode, Value) {
+        self.chat_with(model, token, None).await
+    }
+
+    /// Sends a chat request for `model`, with `token` and the API key `key` if given; returns the
+    /// status and body.
+    async fn chat_with(
+        &self,
+        model: &str,
+        token: Option<&str>,
+        key: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut request = self
             .gateway
             .client()
@@ -307,6 +322,9 @@ impl Setup {
             .json(&json!({"model": model, "messages": [{"role": "user", "content": "Hi"}]}));
         if let Some(token) = token {
             request = request.bearer_auth(token);
+        }
+        if let Some(key) = key {
+            request = request.header(API_KEY_HEADER, key);
         }
         let response = request.send().await.expect("gateway answers");
         let status = response.status();
@@ -648,7 +666,7 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
              VALUES ('team', '{API_KEY_TEAM}', 'day', 1000000000)"
         ))
         .await;
-    let (status, body) = setup.chat(MODEL, Some(API_KEY)).await;
+    let (status, body) = setup.chat_with(MODEL, None, Some(API_KEY)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(setup.model_server.request_count(), 2);
     let records = setup.audit().await;
@@ -682,6 +700,16 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
         spent,
         Some(25_000),
         "the key's request is charged to its team"
+    );
+
+    // A valid token and the known key together: agentgateway verifies both, and the companion
+    // service refuses the request, because whose identity and budget count would be ambiguous.
+    let (status, body) = setup.chat_with(MODEL, Some(&token), Some(API_KEY)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        setup.model_server.request_count(),
+        2,
+        "no server was reached"
     );
 }
 
