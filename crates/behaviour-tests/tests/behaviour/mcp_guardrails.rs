@@ -71,7 +71,7 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
         .call_tool("alpha_search", json!({"query": "secrets"}))
         .await;
     assert_eq!(refused.result()["isError"], true);
-    assert_eq!(refused.tool_text(), "search is not allowed");
+    assert_eq!(refused.content_text(), "search is not allowed");
     let checks = policy.requests();
     assert_eq!(checks.len(), 1, "only the call is checked: {checks:?}");
     assert_eq!(checks[0].method, "tools/call");
@@ -79,16 +79,6 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
     assert_eq!(
         checks[0].params(),
         json!({"name": "search", "arguments": {"query": "secrets"}})
-    );
-    assert_eq!(checks[0].metadata(), json!({"subject": "alice"}));
-    assert_eq!(
-        checks[0].header("mcp-protocol-version").as_deref(),
-        Some(PROTOCOL_VERSION)
-    );
-    // Not assert_eq!, so a failure does not print the token.
-    assert!(
-        checks[0].header("authorization").is_none(),
-        "the hook received the caller's token"
     );
 
     let allowed = client.call_tool("alpha_other", json!({})).await;
@@ -104,12 +94,24 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
     assert_eq!(alpha.tool_calls(), [("other".to_owned(), json!({}))]);
     let other_call = alpha.requests_for("tools/call").pop().expect("a call");
     assert_eq!(other_call.header("x-policy-decision"), Some("allowed"));
-    let servers: Vec<_> = policy
-        .requests()
+    let checks = policy.requests();
+    let servers: Vec<_> = checks
         .iter()
         .map(|check| check.service_names.clone())
         .collect();
     assert_eq!(servers, [["alpha"], ["alpha"], ["beta"]]);
+    for check in &checks {
+        assert_eq!(check.metadata(), json!({"subject": "alice"}));
+        assert_eq!(
+            check.header("mcp-protocol-version").as_deref(),
+            Some(PROTOCOL_VERSION)
+        );
+        // Not assert_eq!, so a failure does not print the token.
+        assert!(
+            check.header("authorization").is_none(),
+            "the hook received the caller's token"
+        );
+    }
     assert_eq!(
         beta.tool_calls(),
         [(

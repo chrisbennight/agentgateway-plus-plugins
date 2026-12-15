@@ -94,8 +94,19 @@ impl Answer {
         &message["error"]
     }
 
-    /// The text of the first content block of a tool result.
+    /// The text of the first content block of a tool result, failing the test unless the tool
+    /// succeeded.
     pub fn tool_text(&self) -> String {
+        assert_ne!(
+            self.result()["isError"],
+            true,
+            "expected a successful tool result"
+        );
+        self.content_text()
+    }
+
+    /// The text of the first content block of a tool result, successful or not.
+    pub fn content_text(&self) -> String {
         self.result()["content"][0]["text"]
             .as_str()
             .unwrap_or_default()

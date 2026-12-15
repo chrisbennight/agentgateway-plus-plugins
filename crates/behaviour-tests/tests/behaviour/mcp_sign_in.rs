@@ -75,6 +75,8 @@ async fn sign_in_follows_the_mcp_authorization_specification() {
             json!([issuer.issuer()]),
             "Host {host}"
         );
+        // A fixed value agentgateway adds, which is not part of RFC 9728.
+        assert_eq!(published["mcp_protocol_version"], "2025-06-18");
     }
     let authorization_server: Value = gateway
         .client()
