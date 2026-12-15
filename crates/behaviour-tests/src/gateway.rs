@@ -25,6 +25,10 @@ use crate::{HOST_FROM_GATEWAY, Result};
 /// [`Gateway::start`] should listen on this port.
 pub const LISTENER_PORT: u16 = 3000;
 
+/// The header callers send API keys in, as the example configuration's `apiKey.location` names
+/// it. Access tokens go in `Authorization: Bearer`, so agentgateway checks each by itself.
+pub const API_KEY_HEADER: &str = "x-api-key";
+
 /// The port of the readiness endpoint inside the container.
 const READINESS_PORT: u16 = 15021;
 

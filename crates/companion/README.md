@@ -146,7 +146,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs now | Completed by |
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
 | Model routing | built in | The gateway check maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group`; a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (images, audio, files, the Responses API, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group. | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
@@ -365,8 +365,8 @@ or unreachable. The gateway check, at the listener:
 ```yaml
 gateways:
   default:
-    jwtAuth: {mode: permissive, ...}   # sign-in runs before the check
-    apiKey: {mode: optional, ...}
+    jwtAuth: {mode: optional, ...}     # sign-in runs before the check; tokens in Authorization
+    apiKey: {mode: optional, location: {header: {name: x-api-key}}, ...}
     extAuthz:
       host: companion:9000
       policies: {http: {requestTimeout: 300ms}}

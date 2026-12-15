@@ -1,7 +1,8 @@
 //! Who is calling: the sign-in rule.
 //!
 //! agentgateway verifies tokens and API keys before the check, and passes on only verified ones.
-//! A request reaches the check with no credential at all, or with one of these:
+//! A request reaches the check with no credential at all, with both a token and a key, or with
+//! exactly one of these:
 //!
 //! - **A verified token.** It counts only if its type is one its issuer is configured to accept
 //!   (by default `at+jwt` and `application/at+jwt`, access tokens per RFC 9068), and it must name
@@ -13,7 +14,8 @@
 //!   team claim's name), because every charge needs a team; its organization and roles are read
 //!   under the same names as for tokens.
 //!
-//! Anything else is refused with 401. Identity values must be at most [`MAX_IDENTITY_BYTES`] long
+//! Anything else is refused with 401, including a request with both a token and a key: a caller
+//! signs in one way per request, so whose identity and budget count is never ambiguous. Identity values must be at most [`MAX_IDENTITY_BYTES`] long
 //! and contain no NUL character (which Postgres text cannot hold), so a value the audit log could
 //! not store refuses only its own check rather than failing the audit batch it would join.
 //!
@@ -187,8 +189,10 @@ impl SignInRule {
 
     /// Applies the rule to one check.
     pub fn identify_now(&self, check: &CheckInput) -> Identified {
+        if check.token.is_some() && check.api_key.is_some() {
+            return refused("the request carries both an access token and an API key");
+        }
         if let Some(token) = &check.token {
-            // A verified token decides on its own, even if the request also carries a key.
             let issuer = text(&token.claims, "iss");
             let accepted = issuer
                 .and_then(|issuer| self.issuers.get(issuer))
@@ -480,9 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn a_token_decides_even_when_a_key_is_present() {
+    fn a_token_and_a_key_together_are_refused() {
+        // Each signs in on its own, but not both in one request.
         let key = json!({"team": "blue"});
-        assert_refused(rule().identify_now(&input(Some((alice(), Some("JWT"))), Some(key))));
+        caller(rule().identify_now(&input(Some((alice(), Some("at+jwt"))), None)));
+        caller(rule().identify_now(&input(None, Some(key.clone()))));
+        assert_refused(rule().identify_now(&input(Some((alice(), Some("at+jwt"))), Some(key))));
     }
 
     #[test]

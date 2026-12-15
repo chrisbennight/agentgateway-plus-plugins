@@ -116,14 +116,17 @@ frontendPolicies:
 gateways:
   default:
     port: 3000
-    # Sign-in, before any route is chosen. Access tokens and API keys share the Authorization
-    # header, so neither policy can be strict: `jwtAuth` in permissive mode accepts a valid token
-    # and removes it, and leaves anything else for `apiKey`; `apiKey` in optional mode accepts a
-    # known key and removes it. A credential that is neither a valid token nor a known key is
-    # refused with 401 here, so unverified claims never reach the check. A request with no
-    # credential passes both, and the gateway check below refuses it.
+    # Sign-in, before any route is chosen. Access tokens and API keys arrive in different headers,
+    # so agentgateway checks each by itself: an access token in `Authorization: Bearer <token>`,
+    # an API key in `x-api-key: <key>`. `jwtAuth` in optional mode verifies a token when one is
+    # sent and removes it; `apiKey` in optional mode accepts a known key and removes it. An
+    # invalid, expired, or misaddressed token, or an unknown key, is refused with 401 here, so
+    # unverified claims never reach the check. Neither can be strict, because sign-in at the
+    # gateway applies to every request: a strict `jwtAuth` would refuse every API key, and a
+    # strict `apiKey` every token. So a request with no credential passes both, and the gateway
+    # check below refuses it, as it refuses a request that sends both a token and a key.
     jwtAuth:
-      mode: permissive
+      mode: optional
       issuer: http://keycloak:8080/realms/agw-plus
       # The gateway accepts only tokens addressed to it. Keycloak needs this audience in the
       # caller's token for token exchange too.
@@ -146,6 +149,10 @@ gateways:
     # to the premium group with 400 when it tries to exchange the missing token.
     apiKey:
       mode: optional
+      # Read the key only from this header, never from `Authorization`, which carries tokens.
+      location:
+        header:
+          name: x-api-key
       keys:
       # PLACEHOLDER: this hash belongs to no known key. Replace it.
       - keyHash: sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -153,8 +160,8 @@ gateways:
           name: example-batch-job
           team: ml-platform
     # The gateway check, which runs on every request before a route is chosen. The companion
-    # service refuses a request with no verified identity (401), a token whose type is not an
-    # access token, or an API key without a team; resolves the caller; asks the Cedar policy
+    # service refuses a request with no verified identity or with both a token and a key (401),
+    # a token whose type is not an access token, or an API key without a team; resolves the caller; asks the Cedar policy
     # service; writes the audit record; and allows the request with the model's server group and
     # a new request id in headers that replace any the caller sent. A model in no group is
     # refused, and a request that names no model is allowed only on the exact paths routed to the

@@ -11,8 +11,9 @@ A ready-to-run LLM gateway built on open-source
 features not included in the open-source build.
 
 - **OAuth sign-in.** Callers authenticate with an OAuth 2.0 / OpenID Connect access token from their
-  identity provider, or with a gateway API key. agentgateway validates the tokens itself; this
-  project configures and tests those checks.
+  identity provider (`Authorization: Bearer`), or with a gateway API key (`x-api-key`).
+  agentgateway validates the tokens and keys itself; this project configures and tests those
+  checks.
 - **Token exchange.** Model servers in groups with token exchange enabled get a token issued only
   for that server that identifies the caller, rather than a shared key. Other groups keep their own
   credentials. agentgateway's built-in OAuth token exchange handles this.

@@ -46,10 +46,13 @@ the other items, such as token exchange and custom prices.
   minutes by default (sooner if the key set's `Cache-Control: max-age` says so, but at most once a
   minute), checks the signature, issuer, audience, expiry, and start of validity, and rejects
   requests without a token in strict mode. The default mode is optional, which allows requests
-  without a token. (Tested: strict mode; in permissive mode, each kind of invalid token, and a
-  signing key rotation picked up without a restart; end to end, weekly, a rotation at Keycloak.)
+  without a token but refuses an invalid one. Tokens are read from `Authorization: Bearer` by
+  default; the `location` setting can name another header. (Tested: strict mode; in optional
+  mode, each kind of invalid token, and a signing key rotation picked up without a restart; end to
+  end, weekly, a rotation at Keycloak.)
 - **API keys** with metadata, written in the configuration file or (standalone mode only) stored in
-  Postgres, with per-key dollar or token budgets. (Tested.)
+  Postgres, with per-key dollar or token budgets, read from the header the `location` setting
+  names (`Authorization: Bearer` by default). (Tested.)
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
@@ -72,7 +75,7 @@ the other items, such as token exchange and custom prices.
 | Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. An API key is charged to the team named in its metadata; a key without a team is refused. |
 | API keys | Each key is written in agentgateway's configuration file under the listener-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
-| Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `permissive` mode, then `apiKey` in `optional` mode, both reading the `Authorization` header. The route check refuses with 401 any request without a verified access token or a known API key (see [How a request flows](#how-a-request-flows)). |
+| Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`, then `apiKey` in `optional` mode reading only `x-api-key`. agentgateway refuses an invalid token or an unknown key with 401; the route check refuses with 401 a request with neither a verified access token nor a known API key, or with both (see [How a request flows](#how-a-request-flows)). |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
@@ -103,16 +106,20 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
 ## How a request flows
 
 1. agentgateway validates the access token or API key at the listener, before choosing a route.
-   `jwtAuth` runs in `permissive` mode: a valid token is accepted and removed from the request,
-   and anything else is left for `apiKey`, which runs in `optional` mode: a known key is accepted
-   and removed, and a credential that is neither a valid token nor a known key is refused with
-   401 before any check (tested with expired, not yet valid, and malformed tokens, tokens signed
-   by an untrusted key or with HS256 using the issuer's public key as the shared secret, from
-   another issuer, or for another audience, and an unknown key), so unverified claims never
-   reach the check. A request with no credential passes both, so step 2 must refuse
-   it. Neither can refuse a missing credential itself: with `jwtAuth` in `optional` mode every API
-   key was refused as an invalid token, because both read the same header (checked by hand), and
-   `strict` additionally refuses requests without a token, so API keys could not be used at all.
+   Each has its own header: access tokens in `Authorization: Bearer <token>`, API keys in
+   `x-api-key: <key>` (the name AWS API Gateway and Anthropic's API use, and the one
+   agentgateway's own tests use for `apiKey.location`). `jwtAuth` and `apiKey` both run in
+   `optional` mode: a credential that is sent must be valid, and a valid one is accepted and
+   removed from the request. An invalid token or an unknown key, including one sent in the other's
+   header, is refused with 401 before any check, even when the request also carries a valid
+   credential of the other kind (tested with expired, not yet valid, and malformed tokens, tokens
+   signed by an untrusted key or with HS256 using the issuer's public key as the shared secret,
+   from another issuer, or for another audience, and an unknown key), so unverified claims never
+   reach the check. Neither can be `strict`: listener-level sign-in applies to every request and
+   cannot be skipped for some, so a strict `jwtAuth` would refuse every API-key request and a
+   strict `apiKey` every token request. A request with no credential passes both, so step 2 must
+   refuse it. A separate listener for API keys would allow strict mode on both, at the cost of a
+   second port and a copy of every route; it is not used.
 2. The route check calls the companion service to resolve identity, get the Cedar decision, and
    write the audit record. It asks the Cedar policy service one AuthZEN question (the user, or
    `apikey:<team>` for an API key; an action read from the path; the model and its group) and
@@ -122,7 +129,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    effect without touching agentgateway: the policy service reloads them on `SIGHUP`, keeping
    the previous set if the new one fails its checks (tested end to end). agentgateway
    sends it the verified token's claims and type, or the API key's metadata, through
-   `protocol.grpc.metadata`. The companion service refuses with 401 a request with neither, a token whose type its issuer is not configured to accept, or an API key
+   `protocol.grpc.metadata`. The companion service refuses with 401 a request with neither, one
+   with both (a caller signs in one way per request, so whose identity and budget count is never
+   ambiguous), a token whose type its issuer is not configured to accept, or an API key
    without a team (tested), so no request
    reaches a policy check, a budget, or a model without sign-in. The route check is attached to
    the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
@@ -387,9 +396,10 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   including in comments; a reference to an unset variable stops startup.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. Because
-  tokens and API keys share the `Authorization` header, sign-in cannot use strict mode: it runs
-  `jwtAuth` in `permissive` and `apiKey` in `optional` mode at the listener, and the companion
-  service's listener-level route check is what refuses requests without a verified identity. So
+  callers sign in with either a token or an API key at the same listener, sign-in cannot use
+  strict mode: it runs `jwtAuth` and `apiKey` in `optional` mode, each on its own header, and the
+  companion service's listener-level route check is what refuses requests without a verified
+  identity. So
   that check is mandatory, must reject requests on failure (with the default failure mode, a slow
   or unreachable service gets every request refused with 403, signed in or not; tested), and must
   never be configured with a failure mode that allows them; the configuration check must require it rather than strict
@@ -562,8 +572,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** The configuration check refuses a failure mode that allows requests, a
-  decision cache, `jwtAuth` in any mode but `permissive` (including `optional` and `strict`), a
-  missing gateway or server check, a check sent anywhere but the companion service, and identity
+  decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
+  default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
+  `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity
   metadata that does not come from agentgateway's own verification (`gateway-config-check` unit
   tests; `compose::the_configuration_check_refuses_each_forbidden_setting_by_name`). The Compose
   stack runs the check before agentgateway starts and never starts the gateway with a refused file

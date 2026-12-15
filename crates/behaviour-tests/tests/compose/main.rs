@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
+use behaviour_tests::gateway::API_KEY_HEADER;
 use behaviour_tests::issuer::mint_with_public_key_as_secret;
 use provider::{IdentityProvider, assert_exchanged_by_gateway};
 use reqwest::StatusCode;
@@ -460,22 +461,42 @@ fn made_up_api_key() -> (String, String) {
     (key, digest)
 }
 
-/// Sends a JSON request through the gateway and returns the status and body.
-async fn post(gateway: &str, path: &str, token: &str, body: Value) -> (StatusCode, String) {
-    post_with(gateway, path, Some(token), body).await
+/// A caller's credential, sent in the header the example configuration reads it from.
+#[derive(Clone, Copy, Debug)]
+enum Credential<'a> {
+    /// An access token, sent as `Authorization: Bearer <token>`.
+    Token(&'a str),
+    /// An API key, sent in its own header.
+    Key(&'a str),
 }
 
-/// Sends a JSON request through the gateway, with `credential` as the bearer token if given, and
-/// returns the status and body.
+impl Credential<'_> {
+    /// `request` with this credential added.
+    fn add_to(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            Self::Token(token) => request.bearer_auth(token),
+            Self::Key(key) => request.header(API_KEY_HEADER, key),
+        }
+    }
+}
+
+/// Sends a JSON request through the gateway with an access token and returns the status and
+/// body.
+async fn post(gateway: &str, path: &str, token: &str, body: Value) -> (StatusCode, String) {
+    post_with(gateway, path, &[Credential::Token(token)], body).await
+}
+
+/// Sends a JSON request through the gateway with each of `credentials` (none, one, or a token
+/// and a key), and returns the status and body.
 async fn post_with(
     gateway: &str,
     path: &str,
-    credential: Option<&str>,
+    credentials: &[Credential<'_>],
     body: Value,
 ) -> (StatusCode, String) {
     let mut request = client().post(format!("http://{gateway}{path}")).json(&body);
-    if let Some(credential) = credential {
-        request = request.bearer_auth(credential);
+    for credential in credentials {
+        request = credential.add_to(request);
     }
     let response = request.send().await.expect("the gateway answers");
     let status = response.status();
@@ -837,7 +858,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     expected.sort_unstable();
     assert_eq!(charges, expected, "the charges, by request id");
 
-    sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
+    let sign_in_credentials =
+        sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
 
     // Callers are recorded when first seen, and a blocked caller is refused on the next request:
     // dave chatted earlier, so he has a user record; once it is blocked, his next chat is refused
@@ -879,8 +901,9 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 
     model_servers_receive_tokens_issued_for_them(&stack, &gateway, &provider).await;
     skip_paths::paths_around_the_checks_are_closed(&stack, &gateway, &provider).await;
-    model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &[&alice, &dave, &api_key])
-        .await;
+    let mut credentials = vec![alice.as_str(), dave.as_str(), api_key.as_str()];
+    credentials.extend(sign_in_credentials.iter().map(String::as_str));
+    model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &credentials).await;
     edits_reach_agentgateway_only_through_the_check(&stack, &configured).await;
 
     // `down -v` removes every container, network, and volume of the project.
@@ -1011,15 +1034,19 @@ async fn edits_reach_agentgateway_only_through_the_check(stack: &Stack, approved
 /// HS256 using the provider's published public key as the shared secret (the algorithm-confusion
 /// attack) names the provider's key and is refused. Tokens the provider cannot be made to sign
 /// (expired, not yet valid, or from another issuer) are signed by the test with its own key and
-/// name the provider's key, so agentgateway checks them against it and refuses them; the behaviour tests show that each of these is refused for its own reason. A known API
-/// key is accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model
-/// with 403, and its checks are recorded under its team.
+/// name the provider's key, so agentgateway checks them against it and refuses them; the behaviour tests show that each of these is refused for its own reason. Tokens are read
+/// only from `Authorization: Bearer` and API keys only from their own header, so a credential sent
+/// in the other's header is refused by agentgateway, and a valid token sent together with a known
+/// key is refused by the companion service. A known API key is accepted: it reaches the chat
+/// model, the example Cedar rule refuses it the KServe model with 403, and its checks are recorded
+/// under its team. Returns every token and key it sent besides the known API key, so the search
+/// for credentials in logs and the database covers them too.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
     provider: &IdentityProvider,
     api_key: &str,
-) {
+) -> Vec<String> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
@@ -1085,20 +1112,29 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
     let cutoff = stack.sql("SELECT coalesce(max(id), 0) FROM audit_log");
     let cutoff = cutoff.trim();
     let (_, made_up_key) = made_up_api_key();
-    // (what, credential); the first two reach the companion service's check.
-    let refused: [(&str, Option<&str>); 9] = [
-        ("no credential", None),
-        ("a token that is not an access token", Some(&untyped)),
-        ("a token signed by another key", Some(&other_key)),
+    use Credential::{Key, Token};
+    // (what, credentials); the first three reach the companion service's check, which refuses a
+    // request signed in two ways; agentgateway refuses the others itself.
+    let refused: [(&str, &[Credential<'_>]); 12] = [
+        ("no credential", &[]),
+        ("a token that is not an access token", &[Token(&untyped)]),
+        (
+            "a valid token and a known API key",
+            &[Token(&alice), Key(api_key)],
+        ),
+        ("a token signed by another key", &[Token(&other_key)]),
         (
             "a token signed with the public key as a shared secret",
-            Some(&public_key_as_secret),
+            &[Token(&public_key_as_secret)],
         ),
-        ("an expired token", Some(&expired)),
-        ("a token that is not yet valid", Some(&not_yet_valid)),
-        ("a token from another issuer", Some(&other_issuer)),
-        ("a token for another audience", Some(&other_audience)),
-        ("an unknown API key", Some(&made_up_key)),
+        ("an expired token", &[Token(&expired)]),
+        ("a token that is not yet valid", &[Token(&not_yet_valid)]),
+        ("a token from another issuer", &[Token(&other_issuer)]),
+        ("a token for another audience", &[Token(&other_audience)]),
+        ("an unknown API key", &[Key(&made_up_key)]),
+        // Each credential is read only from its own header.
+        ("a known API key sent as a token", &[Token(api_key)]),
+        ("a valid token sent as an API key", &[Key(&alice)]),
     ];
     let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
     let infer = json!({"inputs": [{
@@ -1122,10 +1158,11 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
     // The API key is signed in: it reaches the chat model, and the gateway check refuses it the
     // KServe model with 403 from the example Cedar rule, which allows that model only to
     // researchers, not to an API key's team.
-    let (status, body) = post_with(gateway, "/v1/chat/completions", Some(api_key), chat).await;
+    let (status, body) = post_with(gateway, "/v1/chat/completions", &[Key(api_key)], chat).await;
     assert_eq!(status, StatusCode::OK, "the API key chats: {body}");
     let (kserve_path, kserve_body) = &paths[1];
-    let (status, body) = post_with(gateway, kserve_path, Some(api_key), kserve_body.clone()).await;
+    let (status, body) =
+        post_with(gateway, kserve_path, &[Key(api_key)], kserve_body.clone()).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -1144,6 +1181,8 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
     );
     // Sign-in is decided before the model is read, so its refusals record no model.
     let expected = [
+        "gateway|-|-|-|f|401",
+        "gateway|-|-|-|f|401",
         "gateway|-|-|-|f|401",
         "gateway|-|-|-|f|401",
         "gateway|-|-|-|f|401",
@@ -1168,6 +1207,17 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         records, expected,
         "the audit log after the sign-in requests"
     );
+    vec![
+        alice,
+        untyped,
+        other_key,
+        public_key_as_secret,
+        expired,
+        not_yet_valid,
+        other_issuer,
+        other_audience,
+        made_up_key,
+    ]
 }
 
 /// Token exchange through the running stack. The premium chat server and the KServe server each
@@ -1298,7 +1348,8 @@ fn logged_field(line: &str, name: &str) -> String {
 /// filtered alike. Each list leaves a
 /// gateway record and one list record per model, shown or hidden, with the same request id.
 ///
-/// Then no credential the test used (`credentials`: access tokens and the API key) appears,
+/// Then no credential the test used (`credentials`: alice's, dave's, and the API key, which the
+/// lists use, then any other the test sent) appears,
 /// whole or as its signature, in any service's log or anywhere in the companion service's
 /// database, audit log included. The messages never show a credential.
 async fn model_lists_are_filtered_and_no_token_is_recorded(
@@ -1306,13 +1357,13 @@ async fn model_lists_are_filtered_and_no_token_is_recorded(
     gateway: &str,
     credentials: &[&str],
 ) {
-    let [alice, dave, api_key] = credentials else {
-        panic!("alice's token, dave's token, and the API key");
+    let [alice, dave, api_key, ..] = credentials else {
+        panic!("alice's token, dave's token, and the API key first");
     };
     for (who, credential, expected) in [
         (
             "alice",
-            alice,
+            Credential::Token(alice),
             &[
                 "fraud-detector",
                 "frontier-large",
@@ -1320,17 +1371,20 @@ async fn model_lists_are_filtered_and_no_token_is_recorded(
                 "general-embed",
             ][..],
         ),
-        ("dave", dave, &["general-chat", "general-embed"][..]),
+        (
+            "dave",
+            Credential::Token(dave),
+            &["general-chat", "general-embed"][..],
+        ),
         (
             "the API key",
-            api_key,
+            Credential::Key(api_key),
             &["general-chat", "general-embed"][..],
         ),
     ] {
         for path in ["/v1/models", "/models"] {
-            let response = client()
-                .get(format!("http://{gateway}{path}"))
-                .bearer_auth(credential)
+            let response = credential
+                .add_to(client().get(format!("http://{gateway}{path}")))
                 .send()
                 .await
                 .expect("the gateway answers");
