@@ -242,6 +242,20 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     per request, the other model APIs a token price, so a KServe model listed only with token
     prices is refused rather than run uncharged (tested end to end for token prices; both kinds
     in `companion::prices`).
+  - **Audio-minute rates.** A `[tokens.<provider>.<model>]` entry may also give
+    `per_audio_minute`, in dollars per minute of input audio, for transcription models that
+    report the audio's length rather than tokens (such as `whisper-1`); the configuration check
+    requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
+    applies (tested on 1.8.1, see "Request types beyond chat and embeddings"). Each path needs one
+    kind of rate: KServe paths a price per request, `/v1/audio/transcriptions` a per-audio-minute
+    rate, the other model APIs token rates. Until #91 enables transcription, the gateway returns
+    404 (`unsupported_path`) before checking prices. With a price list configured, the budget
+    stage at either check refuses a missing minute rate from the first transcription request
+    (403, `model_not_priced`), even outside strict mode,
+    because agentgateway reports a cost of zero rather than no cost for audio it has no minute rate
+    for, so no report could reveal the missing price (`companion::prices` test).
+    Per-image and per-character prices, which agentgateway cannot apply,
+    are part of #90 and #91.
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does
     not copy into agentgateway. A model is priced by tokens or per request, never both.
@@ -430,7 +444,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   - **Speech**: the reply is audio with no usage, so agentgateway reports a cost of zero even for
     a priced model. Speech can only be priced by counting the input text.
   - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
-    does) is priced per minute of audio (`rates.perAudioMinute`).
+    does) is priced per minute of audio (`rates.perAudioMinute`); for a model with token rates
+    but no minute rate it is reported with a cost of zero rather than none.
   - **Realtime** over WebSocket: the upgrade passes through with the model in the query string,
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and

@@ -24,6 +24,10 @@
 //!   the list now gives the model is removed, unless it was recorded under this same version of
 //!   the list, which already priced the model and still left it without a price. An administrator
 //!   can also delete a model's rows; each instance stops refusing it once restarted.
+//! - **Transcriptions** need a per-audio-minute rate (`per_audio_minute`), and are refused from
+//!   the first request for a model without one, strict mode or not: agentgateway reports a cost
+//!   of zero, not a missing cost, for audio it has no minute rate for, so no report can show the
+//!   rate is missing.
 //! - **Strict mode** (`strict = true`) refuses, from its first request, every request whose model
 //!   the price list does not price the way the request needs: a KServe path (under `/v2/`) needs
 //!   a price per request, the other model APIs a token price.
@@ -55,21 +59,31 @@ pub struct PriceSettings {
     pub strict: bool,
 }
 
-/// The kind of price a request needs: KServe calls (any path under `/v2/` naming a model) are
-/// charged a price per request, and every other model API by tokens. A model the price list
-/// prices one way only is refused for requests that need the other: a KServe model listed only
-/// with token prices would otherwise be accepted and its inference never charged.
+/// The kind of price a request needs, by its path: KServe calls (any path under `/v2/` naming a
+/// model) are charged a price per request, transcriptions per minute of input audio, and every
+/// other model API by tokens. A model the price list prices one way only is refused for requests
+/// that need another: a KServe model listed only with token prices would otherwise be accepted
+/// and its inference never charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PriceKind {
     Tokens,
     PerRequest,
+    /// A per-audio-minute rate (`per_audio_minute`). agentgateway reports a cost of zero, not a
+    /// missing cost, for audio it has no minute rate for, so no report can show the price is
+    /// missing: a model without one is refused from its first request, in strict mode or not.
+    AudioMinutes,
 }
+
+/// The path of transcription requests, which are priced per minute of input audio.
+pub const TRANSCRIPTION_PATH: &str = "/v1/audio/transcriptions";
 
 impl PriceKind {
     /// The kind of price a request to `path` needs.
     pub fn for_path(path: &str) -> Self {
         if path.starts_with("/v2/") {
             Self::PerRequest
+        } else if path == TRANSCRIPTION_PATH {
+            Self::AudioMinutes
         } else {
             Self::Tokens
         }
@@ -80,6 +94,7 @@ impl PriceKind {
         match self {
             Self::Tokens => "tokens",
             Self::PerRequest => "per_request",
+            Self::AudioMinutes => "audio_minutes",
         }
     }
 
@@ -150,7 +165,9 @@ impl Prices {
                 "This model has no price, so its use cannot be charged to a budget. It is \
                  refused until an administrator adds its price.",
                 match kind {
-                    PriceKind::Tokens => "a cost report showed the model has no price",
+                    PriceKind::Tokens | PriceKind::AudioMinutes => {
+                        "a cost report showed the model has no price"
+                    }
                     PriceKind::PerRequest => {
                         "a successful inference call showed the model has no price per request"
                     }
@@ -160,13 +177,25 @@ impl Prices {
         let listed = self.list.as_ref().is_some_and(|list| match kind {
             PriceKind::Tokens => list.prices_tokens(model),
             PriceKind::PerRequest => list.per_request(model).is_some(),
+            PriceKind::AudioMinutes => list.prices_audio_minutes(model),
         });
-        if self.strict && !listed {
+        // A missing minute rate never shows in a report, so it is refused without strict mode.
+        let refuse_unlisted =
+            self.strict || (kind == PriceKind::AudioMinutes && self.list.is_some());
+        if refuse_unlisted && !listed {
             return Some(Refusal::new(
                 403,
                 "model_not_priced",
-                "This model is not in the price list, so its use cannot be charged to a budget. \
-                 It is refused until an administrator adds its price.",
+                match kind {
+                    PriceKind::AudioMinutes => {
+                        "This model has no price per minute of audio, so a transcription cannot be \
+                         charged to a budget. It is refused until an administrator adds its price."
+                    }
+                    _ => {
+                        "This model is not in the price list, so its use cannot be charged to a \
+                         budget. It is refused until an administrator adds its price."
+                    }
+                },
                 match kind {
                     PriceKind::Tokens => {
                         "the model is not in the price list, and the settings refuse such models"
@@ -174,6 +203,10 @@ impl Prices {
                     PriceKind::PerRequest => {
                         "the model has no price per request in the price list (it is not in \
                          the price list), and the settings refuse such models"
+                    }
+                    PriceKind::AudioMinutes => {
+                        "the model has no per-audio-minute rate in the price list, which \
+                         transcription needs"
                     }
                 },
             ));
@@ -403,7 +436,7 @@ mod tests {
         )
     }
 
-    use PriceKind::{PerRequest, Tokens};
+    use PriceKind::{AudioMinutes, PerRequest, Tokens};
 
     #[test]
     fn without_strict_mode_only_models_found_without_a_price_are_refused() {
@@ -474,11 +507,42 @@ mod tests {
     }
 
     #[test]
+    fn a_transcription_needs_a_minute_rate_even_without_strict_mode() {
+        let list = PriceList::parse(
+            b"[tokens.custom.chat]\ninput = \"1\"\noutput = \"2\"\n\
+              [tokens.openai.whisper-1]\ninput = \"0\"\noutput = \"0\"\n\
+              per_audio_minute = \"0.006\"\n",
+        )
+        .expect("valid");
+        for strict in [false, true] {
+            let prices = Prices::new(list.clone(), strict);
+            assert_eq!(prices.refusal("whisper-1", AudioMinutes), None);
+            // Token prices, but no minute rate: refused, since no report would show it.
+            let refusal = prices.refusal("chat", AudioMinutes).expect("refused");
+            assert_eq!(refusal.status, 403);
+            assert_eq!(refusal.body["error"]["type"], "model_not_priced");
+            assert!(
+                refusal.reason.contains("per-audio-minute"),
+                "{}",
+                refusal.reason
+            );
+            assert!(prices.refusal("unknown", AudioMinutes).is_some());
+        }
+        // Without a price list nothing is refused for its price, as for the other kinds.
+        assert_eq!(Prices::none().refusal("whisper-1", AudioMinutes), None);
+    }
+
+    #[test]
     fn the_price_kind_follows_the_path() {
         assert_eq!(PriceKind::for_path("/v2/models/m/infer"), PerRequest);
         assert_eq!(PriceKind::for_path("/v2/models/m/ready"), PerRequest);
         assert_eq!(PriceKind::for_path("/v1/chat/completions"), Tokens);
         assert_eq!(PriceKind::for_path("/v1/embeddings"), Tokens);
+        assert_eq!(
+            PriceKind::for_path("/v1/audio/transcriptions"),
+            AudioMinutes
+        );
+        assert_eq!(PriceKind::for_path("/v1/audio/speech"), Tokens);
         assert_eq!(PriceKind::from_stored(Tokens.stored()), Some(Tokens));
         assert_eq!(
             PriceKind::from_stored(PerRequest.stored()),

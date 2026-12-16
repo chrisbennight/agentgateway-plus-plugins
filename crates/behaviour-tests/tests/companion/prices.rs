@@ -421,6 +421,42 @@ async fn strict_mode_refuses_models_the_price_list_does_not_name_from_the_first_
     }
 }
 
+/// A transcription needs a per-audio-minute rate: a model without one is refused at both checks
+/// from its first request, also without strict mode, because agentgateway reports a cost of zero
+/// rather than no cost for audio it has no minute rate for. The same model's chat requests,
+/// priced by tokens, are allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transcription_without_a_minute_rate_is_refused_from_the_first_request() {
+    let database = Database::migrated().await;
+    let prices = Arc::new(Prices::new(
+        list(
+            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+              [tokens.openai.whisper-1]\ninput = \"0\"\noutput = \"0\"\n\
+              per_audio_minute = \"0.006\"\n",
+        ),
+        false,
+    ));
+    let server = Point::Server {
+        label: "a-primary".to_owned(),
+    };
+    for point in [&Point::Gateway, &server] {
+        for (path, model, expected) in [
+            ("/v1/audio/transcriptions", "whisper-1", None),
+            ("/v1/audio/transcriptions", "model-a", REFUSED),
+            ("/v1/audio/transcriptions", "model-unknown", REFUSED),
+            ("/v1/chat/completions", "model-a", None),
+        ] {
+            assert_eq!(
+                decide_on(&database, &prices, point, path, model)
+                    .await
+                    .as_deref(),
+                expected,
+                "{point:?} {path} {model}"
+            );
+        }
+    }
+}
+
 /// A model found without a price per request (a successful inference call) stays refused at
 /// startup under a price list that gives it only token prices, and is lifted under one that
 /// gives it a price per request; one found without a token price likewise needs a token price.
