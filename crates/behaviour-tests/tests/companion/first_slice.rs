@@ -246,7 +246,12 @@ impl Slice {
                     "path": {"pathPrefix": "/v1/"},
                     "headers": [{"name": MODEL_GROUP_HEADER, "value": {"exact": CHAT_GROUP}}],
                 }],
-                "policies": {"ai": {"routes": {"/v1/chat/completions": "completions"}}},
+                // As in the example configuration: the Responses API is translated to chat
+                // completions for this server, which accepts only those.
+                "policies": {"ai": {"routes": {
+                    "/v1/chat/completions": "completions",
+                    "/v1/responses": "responses",
+                }}},
                 "backends": [{"ai": {"groups": [{"providers": [{
                     "name": CHAT_SERVER,
                     "provider": {"custom": {"formats": [{"type": "completions"}]}},
@@ -329,6 +334,31 @@ impl Slice {
                 ),
         )
         .await
+    }
+
+    /// A Responses API request for `model`, streamed when `stream` is set. A streamed answer is
+    /// returned as text.
+    async fn responses(&self, token: &str, model: &str, stream: bool) -> (StatusCode, Value) {
+        self.send(
+            self.gateway
+                .client()
+                .post(self.gateway.url("/v1/responses"))
+                .bearer_auth(token)
+                .json(&json!({"model": model, "input": "Hi", "stream": stream})),
+        )
+        .await
+    }
+
+    /// The action each audit record names, oldest first.
+    async fn actions(&self) -> Vec<Option<String>> {
+        let client = self.database.pool.get().await.expect("connection");
+        client
+            .query("SELECT action FROM audit_log ORDER BY id", &[])
+            .await
+            .expect("audit rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
     }
 
     async fn infer(&self, token: &str) -> (StatusCode, Value) {
@@ -934,4 +964,62 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
     );
 
     slice.stop_companion().await;
+}
+
+/// The Responses API end to end: alice's streamed request reaches the chat model's group (as a
+/// chat completion, which agentgateway translates), both checks record the `responses` action,
+/// and it is charged from the usage agentgateway reports, more than her team's one-dollar budget,
+/// so her next Responses request is refused with 429 at the server check, as a chat would be. The
+/// example Cedar rules let only researchers use the KServe model, and not through the Responses
+/// API: dave's Responses request for it is refused with 403 at the gateway check.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_api_requests_are_checked_charged_and_budgeted() {
+    let slice = Slice::start().await;
+    let alice = slice.token("alice", "ml-platform", "acme", &["researcher"]);
+    let dave = slice.token("dave", "support", "globex", &[]);
+
+    let (status, body) = slice.responses(&alice, CHAT_MODEL, true).await;
+    assert_eq!(status, StatusCode::OK, "alice's streamed request: {body}");
+    let text = body.as_str().expect("an event stream");
+    assert!(text.contains("response.completed"), "{text}");
+    let received = slice.chat_server.requests();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].path, "/v1/chat/completions");
+    let request_id = received[0]
+        .header(REQUEST_ID_HEADER)
+        .expect("the chat server receives the request id")
+        .to_owned();
+    assert_eq!(
+        slice.actions().await,
+        [Some("responses".to_owned()), Some("responses".to_owned())],
+        "both checks record the responses action"
+    );
+    // 11 input tokens at $100,000 and 7 output tokens at $1 per million: $1.100007.
+    assert_eq!(slice.charged(&request_id).await, Some(1_100_007_000));
+
+    let (status, body) = slice.responses(&alice, CHAT_MODEL, false).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["type"], "budget_exceeded", "{body}");
+
+    let (status, body) = slice.responses(&dave, KSERVE_MODEL, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["type"], "forbidden", "{body}");
+    assert_eq!(slice.chat_server.request_count(), 1, "only alice's first");
+    assert!(slice.kserve_server.requests().is_empty());
+
+    let records = slice.audit().await;
+    let summary: Vec<_> = records
+        .iter()
+        .map(|record| (record.point.as_str(), record.status))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("gateway", 200),
+            ("server", 200),
+            ("gateway", 200),
+            ("server", 429),
+            ("gateway", 403),
+        ]
+    );
 }

@@ -613,7 +613,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, embeddings, Anthropic messages, and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
@@ -675,6 +675,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
+  and the Cedar `responses` action at both checks. The server check enforces budgets.
+  The companion charges reported usage and records both decisions
+  (`first_slice::responses_api_requests_are_checked_charged_and_budgeted`).
 - **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
   to a chat completion for the example servers, and the call is charged
   (`compose::` stack test, through `paths_around_the_checks_are_closed`).
@@ -707,7 +711,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 **Disabled:**
 
 - **APIs this deployment does not check and price.** Images, audio, files, uploads, batches,
-  fine-tuning, vector stores, moderations, the Responses API, legacy completions, realtime,
+  fine-tuning, vector stores, moderations, legacy completions, realtime,
   rerank, token counting, and every other path that is not one of the model APIs above. The
   gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever
   model the body names and whichever policy the companion service is configured with (the unit
