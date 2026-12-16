@@ -873,12 +873,12 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
 async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     let database = Database::migrated().await;
     let client = database.pool.get().await.expect("connection");
-    for index in 1..=5 {
+    for index in 1..=6 {
         client.execute("INSERT INTO audit_log
-            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos)
-            VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2),
-                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL)",
-            &[&id(index), &(index<=2).then_some(100_i64),&if index==4 {"malformed"} else {"art"}]).await.expect("allow");
+            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos,price_version)
+            VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2,'gateway-version'),
+                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL,CASE WHEN $2::bigint IS NULL THEN NULL ELSE 'server-version' END)",
+            &[&id(index), &(index<=2 || index==6).then_some(100_i64),&if index==4 {"malformed"} else {"art"}]).await.expect("allow");
     }
     drop(client);
     let receiver = Receiver {
@@ -902,6 +902,7 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
                 edit(3, None),
                 with_tokens(edit(4, Some("invalid")), 1, 2),
                 edit(5, Some("0.003")),
+                edit(6, None),
             ])))
             .await
             .expect("export");
@@ -909,7 +910,7 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     let client = database.pool.get().await.expect("connection");
     let rows = client
         .query(
-            "SELECT request_id,cost_nanos,price_source FROM charges ORDER BY request_id",
+            "SELECT request_id,cost_nanos,price_source,price_version FROM charges ORDER BY request_id",
             &[],
         )
         .await
@@ -922,9 +923,12 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
         costs,
         [
             (id(2), 2_000_000, "cost_report".into()),
-            (id(5), 3_000_000, "cost_report".into())
+            (id(5), 3_000_000, "cost_report".into()),
+            (id(6), 200, "price_list".into())
         ]
     );
+    assert_eq!(rows[0].get::<_, String>(3), "server-version");
+    assert_eq!(rows[2].get::<_, String>(3), "gateway-version");
     let rows = client
         .query(
             "SELECT price_kind,model,request_id FROM unpriced_models",
