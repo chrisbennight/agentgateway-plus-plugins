@@ -2102,7 +2102,9 @@ mod tests {
                 "{expression}"
             );
             for policy in [
-                format!("transformations: {{response: {{set: {{body: \"{expression}\"}}}}}}"),
+                format!("transformations: {{response: {{body: \"{expression}\"}}}}"),
+                format!("transformations: {{response: {{set: {{name: \"{expression}\"}}}}}}"),
+                format!("ai: {{transformations: {{name: \"{expression}\"}}}}"),
                 format!("requestHeaderModifier: {{set: {{name: \"{expression}\"}}}}"),
                 format!(
                     "mcpGuardrails: {{processors: [{{kind: remote, host: 'companion:9000', metadata: {{value: \"{expression}\"}}}}]}}"
@@ -2296,6 +2298,12 @@ mod tests {
                 .iter()
                 .any(|p| p.contains(".oauthTokenExchange"))
         );
+        let mixed = local
+            .replacen("issuer: http://keycloak:8080/realms/agw-plus", "", 1)
+            .replacen("host: keycloak:8080", "host: wrong:8080", 1);
+        let errors = settings(&mixed);
+        assert!(errors.iter().any(|p| p == "gateways.other.jwtAuth.issuer"));
+        assert!(errors.iter().any(|p| p.ends_with(".oauthTokenExchange")));
         let independent = local.replacen(
             "issuer: http://keycloak:8080/realms/agw-plus",
             "issuer: http://keycloak:8080/realms/other",
@@ -2326,6 +2334,13 @@ mod tests {
 
     #[test]
     fn static_response_bodies_are_literals_but_dynamic_values_are_checked() {
+        for policy in [
+            "requestHeaderModifier: {remove: [x-jwt-claims]}",
+            "responseHeaderModifier: {remove: [x-jwt-claims]}",
+            "transformations: {request: {remove: [x-jwt-claims]}}",
+        ] {
+            assert!(settings(&with_route_policy(policy)).is_empty());
+        }
         let fixed = with_route_policy("directResponse: {body: 'missing jwt'}");
         assert!(settings(&fixed).is_empty());
         for field in ["bodyExpression: jwt", "headers: {example: jwt}"] {

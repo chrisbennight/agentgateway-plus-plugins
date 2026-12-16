@@ -181,7 +181,11 @@ pub(super) fn check_exchange(
             false
         }
     };
-    if !missing_issuer && !common.is_some_and(|id| targets_issuer(exchange, id)) {
+    let destination_error = match common {
+        Some(id) if !id.is_empty() => !targets_issuer(exchange, id),
+        _ => !missing_issuer,
+    };
+    if destination_error {
         problems.push(problem(
             &base,
             "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
@@ -232,16 +236,33 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             ["gateways", _, rest @ ..] => rest,
             rest => rest,
         };
-        let hook_expression = matches!(
-            settings,
-            [.., "directResponse", "headers", _]
-                | [.., "directResponse", "conditional", _, "headers", _]
-                | [.., "protocol", "grpc", "metadata", _]
-                | [.., "protocol", "http", "body" | "path" | "redirect"]
-                | [.., "protocol", "http", "addRequestHeaders", _]
-                | [.., "mcpGuardrails", "processors", _, "metadata", _]
-        );
-        if !hook_expression
+        let expression_field = settings
+            .windows(2)
+            .any(|pair| pair == ["ai", "transformations"])
+            || matches!(
+                settings,
+                [
+                    ..,
+                    "requestHeaderModifier" | "responseHeaderModifier",
+                    "set" | "add",
+                    _
+                ] | [
+                    ..,
+                    "request" | "response" | "requestTransformation",
+                    "body" | "replace"
+                ] | [
+                    ..,
+                    "request" | "response" | "requestTransformation",
+                    "add" | "set" | "metadata",
+                    _
+                ] | [.., "directResponse", "headers", _]
+                    | [.., "directResponse", "conditional", _, "headers", _]
+                    | [.., "protocol", "grpc", "metadata", _]
+                    | [.., "protocol", "http", "body" | "path" | "redirect"]
+                    | [.., "protocol", "http", "addRequestHeaders", _]
+                    | [.., "mcpGuardrails", "processors", _, "metadata", _]
+            );
+        if !expression_field
             && !settings.iter().any(|key| {
                 matches!(
                     *key,
@@ -249,11 +270,8 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                         | "condition"
                         | "precondition"
                         | "customFunctions"
-                        | "requestHeaderModifier"
-                        | "responseHeaderModifier"
-                        | "transformations"
                         | "finalTransformations"
-                        | "requestTransformation"
+                        | "transformation"
                         | "authorization"
                         | "networkAuthorization"
                         | "sessionAffinity"

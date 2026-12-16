@@ -158,6 +158,10 @@ key got 401.
 
 ## Token exchange destinations
 
+Configure token verification on the gateway. The checker refuses route-level `jwtAuth`, even
+without token exchange, so route policies cannot select a different identity after the
+companion authorizes a request.
+
 The offline configuration check uses `jwtAuth.issuer` or a single entry in `jwtAuth.providers`. An exchange on a shared
 route requires the same issuer on every gateway. Configure one issuer per gateway for exchange.
 Use the exact issuer host and port and append `/token`, `/oauth/token`, `/oauth2/token` or
