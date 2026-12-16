@@ -184,8 +184,8 @@ gateways:
         failureMode: deny
         policies: &check-timeout
           http:
-            # agentgateway's default is 2 seconds.
-            requestTimeout: 300ms
+            # The gateway RPC includes both authorization checks for realtime.
+            requestTimeout: 600ms
         protocol: &gateway-protocol
           grpc:
             context: {check: gateway}

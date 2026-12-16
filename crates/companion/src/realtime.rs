@@ -78,7 +78,7 @@ struct Relay {
 pub(crate) fn router(
     config: &Config,
     prices: &Prices,
-    pools: (deadpool_postgres::Pool, deadpool_postgres::Pool),
+    charge_pool: deadpool_postgres::Pool,
     zone: Zone,
     metrics: Arc<Metrics>,
     stop: watch::Receiver<bool>,
@@ -90,8 +90,11 @@ pub(crate) fn router(
     let (url, rates) = settings.checked(config, prices)?;
     let relay = Relay {
         _active: active,
-        pool: pools.0,
-        charge_pool: pools.1,
+        pool: crate::db::pool(
+            config.database_connection()?,
+            config.database.pool_size.min(4),
+        )?,
+        charge_pool,
         zone,
         metrics,
         stop,
@@ -227,7 +230,9 @@ impl Session {
         let budgets = ledger::budgets_for(&r.pool, &self.owners, now, &r.zone).await?;
         Ok(budgets.len() == self.budget_ids.len()
             && budgets.iter().all(|b| {
-                self.budget_ids.contains(&b.id) && !b.used_up() && b.period_start <= self.start
+                self.budget_ids.contains(&b.id)
+                    && !b.used_up()
+                    && (b.period_start..b.period_end).contains(&self.start)
             }))
     }
 
@@ -240,13 +245,18 @@ impl Session {
         >,
         delivered: &mut std::collections::HashSet<String>,
     ) -> Result<(), Error> {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let tick = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(tick);
         let mut pending = false;
         // A repeated frame differs from a retry of the same database transaction.
         loop {
             tokio::select! {
                 biased;
-                _ = tick.tick() => if !self.available(r).await? { break },
+                _ = &mut tick, if !self.budget_ids.is_empty() => {
+                    if !self.available(r).await? {break}
+                    // Schedule from completion so a slow read cannot keep winning.
+                    tick.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(1));
+                },
                 message = backend.next() => match message.transpose()? {
                     Some(Upstream::Text(text)) => {
                         let event: Value = serde_json::from_str(&text)?;

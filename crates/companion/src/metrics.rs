@@ -195,7 +195,7 @@ pub struct Metrics {
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
-/// gateway's 300 ms check timeout and beyond.
+/// gateway's 600 ms check timeout and beyond.
 const DURATION_BUCKETS: [f64; 14] = [
     0.000_5, 0.001, 0.002, 0.003, 0.005, 0.007_5, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
 ];

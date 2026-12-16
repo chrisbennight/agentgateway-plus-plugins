@@ -53,7 +53,7 @@ group-k = ["fraud-detector"]
 [policy]
 kind = "cedar"
 url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
-timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 300 ms check timeout
+timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 600 ms example check timeout
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
@@ -1125,8 +1125,7 @@ output token counts in `response.usage`. The ledger records each response once u
 Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 
-The relay checks spending before each response, after charging, and every second while
-idle. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
+The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
 in the example). **Maximum overspend per session is the cost of one in-flight response**
 with a manual backend that emits one response per request. There is no fixed dollar
 ceiling without a backend limit on response cost. Concurrent sessions can each overshoot.
