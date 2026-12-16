@@ -155,7 +155,7 @@ pub async fn start(
             .merge(crate::realtime::router(
                 &config,
                 &prices,
-                charge_pool.clone(),
+                (pool.clone(), charge_pool.clone()),
                 budgets.zone.clone(),
                 metrics.clone(),
                 stop.clone(),

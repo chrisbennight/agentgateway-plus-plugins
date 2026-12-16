@@ -310,7 +310,7 @@ DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
-the request id. Realtime charges append a colon and response id. Sum those charges for a session.
+the request id. Realtime charges append a colon and the SHA-256 digest of the response id. Sum those charges for a session.
 
 ```sql
 SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,
@@ -1119,9 +1119,9 @@ at the gateway and again for server `realtime`, including recorded spending. The
 claims those approvals once and opens a fresh upstream socket without caller credentials.
 It accepts text JSON messages to create conversation items, append, commit or clear
 input audio, and create or cancel a response. Session changes and concurrent response
-requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs an id and nonnegative input and
-output token counts in `response.usage`. The ledger records each response once under
-`session-request-id:response-id` using the session's approved budgets and price version.
+requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and
+output integer token counts that fit signed 64-bit counters and charges in `response.usage`. The ledger records each response once under
+`session-request-id:sha256-of-response-id` using the session's approved budgets and price version.
 Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 

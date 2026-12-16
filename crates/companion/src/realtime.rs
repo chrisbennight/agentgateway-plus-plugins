@@ -62,6 +62,7 @@ impl Settings {
 
 #[derive(Clone)]
 struct Relay {
+    audit_pool: deadpool_postgres::Pool,
     charge_pool: deadpool_postgres::Pool,
     pool: deadpool_postgres::Pool,
     zone: Zone,
@@ -78,7 +79,7 @@ struct Relay {
 pub(crate) fn router(
     config: &Config,
     prices: &Prices,
-    charge_pool: deadpool_postgres::Pool,
+    pools: (deadpool_postgres::Pool, deadpool_postgres::Pool),
     zone: Zone,
     metrics: Arc<Metrics>,
     stop: watch::Receiver<bool>,
@@ -94,7 +95,8 @@ pub(crate) fn router(
             config.database_connection()?,
             config.database.pool_size.min(4),
         )?,
-        charge_pool,
+        audit_pool: pools.0,
+        charge_pool: pools.1,
         zone,
         metrics,
         stop,
@@ -128,20 +130,32 @@ async fn upgrade(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
     let started = std::time::Instant::now();
-    if let Some(refusal) = session
-        .refusal(&relay)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        session
-            .audit_refusal(&relay, &refusal)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    use crate::metrics::{CheckOutcome, Point, Stage};
+    let (decision, ids, outcome) = match session.refusal(&relay).await {
+        Ok((decision, ids)) => (decision, Some(ids), CheckOutcome::Refused),
+        Err(_) => {
+            relay.metrics.count_stage_error(Stage::Budget);
+            (
+                Some(crate::check::pipeline::Refusal::failed(
+                    "realtime budget check failed",
+                )),
+                None,
+                CheckOutcome::Failed,
+            )
+        }
+    };
+    if let Some(refusal) = decision {
+        let audit = session.audit_refusal(&relay, &refusal, ids).await;
         relay.metrics.count_check(
-            crate::metrics::Point::Server,
-            crate::metrics::CheckOutcome::Refused,
+            Point::Server,
+            if audit.is_ok() {
+                outcome
+            } else {
+                CheckOutcome::Failed
+            },
             started.elapsed().as_secs_f64(),
         );
+        audit.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Ok(crate::http::refused(&refusal));
     }
     let (mut backend, _) =
@@ -241,8 +255,9 @@ impl Session {
         &self,
         r: &Relay,
         refusal: &crate::check::pipeline::Refusal,
+        ids: Option<Vec<i64>>,
     ) -> Result<(), Error> {
-        let client = r.pool.get().await?;
+        let client = r.audit_pool.get().await?;
         let status = i16::try_from(refusal.status)?;
         let written = client
             .execute(
@@ -251,10 +266,10 @@ impl Session {
                  policy_version,policy_reason,action,roles,price_version,budget_ids)
              SELECT now(),request_id,point,server_label,caller_kind,user_id,team_id,org_id,
                  model,model_group,false,$2,$3,policy_version,policy_reason,action,roles,
-                 price_version,budget_ids FROM audit_log
+                 price_version,$4 FROM audit_log
              WHERE request_id=$1 AND point='server' AND action='realtime' AND allowed
              ORDER BY id DESC LIMIT 1",
-                &[&self.id, &status, &refusal.reason],
+                &[&self.id, &status, &refusal.reason, &ids],
             )
             .await?;
         if written != 1 {
@@ -263,33 +278,40 @@ impl Session {
         Ok(())
     }
 
-    async fn refusal(&self, r: &Relay) -> Result<Option<crate::check::pipeline::Refusal>, Error> {
+    async fn refusal(
+        &self,
+        r: &Relay,
+    ) -> Result<(Option<crate::check::pipeline::Refusal>, Vec<i64>), Error> {
         let now = ledger::epoch_seconds(SystemTime::now());
         let budgets = ledger::budgets_for(&r.pool, &self.owners, now, &r.zone).await?;
+        let ids = budgets.iter().map(|b| b.id).collect();
         if let Some(budget) = budgets
             .iter()
             .filter(|b| b.used_up())
             .max_by_key(|b| b.period_end)
         {
-            return Ok(Some(ledger::used_up(budget, now, &r.zone)));
+            return Ok((Some(ledger::used_up(budget, now, &r.zone)), ids));
         }
         let unchanged = budgets.len() == self.budget_ids.len()
             && budgets.iter().all(|b| {
                 self.budget_ids.contains(&b.id)
                     && (b.period_start..b.period_end).contains(&self.start)
             });
-        Ok((!unchanged).then(|| {
-            crate::check::pipeline::Refusal::new(
-                409,
-                "budget_changed",
-                "Budgets changed. Reconnect to start a new session.",
-                "budget period or membership changed",
-            )
-        }))
+        Ok((
+            (!unchanged).then(|| {
+                crate::check::pipeline::Refusal::new(
+                    409,
+                    "budget_changed",
+                    "Budgets changed. Reconnect to start a new session.",
+                    "budget period or membership changed",
+                )
+            }),
+            ids,
+        ))
     }
 
     async fn available(&self, r: &Relay) -> Result<bool, Error> {
-        Ok(self.refusal(r).await?.is_none())
+        Ok(self.refusal(r).await?.0.is_none())
     }
 
     async fn run(
@@ -414,8 +436,16 @@ async fn record(relay: Relay, report: Report, owners: ledger::Owners) -> Result<
 
 fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option<Report> {
     let id = response["id"].as_str()?;
-    if id.is_empty() || id.len() > 256 || id.contains(char::is_control) {
+    if id.is_empty() {
         return None;
+    }
+    // Keep arbitrary provider identifiers out of index keys and audit output.
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(id.as_bytes());
+    use std::fmt::Write;
+    let mut request_id = format!("{session}:");
+    for byte in digest {
+        write!(&mut request_id, "{byte:02x}").ok()?;
     }
     let counts = &response["usage"];
     let incoming = counts["input_tokens"].as_u64()?;
@@ -424,7 +454,7 @@ fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option
     let value = u128::from(input) * u128::from(incoming);
     let total = value.checked_add(u128::from(output) * u128::from(outgoing))?;
     Some(Report {
-        request_id: format!("{session}:{id}"),
+        request_id,
         cost_nanos: i64::try_from(total.checked_add(500)? / 1000).ok()?,
         input_tokens: Some(incoming.try_into().ok()?),
         output_tokens: Some(outgoing.try_into().ok()?),
@@ -442,7 +472,11 @@ mod tests {
         let mut event = json!({"id":"r","usage":{"input_tokens":1,"output_tokens":1}});
         let charge = usage("session", &event, (250, 250)).expect("complete");
         assert_eq!(charge.cost_nanos, 1);
-        assert_eq!(charge.request_id, "session:r");
+        assert_eq!(charge.request_id.len(), "session:".len() + 64);
+        event["id"] = json!("x".repeat(4096));
+        let long = usage("session", &event, (250, 250)).expect("long id");
+        assert_ne!(charge.request_id, long.request_id);
+        assert_eq!(long.request_id.len(), charge.request_id.len());
         for invalid in [json!(-1), json!(null), json!(1.2), json!("1")] {
             event["usage"]["input_tokens"] = invalid;
             assert!(usage("session", &event, (250, 250)).is_none());
