@@ -1353,7 +1353,7 @@
             "name": "before",
             "in": "query",
             "required": false,
-            "description": "With user or team: only requests listed before this gateway decision id.",
+            "description": "When used with user or team, return requests whose first decision has an id lower than this value.",
             "schema": {
               "type": "integer"
             }
@@ -1362,7 +1362,7 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "At most this many items, 1 to 500; 100 by default.",
+            "description": "Count requests and keep all decisions for each request together. Allowed values run from 1 to 500 and default to 100.",
             "schema": {
               "type": "integer"
             }
@@ -1943,15 +1943,24 @@
           "decision_id": {},
           "recorded_at": {},
           "request_id": {},
-          "point": {},
+          "point": {
+            "description": "The check that made the decision. `mcp` evaluates a request, and `mcp_list` records whether a tool stayed in a filtered list or why filtering failed.",
+            "enum": ["gateway", "server", "list", "mcp", "mcp_list"]
+          },
           "server": {},
+          "tool": {
+            "type": ["string", "null"],
+            "description": "The MCP tool name when recorded. Tool arguments and results are left out."
+          },
           "caller_kind": {},
           "user": {},
           "team": {},
           "organization": {},
           "model": {},
           "model_group": {},
-          "action": {},
+          "action": {
+            "description": "The model action or MCP method when recorded."
+          },
           "allowed": {},
           "status": {},
           "reason": {},
@@ -1968,32 +1977,33 @@
             "type": "integer"
           },
           "request_id": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "started_at": {
             "type": "string"
           },
           "model": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "user": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "team": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "organization": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "outcome": {
             "enum": [
               "allowed",
               "refused"
             ],
-            "description": "Refused if the gateway check refused or the last decision's status is not 200; otherwise allowed. A model hidden from a served model list does not make it refused."
+            "description": "A gateway refusal or a final status other than 200 marks the request as refused. Hiding a tool or model still leaves a successful list allowed."
           },
           "gateway": {
-            "type": "object"
+            "type": ["object", "null"],
+            "description": "The gateway check for a model request. MCP requests do not have a gateway check and return null here."
           },
           "cost": {
             "type": [
@@ -2003,7 +2013,18 @@
             "description": "Dollars charged; null until the cost report is charged."
           },
           "last_decision": {
-            "description": "The last decision recorded after the gateway check under the same request id: a server check's (`point` is `server`) or the model list's (`list`); null when there is none."
+            "type": ["object", "null"],
+            "description": "The last server or model list decision, or null when neither was recorded. For MCP, this shows the hook decision or the last tool list decision. Check the request under `/decisions` to see all tools.",
+            "properties": {
+              "point": { "enum": ["server", "list", "mcp", "mcp_list"] },
+              "allowed": { "type": "boolean" },
+              "status": { "type": "integer" },
+              "reason": { "type": "string" },
+              "server": { "type": ["string", "null"] },
+              "tool": { "type": ["string", "null"] },
+              "action": { "type": ["string", "null"] },
+              "policy_version": { "type": ["string", "null"] }
+            }
           }
         }
       }
