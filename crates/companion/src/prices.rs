@@ -176,33 +176,16 @@ impl Prices {
             PriceKind::AudioMinutes => list.prices_audio_minutes(model),
         };
         if !listed {
-            return Some(Refusal::new(
-                403,
-                "model_not_priced",
-                match kind {
-                    PriceKind::AudioMinutes => {
-                        "This model has no price per minute of audio, so a transcription cannot be \
-                         charged to a budget. It is refused until an administrator adds its price."
-                    }
-                    _ => {
-                        "This model is not in the price list, so its use cannot be charged to a \
-                         budget. It is refused until an administrator adds its price."
-                    }
-                },
-                match kind {
-                    PriceKind::Tokens => {
-                        "the model is not in the price list, and the settings refuse such models"
-                    }
-                    PriceKind::PerRequest => {
-                        "the model has no price per request in the price list (it is not in \
-                         the price list), and the settings refuse such models"
-                    }
-                    PriceKind::AudioMinutes => {
-                        "the model has no per-audio-minute rate in the price list, which \
-                         transcription needs"
-                    }
-                },
-            ));
+            let message = match kind {
+                PriceKind::Tokens => "The configured price list has no token rate for this model.",
+                PriceKind::PerRequest => {
+                    "The configured price list has no price per request for this model."
+                }
+                PriceKind::AudioMinutes => {
+                    "The configured price list has no per-audio-minute rate for this model."
+                }
+            };
+            return Some(Refusal::new(403, "model_not_priced", message, message));
         }
         None
     }
@@ -460,7 +443,7 @@ mod tests {
         assert_eq!(prices.refusal("priced", Tokens), None);
         let refusal = prices.refusal("other", Tokens).expect("refused");
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");
-        assert!(refusal.reason.contains("not in the price list"));
+        assert!(refusal.reason.contains("no token rate"));
     }
 
     #[test]
@@ -479,10 +462,7 @@ mod tests {
         // A model priced per request only is refused for token APIs, and one priced by tokens
         // only for KServe calls, whose inference would otherwise never be charged.
         let refusal = prices.refusal("model-k", Tokens).expect("refused");
-        assert!(
-            refusal.reason.contains("not in the price list"),
-            "{refusal:?}"
-        );
+        assert!(refusal.reason.contains("no token rate"), "{refusal:?}");
         let refusal = prices.refusal("chat", PerRequest).expect("refused");
         assert!(
             refusal.reason.contains("no price per request"),
