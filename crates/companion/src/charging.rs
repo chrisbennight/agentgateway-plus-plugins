@@ -609,7 +609,6 @@ mod tests {
         let prices = Prices::new(
             price_list::PriceList::parse(b"[inference.model-k]\nper_request = \"0.0001\"\n")
                 .expect("valid"),
-            false,
         );
         let caller = |model: &str, action: &str| RequestCaller {
             model: Some(model.to_owned()),

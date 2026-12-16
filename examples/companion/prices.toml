@@ -9,8 +9,8 @@
 # tiers, so only these rates apply): the configuration check refuses to let agentgateway start
 # otherwise, and names each entry that differs. The companion service reads this file too
 # (examples/companion/companion.toml, `[prices]`): it records the file's version with every
-# decision and charge, charges the prices per request of KServe inference calls itself, and in
-# strict mode refuses every model not named here.
+# decision and charge, charges the prices per request of KServe inference calls itself, and
+# refuses models missing the required kind of price from the first request.
 #
 # To change a price: edit this file and the agentgateway configuration's `modelCatalog`, then
 # stop and start the stack, so the check runs and the companion service reads the new version.

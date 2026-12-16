@@ -252,10 +252,6 @@ pub async fn start(
         prices.refresh(&pool, &metrics).await?;
         tracing::info!(
             price_version = prices.version().unwrap_or("none"),
-            strict = config
-                .prices
-                .as_ref()
-                .is_some_and(|settings| settings.strict),
             "price list loaded"
         );
         tokio::spawn(prices.clone().keep_refreshed(

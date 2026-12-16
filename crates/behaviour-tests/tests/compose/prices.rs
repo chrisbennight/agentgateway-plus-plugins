@@ -1,6 +1,6 @@
 //! Our price list through the running stack: a price list entry replaces agentgateway's built-in
 //! price and is what gets charged; a model with no price raises an alert and is refused after
-//! its first cost report, until a price is added and the companion service restarted; strict mode
+//! its first cost report, until a price is added and the companion service restarted; a configured list
 //! refuses a model the list does not name from its first request; every charge links to its
 //! request, its audit records, and a price version; and cost reports that are lost or delivered
 //! twice raise the reconciliation alert without anything being charged twice.
@@ -21,8 +21,8 @@ const BUILT_IN_MODEL: &str = "gpt-4o-mini";
 /// built-in price it would cost 5,850.
 const BUILT_IN_MODEL_CHAT_NANOS: i64 = 25_000_000;
 
-/// The price lists of the two phases: the first leaves out the embedding model, which then has
-/// no price at all, and the premium model; the second adds the embedding model. The general
+/// The price lists of the two phases: the first lists the embedding model under the wrong
+/// provider. The second corrects its provider. Both omit the premium model. The general
 /// group's primary server is an `openAI` provider in this test, so its models are priced under
 /// `openai`.
 const FIRST_PRICES: &str = r#"# The price list of the first phase.
@@ -70,6 +70,14 @@ fn catalog(with_embedding: bool) -> String {
             "              rates: {input: \"0.02\", output: \"0\"}",
             "              tiers: *no-built-in-tiers",
         ]);
+    } else {
+        lines.extend([
+            "        custom:",
+            "          models:",
+            "            general-embed:",
+            "              rates: {input: \"0.02\", output: \"0\"}",
+            "              tiers: *no-built-in-tiers",
+        ]);
     }
     format!("{}\n\n", lines.join("\n"))
 }
@@ -99,8 +107,8 @@ fn gateway_config(with_embedding: bool) -> String {
 }
 
 /// The example companion settings with the built-in model in the general group, a quick
-/// reconciliation with a tolerance below the cost of one chat, and strict mode as given.
-fn companion_settings(strict: bool) -> String {
+/// reconciliation with a tolerance below the cost of one chat.
+fn companion_settings() -> String {
     let example = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
         .expect("the example settings");
     let edits = [
@@ -108,7 +116,6 @@ fn companion_settings(strict: bool) -> String {
             "general = [\"general-chat\", \"general-embed\"]",
             "general = [\"general-chat\", \"general-embed\", \"gpt-4o-mini\"]".to_owned(),
         ),
-        ("strict = false", format!("strict = {strict}")),
         (
             "interval_seconds = 15\nsettle_seconds = 60\nhorizon_seconds = 86400\ntolerance = \"0.01\"",
             "interval_seconds = 1\nsettle_seconds = 8\nhorizon_seconds = 86400\ntolerance = \"0.000001\""
@@ -245,7 +252,10 @@ fn refusal_type(body: &str) -> String {
 async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("prices");
-    let first_prices = FIRST_PRICES.to_owned();
+    let first_prices = format!(
+        "{FIRST_PRICES}{}",
+        EMBEDDING_PRICE.replace("openai", "custom")
+    );
     let second_prices = format!("{FIRST_PRICES}{EMBEDDING_PRICE}");
     let first_version = price_list::version_of(first_prices.as_bytes());
     let second_version = price_list::version_of(second_prices.as_bytes());
@@ -253,7 +263,7 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     stack.prices = Some(prices.clone());
     let gateway = write_config(&stack.project, "gateway", &gateway_config(false));
     stack.gateway_config = Some(gateway.clone());
-    let settings = write_file(&stack.project, "companion.toml", &companion_settings(false));
+    let settings = write_file(&stack.project, "companion.toml", &companion_settings());
     let collector = write_config(&stack.project, "collector", COLLECTOR);
     let override_text = format!(
         "services:\n\
@@ -321,7 +331,7 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         "{metrics}"
     );
 
-    // The embedding model has no price anywhere: its first request is answered, reported with
+    // The embedding model is listed under the wrong provider: its first request is answered, reported with
     // tokens but no cost, and raises the alert; from then on it is refused.
     let (status, body) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
     assert_eq!(status, StatusCode::OK, "dave embeds: {body}");
@@ -406,14 +416,13 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     );
 
     // An administrator adds the embedding model's price to the price list and to agentgateway's
-    // configuration, turns strict mode on, runs the configuration check again, which writes the
+    // configuration, runs the configuration check again, which writes the
     // approved copy agentgateway loads, and restarts agentgateway and then the companion service.
     // The files are rewritten in place, so the containers see the new contents. agentgateway is
     // restarted rather than left to reload the new copy by itself, which it is not certain to
     // notice, and a request it then still answered without a price would be refused again.
     write_file(&stack.project, "prices.toml", &second_prices);
     write_config(&stack.project, "gateway", &gateway_config(true));
-    write_file(&stack.project, "companion.toml", &companion_settings(true));
     stack.compose_ok(&["run", "--rm", "gateway-config-check"]);
     for service in ["agentgateway", "companion"] {
         stack.compose_ok(&["restart", service]);
@@ -449,7 +458,7 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         "1",
     )
     .await;
-    // Strict mode: the premium model, which the price list does not name, is refused from its
+    // The premium model, which the price list does not name, is refused from its
     // very first request, although the example Cedar rules allow alice to use it.
     let (status, body) = post(
         &gateway_address,

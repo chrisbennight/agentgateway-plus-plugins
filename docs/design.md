@@ -204,8 +204,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   50 concurrent one-second requests went over by exactly those 50). A lost report is found when
   the ledger is compared with agentgateway's cost metric, which raises an alert.
 - **Prices.** Our price list overrides agentgateway's built-in prices by provider and model name
-  (the `custom` provider is looked up as `custom`, `openAI` as `openai`); other models use
-  agentgateway's price. Reports give the cost as text, such as `"0.025"`, and the charge is
+  (the `custom` provider is looked up as `custom`, `openAI` as `openai`); both checks refuse
+  models missing the required rate from a configured list. Reports give the cost as text, such as `"0.025"`, and the charge is
   exactly that cost (tested end to end with a model whose built-in price ours replaces).
   - **One file, checked against agentgateway.** agentgateway accepts custom prices only in its
     own configuration (`config.modelCatalog`: a catalog written inline, a JSON text, or a JSON
@@ -225,7 +225,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     records it in every audit record (`price_version`) and with every charge (the version its
     request's last allowed server check recorded), so every charged cost links to its request,
     its audit records, and the prices in force (tested end to end).
-  - **A model with no price at all** is reported with its token counts and no cost. If the
+  - **Reports with token counts and no cost.** Both checks match rates by model name.
+    If the list names the wrong provider, agentgateway can still apply a built-in rate for
+    the serving provider. If it finds no rate, it reports token counts without a cost. If the
     request was checked under the price list now in force, the companion service records the
     model as unpriced in Postgres, logs an error, counts it in
     `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
@@ -237,9 +239,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     the list has no token price for. A refusal recorded under the list version still in force
     stays, because that list already named the model. Each refusal is for the kind of price the
     model lacked (by tokens, or per request), and refuses only the requests that need that kind.
-  - **Strict mode** (`[prices] strict = true`) refuses, from its first request, every request
+  - **A configured price list** refuses, from its first request, every request
     whose model the list does not price the way the request needs: a KServe path needs a price
-    per request, the other model APIs a token price, so a KServe model listed only with token
+    per request, transcription a minute rate and the remaining APIs token prices, so a KServe model listed only with token
     prices is refused rather than run uncharged (tested end to end for token prices; both kinds
     in `companion::prices`).
   - **Audio-minute rates.** A `[tokens.<provider>.<model>]` entry may also give
@@ -251,7 +253,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     rate, the other model APIs token rates. Until #91 enables transcription, the gateway returns
     404 (`unsupported_path`) before checking prices. With a price list configured, the budget
     stage at either check refuses a missing minute rate from the first transcription request
-    (403, `model_not_priced`), even outside strict mode,
+    (403, `model_not_priced`),
     because agentgateway reports a cost of zero rather than no cost for audio it has no minute rate
     for, so no report could reveal the missing price (`companion::prices` test).
     Per-image and per-character prices, which agentgateway cannot apply,
@@ -304,8 +306,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   database write every 5 seconds. Pull request 4314, which proposed sharing one budget across keys,
   was closed without merging. Because of this, the companion service maintains its own ledger.
 - **Models without a price are not charged** against a dollar budget (agentgateway issue 4143; the
-  documentation now states this). The companion service refuses unpriced models after their first
-  cost report, or from the first request in strict mode, as described in [Budgets](#budgets).
+  documentation now states this). The companion service refuses missing rates from the first request with a
+  configured list and still checks for missing costs in reports, as described in [Budgets](#budgets).
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. agentgateway does not resend an OTLP export that failed
   (tested in [the ledger prototype](ledger-prototype.md#postgres-restart-under-load)), so cost

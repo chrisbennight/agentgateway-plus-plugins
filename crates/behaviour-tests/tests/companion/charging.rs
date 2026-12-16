@@ -639,7 +639,8 @@ async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch()
 }
 
 /// The price list of the KServe charging test.
-const KSERVE_PRICES: &[u8] = b"[inference.model-k]\nper_request = \"0.0001\"\n";
+const KSERVE_PRICES: &[u8] = b"[inference.model-k]\nper_request = \"0.0001\"\n\
+    [tokens.custom.model-x]\ninput = \"1\"\noutput = \"2\"\n";
 
 /// Records a gateway allow of request `index` by alice for `model` with the policy `action`, and,
 /// if `server` is set, a server allow that read budget 1 under [`KSERVE_PRICES`].
@@ -685,10 +686,8 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
             kserve_checks(5, "model-k", "infer", false),
         ))
         .await;
-    let prices = companion::prices::Prices::new(
-        price_list::PriceList::parse(KSERVE_PRICES).expect("valid"),
-        false,
-    );
+    let prices =
+        companion::prices::Prices::new(price_list::PriceList::parse(KSERVE_PRICES).expect("valid"));
     let receiver = Receiver {
         pool: database.pool.clone(),
         metrics: Arc::new(Metrics::default()),
@@ -734,11 +733,14 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
     assert_eq!(unpriced, [("model-x".to_owned(), "per_request".to_owned())]);
     // model-x is refused for inference, which needs a price per request, and not for the token
     // APIs, whose price it was not found to lack.
-    assert!(
+    // The list alone would also refuse inference. Check that the receiver applied the report.
+    assert_eq!(
         receiver
             .prices
             .refusal("model-x", PriceKind::PerRequest)
-            .is_some()
+            .expect("refused")
+            .reason,
+        "a successful inference call showed the model has no price per request"
     );
     assert!(
         receiver

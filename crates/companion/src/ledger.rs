@@ -283,7 +283,7 @@ pub async fn budgets_for(
 ///
 /// Both checks first refuse a model whose use cannot be charged with the kind of price the
 /// request needs (per request for KServe paths, by tokens otherwise): one a report showed has no
-/// such price, and, in strict mode, one the price list does not price that way (see
+/// such price, and one the configured price list does not price that way (see
 /// [`crate::prices`]).
 ///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
