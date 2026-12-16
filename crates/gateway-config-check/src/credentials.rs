@@ -1,8 +1,5 @@
 //! Keep the caller's access token inside the sign-in and exchange paths.
-use super::{
-    AUDIO_MODEL_EXPRESSION, AUDIO_ONLY, GATEWAY_MODEL_EXPRESSION, IDENTITY_METADATA, MEDIA,
-    Problem, Yaml, problem,
-};
+use super::{IDENTITY_METADATA, Problem, Yaml, join, problem};
 
 const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
 
@@ -86,17 +83,17 @@ fn endpoint_matches(exchange: &Yaml, issuer: &str, endpoints: &[(String, String)
 pub(super) fn check_exchange(
     auth: &Yaml,
     within: super::Within<'_>,
-    base: &str,
+    path: &[String],
     problems: &mut Vec<Problem>,
 ) {
     let exchange = &auth["oauthTokenExchange"];
     if exchange.is_badvalue() {
         return;
     }
-    let base = format!("{base}.oauthTokenExchange");
+    let base = format!("{}.oauthTokenExchange", join(path));
     let source = &exchange["subjectToken"]["source"];
     if source.as_hash().is_none_or(|fields| fields.len() != 1)
-        || source["expression"].as_str() != Some(VERIFIED_SUBJECT)
+        || source["expression"].as_str().map(str::trim) != Some(VERIFIED_SUBJECT)
     {
         problems.push(problem(
             &format!("{base}.subjectToken.source"),
@@ -166,8 +163,8 @@ pub(super) fn check_exchange(
         || sources
             .iter()
             .any(|id| !id.is_empty() && !endpoint_matches(exchange, id, within.endpoints));
-    if let Some(route) = within.route_auth {
-        untrusted |= !route["location"].is_badvalue()
+    if let Some((route, depth)) = within.route_auth
+        && (!route["location"].is_badvalue()
             || route["mode"].as_str() == Some("permissive")
             || providers_from_auth(route).is_none_or(|entries| {
                 entries.iter().any(|p| {
@@ -176,7 +173,13 @@ pub(super) fn check_exchange(
                             a.is_empty() || a.iter().any(|value| value.as_str() == target)
                         })
                 })
-            });
+            }))
+    {
+        let issue = problem(&format!("{}.policies.jwtAuth", join(&path[..depth])),
+            "keep the gateway's verified caller and sign-in issuer for token exchange and exclude the upstream audience".to_owned());
+        if !problems.contains(&issue) {
+            problems.push(issue);
+        }
     }
     for (name, gateway) in within.gateways {
         let path = format!("gateways.{}.jwtAuth", name.as_str().unwrap_or("(non-text)"));
@@ -248,7 +251,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 "subjectToken",
                 "source",
                 "expression",
-            ] if text == VERIFIED_SUBJECT => return false,
+            ] if text.trim() == VERIFIED_SUBJECT => return false,
             [.., "protocol", "grpc", "metadata", name]
                 if keys.contains(&"extAuthz") && IDENTITY_METADATA.contains(&(*name, text)) =>
             {
@@ -328,13 +331,6 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             return false;
         }
     }
-    // These fixed expressions test only whether a credential is present.
-    if matches!(
-        text,
-        MEDIA | AUDIO_ONLY | GATEWAY_MODEL_EXPRESSION | AUDIO_MODEL_EXPRESSION
-    ) {
-        return false;
-    }
     let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let code = super::without_string_literals(text);
     code.match_indices("jwt").any(|(at, _)| {
@@ -357,7 +353,16 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 return false;
             }
         }
-        let Some(field) = rest.trim_start().strip_prefix('.') else {
+        let rest = rest.trim_start();
+        if let Some(rhs) = rest.strip_prefix("!=").or_else(|| rest.strip_prefix("=="))
+            && rhs
+                .trim_start()
+                .strip_prefix("null")
+                .is_some_and(|tail| !tail.starts_with(identifier))
+        {
+            return false;
+        }
+        let Some(field) = rest.strip_prefix('.') else {
             return true;
         };
         let claim = field

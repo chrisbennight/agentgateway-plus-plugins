@@ -215,7 +215,7 @@ fn join(path: &[String]) -> String {
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
     endpoints: &'a [(String, String)],
-    route_auth: Option<&'a Yaml>,
+    route_auth: Option<(&'a Yaml, usize)>,
     gateways: &'a [(&'a Yaml, &'a Yaml)],
     gateway: Option<&'a Yaml>,
     /// Inside an `extAuthz` mapping.
@@ -281,7 +281,7 @@ fn walk(
             {
                 within.route_auth = node["policies"]["jwtAuth"]
                     .as_hash()
-                    .map(|_| &node["policies"]["jwtAuth"]);
+                    .map(|_| (&node["policies"]["jwtAuth"], path.len()));
             }
             for (key, value) in entries {
                 let Some(name) = key.as_str() else {
@@ -396,7 +396,7 @@ fn walk(
                 // the same name elsewhere, such as a log field, is something else.
                 if name == "backendAuth" && path.len() >= 2 && path[path.len() - 2] == "policies" {
                     check_backend_auth(value, &here, problems);
-                    credentials::check_exchange(value, within, &here, problems);
+                    credentials::check_exchange(value, within, path, problems);
                 }
                 if name == "mcp" {
                     check_mcp_target_transport(value, &here, problems);
@@ -2159,6 +2159,28 @@ mod tests {
     }
 
     #[test]
+    fn optional_sign_in_and_yaml_line_breaks_keep_the_same_subject() {
+        let text = edit(
+            "source: {expression: jwt.rawToken.unredacted()}",
+            "source:\n                    expression: |\n                      jwt.rawToken.unredacted()",
+            0,
+        );
+        assert!(settings(&text).is_empty());
+        for condition in [
+            "jwt != null ? jwt.sub : 'anonymous'",
+            "jwt == null ? 'anonymous' : jwt.sub",
+        ] {
+            let log = edit(
+                "agw_plus.api_key.team: 'apiKey.team'",
+                &format!("agw_plus.api_key.team: \"{condition}\""),
+                0,
+            );
+            assert!(settings(&log).is_empty());
+            assert!(!settings(&log.replace("jwt.sub", "jwt.rawToken")).is_empty());
+        }
+    }
+
+    #[test]
     fn trusted_endpoints_are_independent_of_the_configured_destination() {
         let issuer = "http://keycloak:8080/realms/agw-plus";
         let mut text = EXAMPLE
@@ -2215,11 +2237,7 @@ mod tests {
         let on_exchange = edit(anchor, &format!("    {policy}\n{anchor}"), 0);
         assert!(settings(&on_exchange).is_empty());
         let conflicting = on_exchange.replace(policy, &policy.replace("/agw-plus'", "/other'"));
-        assert!(
-            settings(&conflicting)
-                .iter()
-                .any(|p| p.ends_with(".oauthTokenExchange"))
-        );
+        assert_eq!(settings(&conflicting), ["routes[2].policies.jwtAuth"]);
         let no_exchange = with_route_policy(policy);
         let no_exchange = no_exchange
             .split_once("- name: group-premium")
@@ -2369,8 +2387,18 @@ mod tests {
 
     #[test]
     fn shared_routes_check_every_gateways_sign_in_audiences() {
-        let other = "  other:\n    jwtAuth:\n      issuer: http://keycloak:8080/realms/agw-plus\n      audiences: [premium]\n";
-        let text = edit("gateways:\n", &format!("gateways:\n{other}"), 0);
+        let (before, check) = EXAMPLE
+            .split_once("\n    extAuthz:\n")
+            .expect("gateway check");
+        let (check, routes) = check.split_once("\nroutes:\n").expect("example routes");
+        let other = format!(
+            "  other:\n    port: 3001\n    jwtAuth:\n      mode: optional\n      issuer: http://keycloak:8080/realms/agw-plus\n      audiences: [premium]\n    extAuthz: &shared-check\n{check}"
+        );
+        let header = before.replace("gateways:\n", &format!("gateways:\n{other}\n"));
+        let text = format!("{header}\n    extAuthz: *shared-check\n\nroutes:\n{routes}");
+        assert!(
+            settings(&text.replacen("audiences: [premium]", "audiences: [another]", 1)).is_empty()
+        );
         let (header, routes) = text.split_once("\nroutes:\n").expect("example routes");
         let local = format!(
             "{header}\n    routes:\n{}",
@@ -2396,9 +2424,8 @@ mod tests {
                 .any(|p| p.ends_with(".oauthTokenExchange.audiences"))
         );
         assert!(
-            !settings(&multiple.replacen("audiences: [premium]", "audiences: [another]", 1))
-                .iter()
-                .any(|p| p.contains(".oauthTokenExchange"))
+            settings(&multiple.replacen("audiences: [premium]", "audiences: [another]", 1))
+                .is_empty()
         );
         let mixed = local
             .replacen("issuer: http://keycloak:8080/realms/agw-plus", "", 1)
@@ -2423,11 +2450,7 @@ mod tests {
             "issuer: http://keycloak:8080/realms/other",
             1,
         );
-        assert!(
-            !settings(&independent)
-                .iter()
-                .any(|p| p.contains(".oauthTokenExchange"))
-        );
+        assert!(settings(&independent).is_empty());
         let found = settings(&text);
         assert!(
             found
