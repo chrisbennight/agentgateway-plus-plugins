@@ -468,14 +468,14 @@ impl PriceList {
             }
             let mut by_size = BTreeMap::new();
             for (size, qualities) in sizes {
-                if !is_name(&size) || qualities.is_empty() {
+                if !is_name(&size) || size.len() > 128 || qualities.is_empty() {
                     return Err(PriceListError(
                         "image prices need a size and at least one quality".into(),
                     ));
                 }
                 let mut by_quality = BTreeMap::new();
                 for (quality, text) in qualities {
-                    if !is_name(&quality) {
+                    if !is_name(&quality) || quality.len() > 128 {
                         return Err(PriceListError("invalid image quality".into()));
                     }
                     let price = RequestPrice::parse(&text)

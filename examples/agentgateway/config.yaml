@@ -196,7 +196,7 @@ gateways:
             # out when the token has none; `jwtAuth` has already verified the token), and the API
             # key's metadata (null without a key; the key itself is redacted).
             metadata:
-              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
               agw-plus-token: &token-entry "{'claims': jwt}"
               agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
               agw-plus-key: &key-entry "{'apiKey': apiKey}"

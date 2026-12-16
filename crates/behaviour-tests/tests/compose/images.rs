@@ -61,6 +61,16 @@ async fn image_rates_and_reported_usage_are_charged_once() {
     let status = response.status();
     let body = response.text().await.expect("body");
     assert_eq!(status, StatusCode::OK, "{body}");
-    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
-    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"3");
+    let token_edit = String::from_utf8_lossy(upload).replace("general-chat", "general-embed");
+    let response = client()
+        .post(format!("http://{gateway}/v1/images/edits"))
+        .bearer_auth(&token)
+        .header("content-type", "multipart/form-data; boundary=sample")
+        .body(token_edit)
+        .send()
+        .await
+        .expect("token edit");
+    assert_eq!(response.status(), StatusCode::OK);
+    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\nedit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
+    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"4");
 }

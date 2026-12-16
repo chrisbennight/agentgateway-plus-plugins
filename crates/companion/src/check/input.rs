@@ -252,13 +252,19 @@ impl CheckInput {
             _ => None,
         };
         let image = if point == Point::Gateway && path == "/v1/images/generations" {
-            metadata(MODEL_ENTRY)
-                .filter(|data| {
-                    ["n", "size", "quality"]
-                        .iter()
-                        .all(|key| data.fields.contains_key(*key))
-                })
-                .and_then(|data| ImageOptions::read(&struct_to_json(data)))
+            metadata(MODEL_ENTRY).and_then(|data| {
+                let mut options = Map::new();
+                for name in ["n", "size", "quality"] {
+                    let value = data.fields.get(name)?;
+                    match value.kind.as_ref()? {
+                        Kind::NullValue(_) | Kind::NumberValue(_) => {}
+                        Kind::StringValue(s) if s.len() <= 128 => {}
+                        _ => return None,
+                    }
+                    options.insert(name.to_owned(), value_to_json(value));
+                }
+                ImageOptions::read(&options)
+            })
         } else {
             None
         };

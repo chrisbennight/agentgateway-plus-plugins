@@ -469,7 +469,7 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
              matched AS (
                  SELECT i.request_id, i.cost_nanos,
                         CASE WHEN i.price_source IN ('transcription','image') THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
-                        a.team_id, a.org_id, a.model, s.budget_ids, CASE WHEN a.image_rate_nanos IS NOT NULL THEN a.price_version ELSE s.price_version END AS price_version
+                        a.team_id, a.org_id, a.model, s.budget_ids, CASE WHEN a.image_rate_nanos IS NOT NULL AND i.price_source='price_list' THEN a.price_version ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
