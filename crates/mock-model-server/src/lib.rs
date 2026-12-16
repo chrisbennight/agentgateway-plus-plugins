@@ -93,6 +93,19 @@ pub fn router(listed_models: Vec<String>) -> Router {
 /// and recover without restarting it.
 pub fn router_failing_while(listed_models: Vec<String>, fail_file: Option<PathBuf>) -> Router {
     Router::new()
+        .route("/v1/realtime",get(|ws:axum::extract::ws::WebSocketUpgrade|async move{
+            ws.on_upgrade(|mut socket| async move {
+                use axum::extract::ws::Message;
+                let mut index=0u64;
+                while let Some(Ok(Message::Text(text)))=socket.recv().await {
+                    if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v|v["type"]=="response.create") {
+                        index+=1;
+                        let event=serde_json::json!({"type":"response.done","response":{"id":format!("response_{index}"),"usage":{"input_tokens":10,"output_tokens":5}}});
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err(){break}
+                    }
+                }
+            })
+        }))
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .fallback(serve)
         // Accept bodies as large as the example gateway buffers (16 MiB), so a request the

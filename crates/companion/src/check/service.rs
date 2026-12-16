@@ -70,10 +70,38 @@ where
                 ))));
             }
         };
-        let outcome = self
+        let mut outcome = self
             .pipeline
             .check_request(&input, SystemTime::now(), Some(request.into_inner()))
             .await;
+        // Realtime has one fixed upstream. Run its server check here, before the
+        // exact route hands the socket to the companion. Never select an AI route.
+        if input.path == "/v1/realtime"
+            && input.point == crate::check::input::Point::Gateway
+            && let Answer::Allow { set, remove } = &mut outcome.answer
+        {
+            set.retain(|(key, _)| key != crate::MODEL_GROUP_HEADER);
+            remove.push(crate::MODEL_GROUP_HEADER.to_owned());
+            let mut server = input.clone();
+            server.point = crate::check::input::Point::Server {
+                label: "realtime".into(),
+            };
+            server.upgrade = false;
+            server.routed_model = server.model.clone();
+            server.request_id = set
+                .iter()
+                .find(|(key, _)| key == crate::REQUEST_ID_HEADER)
+                .map(|(_, value)| value.clone());
+            let checked = self.pipeline.check(&server, SystemTime::now()).await;
+            self.metrics.count_check(
+                server.point.metric(),
+                checked.outcome,
+                started.elapsed().as_secs_f64(),
+            );
+            if matches!(checked.answer, Answer::Refuse(_)) {
+                outcome = checked;
+            }
+        }
         let elapsed = started.elapsed();
         if let Some(stage) = outcome.failed_stage {
             self.metrics.count_stage_error(stage);

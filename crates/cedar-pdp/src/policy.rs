@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(
             d.context["message"],
             json!(
-                "action is not supported; expected chat, responses, speech, transcribe, generate_image, edit_image, embeddings, messages, infer, or list"
+                "action is not supported; expected chat, responses, speech, realtime, transcribe, generate_image, edit_image, embeddings, messages, infer, or list"
             )
         );
     }

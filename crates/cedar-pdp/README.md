@@ -38,7 +38,7 @@ policy id:
 - a schema or policy that does not parse;
 - a policy that fails Cedar's validator in strict mode against the schema;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
-  any of the actions `chat`, `responses`, `speech`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
+  any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
   `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
   allows it, or the service does not start);
 - a schema that does not accept the entities the service builds from requests, for example one
@@ -142,7 +142,7 @@ default supplies, an unknown semantic, or more than 1000 entries is `400`.
 | `subject.properties.team` (string) | attribute `User.team`, and the user is `in Team::"<team>"` |
 | `subject.properties.organization` (string) | attribute `User.organization`; the user and their team are `in Organization::"<organization>"` |
 | `subject.properties.roles` (array of strings) | attribute `User.roles`, a set; empty when absent |
-| `action.name` | `Action::"<name>"`, one of `chat`, `responses`, `speech`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list`; any other name is denied |
+| `action.name` | `Action::"<name>"`, one of `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list`; any other name is denied |
 | `resource.type` `"model"` | resource type `Model`; any other type is denied |
 | `resource.id` | `Model::"<model name>"` |
 | `resource.properties.group` (string) | attribute `Model.group`, the model group; required |

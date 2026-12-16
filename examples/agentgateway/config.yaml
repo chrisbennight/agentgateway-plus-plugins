@@ -211,6 +211,7 @@ routes:
 # routes take priority over agentgateway's own model list.
 - name: companion-paths
   matches:
+  - path: {exact: /v1/realtime}
   - path: {exact: /v1/models}
   - path: {exact: /models}
   - path: {exact: /v2}

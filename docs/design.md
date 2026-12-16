@@ -453,7 +453,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
     writes the session's one record when the connection closes, so a session with several
-    responses is under-reported, and nothing is reported while it runs.
+    responses is under-reported, and nothing is reported while it runs. The example routes realtime directly to the companion to charge each response as it arrives.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first and follows
@@ -753,7 +753,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 **Disabled:**
 
 - **APIs this deployment does not check and price.** Image variations, audio translations, files, uploads, batches,
-  fine-tuning, vector stores, moderations, legacy completions, realtime,
+  fine-tuning, vector stores, moderations, legacy completions,
   rerank, token counting, and every other path that is not one of the model APIs above. The
   gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever
   model the body names and whichever policy the companion service is configured with (the unit
@@ -783,7 +783,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (`gateway-config-check` unit tests).
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
-  service refuses any request with an `upgrade` header at both checks with 400
+  service reserves WebSocket for its [realtime relay](../crates/companion/README.md#realtime-sessions). Other paths refuse upgrades with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** The configuration check refuses a missing body size limit

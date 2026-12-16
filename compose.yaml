@@ -171,7 +171,7 @@ services:
     # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.
     ports:
       - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
-    networks: [companion-private, gateway-private, admin-edge]
+    networks: [companion-private, gateway-private, realtime-private, admin-edge]
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.
     stop_grace_period: 30s
@@ -242,6 +242,16 @@ services:
         aliases: [mock-model-general-primary, mock-model-premium]
     # The image's own health check (mock-model-server --health-check).
 
+  # Trusted test fixture on its own internal network. Regular model servers
+  # remain isolated from the companion.
+  realtime-fixture:
+    image: agw-plus-mock-model-server:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: examples/mock-model-server/Dockerfile
+    networks: [realtime-private]
+
   mock-model-fallback:
     image: agw-plus-mock-model-server:local
     pull_policy: build
@@ -309,7 +319,17 @@ services:
         condition: service_healthy
       mock-model:
         condition: service_healthy
-      mock-model-fallback:
+      # Trusted test fixture on its own internal network. Regular model servers
+  # remain isolated from the companion.
+  realtime-fixture:
+    image: agw-plus-mock-model-server:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: examples/mock-model-server/Dockerfile
+    networks: [realtime-private]
+
+  mock-model-fallback:
         condition: service_healthy
       kserve-model:
         condition: service_healthy
@@ -325,6 +345,8 @@ secrets:
 networks:
   edge: {}
   gateway-private:
+    internal: true
+  realtime-private:
     internal: true
   model-private:
     internal: true

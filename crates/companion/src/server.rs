@@ -62,12 +62,14 @@ pub fn pipeline(
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
+    let mut routing = ModelRouting::new(config.model_routes()?);
+    routing.realtime = config.realtime.as_ref().map(|s| s.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
             sign_in: SignInRule::from_config(config),
             pool: pool.clone(),
         },
-        routing: ModelRouting::new(config.model_routes()?),
+        routing,
         policy,
         budget: LedgerBudgets {
             pool: pool.clone(),
@@ -146,7 +148,15 @@ pub async fn start(
                 metrics: metrics.clone(),
                 readiness: readiness.clone(),
                 models: models.clone(),
-            }),
+            })
+            .merge(crate::realtime::router(
+                &config,
+                &prices,
+                charge_pool.clone(),
+                budgets.zone.clone(),
+                metrics.clone(),
+                stop.clone(),
+            )?),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future(),

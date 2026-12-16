@@ -47,6 +47,7 @@ pub struct Config {
     /// Our price list, and whether models it does not name are refused (see
     /// [`crate::prices`]). Without it, records name no price version.
     pub prices: Option<crate::prices::PriceSettings>,
+    pub realtime: Option<crate::realtime::Settings>,
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,

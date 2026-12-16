@@ -36,6 +36,7 @@ mod images;
 mod kserve;
 mod prices;
 mod provider;
+mod realtime;
 mod rotation;
 
 use std::path::PathBuf;

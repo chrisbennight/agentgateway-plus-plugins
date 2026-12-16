@@ -468,12 +468,15 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                         CASE WHEN a.image_rate_nanos IS NOT NULL THEN a.price_version ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
-                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+                   ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
+                  AND CASE WHEN a.action = 'realtime'
+                      THEN EXISTS (SELECT FROM realtime_sessions r WHERE r.request_id=a.request_id) AND i.price_source = 'price_list' AND strpos(i.request_id, ':') > 0
+                      ELSE a.request_id = i.request_id END
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
                      SELECT budget_ids, price_version FROM audit_log
-                     WHERE request_id = i.request_id AND point = 'server' AND allowed
+                     WHERE request_id = a.request_id AND point = 'server' AND allowed
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
              ),

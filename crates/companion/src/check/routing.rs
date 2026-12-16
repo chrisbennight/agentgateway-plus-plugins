@@ -23,7 +23,7 @@
 //! - A server check is refused unless its model, which agentgateway parsed from the request, is
 //!   the model the gateway check routed on (the routed model header that check set).
 //! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
-//!   at both checks: a server that accepted the switch would turn the connection into a tunnel
+//!   outside the dedicated realtime relay. A server that accepted the switch would turn the connection into a tunnel
 //!   whose later traffic no check sees and nothing charges.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
@@ -68,18 +68,32 @@ pub enum Route {
 #[derive(Clone, Debug, Default)]
 pub struct ModelRouting {
     groups: HashMap<String, String>,
+    pub(crate) realtime: Option<String>,
 }
 
 impl ModelRouting {
     /// `groups` maps each model to its group.
     pub fn new(groups: HashMap<String, String>) -> Self {
-        Self { groups }
+        Self {
+            groups,
+            realtime: None,
+        }
     }
 
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
-        if check.upgrade {
+        if check.upgrade && check.path != "/v1/realtime" {
             return Route::Refuse(upgrade_refusal());
+        }
+        if check.path == "/v1/realtime"
+            && (!check.upgrade || self.realtime.is_none() || check.model != self.realtime)
+        {
+            return Route::Refuse(Refusal::new(
+                404,
+                "unsupported_path",
+                "This gateway does not serve this path.",
+                "the path is not an API this gateway serves",
+            ));
         }
         if check.body_too_large {
             return Route::Refuse(Refusal::new(
@@ -189,7 +203,7 @@ fn upgrade_refusal() -> Refusal {
     Refusal::new(
         400,
         "upgrade_not_supported",
-        "This gateway does not switch protocols; send the request without an Upgrade header.",
+        "This path does not support protocol upgrades. send the request without an Upgrade header.",
         "the request asks to switch protocols",
     )
 }

@@ -141,6 +141,17 @@ impl Prices {
         }
     }
 
+    pub(crate) fn realtime_rates(&self, model: &str, provider: &str) -> Option<(u64, u64)> {
+        let rates = self.list.as_ref()?.tokens().get(&price_list::ModelKey {
+            model: model.into(),
+            provider: provider.into(),
+        })?;
+        Some((
+            rates.get(&price_list::RateKind::Input)?.micros(),
+            rates.get(&price_list::RateKind::Output)?.micros(),
+        ))
+    }
+
     /// The price list's version, if there is one.
     pub fn version(&self) -> Option<&str> {
         self.list.as_ref().map(PriceList::version)

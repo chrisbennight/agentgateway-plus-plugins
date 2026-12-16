@@ -38,6 +38,7 @@ pub mod models;
 pub mod money;
 pub mod period;
 pub mod prices;
+pub mod realtime;
 pub mod reconcile;
 pub mod server;
 
