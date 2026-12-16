@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="402" viewBox="0 0 960 402" role="img" aria-labelledby="title desc">
+  <title id="title">How a model request reaches a server</title>
+  <desc id="desc">The caller signs in with the identity provider and sends a request to agentgateway. Before forwarding it to a model server, agentgateway calls the companion, which asks Cedar for a decision and uses PostgreSQL for budgets and audit records.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#2b5089"/>
+    </marker>
+    <style>
+      text { font-family: Arial, sans-serif; text-anchor: middle; fill: #213650; font-size: 17px }
+      .name { font-size: 20px; font-weight: bold }
+      .link { fill: none; stroke: #2b5089; stroke-width: 2; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect width="960" height="402" rx="16" fill="#f5f8fc"/>
+  <g fill="#fff" stroke="#a1b6d3" stroke-width="1.5">
+    <rect x="24" y="24" width="208" height="74" rx="10"/>
+    <rect x="24" y="164" width="208" height="74" rx="10"/>
+    <rect x="728" y="164" width="208" height="74" rx="10"/>
+    <rect x="24" y="304" width="208" height="74" rx="10"/>
+    <rect x="728" y="304" width="208" height="74" rx="10"/>
+    <rect x="360" y="304" width="240" height="74" rx="10" fill="#edf8e7" stroke="#679b41"/>
+  </g>
+  <rect x="360" y="164" width="240" height="74" rx="10" fill="#2b5089"/>
+  <path class="link" d="M128 164V100"/>
+  <path class="link" d="M232 201H358"/>
+  <path class="link" d="M600 201H726"/>
+  <path class="link" d="M480 238V302"/>
+  <path class="link" d="M360 341H234"/>
+  <path class="link" d="M600 341H726"/>
+  <text x="128" y="56" class="name">Identity provider</text>
+  <text x="128" y="80">Keycloak in the demo</text>
+  <text x="128" y="208" class="name">Caller</text>
+  <text x="480" y="208" class="name" style="fill:white">agentgateway</text>
+  <text x="832" y="196" class="name">Model servers</text>
+  <text x="832" y="220">Primary or fallback</text>
+  <text x="480" y="336" class="name">Companion service</text>
+  <text x="480" y="360">Checks and accounting</text>
+  <text x="128" y="336" class="name">Cedar policy service</text>
+  <text x="128" y="360">Allow or deny</text>
+  <text x="832" y="336" class="name">PostgreSQL</text>
+  <text x="832" y="360">Budgets, audit, charges</text>
+  <text x="174" y="138">Sign in</text>
+  <text x="296" y="190">Request</text>
+  <text x="664" y="190">If allowed</text>
+  <text x="549" y="277">Check first</text>
+  <text x="296" y="330">Ask policy</text>
+  <text x="664" y="330">Read, write</text>
+</svg>
