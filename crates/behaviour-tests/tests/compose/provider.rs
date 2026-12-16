@@ -283,7 +283,7 @@ impl IdentityProvider {
     }
 
     async fn exchange(&self, token: &str, audience: &str) -> (StatusCode, Value) {
-        let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
+        let secret = example_setting("TOKEN_EXCHANGE_CLIENT_SECRET");
         let form = [
             (
                 "grant_type",

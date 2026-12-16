@@ -275,8 +275,8 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
          \x20     - approved-gateway-config:/etc/agentgateway/approved:ro\n\
          \x20     - probe:/probe:ro\n\
          \x20   secrets:\n\
-         \x20     - source: keycloak-client-secret\n\
-         \x20       target: /etc/agentgateway/secrets/keycloak-client-secret\n\
+         \x20     - source: token-exchange-client-secret\n\
+         \x20       target: /etc/agentgateway/secrets/token-exchange-client-secret\n\
          \x20   ports:\n\
          \x20     - 127.0.0.1:0:3000\n\
          \x20   networks: [edge, gateway-private, model-private]\n\

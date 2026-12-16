@@ -331,9 +331,7 @@ pub enum AdminRole {
     Admin,
 }
 
-/// The names of the claims the identity comes from. The defaults match the example identity
-/// provider (`examples/keycloak`). The same names are read from an API key's metadata, except the
-/// user, which a key does not have.
+/// Top-level claim names shared across issuers. API key metadata uses the same names except for the user.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Claims {
@@ -344,7 +342,7 @@ pub struct Claims {
     pub team: String,
     #[serde(default = "default_organization_claim")]
     pub organization: String,
-    /// A list of role names.
+    /// Only strings in a flat list grant roles.
     #[serde(default = "default_roles_claim")]
     pub roles: String,
 }
