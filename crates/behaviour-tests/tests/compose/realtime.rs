@@ -1,4 +1,4 @@
-use super::{IdentityProvider, Stack, repository, write_config};
+use super::{IdentityProvider, Stack, write_config};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio_tungstenite::{
@@ -11,8 +11,7 @@ use tokio_tungstenite::{
 async fn realtime_charges_each_response_and_closes_at_the_budget_or_deadline() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("realtime");
-    let settings = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
-        .expect("example")
+    let settings = super::provider::companion_config()
         .replace("max_seconds = 60", "max_seconds = 12")
         .replace(
             "[[budgets.initial]]",

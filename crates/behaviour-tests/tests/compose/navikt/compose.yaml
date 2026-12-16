@@ -1,0 +1,38 @@
+services:
+  keycloak: !reset null
+  oauth:
+    image: ${AGW_PLUS_NAVIKT_IMAGE:?missing Navikt image}
+    environment:
+      JSON_CONFIG_PATH: /test/claims.json
+      LOG_LEVEL: WARN
+    volumes:
+      - ./crates/behaviour-tests/tests/compose/navikt/claims.json:/test/claims.json:ro
+      - probe:/probe:ro
+    ports: ["127.0.0.1:0:8080"]
+    networks: [edge, gateway-private]
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/test/.well-known/openid-configuration"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  agentgateway:
+    depends_on:
+      keycloak: !reset null
+      oauth:
+        condition: service_healthy
+  companion:
+    volumes:
+      - ${AGW_PLUS_TEST_COMPANION_CONFIG:?missing test settings}:/etc/companion/companion.toml:ro
+  gateway-config-check:
+    command:
+      - --token-endpoint
+      - http://oauth:8080/test
+      - http://oauth:8080/test/token
+      - --prices
+      - /etc/agw-plus/prices.toml
+      - --output
+      - /etc/agentgateway/approved/config.yaml
+      - /etc/agentgateway/config.yaml
