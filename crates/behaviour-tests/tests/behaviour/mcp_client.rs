@@ -3,7 +3,7 @@
 
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::TokenIssuer;
-use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER};
+use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
@@ -141,6 +141,7 @@ pub struct McpClient<'a> {
     /// The session id the gateway handed out, once initialized.
     pub session: Option<String>,
     next_id: u64,
+    stateless: bool,
 }
 
 impl<'a> McpClient<'a> {
@@ -151,6 +152,19 @@ impl<'a> McpClient<'a> {
             token: token.map(str::to_owned),
             session: None,
             next_id: 1,
+            stateless: false,
+        }
+    }
+
+    /// A 2026-07-28 client. Each request carries its own protocol metadata.
+    #[allow(
+        dead_code,
+        reason = "Only the companion test binary uses this constructor"
+    )]
+    pub fn stateless(gateway: &'a Gateway, token: Option<&str>) -> Self {
+        Self {
+            stateless: true,
+            ..Self::new(gateway, token)
         }
     }
 
@@ -209,9 +223,16 @@ impl<'a> McpClient<'a> {
     }
 
     /// Sends a JSON-RPC request and returns the answer to it.
-    pub async fn request(&mut self, method: &str, params: Value) -> Answer {
+    pub async fn request(&mut self, method: &str, mut params: Value) -> Answer {
         let id = self.next_id;
         self.next_id += 1;
+        if self.stateless {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
+                "io.modelcontextprotocol/clientInfo": {"name":"behaviour-tests", "version":"1.0.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            });
+        }
         self.post(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await
     }
@@ -244,13 +265,22 @@ impl<'a> McpClient<'a> {
     /// Posts one JSON-RPC message and reads the answer, which the gateway may send as JSON or as
     /// an event stream.
     pub async fn post(&self, message: &Value) -> Answer {
-        let request = self
+        let mut request = self
             .gateway
             .client()
             .post(self.gateway.url(GATEWAY_MCP_PATH))
             .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", PROTOCOL_VERSION)
             .json(message);
+        if self.stateless {
+            request = request
+                .header("mcp-protocol-version", STATELESS_VERSION)
+                .header("mcp-method", message["method"].as_str().expect("method"));
+            if let Some(name) = message["params"]["name"].as_str() {
+                request = request.header("mcp-name", name);
+            }
+        } else {
+            request = request.header("mcp-protocol-version", PROTOCOL_VERSION);
+        }
         let response = self
             .with_credentials(request)
             .send()
@@ -258,6 +288,12 @@ impl<'a> McpClient<'a> {
             .expect("request reaches the gateway");
         let status = response.status();
         let headers = response.headers().clone();
+        if self.stateless {
+            assert!(
+                !headers.contains_key(SESSION_HEADER),
+                "unexpected MCP session"
+            );
+        }
         let body = response.text().await.expect("response body is readable");
         let message = parse_message(&body, message.get("id"));
         Answer {

@@ -7,11 +7,10 @@
 //!    processor sends its claims and its type header as metadata ([`CLAIMS_ENTRY`] and
 //!    [`TOKEN_TYPE_ENTRY`]). The sign-in rule applies as for a model request (see
 //!    [`SignInRule::identify_mcp`]), and a blocked user or team is refused.
-//! 2. **Whose session.** A request carrying a session id is refused unless the session belongs
-//!    to this caller (see [`sessions`]).
-//! 3. **What it may do.** A `tools/call` is decided by Cedar with the caller, the server, the
-//!    tool, and the arguments; the hook does not decide anything itself. `initialize`, `ping`,
-//!    `tools/list`, and `logging/setLevel` reach no tool and are allowed (the tool list is
+//! 2. **Stateless requests.** The route rejects legacy transports before dispatch. The hook
+//!    also refuses any request carrying a session id.
+//! 3. **What it may do.** Cedar decides each `tools/call` with the caller, the server, the
+//!    tool, and the arguments. `server/discover` and `tools/list` reach no tool and are allowed (the tool list is
 //!    filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
@@ -24,11 +23,10 @@
 //! Every decision is written to the audit log before it is answered: one record (point `mcp`)
 //! per request, naming the server and tool of a tool call, and one record (point `mcp_list`) per
 //! tool of a tool list, saying whether it was shown. Tool arguments and results are never logged
-//! or recorded. If identifying the caller, the session store, the policy service, or the audit
+//! or recorded. If identifying the caller, the policy service, or the audit
 //! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
 //! (`failClosed`) turns into a refusal.
 
-pub mod sessions;
 pub mod wire;
 
 use std::future::Future;
@@ -58,8 +56,7 @@ pub const TOKEN_TYPE_ENTRY: &str = "tokenType";
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
 /// What a caller is told when a request is refused for any reason but sign-in or blocking: the
-/// same text whether the tool is hidden, unknown, or refused for its arguments, or the session
-/// is someone else's.
+/// same text whether the tool is hidden, unknown, or refused for its arguments.
 pub const REFUSED: &str = "This request is not allowed.";
 
 /// What a caller without a usable token is told.
@@ -97,7 +94,7 @@ const METHODS: [&str; 22] = [
 ];
 
 /// The methods allowed without a decision: they reach no tool.
-const WITHOUT_TOOL: [&str; 4] = ["initialize", "ping", "logging/setLevel", "tools/list"];
+const WITHOUT_TOOL: [&str; 2] = ["server/discover", "tools/list"];
 
 /// The methods agentgateway checks only after the server has answered: it never runs the
 /// request phase for them. The hook refuses their answers, since no policy can permit them.
@@ -107,8 +104,7 @@ pub const ANSWER_ONLY: [&str; 3] = [
     "completion/complete",
 ];
 
-/// Whether a caller may make requests at all (a blocked user or team may not), and whether a
-/// session is theirs: the parts of the hook kept in Postgres.
+/// Whether a caller may make requests at all (a blocked user or team may not).
 pub trait Standing: Send + Sync + 'static {
     /// The refusal for `caller` if their user or team is blocked; creates their records when
     /// first seen.
@@ -116,13 +112,6 @@ pub trait Standing: Send + Sync + 'static {
         &self,
         caller: &Caller,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send;
-
-    /// Whether `user` owns `session` (claiming it if no one does).
-    fn owns_session(
-        &self,
-        session: &str,
-        user: &str,
-    ) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// [`Standing`] from the service's database.
@@ -134,10 +123,6 @@ impl Standing for Records {
     async fn blocked(&self, caller: &Caller) -> Result<Option<String>, Error> {
         let standing = crate::callers::record_caller(&self.pool, caller).await?;
         Ok(standing.refusal().map(|refusal| refusal.reason))
-    }
-
-    async fn owns_session(&self, session: &str, user: &str) -> Result<bool, Error> {
-        sessions::owns(&self.pool, session, user).await
     }
 }
 
@@ -286,19 +271,16 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         }
-        if let (Some(session), Some(user)) = (request.header(SESSION_HEADER), &caller.user) {
-            let owns = self
-                .standing
-                .owns_session(session, user)
-                .await
-                .map_err(failed(Stage::Identity))?;
-            if !owns {
-                "the session belongs to another caller".clone_into(&mut record.reason);
-                return Ok(Decided::Refuse {
-                    told: REFUSED,
-                    status: 403,
-                });
-            }
+        if request
+            .headers
+            .iter()
+            .any(|header| header.key.eq_ignore_ascii_case(SESSION_HEADER))
+        {
+            "MCP sessions are not supported".clone_into(&mut record.reason);
+            return Ok(Decided::Refuse {
+                told: REFUSED,
+                status: 403,
+            });
         }
 
         if WITHOUT_TOOL.contains(&request.method.as_str()) {
@@ -685,7 +667,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> ExtMcp for McpHook<S, P, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::Mutex;
 
     use envoy_types::pb::google::protobuf::{ListValue, Value as ProtoValue};
@@ -710,7 +692,6 @@ mod tests {
         permitted: HashSet<String>,
         /// Tools the policy says could be permitted, as `server/tool`.
         could_permit: HashSet<String>,
-        sessions: Mutex<HashMap<String, String>>,
         records: Mutex<Vec<AuditRecord>>,
         asked: Mutex<Vec<Asked>>,
     }
@@ -720,14 +701,6 @@ mod tests {
     impl Standing for Fake {
         async fn blocked(&self, _caller: &Caller) -> Result<Option<String>, Error> {
             Ok(self.0.blocked.then(|| "the user is blocked".to_owned()))
-        }
-
-        async fn owns_session(&self, session: &str, user: &str) -> Result<bool, Error> {
-            let mut sessions = self.0.sessions.lock().unwrap();
-            let owner = sessions
-                .entry(session.to_owned())
-                .or_insert_with(|| user.to_owned());
-            Ok(owner == user)
         }
     }
 
@@ -1038,12 +1011,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_serves_only_the_caller_who_first_used_it() {
+    async fn session_ids_are_always_refused() {
         let world = world(|_| {});
-        world.sessions.lock().unwrap().insert(
-            "session-1".to_owned(),
-            "https://issuer.example#bob".to_owned(),
-        );
         let hook = hook(&world);
         let theirs = hook
             .check_request(request(
@@ -1055,27 +1024,8 @@ mod tests {
             .await
             .expect("answered");
         assert_eq!(theirs.result, Some(wire::refusal(REFUSED)));
-        let mine = hook
-            .check_request(request(
-                "tools/list",
-                &["files"],
-                json!({}),
-                Some("session-2"),
-            ))
-            .await
-            .expect("answered");
-        assert!(passed(&mine));
-        assert_eq!(
-            world
-                .sessions
-                .lock()
-                .unwrap()
-                .get("session-2")
-                .map(String::as_str),
-            Some(ALICE)
-        );
         let records = world.records.lock().unwrap().clone();
-        assert_eq!(records[0].reason, "the session belongs to another caller");
+        assert_eq!(records[0].reason, "MCP sessions are not supported");
         // A refused tool call still records what it asked for.
         let mut theirs = call("read", json!({}));
         theirs.headers = request("ping", &[], Value::Null, Some("session-1")).headers;
@@ -1096,7 +1046,7 @@ mod tests {
     async fn requests_that_reach_no_tool_pass_and_others_are_refused() {
         let world = world(|_| {});
         let hook = hook(&world);
-        for method in ["initialize", "ping", "tools/list", "logging/setLevel"] {
+        for method in ["server/discover", "tools/list"] {
             let answer = hook
                 .check_request(request(method, &["files", "docs"], Value::Null, None))
                 .await
@@ -1104,6 +1054,9 @@ mod tests {
             assert!(passed(&answer), "{method}");
         }
         for method in [
+            "initialize",
+            "ping",
+            "logging/setLevel",
             "resources/read",
             "prompts/get",
             "prompts/list",
@@ -1117,10 +1070,10 @@ mod tests {
             assert_eq!(answer.result, Some(wire::refusal(REFUSED)), "{method}");
         }
         let records = world.records.lock().unwrap().clone();
-        assert_eq!(records.len(), 9);
-        assert_eq!(records[0].action, Some("initialize"));
+        assert_eq!(records.len(), 10);
+        assert_eq!(records[0].action, Some("server/discover"));
         assert_eq!(
-            records[8].action, None,
+            records[9].action, None,
             "an unknown method is not recorded by name"
         );
     }

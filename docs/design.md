@@ -83,7 +83,7 @@ the other items, such as token exchange and custom prices.
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
-| Cedar decisions for MCP tools | The companion service answers agentgateway's MCP policy hook (`mcpGuardrails`, a `remote` processor): Cedar decides every `tools/call` with the caller, the server, the tool, and the arguments, and each caller's `tools/list` shows only tools Cedar could permit; each session is bound to the caller who first used it; every decision is recorded. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
+| Cedar decisions for MCP tools | The companion service checks each stateless request through `mcpGuardrails`. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each decision. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
 ## Token audiences
@@ -506,21 +506,8 @@ deployment supports them.
   sends a fixed key as a bearer token on every request to that server, and
   `oauthTokenExchange` with `jwt.rawToken.unredacted()` sends a token exchanged for the server's
   audience (RFC 8693).
-- **Sessions are not bound to the caller and need a session key** (tested). The gateway hands out
-  one session id for all targets, and a request without it is refused with 400. Without
-  `config.session.key` (or `SESSION_KEY`) the id is the servers' session ids in base64url, which
-  a client can read and alter: a made-up id is accepted and its server session id sent on to the
-  server. agentgateway generates and stores a key only when its configuration file is writable.
-  With a key the id no longer reveals the server sessions (agentgateway's source encrypts it
-  with AES-256-GCM) and a made-up or altered id is refused with 404. Even with a key, any
-  signed-in caller who presents a session id is served on it: their calls reach the servers
-  within the sessions the first caller started, though a token-exchange server receives a token
-  exchanged from the second caller's own token. Without a key, after `DELETE` the servers are
-  told the session ended, but the gateway still accepts the same id (the other combinations are
-  not tested). So the deployment must
-  set a session key, and the Cedar check must compare each call's caller with the caller who
-  started the session, as the MCP security best practices require ("bind session IDs to
-  user-specific information").
+- **Legacy transport tests.** The session, telemetry, and conformance tests below describe agentgateway in isolation and include earlier protocols for comparison. Our MCP route accepts only stateless clients using 2026-07-28.
+- **Legacy session behavior.** On a session-based route, any caller with a valid session ID can use that session. Without a session key, the gateway can also accept IDs created by the client. Our route rejects all session IDs and requires no session key.
 - **Telemetry for MCP calls** (tested). The access log record of a tool call, also exported over
   OTLP, carries `mcp.method.name`, `mcp.target`, `gen_ai.tool.name` (without the prefix),
   `mcp.resource.type`, `mcp.session.id` (the id the client holds), and the caller's `jwt.sub`; a
@@ -554,27 +541,14 @@ companion service, and the example Cedar policies: `companion::mcp`).
   Bedrock AgentCore do. The caller is the same `User` as for models, with team, organization,
   and roles. A tool the schema does not declare, or arguments that do not match its types, are
   refused. See the Cedar policy service's [MCP tools](../crates/cedar-pdp/README.md#mcp-tools).
-- **Every call is decided.** Hiding a tool does not stop calls to it, so every `tools/call` asks
-  Cedar. A refused call, a hidden or unknown tool, and another caller's session get the same
-  tool error, so a caller cannot tell them apart.
+- **Every call is decided.** Hiding a tool does not stop a direct call. The companion queries Cedar for every `tools/call` and returns the same error for hidden, unknown, and refused tools.
 - **Tool lists.** A tool is shown when some arguments could be permitted: the policy service
   decides that with its policies changed so nothing depends on the arguments (a `permit` drops
   the terms of its conditions that read `context`; a `forbid` keeps only the terms that do not,
   and is left out when a condition has none left).
-- **Sessions.** agentgateway serves anyone who presents a session id, so the hook binds each
-  session to the first caller whose request carries it, keyed by the user from the verified
-  token, and refuses anyone else. The MCP 2026-07-28 revision has no sessions; this applies to
-  clients of 2025-11-25 and earlier. agentgateway 1.8.1 limits this: the hook never sees the
-  session id it hands out at `initialize`, so a session is bound at its next checked request
-  rather than at its start, and `DELETE` (ending a session) and the answers of
-  `resources/subscribe`, `resources/unsubscribe`, and `completion/complete` reach the server
-  before or without the hook.
-- **Only the request kinds a policy can decide pass.** `initialize`, `ping`, `tools/list`, and
-  `logging/setLevel` reach no tool; prompts, resources, and the rest are refused until policies
-  can name them.
-- **Failure refuses.** A failure of the companion service, the policy service, the session
-  store, or the audit log answers the hook with an error, which agentgateway's default
-  `failClosed` turns into JSON-RPC error -32603.
+- **Stateless clients only.** Each request uses MCP 2026-07-28 and carries its own token. The tested route uses `statefulMode: stateless` and the [HTTP transport rule](../examples/agentgateway/mcp-transport.cel). That rule checks the method and request ID before MCP dispatch because some methods bypass the hook or reach it only after the server acts. Supported requests are `server/discover`, `tools/list`, and `tools/call`.
+- **Upstream compatibility.** For a modern client, agentgateway 1.8.1 skips upstream initialization. In the mixed-server test, neither server receives an initialization request, and the legacy-only server refuses discovery and listing. Use only upstreams that handle 2026-07-28 without a handshake. The gateway blocks client fallback to a session.
+- **Failures.** If the companion, policy service, or audit log fails, the hook returns an error. The default `failClosed` setting converts that error into JSON-RPC error -32603.
 - **Cedar is the only place access is decided.** The configuration check refuses
   agentgateway's own MCP rules (`mcpAuthorization` and `expression` processors), and no
   telemetry expression may read tool arguments or results. The companion service records the
