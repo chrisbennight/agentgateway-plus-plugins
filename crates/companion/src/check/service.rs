@@ -98,6 +98,19 @@ where
             .pipeline
             .check_request(&input, SystemTime::now(), upload)
             .await;
+        let elapsed = started.elapsed();
+        if let Some(stage) = outcome.failed_stage {
+            self.metrics.count_stage_error(stage);
+        }
+        self.metrics
+            .count_check(input.point.metric(), outcome.outcome, elapsed.as_secs_f64());
+        if elapsed > SLOW_CHECK {
+            tracing::warn!(
+                point = input.point.metric().name(),
+                took = ?elapsed,
+                "slow check"
+            );
+        }
         // Realtime has one fixed upstream. Run its server check here, before the
         // exact route hands the socket to the companion. Never select an AI route.
         if input.path == "/v1/realtime"
@@ -116,28 +129,19 @@ where
                 .iter()
                 .find(|(key, _)| key == crate::REQUEST_ID_HEADER)
                 .map(|(_, value)| value.clone());
+            let server_started = Instant::now();
             let checked = self.pipeline.check(&server, SystemTime::now()).await;
             self.metrics.count_check(
                 server.point.metric(),
                 checked.outcome,
-                started.elapsed().as_secs_f64(),
+                server_started.elapsed().as_secs_f64(),
             );
+            if let Some(stage) = checked.failed_stage {
+                self.metrics.count_stage_error(stage);
+            }
             if matches!(checked.answer, Answer::Refuse(_)) {
                 outcome = checked;
             }
-        }
-        let elapsed = started.elapsed();
-        if let Some(stage) = outcome.failed_stage {
-            self.metrics.count_stage_error(stage);
-        }
-        self.metrics
-            .count_check(input.point.metric(), outcome.outcome, elapsed.as_secs_f64());
-        if elapsed > SLOW_CHECK {
-            tracing::warn!(
-                point = input.point.metric().name(),
-                took = ?elapsed,
-                "slow check"
-            );
         }
         Ok(Response::new(match &outcome.answer {
             Answer::Allow { set, remove } => allowed(set, remove),

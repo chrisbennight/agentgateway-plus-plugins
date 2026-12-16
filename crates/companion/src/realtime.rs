@@ -106,6 +106,7 @@ pub(crate) fn router(
         .with_state(relay))
 }
 
+const WRITE_LIMIT: Duration = Duration::from_millis(500);
 const LIMIT: usize = 1024 * 1024;
 async fn upgrade(
     State(relay): State<Relay>,
@@ -228,6 +229,8 @@ impl Session {
     ) -> Result<(), Error> {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut pending = false;
+        // A repeated frame differs from a retry of the same database transaction.
+        let mut delivered = std::collections::HashSet::new();
         loop {
             tokio::select! {
                 biased;
@@ -240,15 +243,13 @@ impl Session {
                             let report = usage(&self.id, &event["response"], r.rates)
                                 .ok_or("invalid realtime usage")?;
                             // Finish recording received usage even if the socket times out.
-                            if tokio::spawn(record(r.clone(), report)).await?? {
-                                pending = false;
-                            } else {
-                                // A duplicate must not unlock another response.
-                                continue;
-                            }
+                            if !delivered.insert(report.request_id.clone()) {continue;}
+                            tokio::spawn(record(r.clone(), report)).await??;
+                            pending = false;
                         }
-                        client.send(Message::Text(text.to_string().into())).await?;
-                        if done && !self.available(r).await? { break }
+                        let exhausted = done && !self.available(r).await?;
+                        tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(text.to_string().into()))).await??;
+                        if exhausted { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,
@@ -263,7 +264,7 @@ impl Session {
                             _ => break,
                         }
                         // Forward the parsed object so duplicate keys cannot change its meaning.
-                        backend.send(Upstream::Text(event.to_string().into())).await?;
+                        tokio::time::timeout(WRITE_LIMIT,backend.send(Upstream::Text(event.to_string().into()))).await??;
                     }
                     Some(Message::Ping(_) | Message::Pong(_)) => {},
                     _ => break,
@@ -274,7 +275,7 @@ impl Session {
     }
 }
 
-async fn record(relay: Relay, report: Report) -> Result<bool, Error> {
+async fn record(relay: Relay, report: Report) -> Result<(), Error> {
     // A retry uses the same response key, including after an uncertain commit.
     let attempt = async {
         let mut delay = Duration::from_millis(100);
@@ -306,7 +307,7 @@ async fn record(relay: Relay, report: Report) -> Result<bool, Error> {
     for request in outcome.requests {
         relay.metrics.count_spending(&request);
     }
-    Ok(outcome.charged == 1)
+    Ok(())
 }
 
 fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option<Report> {

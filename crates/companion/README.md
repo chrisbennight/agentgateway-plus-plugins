@@ -1119,7 +1119,7 @@ input audio, and create or cancel a response. Session changes and concurrent res
 requests close the socket. Each `response.done` needs an id and nonnegative input and
 output token counts in `response.usage`. The ledger records each response once under
 `session-request-id:response-id` using the session's approved budgets and price version.
-Incomplete usage closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
+Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 
 The relay checks spending before each response, after charging, and every second while
