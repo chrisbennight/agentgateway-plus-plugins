@@ -155,3 +155,18 @@ It was also run by hand on 2026-12-09 next to the example Keycloak image on one 
 the gateway became ready with no warnings; a real token for alice passed sign-in and was refused
 with 403 on the chat and KServe paths because the companion service was not running; an unknown
 key got 401.
+
+## Token exchange destinations
+
+The offline configuration check uses the gateway's `jwtAuth.issuer`. An exchange on a shared
+route requires the same issuer on every gateway. Configure one issuer per gateway for exchange.
+Use the exact issuer host and port and append `/token`, `/oauth/token`, `/oauth2/token` or
+`/protocol/openid-connect/token` to its realm path. Verify the endpoint against the provider's
+discovery document before deploying. The checker does not contact the provider.
+
+For an HTTPS issuer set `policies: {backendTLS: {}}` on the exchange. The local HTTP example
+uses no exchange policies. Service and backend references are unsupported for exchange.
+List the intended upstream audiences explicitly. The provider controls the token it issues.
+
+Leave `preserveToken` off. Read individual claims such as `jwt.sub` in expressions. Only the
+fixed identity metadata for the companion and the exchange subject can use the full token.
