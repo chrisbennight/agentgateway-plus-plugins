@@ -555,30 +555,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
-    let stored_key: i64 = client
-        .query_one(
-            "SELECT count(*) FROM audit_log WHERE row_to_json(audit_log)::text LIKE $1",
-            &[&format!("%{}%", slice.tickets_key)],
-        )
-        .await
-        .expect("search")
-        .get(0);
-    assert!(stored_key == 0, "the stored key reached the audit log");
-    let logs = slice.gateway.logs_now().await;
-    assert!(
-        logs.contains("tools/call"),
-        "the gateway's log of the tool calls was not read: {logs}"
-    );
-    assert!(
-        !logs.contains(SECRET_ARGUMENT),
-        "an argument reached the gateway's log"
-    );
-    assert!(
-        !logs.contains(&slice.tickets_key),
-        "the stored key reached the gateway's log"
-    );
-    // Nor did any answer the callers received carry it.
-    // A fresh connection's answer to initialize too.
+    // Include a fresh connection's initialization in the disclosure checks.
     let mut fresh = McpClient::new(&slice.gateway, Some(&support));
     let initialized = fresh.initialize().await;
     assert_eq!(
@@ -588,7 +565,23 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         initialized.body
     );
     initialized.result();
+    // With the companion service stopped, calls and lists are refused and reach no server.
+    if let Some(stop) = slice.stop_companion.take() {
+        let _ = stop.send(());
+    }
+    if let Some(companion) = slice.companion.take() {
+        let _ = companion.await;
+    }
+    let before = slice.docs.tool_calls().len();
+    let lists_before = (
+        slice.docs.requests_for("tools/list").len(),
+        slice.tickets.requests_for("tools/list").len(),
+    );
+    let failed_call = dave.call_tool("docs_search", json!({"query": "x"})).await;
+    let failed_list = dave.list_tools().await;
     for answer in [
+        &failed_call,
+        &failed_list,
         &initialized,
         &dave_list,
         &alice_list,
@@ -609,32 +602,34 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         );
     }
 
-    // With the companion service stopped, calls and lists are refused and reach no server.
-    if let Some(stop) = slice.stop_companion.take() {
-        let _ = stop.send(());
+    for answer in [&failed_call, &failed_list] {
+        assert_eq!(
+            answer.error(),
+            &json!({"code": -32603, "message": "guardrail check failed"})
+        );
     }
-    if let Some(companion) = slice.companion.take() {
-        let _ = companion.await;
-    }
-    let before = slice.docs.tool_calls().len();
-    let lists_before = (
-        slice.docs.requests_for("tools/list").len(),
-        slice.tickets.requests_for("tools/list").len(),
-    );
-    let answer = dave.call_tool("docs_search", json!({"query": "x"})).await;
+    // Read both logs after the final request.
+    let stored_key: i64 = client
+        .query_one(
+            "SELECT count(*) FROM audit_log WHERE row_to_json(audit_log)::text LIKE $1",
+            &[&format!("%{}%", slice.tickets_key)],
+        )
+        .await
+        .expect("search")
+        .get(0);
+    assert!(stored_key == 0, "the stored key reached the audit log");
+    let logs = slice.gateway.logs_now().await;
     assert!(
-        !answer.body.contains(&slice.tickets_key)
-            && !format!("{:?}", answer.headers).contains(&slice.tickets_key),
-        "a refusal carried the stored key"
+        logs.contains("tools/call"),
+        "the gateway's log of the tool calls was not read"
     );
-    assert_eq!(
-        answer.error(),
-        &json!({"code": -32603, "message": "guardrail check failed"})
+    assert!(
+        !logs.contains(SECRET_ARGUMENT),
+        "an argument reached the gateway's log"
     );
-    let answer = dave.list_tools().await;
-    assert_eq!(
-        answer.error(),
-        &json!({"code": -32603, "message": "guardrail check failed"})
+    assert!(
+        !logs.contains(&slice.tickets_key),
+        "the stored key reached the gateway's log"
     );
     assert_eq!(slice.docs.tool_calls().len(), before);
     assert_eq!(

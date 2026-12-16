@@ -247,7 +247,18 @@ fn walk(
                     path.pop();
                     continue;
                 };
-                path.push(name.to_owned());
+                // An unrecognized credential field may itself contain the key. Keep
+                // checking its contents without copying that name into diagnostics.
+                let credential_field = matches!(path.as_slice(),
+                    [.., policies, auth, credentials, index] if policies == "policies"
+                        && auth == "backendAuth" && credentials == "credentials"
+                        && index.starts_with('['));
+                let label = if credential_field && !known_credential_field(name) {
+                    "(unknown credential field)"
+                } else {
+                    name
+                };
+                path.push(label.to_owned());
                 let here = join(path);
                 if name == "<<" {
                     problems.push(problem(
@@ -385,6 +396,10 @@ fn is_file_reference(value: &Yaml) -> bool {
         && value["file"].as_str().is_some_and(|path| !path.is_empty())
 }
 
+fn known_credential_field(name: &str) -> bool {
+    matches!(name, "location" | "key" | "expression" | "gcp")
+}
+
 /// What a server is sent: never the caller's own token (`passthrough`), and a stored key only
 /// from a file, never written in this file or computed from the request (an `expression`, which
 /// could copy a credential the caller sent). Token exchange and the cloud providers' own sign-in
@@ -459,12 +474,9 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
             // Only the fields agentgateway reads, so a value written under another name cannot
             // slip past the file rule.
             // The unknown name itself is not repeated: it could be the secret.
-            let unknown = fields.keys().any(|field| {
-                !matches!(
-                    field.as_str(),
-                    Some("location" | "key" | "expression" | "gcp")
-                )
-            });
+            let unknown = fields
+                .keys()
+                .any(|field| !field.as_str().is_some_and(known_credential_field));
             if unknown {
                 problems.push(problem(
                     &here,
@@ -1807,6 +1819,15 @@ mod tests {
                 "{policy}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn credential_field_names_stay_out_of_diagnostics() {
+        let found = settings(&with_route_policy(
+            "backendAuth: {credentials: [{mcpExample: {a2a: true}, a2aExample: true}]}",
+        ));
+        assert!(found.iter().any(|path| path.ends_with("credentials[0]")));
+        assert!(found.iter().all(|path| !path.contains("Example")));
     }
 
     /// Only `backendAuth` among policies is read as one: a log field of that name is not.
