@@ -24,6 +24,41 @@ const RESOURCE: &str = "https://mcp.example.test/mcp";
 const RESOURCE_METADATA_URL: &str =
     "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
 
+/// The gateway can advertise itself as the authorization server even with no provider
+/// adapter. Check both sources of overrides against the pinned image.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_id_and_metadata_can_override_the_advertised_issuer() {
+    let issuer = TokenIssuer::start().await.expect("start issuer");
+    let server = McpServer::start("alpha", &["search"])
+        .await
+        .expect("start server");
+    let mut client_id = mcp_sign_in(&issuer, RESOURCE, json!({"resource": RESOURCE}));
+    client_id["clientId"] = json!("demo-client");
+    let override_server = mcp_sign_in(
+        &issuer,
+        RESOURCE,
+        json!({
+            "resource": RESOURCE,
+            "authorizationServers": ["https://other.example.test"],
+        }),
+    );
+    for (sign_in, expected) in [
+        (client_id, "http://gateway.example.test/mcp"),
+        (override_server, "https://other.example.test"),
+    ] {
+        let gateway = Gateway::start(config_with_routes(json!([mcp_route(
+            &[&server],
+            Value::Null,
+            json!({"mcpAuthentication": sign_in}),
+        )])))
+        .await
+        .expect("start gateway");
+        let published = metadata(&gateway, "gateway.example.test").await;
+        assert_eq!(published["authorization_servers"], json!([expected]));
+        assert_eq!(published["resource"], RESOURCE);
+    }
+}
+
 /// Fetches the protected resource metadata with `host` as the `Host` header.
 async fn metadata(gateway: &Gateway, host: &str) -> Value {
     let response = gateway

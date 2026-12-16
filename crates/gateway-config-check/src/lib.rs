@@ -1217,6 +1217,13 @@ fn check_routes(
                 continue;
             }
         };
+        if backends.iter().any(|backend| !backend["mcp"].is_badvalue()) {
+            check_mcp_authentication(
+                &route["policies"]["mcpAuthentication"],
+                &format!("{route_path}.policies.mcpAuthentication"),
+                problems,
+            );
+        }
         for (number, backend) in backends.iter().enumerate() {
             let backend_path = format!("{route_path}.backends[{number}]");
             if let Yaml::Hash(_) = backend["ai"] {
@@ -1242,6 +1249,87 @@ fn check_routes(
             }
         }
     }
+}
+
+/// An MCP route has one public resource, regardless of how many servers are behind it.
+fn check_mcp_authentication(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+    use heck::ToSnakeCase;
+    if !matches!(auth, Yaml::Hash(_)) {
+        problems.push(problem(
+            base,
+            "configure MCP sign-in on the route".to_owned(),
+        ));
+        return;
+    }
+    if !auth["mode"].is_badvalue() && auth["mode"].as_str() != Some("strict") {
+        problems.push(problem(
+            &format!("{base}.mode"),
+            "require strict MCP sign-in".to_owned(),
+        ));
+    }
+    for field in ["provider", "clientId"] {
+        if !matches!(auth[field], Yaml::BadValue | Yaml::Null) {
+            problems.push(problem(
+                &format!("{base}.{field}"),
+                "omit this setting so clients contact the authorization server directly".to_owned(),
+            ));
+        }
+    }
+    let issuer = auth["issuer"].as_str();
+    if !issuer.is_some_and(http_resource) {
+        problems.push(problem(
+            &format!("{base}.issuer"),
+            "specify the authorization server issuer".to_owned(),
+        ));
+    }
+    let metadata = &auth["resourceMetadata"];
+    let resource = metadata["resource"].as_str();
+    if !resource.is_some_and(http_resource) {
+        problems.push(problem(
+            &format!("{base}.resourceMetadata.resource"),
+            "specify the public MCP URL without credentials, query or fragment".to_owned(),
+        ));
+    }
+    let matches_only = |values: &Yaml, expected: Option<&str>| {
+        let Some([Yaml::String(value)]) = values.as_vec().map(Vec::as_slice) else {
+            return false;
+        };
+        !value.is_empty() && Some(value.as_str()) == expected
+    };
+    if !matches_only(&auth["audiences"], resource) {
+        problems.push(problem(
+            &format!("{base}.audiences"),
+            "use only the public MCP URL in resourceMetadata.resource".to_owned(),
+        ));
+    }
+    // The gateway copies metadata after setting its defaults and converts keys to snake case.
+    if let Some(fields) = metadata.as_hash() {
+        for (key, value) in fields {
+            let Some(key) = key.as_str() else { continue };
+            let conflicting = match key.to_snake_case().as_str() {
+                "authorization_servers" => !matches_only(value, issuer),
+                "resource" => value.as_str() != resource,
+                _ => false,
+            };
+            if conflicting {
+                problems.push(problem(
+                    &format!("{base}.resourceMetadata.{key}"),
+                    "advertise the configured MCP resource and issuer".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn http_resource(value: &str) -> bool {
+    !value.contains('#')
+        && value.parse::<http::Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("https" | "http"))
+                && uri
+                    .authority()
+                    .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+                && uri.query().is_none()
+        })
 }
 
 /// Every server of an `ai` backend, in priority groups or written alone, needs its own server
@@ -1716,6 +1804,88 @@ mod tests {
                 "{backend}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_routes_have_one_resource_and_advertise_the_issuer() {
+        let auth = "mode: strict
+issuer: https://id.example
+audiences: [https://gateway.example/mcp]
+resourceMetadata:
+  resource: https://gateway.example/mcp
+  scopesSupported: [tools]";
+        let check = |text: &str| {
+            let documents = YamlLoader::load_from_str(text).expect("valid YAML");
+            let mut problems = Vec::new();
+            check_mcp_authentication(&documents[0], "auth", &mut problems);
+            problems
+                .into_iter()
+                .map(|problem| problem.setting)
+                .collect::<Vec<_>>()
+        };
+        assert!(check(auth).is_empty());
+        assert!(check(&auth.replace("mode: strict\n", "")).is_empty());
+        assert!(
+            check(&format!(
+                "{auth}\n  authorizationServers: [https://id.example]"
+            ))
+            .is_empty()
+        );
+        for (from, to, field) in [
+            ("mode: strict", "mode: optional", "mode"),
+            ("mode: strict", "provider: {keycloak: {}}", "provider"),
+            ("mode: strict", "clientId: demo", "clientId"),
+            ("issuer: https://id.example", "issuer: ''", "issuer"),
+            ("audiences: [https://gateway.example/mcp]", "", "audiences"),
+            ("[https://gateway.example/mcp]", "[]", "audiences"),
+            (
+                "[https://gateway.example/mcp]",
+                "[https://other.example]",
+                "audiences",
+            ),
+            (
+                "[https://gateway.example/mcp]",
+                "[https://gateway.example/mcp, other]",
+                "audiences",
+            ),
+            (
+                "resource: https://gateway.example/mcp",
+                "",
+                "resourceMetadata.resource",
+            ),
+            (
+                "resource: https://gateway.example/mcp",
+                "resource: ''",
+                "resourceMetadata.resource",
+            ),
+            (
+                "https://gateway.example/mcp",
+                "relative",
+                "resourceMetadata.resource",
+            ),
+            (
+                "scopesSupported: [tools]",
+                "authorizationServers: [https://other.example]",
+                "resourceMetadata.authorizationServers",
+            ),
+            (
+                "scopesSupported: [tools]",
+                "authorization_servers: []",
+                "resourceMetadata.authorization_servers",
+            ),
+            (
+                "scopesSupported: [tools]",
+                "Resource: https://other.example",
+                "resourceMetadata.Resource",
+            ),
+        ] {
+            assert!(
+                check(&auth.replace(from, to)).contains(&format!("auth.{field}")),
+                "{field}"
+            );
+        }
+        let missing = edit("  - host: companion:9100", "  - mcp: {targets: []}", 0);
+        assert!(settings(&missing).contains(&"routes[0].policies.mcpAuthentication".to_owned()));
     }
 
     #[test]
