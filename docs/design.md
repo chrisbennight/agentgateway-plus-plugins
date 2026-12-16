@@ -713,6 +713,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
+  sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
+  server check. Successful speech is billed by input characters. Transcription uses the
+  reported cost or the reported duration at the saved minute rate (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions

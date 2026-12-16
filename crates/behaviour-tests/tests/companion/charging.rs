@@ -810,6 +810,11 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
                 record(Some(&id(1)), Some("0")),
                 record(Some(&id(2)), Some("0")),
                 with_tokens(record(Some(&id(2)), None), 1, 2),
+                with_tokens(
+                    passthrough_record(&id(2), "/v1/audio/transcriptions", 200),
+                    3,
+                    4,
+                ),
                 passthrough_record(&id(1), "/v1/audio/speech", 200),
                 with_tokens(transcription.clone(), 3, 5),
             ])))
@@ -827,8 +832,8 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
     assert_eq!(costs, [10_000_001_000_000, 1_250_000]);
     let metrics = receiver.metrics.encode().expect("metrics");
     for value in [
-        r#"model="voice",kind="input"} 5"#,
-        r#"model="voice",kind="output"} 9"#,
+        r#"model="voice",kind="input"} 11"#,
+        r#"model="voice",kind="output"} 17"#,
     ] {
         assert!(metrics.contains(value), "{value} missing from {metrics}");
     }

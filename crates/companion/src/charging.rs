@@ -470,6 +470,9 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             if let Some(duration) = duration {
                 parsed.audio.push((audio(), Some(duration)));
             } else {
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    parsed.tokens_only.push(audio());
+                }
                 tracing::error!(
                     request_id,
                     "transcription report has neither a cost nor a usable duration"
