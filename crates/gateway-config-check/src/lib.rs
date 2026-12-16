@@ -207,6 +207,8 @@ fn join(path: &[String]) -> String {
 struct Within<'a> {
     /// A shared route can exchange only when every gateway uses the same issuer.
     gateways: &'a [&'a Yaml],
+    /// A gateway-local route has just one source but shares its issuer's trust boundary.
+    gateway: Option<&'a Yaml>,
     /// Inside an `extAuthz` mapping.
     ext_authz: bool,
     /// Inside logging, tracing, or metrics settings (see [`TELEMETRY_SECTIONS`]).
@@ -251,7 +253,13 @@ fn walk(
     companion_check: &str,
     problems: &mut Vec<Problem>,
 ) {
+    let telemetry_expression = within.telemetry
+        && (within.telemetry_fields
+            || !path
+                .last()
+                .is_some_and(|key| TELEMETRY_ADDRESSES.contains(&key.as_str())));
     if let Yaml::String(text) = node
+        && (!within.telemetry || telemetry_expression)
         && credentials::unsafe_token_read(path, text, within.telemetry)
     {
         problems.push(problem(&join(path), "read only individual verified claims such as jwt.sub here. The caller's token is reserved for exchange with the sign-in issuer".to_owned()));
@@ -378,7 +386,13 @@ fn walk(
                 // the same name elsewhere, such as a log field, is something else.
                 if name == "backendAuth" && path.len() >= 2 && path[path.len() - 2] == "policies" {
                     check_backend_auth(value, &here, problems);
-                    credentials::check_exchange(value, within.gateways, &here, problems);
+                    credentials::check_exchange(
+                        value,
+                        within.gateways,
+                        within.gateway,
+                        &here,
+                        problems,
+                    );
                 }
                 if name == "mcp" {
                     check_mcp_target_transport(value, &here, problems);
@@ -388,10 +402,11 @@ fn walk(
                         && path.len() == 2
                         && matches!(path[0].as_str(), "config" | "frontendPolicies"));
                 let inner = Within {
-                    gateways: if path.len() == 2 && path[0] == "gateways" {
-                        std::slice::from_ref(&value)
+                    gateways: within.gateways,
+                    gateway: if path.len() == 2 && path[0] == "gateways" {
+                        Some(value)
                     } else {
-                        within.gateways
+                        within.gateway
                     },
                     ext_authz: name == "extAuthz",
                     telemetry,
@@ -416,14 +431,7 @@ fn walk(
         // Every expression of the telemetry settings counts, filters and sampling included, since
         // even a yes or no can reveal an argument; only addresses outside the field maps are not
         // expressions.
-        Yaml::String(text)
-            if within.telemetry
-                && (within.telemetry_fields
-                    || !path
-                        .last()
-                        .is_some_and(|key| TELEMETRY_ADDRESSES.contains(&key.as_str())))
-                && reads_tool_payload(text) =>
-        {
+        Yaml::String(text) if telemetry_expression && reads_tool_payload(text) => {
             telemetry_problem(path, problems);
         }
         _ => {}
@@ -2076,6 +2084,8 @@ mod tests {
             "jwt. rawToken",
             "jwt['raw' + 'Token']",
             "json(jwt)",
+            "jwt.size()",
+            "jwt . size ()",
             "(jwt).rawToken",
         ] {
             let text = edit(
@@ -2155,6 +2165,13 @@ mod tests {
             "host: keycloak:8080\n                policies: {backendTLS: {}}",
         );
         assert!(settings(&secure).is_empty());
+        for host in ["false", "true"] {
+            let tls = format!("backendTLS: {{insecure: false, insecureHost: {host}}}");
+            assert_eq!(
+                settings(&secure.replace("backendTLS: {}", &tls)).is_empty(),
+                host == "false"
+            );
+        }
         assert!(
             settings(&secure.replace("backendTLS: {}", "backendTLS: {insecure: false}")).is_empty()
         );
@@ -2165,6 +2182,14 @@ mod tests {
 
     #[test]
     fn literal_gateway_and_server_names_are_not_policies_or_expressions() {
+        let labels = EXAMPLE
+            .replace("otel-collector:4317", "otel-jwt-collector:4317")
+            .replace("team: ml-platform", "team: group-jwt-primary")
+            .replace(
+                "agw_plus.api_key.team: 'apiKey.team'",
+                "agw_plus.api_key.team: \"jwt.sub + '-jwt-user' // jwt.rawToken\"",
+            );
+        assert!(settings(&labels).is_empty());
         let single = edit(
             "  - host: companion:9100",
             "  - ai: {name: group-jwt-primary}",
@@ -2216,6 +2241,45 @@ mod tests {
     fn shared_routes_check_every_gateways_sign_in_audiences() {
         let other = "  other:\n    jwtAuth:\n      issuer: http://keycloak:8080/realms/agw-plus\n      audiences: [premium]\n";
         let text = edit("gateways:\n", &format!("gateways:\n{other}"), 0);
+        let (header, routes) = text.split_once("\nroutes:\n").expect("example routes");
+        let local = format!(
+            "{header}\n    routes:\n{}",
+            routes
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect::<String>()
+        );
+        assert!(
+            settings(&local)
+                .iter()
+                .any(|p| p.starts_with("gateways.default.routes")
+                    && p.ends_with(".oauthTokenExchange.audiences"))
+        );
+        let multiple = local.replacen(
+            "issuer: http://keycloak:8080/realms/agw-plus\n      audiences: [premium]",
+            "providers: [{issuer: 'http://keycloak:8080/realms/agw-plus', audiences: [premium]}]",
+            1,
+        );
+        assert!(
+            settings(&multiple)
+                .iter()
+                .any(|p| p.ends_with(".oauthTokenExchange.audiences"))
+        );
+        assert!(
+            !settings(&multiple.replacen("audiences: [premium]", "audiences: [another]", 1))
+                .iter()
+                .any(|p| p.contains(".oauthTokenExchange"))
+        );
+        let independent = local.replacen(
+            "issuer: http://keycloak:8080/realms/agw-plus",
+            "issuer: http://keycloak:8080/realms/other",
+            1,
+        );
+        assert!(
+            !settings(&independent)
+                .iter()
+                .any(|p| p.contains(".oauthTokenExchange"))
+        );
         let found = settings(&text);
         assert!(
             found

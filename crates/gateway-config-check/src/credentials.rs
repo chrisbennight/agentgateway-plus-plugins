@@ -14,17 +14,32 @@ fn issuer(gateway: &Yaml) -> Option<&str> {
     auth["issuer"].as_str()
 }
 
-fn separate_audience(gateway: &Yaml, target: &str) -> bool {
+fn separate_audience(gateway: &Yaml, source: Option<&str>, target: &str) -> bool {
+    let sign_in = &gateway["jwtAuth"];
+    let separate = |provider: &Yaml| {
+        let Some(id) = provider["issuer"].as_str() else {
+            return false;
+        };
+        Some(id) != source || excludes_target(provider, target)
+    };
+    match &sign_in["providers"] {
+        Yaml::BadValue => separate(sign_in),
+        Yaml::Array(providers) if sign_in["issuer"].is_badvalue() && !providers.is_empty() => {
+            providers.iter().all(separate)
+        }
+        _ => false,
+    }
+}
+
+fn excludes_target(provider: &Yaml, target: &str) -> bool {
     // With an empty audience list the gateway accepts tokens for any target.
-    gateway["jwtAuth"]["audiences"]
-        .as_vec()
-        .is_some_and(|accepted| {
-            !accepted.is_empty()
-                && accepted.iter().all(|v| {
-                    v.as_str()
-                        .is_some_and(|aud| !aud.trim().is_empty() && aud != target)
-                })
-        })
+    provider["audiences"].as_vec().is_some_and(|accepted| {
+        !accepted.is_empty()
+            && accepted.iter().all(|v| {
+                v.as_str()
+                    .is_some_and(|aud| !aud.trim().is_empty() && aud != target)
+            })
+    })
 }
 
 /// Offline validation cannot discover arbitrary token endpoints. Accept a direct
@@ -56,9 +71,10 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
         Some("https") => {
             policies.as_hash().is_some_and(|p| p.len() == 1)
                 && policies["backendTLS"].as_hash().is_some_and(|tls| {
-                    tls.is_empty()
-                        || (tls.len() == 1
-                            && policies["backendTLS"]["insecure"].as_bool() == Some(false))
+                    tls.iter().all(|(key, value)| {
+                        matches!(key.as_str(), Some("insecure" | "insecureHost"))
+                            && value.as_bool() == Some(false)
+                    })
                 })
         }
         _ => false,
@@ -73,6 +89,7 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
 pub(super) fn check_exchange(
     auth: &Yaml,
     gateways: &[&Yaml],
+    local: Option<&Yaml>,
     base: &str,
     problems: &mut Vec<Problem>,
 ) {
@@ -81,11 +98,20 @@ pub(super) fn check_exchange(
         return;
     }
     let base = format!("{base}.oauthTokenExchange");
-    let common = gateways.first().and_then(|g| issuer(g));
-    if !common.is_some_and(|id| {
-        gateways.iter().all(|g| issuer(g) == Some(id)) && targets_issuer(exchange, id)
-    }) {
-        problems.push(problem(&base,"use the sign-in issuer's exact host, port and realm with its token endpoint, and backendTLS: {} for HTTPS. Shared routes require one common issuer".to_owned()));
+    let common = match local {
+        Some(gateway) => issuer(gateway),
+        None => gateways
+            .first()
+            .and_then(|g| issuer(g))
+            .filter(|id| gateways.iter().all(|g| issuer(g) == Some(*id))),
+    };
+    if !common.is_some_and(|id| targets_issuer(exchange, id)) {
+        problems.push(problem(
+            &base,
+            "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
+             Shared routes require one common issuer"
+                .to_owned(),
+        ));
     }
     let source = &exchange["subjectToken"]["source"];
     if source.as_hash().is_none_or(|fields| fields.len() != 1)
@@ -100,7 +126,7 @@ pub(super) fn check_exchange(
     // A second target would let one server use the token at another.
     if !matches!(exchange["audiences"].as_vec().map(Vec::as_slice), Some([Yaml::String(value)])
         if !value.is_empty() && !value.contains(char::is_whitespace)
-            && gateways.iter().all(|g| separate_audience(g,value)))
+            && gateways.iter().all(|g| separate_audience(g,common,value)))
         || !exchange["resources"].is_badvalue()
         || !exchange["additionalParams"].is_badvalue()
     {
@@ -153,7 +179,6 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                     | "transformations"
                     | "finalTransformations"
                     | "requestTransformation"
-                    | "metadata"
                     | "authorization"
                     | "networkAuthorization"
                     | "sessionAffinity"
@@ -169,7 +194,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                     | "additionalParams"
                     | "cache"
                     | "mcpGuardrails"
-                    | "protocol"
+                    | "extAuthz"
                     | "jwtSign"
                     | "standardAttributes"
             )
@@ -188,9 +213,10 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
         return false;
     }
     let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text.match_indices("jwt").any(|(at, _)| {
-        let rest = &text[at + 3..];
-        if text[..at].ends_with(identifier) || rest.starts_with(identifier) {
+    let code = super::without_string_literals(text);
+    code.match_indices("jwt").any(|(at, _)| {
+        let rest = &code[at + 3..];
+        if code[..at].ends_with(identifier) || rest.starts_with(identifier) {
             return false;
         }
         let Some(field) = rest.trim_start().strip_prefix('.') else {
@@ -201,6 +227,10 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             .split(|c| !identifier(c))
             .next()
             .unwrap_or_default();
-        claim.is_empty() || claim == "rawToken"
+        claim.is_empty()
+            || claim == "rawToken"
+            || field.trim_start()[claim.len()..]
+                .trim_start()
+                .starts_with('(')
     })
 }
