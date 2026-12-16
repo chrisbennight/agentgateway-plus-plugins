@@ -996,9 +996,7 @@ fn check_gateways(
                 || !fallback["condition"].is_badvalue()
                 || !fallback["includeRequestBody"].is_badvalue()
                 || body["maxRequestBytes"].as_i64()
-                    != root["frontendPolicies"]["http"]["maxBufferSize"]
-                        .as_i64()
-                        .map(|n| n.min(16777216))
+                    != root["frontendPolicies"]["http"]["maxBufferSize"].as_i64()
                 || body["maxRequestBytes"]
                     .as_i64()
                     .is_none_or(|n| !(1..=16777216).contains(&n))
@@ -1007,7 +1005,7 @@ fn check_gateways(
                 || upload["protocol"] != fallback["protocol"]
                 || upload["policies"] != fallback["policies"]
             {
-                problems.push(problem(&location, "use the complete multipart check and the same authorization protocol for all other requests".into()));
+                problems.push(problem(&location, "use the complete multipart check with maxRequestBytes equal to maxBufferSize (at most 16 MiB) and the same authorization protocol for all other requests".into()));
             }
             for (index, entry) in entries.iter().enumerate() {
                 let location = format!("{location}.conditional[{index}]");
@@ -1376,12 +1374,17 @@ mod tests {
 
     #[test]
     fn multipart_requires_complete_bytes_and_an_unconditional_fallback() {
+        let larger = edit("maxBufferSize: 16777216", "maxBufferSize: 33554432", 0);
+        assert!(!settings(&larger).is_empty());
         assert!(
-            settings(&edit(
-                "maxBufferSize: 16777216",
-                "maxBufferSize: 33554432",
-                0
-            ))
+            !settings(&larger.replace("maxRequestBytes: 16777216", "maxRequestBytes: 33554432"))
+                .is_empty()
+        );
+        assert!(
+            settings(
+                &edit("maxBufferSize: 16777216", "maxBufferSize: 8388608", 0)
+                    .replace("maxRequestBytes: 16777216", "maxRequestBytes: 8388608")
+            )
             .is_empty()
         );
         assert!(

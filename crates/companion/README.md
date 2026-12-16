@@ -366,10 +366,10 @@ Each check's `extAuthz` policy sends the model and the verified identity in four
 and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
 uses conditional authorization. Legacy metadata-only configurations cannot serve audio or images.
-Speech bodies are limited to 16 MiB even with a larger general buffer. Authenticated multipart transcription and image editing send the complete upload as raw bytes
+Authenticated multipart transcription and image editing send the complete upload as raw bytes
 to the companion. Blocked callers are refused before parsing the upload, so their audit record can omit the model and group. The fallback sends no raw body. Authenticated speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
-into the audit log. Set the upload limit to the smaller of the body limit and 16 MiB. The authorization
+into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
 message limit is 17 MiB including metadata.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and

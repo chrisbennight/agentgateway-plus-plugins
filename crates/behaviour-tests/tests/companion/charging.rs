@@ -809,6 +809,7 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
             .export(tonic::Request::new(export(vec![
                 record(Some(&id(1)), Some("0")),
                 record(Some(&id(2)), Some("0")),
+                with_tokens(record(Some(&id(2)), None), 1, 2),
                 passthrough_record(&id(1), "/v1/audio/speech", 200),
                 transcription.clone(),
             ])))
@@ -824,4 +825,11 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(costs, [10_000_001_000_000, 1_250_000]);
+    assert!(
+        client
+            .query("SELECT model FROM unpriced_models", &[])
+            .await
+            .expect("missing prices")
+            .is_empty()
+    );
 }
