@@ -59,6 +59,33 @@ async fn client_id_and_metadata_can_override_the_advertised_issuer() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn challenge_uses_the_request_path_even_if_the_resource_path_differs() {
+    let issuer = TokenIssuer::start().await.expect("issuer");
+    let server = McpServer::start("alpha", &["search"])
+        .await
+        .expect("server");
+    let resource = "https://mcp.example.test/tools";
+    let auth = mcp_sign_in(&issuer, resource, json!({"resource": resource}));
+    let gateway = Gateway::start(config_with_routes(json!([mcp_route(
+        &[&server],
+        Value::Null,
+        json!({"mcpAuthentication": auth}),
+    )])))
+    .await
+    .expect("gateway");
+    let answer = McpClient::stateless(&gateway, None).list_tools().await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        answer.header("www-authenticate").unwrap_or_default(),
+        format!("Bearer resource_metadata=\"{RESOURCE_METADATA_URL}\"")
+    );
+    assert_eq!(
+        metadata(&gateway, "elsewhere.example.test").await["resource"],
+        resource
+    );
+}
+
 /// Fetches the protected resource metadata with `host` as the `Host` header.
 async fn metadata(gateway: &Gateway, host: &str) -> Value {
     let response = gateway

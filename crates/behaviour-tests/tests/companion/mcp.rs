@@ -269,13 +269,14 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
             .expect("token");
         let mut client = McpClient::stateless(&slice.gateway, Some(&token));
         let answer = client.request("server/discover", json!({})).await;
-        assert!(
-            answer
-                .message
-                .as_ref()
-                .is_some_and(|m| m.get("error").is_some())
-        );
+        assert_eq!(answer.error()["code"], -32001);
     }
+    let records = slice.audit().await;
+    assert_eq!(records.len(), 2);
+    assert!(
+        records.iter().all(|row| !row.allowed
+            && row.reason == "the token audience is not valid for the MCP gateway")
+    );
     assert!(slice.docs.requests().is_empty());
     assert!(slice.tickets.requests().is_empty());
 }

@@ -1220,6 +1220,7 @@ fn check_routes(
         if backends.iter().any(|backend| !backend["mcp"].is_badvalue()) {
             check_mcp_authentication(
                 &route["policies"]["mcpAuthentication"],
+                route,
                 &format!("{route_path}.policies.mcpAuthentication"),
                 problems,
             );
@@ -1252,7 +1253,7 @@ fn check_routes(
 }
 
 /// An MCP route has one public resource, regardless of how many servers are behind it.
-fn check_mcp_authentication(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
+fn check_mcp_authentication(auth: &Yaml, route: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     use heck::ToSnakeCase;
     if !matches!(auth, Yaml::Hash(_)) {
         problems.push(problem(
@@ -1276,7 +1277,7 @@ fn check_mcp_authentication(auth: &Yaml, base: &str, problems: &mut Vec<Problem>
         }
     }
     let issuer = auth["issuer"].as_str();
-    if !issuer.is_some_and(http_resource) {
+    if issuer.and_then(http_resource).is_none() {
         problems.push(problem(
             &format!("{base}.issuer"),
             "specify the authorization server issuer".to_owned(),
@@ -1284,7 +1285,24 @@ fn check_mcp_authentication(auth: &Yaml, base: &str, problems: &mut Vec<Problem>
     }
     let metadata = &auth["resourceMetadata"];
     let resource = metadata["resource"].as_str();
-    if !resource.is_some_and(http_resource) {
+    if let Some(url) = resource.and_then(http_resource) {
+        // The gateway combines the configured authority and the incoming path in its
+        // challenge. Only diagnose a path mismatch when the route lists exact paths.
+        if let Some(paths) = route["matches"].as_vec()
+            && !paths.is_empty()
+            && route["policies"]["urlRewrite"].is_badvalue()
+            && paths.iter().all(|entry| {
+                entry["path"]["exact"]
+                    .as_str()
+                    .is_some_and(|path| path != url.path())
+            })
+        {
+            problems.push(problem(
+                &format!("{base}.resourceMetadata.resource"),
+                "use a public MCP URL whose path the route serves".to_owned(),
+            ));
+        }
+    } else {
         problems.push(problem(
             &format!("{base}.resourceMetadata.resource"),
             "specify the public MCP URL without credentials, query or fragment".to_owned(),
@@ -1321,15 +1339,15 @@ fn check_mcp_authentication(auth: &Yaml, base: &str, problems: &mut Vec<Problem>
     }
 }
 
-fn http_resource(value: &str) -> bool {
-    !value.contains('#')
-        && value.parse::<http::Uri>().is_ok_and(|uri| {
-            matches!(uri.scheme_str(), Some("https" | "http"))
-                && uri
-                    .authority()
-                    .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-                && uri.query().is_none()
-        })
+fn http_resource(value: &str) -> Option<http::Uri> {
+    value.parse::<http::Uri>().ok().filter(|uri| {
+        !value.contains('#')
+            && matches!(uri.scheme_str(), Some("https" | "http"))
+            && uri
+                .authority()
+                .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+            && uri.query().is_none()
+    })
 }
 
 /// Every server of an `ai` backend, in priority groups or written alone, needs its own server
@@ -1817,7 +1835,10 @@ resourceMetadata:
         let check = |text: &str| {
             let documents = YamlLoader::load_from_str(text).expect("valid YAML");
             let mut problems = Vec::new();
-            check_mcp_authentication(&documents[0], "auth", &mut problems);
+            let routes = YamlLoader::load_from_str(
+                "matches: [{path: {exact: /mcp}}, {path: {exact: /.well-known/oauth-protected-resource/mcp}}]"
+            ).expect("valid route");
+            check_mcp_authentication(&documents[0], &routes[0], "auth", &mut problems);
             problems
                 .into_iter()
                 .map(|problem| problem.setting)
@@ -1836,6 +1857,11 @@ resourceMetadata:
             ("mode: strict", "provider: {keycloak: {}}", "provider"),
             ("mode: strict", "clientId: demo", "clientId"),
             ("issuer: https://id.example", "issuer: ''", "issuer"),
+            (
+                "https://gateway.example/mcp",
+                "https://gateway.example/tools",
+                "resourceMetadata.resource",
+            ),
             ("audiences: [https://gateway.example/mcp]", "", "audiences"),
             ("[https://gateway.example/mcp]", "[]", "audiences"),
             (
