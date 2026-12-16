@@ -29,7 +29,7 @@ fn issuer(gateway: &Yaml) -> Option<&str> {
 fn check_sign_in(
     gateways: &[(&Yaml, &Yaml)],
     issuer: Option<&str>,
-    target: &str,
+    target: Option<&str>,
     base: &str,
     problems: &mut Vec<Problem>,
 ) -> bool {
@@ -69,7 +69,7 @@ fn check_sign_in(
                                 .iter()
                                 .all(|v| v.as_str().is_some_and(|aud| !aud.trim().is_empty())) =>
                     {
-                        if !list.iter().any(|v| v.as_str() == Some(target)) {
+                        if !list.iter().any(|v| v.as_str() == target) {
                             continue;
                         }
                         problem(
@@ -167,20 +167,21 @@ pub(super) fn check_exchange(
     }
     // RFC 8693 allows multiple targets through either audience or resource.
     // A second target would let one server use the token at another.
-    let missing_issuer = match exchange["audiences"].as_vec().map(Vec::as_slice) {
+    let target = match exchange["audiences"].as_vec().map(Vec::as_slice) {
         Some([Yaml::String(value)])
             if !value.is_empty() && !value.contains(char::is_whitespace) =>
         {
-            check_sign_in(gateways, common, value, &base, problems)
+            Some(value.as_str())
         }
         _ => {
             problems.push(problem(
                 &format!("{base}.audiences"),
                 "specify exactly one exchange audience".to_owned(),
             ));
-            false
+            None
         }
     };
+    let missing_issuer = check_sign_in(gateways, common, target, &base, problems);
     let destination_error = match common {
         Some(id) if !id.is_empty() => !targets_issuer(exchange, id),
         _ => !missing_issuer,
@@ -189,7 +190,7 @@ pub(super) fn check_exchange(
         problems.push(problem(
             &base,
             "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
-             Shared routes require one common issuer"
+             Shared routes require one common issuer. Percent-encoded issuers are unsupported"
                 .to_owned(),
         ));
     }
@@ -227,7 +228,8 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             {
                 return false;
             }
-            ["gateways", _, "apiKey", "keys", _, "metadata", ..] => return false,
+            ["gateways", _, "apiKey", "keys", _, "metadata", ..]
+            | [.., "policies", "apiKey", "keys", _, "metadata", _] => return false,
             _ => {}
         }
         // Only expression-bearing settings in the supported configuration can

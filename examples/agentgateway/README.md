@@ -167,6 +167,9 @@ route requires the same issuer on every gateway. Configure one issuer per gatewa
 Use the exact issuer host and port and append `/token`, `/oauth/token`, `/oauth2/token` or
 `/protocol/openid-connect/token` to its realm path. Verify the endpoint against the provider's
 discovery document before deploying. The checker does not contact the provider.
+The offline check does not support percent-encoded issuer URLs, query strings, fragments,
+user information or dot segments. Use the exact issuer the provider advertises. Changing
+its spelling locally can break token verification.
 
 For an HTTPS issuer set `policies: {backendTLS: {}}` on the exchange. The local HTTP example
 uses no exchange policies. Service and backend references are unsupported for exchange.

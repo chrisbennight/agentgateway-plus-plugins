@@ -2186,6 +2186,12 @@ mod tests {
             "host: keycloak:8080\n                policies: {backendTLS: {}}",
         );
         assert!(settings(&secure).is_empty());
+        let encoded = secure.replace("/realms/agw-plus", "/realms/team%20west");
+        assert!(
+            check(&encoded, DEFAULT_COMPANION_CHECK)
+                .iter()
+                .any(|p| p.rule.contains("Percent-encoded"))
+        );
         assert!(settings(&secure.replace("/realms/agw-plus", "/realms/team@west")).is_empty());
         assert!(!settings(&secure.replace("keycloak:8080", "user@keycloak:8080")).is_empty());
         for host in ["false", "true"] {
@@ -2216,6 +2222,9 @@ mod tests {
                 "agw_plus.api_key.team: \"jwt.sub + '-jwt-user' + apiKey.jwt // jwt.rawToken\"",
             );
         assert!(settings(&labels).is_empty());
+        let route =
+            with_route_policy("apiKey: {keys: [{metadata: {authorization: group-jwt-primary}}]}");
+        assert!(settings(&route).is_empty());
         let single = edit(
             "  - host: companion:9100",
             "  - ai: {name: group-jwt-primary}",
@@ -2367,6 +2376,17 @@ mod tests {
             0,
         );
         assert_eq!(settings(&text), ["gateways.default.jwtAuth.audiences"]);
+        let errors = settings(&text.replace("audiences: [premium]", ""));
+        assert!(
+            errors
+                .iter()
+                .any(|p| p == "gateways.default.jwtAuth.audiences")
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|p| p.ends_with(".oauthTokenExchange.audiences"))
+        );
     }
 
     #[test]
