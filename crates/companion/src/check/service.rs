@@ -29,11 +29,16 @@ const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct CheckService<I, P, B, A> {
     pipeline: Arc<Pipeline<I, P, B, A>>,
     metrics: Arc<Metrics>,
+    upload_bytes: tokio::sync::Semaphore,
 }
 
 impl<I, P, B, A> CheckService<I, P, B, A> {
     pub fn new(pipeline: Arc<Pipeline<I, P, B, A>>, metrics: Arc<Metrics>) -> Self {
-        Self { pipeline, metrics }
+        Self {
+            pipeline,
+            metrics,
+            upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
+        }
     }
 
     /// The service, ready to add to a tonic server.
@@ -72,6 +77,23 @@ where
         };
         // Drop text and other metadata before waiting on identity and policy services.
         let upload = input.needs_upload().then_some(request.into_inner());
+        // Bound decoded uploads retained during slow authorizations. Never queue with
+        // the body in memory waiting for another upload to finish.
+        let _permit = if let Some(raw) = &upload {
+            let bytes = raw
+                .attributes
+                .as_ref()
+                .and_then(|a| a.request.as_ref())
+                .and_then(|r| r.http.as_ref())
+                .map_or(0, |h| h.raw_body.len());
+            Some(
+                self.upload_bytes
+                    .try_acquire_many(u32::try_from(bytes).unwrap_or(u32::MAX))
+                    .map_err(|_| Status::resource_exhausted("upload capacity reached"))?,
+            )
+        } else {
+            None
+        };
         let outcome = self
             .pipeline
             .check_request(&input, SystemTime::now(), upload)

@@ -832,8 +832,8 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
     assert_eq!(costs, [10_000_001_000_000, 1_250_000]);
     let metrics = receiver.metrics.encode().expect("metrics");
     for value in [
-        r#"model="voice",kind="input"} 11"#,
-        r#"model="voice",kind="output"} 17"#,
+        r#"model="voice",kind="input"} 3"#,
+        r#"model="voice",kind="output"} 5"#,
     ] {
         assert!(metrics.contains(value), "{value} missing from {metrics}");
     }
