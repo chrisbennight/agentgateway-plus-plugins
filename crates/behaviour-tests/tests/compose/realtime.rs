@@ -35,6 +35,8 @@ limit = "0.000005"
     ));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    // Keep the budget period away from a calendar reset throughout this test.
+    stack.sql("UPDATE budgets SET period_kind='custom',period_seconds=3600,period_anchor=date_trunc('second',now())-interval '1 minute' WHERE owner_id='globex'");
     let gateway = stack.published("agentgateway", "3000");
     let token = IdentityProvider::discover(&stack)
         .await
@@ -72,6 +74,14 @@ limit = "0.000005"
     };
     let mut idle = open().await;
     let mut socket = open().await;
+    socket
+        .send(Message::text(
+            r#"{"type":"response.create","event_id":"bad","response":"invalid"}"#,
+        ))
+        .await
+        .expect("invalid request");
+    let error = socket.next().await.expect("error event").expect("message");
+    assert!(error.to_text().expect("text").contains("bad"));
     for count in 1..=2 {
         socket
             .send(Message::text(r#"{"type":"response.create"}"#))

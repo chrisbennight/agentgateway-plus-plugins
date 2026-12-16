@@ -1119,7 +1119,7 @@ at the gateway and again for server `realtime`, including recorded spending. The
 claims those approvals once and opens a fresh upstream socket without caller credentials.
 It accepts text JSON messages to create conversation items, append, commit or clear
 input audio, and create or cancel a response. Session changes and concurrent response
-requests close the socket. Each `response.done` needs an id and nonnegative input and
+requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs an id and nonnegative input and
 output token counts in `response.usage`. The ledger records each response once under
 `session-request-id:response-id` using the session's approved budgets and price version.
 Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can

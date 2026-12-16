@@ -55,7 +55,7 @@ impl Settings {
         url.query_pairs_mut().append_pair("model", &self.model);
         let rates = prices
             .realtime_rates(&self.model, &self.provider)
-            .ok_or("realtime requires input and output rates")?;
+            .ok_or("realtime requires flat input and output token rates")?;
         Ok((url, rates))
     }
 }
@@ -247,7 +247,7 @@ impl Session {
     ) -> Result<(), Error> {
         let tick = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(tick);
-        let mut pending = false;
+        let mut pending: Option<(String, Value)> = None;
         // A repeated frame differs from a retry of the same database transaction.
         loop {
             tokio::select! {
@@ -259,7 +259,13 @@ impl Session {
                 },
                 message = backend.next() => match message.transpose()? {
                     Some(Upstream::Text(text)) => {
-                        let event: Value = serde_json::from_str(&text)?;
+                        let mut event: Value = serde_json::from_str(&text)?;
+                        if event["type"]=="error"
+                            && let Some((id,original))=&pending
+                            && event["error"]["event_id"].as_str()==Some(id.as_str()) {
+                            event["error"]["event_id"]=original.clone();
+                            pending=None;
+                        }
                         let done = event["type"] == "response.done";
                         if done {
                             let report = usage(&self.id, &event["response"], r.rates)
@@ -267,10 +273,10 @@ impl Session {
                             // Finish recording received usage even if the socket times out.
                             if !delivered.insert(report.request_id.clone()) {continue;}
                             tokio::spawn(record(r.clone(), report)).await??;
-                            pending = false;
+                            pending = None;
                         }
                         let exhausted = done && !self.available(r).await?;
-                        tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(text.to_string().into()))).await??;
+                        tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(event.to_string().into()))).await??;
                         if exhausted { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
@@ -278,9 +284,16 @@ impl Session {
                 },
                 message = client.recv() => match message.transpose()? {
                     Some(Message::Text(text)) => {
-                        let event: Value = serde_json::from_str(&text)?;
+                        let mut event: Value = serde_json::from_str(&text)?;
                         match event["type"].as_str() {
-                            Some("response.create") if !pending && self.available(r).await? => pending = true,
+                            Some("response.create") if pending.is_none() && self.available(r).await? => {
+                                // Only an error tied to this create may release its slot.
+                                let id=crate::check::pipeline::new_request_id()?;
+                                let original=event["event_id"].clone();
+                                if !original.is_null() && !original.is_string(){break}
+                                event["event_id"]=Value::String(id.clone());
+                                pending=Some((id,original));
+                            },
                             Some("conversation.item.create" | "input_audio_buffer.append" |
                                 "input_audio_buffer.commit" | "input_audio_buffer.clear" | "response.cancel") => {},
                             _ => break,

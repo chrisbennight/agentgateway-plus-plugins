@@ -104,7 +104,12 @@ pub fn router_failing_while(listed_models: Vec<String>, fail_file: Option<PathBu
                 use axum::extract::ws::Message;
                 let mut index=0u64;
                 while let Some(Ok(Message::Text(text)))=socket.recv().await {
-                    if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v|v["type"]=="response.create") {
+                    if let Ok(v)=serde_json::from_str::<serde_json::Value>(&text) && v["type"]=="response.create" {
+                        if v["response"].is_string() {
+                            let error=json!({"type":"error","error":{"event_id":v["event_id"]}});
+                            if socket.send(Message::Text(error.to_string().into())).await.is_err(){break}
+                            continue;
+                        }
                         index+=1;
                         let event=serde_json::json!({"type":"response.done","response":{"id":format!("response_{index}"),"usage":{"input_tokens":10,"output_tokens":5}}});
                         if socket.send(Message::Text(event.to_string().into())).await.is_err(){break}
