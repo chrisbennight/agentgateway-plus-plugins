@@ -67,8 +67,9 @@
 //! ```
 //!
 //! A price per request has at most [`MAX_REQUEST_PRICE_DECIMALS`] decimal places (a billionth of
-//! a dollar, the ledger's unit) and is at most [`MAX_REQUEST_PRICE_DOLLARS`], the most one
-//! request may be charged. A model is priced either by tokens or per request, never both, so its
+//! a dollar, the ledger's unit) and is at most [`MAX_REQUEST_PRICE_DOLLARS`], the maximum
+//! per inference call. A speech charge multiplies a unit rate by the number of characters
+//! and can exceed that limit. A model is priced either by tokens or per request, never both, so its
 //! charge has one meaning.
 //!
 //! **The version** of a price list is the SHA-256 digest of the file's bytes, written
