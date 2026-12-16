@@ -658,7 +658,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, realtime, image generation and editing, and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
