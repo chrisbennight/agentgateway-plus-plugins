@@ -9,7 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 multer = "3.1.0"
 deadpool-postgres = "0.15.0"

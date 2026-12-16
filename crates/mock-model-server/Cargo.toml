@@ -12,7 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 # Decodes the payload of the bearer token a request arrives with, to report some of its claims.
 base64ct = { version = "1.8.3", features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }

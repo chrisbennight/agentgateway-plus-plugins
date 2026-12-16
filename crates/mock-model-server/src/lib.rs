@@ -93,6 +93,30 @@ pub fn router(listed_models: Vec<String>) -> Router {
 /// and recover without restarting it.
 pub fn router_failing_while(listed_models: Vec<String>, fail_file: Option<PathBuf>) -> Router {
     Router::new()
+        .route("/v1/realtime",get(|State(settings):State<Arc<Settings>>,uri:Uri,ws:axum::extract::ws::WebSocketUpgrade|async move{
+            if settings.fail_file.as_ref().is_some_and(|p|p.try_exists().unwrap_or(false)){
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if uri.query()!=Some("model=general-chat") {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            ws.on_upgrade(|mut socket| async move {
+                use axum::extract::ws::Message;
+                let mut index=0u64;
+                while let Some(Ok(Message::Text(text)))=socket.recv().await {
+                    if let Ok(v)=serde_json::from_str::<serde_json::Value>(&text) && v["type"]=="response.create" {
+                        if v["response"].is_string() {
+                            let error=json!({"type":"error","error":{"event_id":v["event_id"]}});
+                            if socket.send(Message::Text(error.to_string().into())).await.is_err(){break}
+                            continue;
+                        }
+                        index+=1;
+                        let event=serde_json::json!({"type":"response.done","response":{"id":format!("response_{index}"),"usage":{"input_tokens":10,"output_tokens":5}}});
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err(){break}
+                    }
+                }
+            })
+        }))
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .fallback(serve)
         // Accept bodies as large as the example gateway buffers (16 MiB), so a request the

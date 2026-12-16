@@ -1007,7 +1007,11 @@ pub async fn requests_of_caller(
                      WHERE request_id = g.request_id AND point <> 'gateway' AND id > g.id
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
-                 LEFT JOIN charges c ON c.request_id = g.request_id
+                 LEFT JOIN LATERAL (
+                     SELECT LEAST(sum(cost_nanos),9223372036854775807)::bigint AS cost_nanos
+                     FROM charges WHERE split_part(request_id, ':', 1) = g.request_id
+                     HAVING count(*) > 0
+                 ) c ON true
                  ORDER BY g.id DESC"
             ),
             &[&id, &before, &limit],

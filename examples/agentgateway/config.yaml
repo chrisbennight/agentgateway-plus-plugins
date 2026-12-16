@@ -23,7 +23,7 @@
 # around the checks") lists every way into the deployment and what stops it.
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries
-# exactly the same identity entries and timeout.
+# the same identity entries and the timeout for its check type.
 
 config:
   # The admin interface has no sign-in, so it listens on the container's loopback address only.
@@ -184,8 +184,8 @@ gateways:
         failureMode: deny
         policies: &check-timeout
           http:
-            # agentgateway's default is 2 seconds.
-            requestTimeout: 300ms
+            # The gateway RPC includes both authorization checks for realtime.
+            requestTimeout: 600ms
         protocol: &gateway-protocol
           grpc:
             context: {check: gateway}
@@ -211,6 +211,7 @@ routes:
 # routes take priority over agentgateway's own model list.
 - name: companion-paths
   matches:
+  - path: {exact: /v1/realtime}
   - path: {exact: /v1/models}
   - path: {exact: /models}
   - path: {exact: /v2}
@@ -269,7 +270,9 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: &server-timeout
+                http:
+                  requestTimeout: 300ms
               protocol:
                 grpc:
                   context: {server: general-primary}
@@ -288,7 +291,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: general-fallback}
@@ -366,7 +369,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: premium}
@@ -421,7 +424,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: kserve-fraud-primary}
@@ -449,7 +452,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: kserve-fraud-fallback}

@@ -108,3 +108,9 @@ issuer = "http://keycloak:8080/realms/agw-plus"
 claim = "roles"
 value = "gateway-viewer"
 role = "viewer"
+
+[realtime]
+endpoint = "ws://realtime-fixture:8000/v1/realtime"
+model = "general-chat"
+provider = "custom"
+max_seconds = 60

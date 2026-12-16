@@ -56,7 +56,7 @@ the other items, such as token exchange and custom prices.
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
-  timeout is 2 seconds; this deployment uses 300 ms. (Tested.)
+  timeout is 2 seconds; the example uses 300 ms for server checks and 600 ms for gateway checks to allow both checks during a realtime upgrade. (Tested.)
 - **OAuth token exchange** (RFC 8693) per server group, each with its own audience. (Tested.)
 - **Token rate limits per user** through an external rate-limit service. These count tokens, not
   dollars.
@@ -454,7 +454,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
     writes the session's one record when the connection closes, so a session with several
-    responses is under-reported, and nothing is reported while it runs.
+    responses is under-reported, and nothing is reported while it runs. The example routes realtime directly to the companion to charge each response as it arrives.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first and follows
@@ -662,7 +662,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, image generation and editing, and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, realtime, image generation and editing, and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
@@ -722,6 +722,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Realtime.** The companion accepts a WebSocket at /v1/realtime after sign-in,
+  Cedar decisions for the gateway and server, and a budget check. It charges each
+  completed response and enforces the session deadline (compose::realtime).
 - **Images.** JSON generation at /v1/images/generations and multipart editing at
   /v1/images/edits require sign-in, Cedar approval at both checks and remaining budget.
   Successful responses use the configured per-image rate or reported token cost
@@ -766,7 +769,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 **Disabled:**
 
 - **APIs this deployment does not check and price.** Image variations, audio translations, files, uploads, batches,
-  fine-tuning, vector stores, moderations, legacy completions, realtime,
+  fine-tuning, vector stores, moderations, legacy completions,
   rerank, token counting, and every other path that is not one of the model APIs above. The
   gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever
   model the body names and whichever policy the companion service is configured with (the unit
@@ -796,7 +799,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (`gateway-config-check` unit tests).
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
-  service refuses any request with an `upgrade` header at both checks with 400
+  service reserves WebSocket for its [realtime relay](../crates/companion/README.md#realtime-sessions). Other paths refuse upgrades with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** The configuration check refuses a missing body size limit
@@ -829,11 +832,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   report charges budgets. In the Compose stack they listen on every interface of the companion's
   container, and the containers sharing a network with it are agentgateway, the collector and
   Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
-  the model servers cannot reach them (`compose::` stack test). Anything that can reach them
+  the trusted realtime test fixture also shares the internal network `realtime-private`. It must be trusted like the gateway. The ordinary model servers cannot reach them (`compose::` stack test). Anything that can reach them
   must be trusted like the gateway itself.
 - **The admin interface from the containers beside the companion service.** In the Compose
   stack the admin port (9200) listens on every interface of the companion's container, so
-  agentgateway, the collector, Keycloak, Postgres, and the Cedar policy service can open
+  agentgateway, the collector, Keycloak, Postgres, the realtime fixture and the Cedar policy service can open
   connections to it directly, not only through the port published on 127.0.0.1. Restricting
   the listener to one network would need a fixed address on that network, which Compose can
   only give with a fixed subnet that may collide with the host's own networks, so it is not

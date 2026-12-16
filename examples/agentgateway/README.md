@@ -16,15 +16,15 @@ server group"), and every setting the project relies on is explained by a commen
   and a `team` in their metadata. An invalid token or an unknown key is refused with 401, also
   when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
   as a default header in an OpenAI client; Anthropic clients send it already).
-- **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
-  timeout. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
+- **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 600 ms
+  timeout. Individual server checks use 300 ms. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
   text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
   access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
   `x-agw-plus-request-id`.
-- **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
+- **Exact-path routes** for `/v1/realtime` (authorized WebSocket relay), `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service.
 - **One route per model group**, matching the group header:
 
@@ -139,8 +139,14 @@ it for the whole run), so an approval cannot land after a later refusal. Writing
 supported on Unix only. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
 instead of this file: an edit to this file made while the stack runs reaches agentgateway only
 once the check has run again and passed it, as described in the main
-[README](../../README.md#run-the-stack). Run it by hand with
-`cargo run -p gateway-config-check -- --prices examples/companion/prices.toml examples/agentgateway/config.yaml`.
+[README](../../README.md#operating-it). Run it by hand with
+
+```sh
+cargo run -p gateway-config-check -- \
+  --token-endpoint http://keycloak:8080/realms/agw-plus \
+    http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token \
+  --prices examples/companion/prices.toml examples/agentgateway/config.yaml
+```
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) starts the pinned image with
@@ -158,26 +164,10 @@ key got 401.
 
 ## Token exchange destinations
 
-Configure token verification on the gateway. The checker refuses route-level `jwtAuth`, even
-without token exchange, so route policies cannot select a different identity after the
-companion authorizes a request.
+For each issuer that uses token exchange, pass `--token-endpoint ISSUER URL` to the checker. Copy the exact issuer and token endpoint from the provider's discovery document. Store this public pair in your deployment settings, separate from the gateway file, because the gateway and companion settings alone do not establish which endpoint an issuer trusts. The checker runs offline, so startup does not depend on discovery. Compose supplies the example pair. If you change providers, update the checker command in Compose and the corresponding gateway settings together. Omit this option when no route exchanges tokens.
 
-The offline configuration check uses `jwtAuth.issuer` or a single entry in `jwtAuth.providers`. An exchange on a shared
-route requires the same issuer on every gateway. Configure one issuer per gateway for exchange.
-Use the exact issuer host and port and append `/token`, `/oauth/token`, `/oauth2/token` or
-`/protocol/openid-connect/token` to its realm path. Verify the endpoint against the provider's
-discovery document before deploying. The checker does not contact the provider.
-The offline check does not support percent-encoded issuer URLs, query strings, fragments,
-user information or dot segments. Use the exact issuer the provider advertises. Changing
-its spelling locally can break token verification.
+Each exchange must match the approved endpoint for every issuer that can serve the route. Shared routes check all gateways, while local routes check their own gateway. Issuer paths may contain percent escapes. Use the approved host, port, and exact path. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network. The checker only verifies direct destinations and cannot resolve service or backend references.
 
-For an HTTPS issuer set `policies: {backendTLS: {}}` on the exchange. The local HTTP example
-uses no exchange policies. Service and backend references are unsupported for exchange.
-Use explicit sign-in audiences. Choose one upstream audience outside those accepted by
-any gateway trusting the same issuer, even when only one gateway serves the route.
-Omit `resources` and `additionalParams` to prevent extra targets. Set
-`subjectToken.source.expression` to `jwt.rawToken.unredacted()` so the exchange always represents
-the caller verified at sign-in. The provider controls the token it issues.
+Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides out of `additionalParams`. Other provider parameters can stay. The checker validates the request, while the provider controls the issued token.
 
-Leave `preserveToken` off. Read individual claims such as `jwt.sub` in expressions. Only the
-fixed `extAuthz` identity metadata for the companion and the exchange subject can use the full token.
+Route-level `jwtAuth` can stay if it preserves the verified identity for exchange. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. The checker inspects known expression fields for the pinned gateway version and reserves full token access for the verified exchange subject and fixed companion identity metadata. This text check does not evaluate expressions or prove what arbitrary code will do.

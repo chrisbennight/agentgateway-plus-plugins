@@ -292,7 +292,7 @@ impl Receiver {
             .await
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
         // A committed charge supersedes incomplete records, including on export retries.
-        callers.retain(|_, caller| !caller.charged);
+        callers.retain(|_, caller| !caller.charged && caller.action.as_deref() != Some("realtime"));
         let matched = reports.iter().filter_map(|report| {
             let caller = callers.get(report.request_id.as_str())?;
             if report.source == PriceSource::Transcription

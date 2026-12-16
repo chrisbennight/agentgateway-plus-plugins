@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 
 use crate::check::input::CheckInput;
 use crate::check::pipeline::{
-    Answer, AuditStage, BudgetStage, IdentityStage, Pipeline, PolicyStage, Refusal,
+    Answer, AuditStage, BudgetStage, IdentityStage, Outcome, Pipeline, PolicyStage, Refusal,
 };
 use crate::metrics::{Metrics, Stage};
 
@@ -38,6 +38,19 @@ impl<I, P, B, A> CheckService<I, P, B, A> {
             pipeline,
             metrics,
             upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
+        }
+    }
+
+    fn record_check(&self, input: &CheckInput, outcome: &Outcome, started: Instant) {
+        let elapsed = started.elapsed();
+        if let Some(stage) = outcome.failed_stage {
+            self.metrics.count_stage_error(stage);
+        }
+        let point = input.point.metric();
+        self.metrics
+            .count_check(point, outcome.outcome, elapsed.as_secs_f64());
+        if elapsed > SLOW_CHECK {
+            tracing::warn!(point = point.name(), took = ?elapsed, "slow check");
         }
     }
 
@@ -94,22 +107,35 @@ where
         } else {
             Ok(upload)
         };
-        let outcome = self
+        let mut outcome = self
             .pipeline
             .check_request(&input, SystemTime::now(), upload)
             .await;
-        let elapsed = started.elapsed();
-        if let Some(stage) = outcome.failed_stage {
-            self.metrics.count_stage_error(stage);
-        }
-        self.metrics
-            .count_check(input.point.metric(), outcome.outcome, elapsed.as_secs_f64());
-        if elapsed > SLOW_CHECK {
-            tracing::warn!(
-                point = input.point.metric().name(),
-                took = ?elapsed,
-                "slow check"
-            );
+        self.record_check(&input, &outcome, started);
+        // Realtime has one fixed upstream. Run its server check here, before the
+        // exact route hands the socket to the companion. Never select an AI route.
+        if input.path == "/v1/realtime"
+            && input.point == crate::check::input::Point::Gateway
+            && let Answer::Allow { set, remove } = &mut outcome.answer
+        {
+            set.retain(|(key, _)| key != crate::MODEL_GROUP_HEADER);
+            remove.push(crate::MODEL_GROUP_HEADER.to_owned());
+            let mut server = input.clone();
+            server.point = crate::check::input::Point::Server {
+                label: "realtime".into(),
+            };
+            server.upgrade = false;
+            server.routed_model = server.model.clone();
+            server.request_id = set
+                .iter()
+                .find(|(key, _)| key == crate::REQUEST_ID_HEADER)
+                .map(|(_, value)| value.clone());
+            let server_started = Instant::now();
+            let checked = self.pipeline.check(&server, SystemTime::now()).await;
+            self.record_check(&server, &checked, server_started);
+            if matches!(checked.answer, Answer::Refuse(_)) {
+                outcome = checked;
+            }
         }
         Ok(Response::new(match &outcome.answer {
             Answer::Allow { set, remove } => allowed(set, remove),

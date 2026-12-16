@@ -9,7 +9,10 @@ const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
 /// The two supported ways of declaring sign-in providers. Never ignore
 /// one declaration if the configuration mixes both forms.
 fn providers(gateway: &Yaml) -> Option<&[Yaml]> {
-    let auth = &gateway["jwtAuth"];
+    providers_from_auth(&gateway["jwtAuth"])
+}
+
+fn providers_from_auth(auth: &Yaml) -> Option<&[Yaml]> {
     match &auth["providers"] {
         Yaml::BadValue => Some(std::slice::from_ref(auth)),
         Yaml::Array(list) if auth["issuer"].is_badvalue() && !list.is_empty() => Some(list),
@@ -17,51 +20,184 @@ fn providers(gateway: &Yaml) -> Option<&[Yaml]> {
     }
 }
 
-fn issuer(gateway: &Yaml) -> Option<&str> {
-    let [provider] = providers(gateway)? else {
-        return None;
+fn endpoint_matches(exchange: &Yaml, issuer: &str, endpoints: &[(String, String)]) -> bool {
+    let Some((_, approved)) = endpoints.iter().find(|(id, _)| id == issuer) else {
+        return false;
     };
-    provider["issuer"].as_str()
+    let Ok(url) = approved.parse::<http::Uri>() else {
+        return false;
+    };
+    let (Some(authority), Some(host)) = (url.authority(), exchange["host"].as_str()) else {
+        return false;
+    };
+    if approved.contains(['#', '\\'])
+        || authority.as_str().contains('@')
+        || !exchange["service"].is_badvalue()
+        || !exchange["backend"].is_badvalue()
+        || exchange["path"].as_str().unwrap_or("/")
+            != url.path_and_query().map_or("/", |p| p.as_str())
+    {
+        return false;
+    }
+    let policies = &exchange["policies"];
+    let tls = &policies["backendTLS"];
+    let Ok(destination) = host.parse::<http::Uri>() else {
+        return false;
+    };
+    let (port, auto_tls) = match destination.scheme_str() {
+        Some("https") => (destination.port_u16().unwrap_or(443), true),
+        Some("http") => (destination.port_u16().unwrap_or(80), false),
+        None if let Some(port) = destination.port_u16() => (port, false),
+        _ => return false,
+    };
+    let secure = auto_tls || tls.as_hash().is_some();
+    let scheme = if secure { "https" } else { "http" };
+    !host.contains(['@', '#'])
+        && !host.starts_with("unix:")
+        && destination
+            .path_and_query()
+            .is_none_or(|path| path.as_str() == "/")
+        && destination
+            .host()
+            .is_some_and(|name| name.eq_ignore_ascii_case(authority.host()))
+        && url.scheme_str() == Some(scheme)
+        && port == url.port_u16().unwrap_or(if secure { 443 } else { 80 })
+        && !["insecure", "insecureHost"]
+            .iter()
+            .any(|key| tls[*key].as_bool() == Some(true))
+        && tls["hostname"]
+            .as_str()
+            .is_none_or(|name| name.eq_ignore_ascii_case(authority.host()))
+        && tls["subjectAltNames"].as_vec().is_none_or(|names| {
+            names.iter().all(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(authority.host()))
+            })
+        })
+        && tls["spiffe"].is_badvalue()
+        && (policies.is_badvalue()
+            || policies.as_hash().is_some_and(|p| {
+                p.keys()
+                    .all(|name| matches!(name.as_str(), Some("backendTLS" | "http" | "tcp")))
+            }))
 }
 
-/// Walk all gateways that can accept the exchanged token, even for a local
-/// route. Report a missing sign-in setting once, regardless of exchange count.
-fn check_sign_in(
-    gateways: &[(&Yaml, &Yaml)],
-    issuer: Option<&str>,
-    target: Option<&str>,
+pub(super) fn check_exchange(
+    auth: &Yaml,
+    within: super::Within<'_>,
     base: &str,
     problems: &mut Vec<Problem>,
-) -> bool {
-    let mut missing = false;
-    for (name, gateway) in gateways {
-        let name = name.as_str().unwrap_or("(non-text)");
+) {
+    let exchange = &auth["oauthTokenExchange"];
+    if exchange.is_badvalue() {
+        return;
+    }
+    let base = format!("{base}.oauthTokenExchange");
+    let source = &exchange["subjectToken"]["source"];
+    if source.as_hash().is_none_or(|fields| fields.len() != 1)
+        || source["expression"].as_str() != Some(VERIFIED_SUBJECT)
+    {
+        problems.push(problem(
+            &format!("{base}.subjectToken.source"),
+            "use only the verified caller's access token as the exchange subject".to_owned(),
+        ));
+    }
+    // RFC 8693 allows multiple targets through either audience or resource.
+    // A second target would let one server use the token at another.
+    let target = match exchange["audiences"].as_vec().map(Vec::as_slice) {
+        Some([Yaml::String(value)])
+            if !value.is_empty() && !value.contains(char::is_whitespace) =>
+        {
+            Some(value.as_str())
+        }
+        _ => {
+            problems.push(problem(
+                &format!("{base}.audiences"),
+                "specify exactly one exchange audience".to_owned(),
+            ));
+            None
+        }
+    };
+    if !exchange["resources"].is_badvalue()
+        && !exchange["resources"].as_vec().is_some_and(Vec::is_empty)
+    {
+        problems.push(problem(
+            &format!("{base}.resources"),
+            "use only the intended audience as the exchange target".to_owned(),
+        ));
+    }
+    let overrides = [
+        "subject_token",
+        "subject_token_type",
+        "requested_subject",
+        "assertion",
+        "grant_type",
+        "audience",
+        "resource",
+    ];
+    if exchange["additionalParams"]
+        .as_hash()
+        .is_some_and(|params| {
+            params
+                .keys()
+                .filter_map(Yaml::as_str)
+                .any(|key| overrides.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        })
+    {
+        problems.push(problem(
+            &format!("{base}.additionalParams"),
+            "remove overrides of the exchange subject or target".to_owned(),
+        ));
+    }
+
+    let sources: Vec<_> = within
+        .gateways
+        .iter()
+        .filter(|(_, gateway)| {
+            within
+                .gateway
+                .is_none_or(|local| std::ptr::eq(local, *gateway))
+        })
+        .flat_map(|(_, gateway)| providers(gateway).unwrap_or_default())
+        .filter_map(|provider| provider["issuer"].as_str())
+        .collect();
+    let mut untrusted = within.gateways.is_empty()
+        || sources
+            .iter()
+            .any(|id| !id.is_empty() && !endpoint_matches(exchange, id, within.endpoints));
+    if let Some(route) = within.route_auth {
+        untrusted |= !route["location"].is_badvalue()
+            || route["mode"].as_str() == Some("permissive")
+            || providers_from_auth(route).is_none_or(|entries| {
+                entries.iter().any(|p| {
+                    p["issuer"].as_str().is_none_or(|id| !sources.contains(&id))
+                        || p["audiences"].as_vec().is_none_or(|a| {
+                            a.is_empty() || a.iter().any(|value| value.as_str() == target)
+                        })
+                })
+            });
+    }
+    for (name, gateway) in within.gateways {
+        let path = format!("gateways.{}.jwtAuth", name.as_str().unwrap_or("(non-text)"));
         let Some(entries) = providers(gateway) else {
-            let issue = problem(
-                &format!("gateways.{name}.jwtAuth"),
-                "use one unambiguous sign-in provider declaration".to_owned(),
-            );
-            if !problems.contains(&issue) {
-                problems.push(issue);
-            }
+            untrusted |= within
+                .gateway
+                .is_none_or(|local| std::ptr::eq(local, *gateway));
             continue;
         };
         for (i, provider) in entries.iter().enumerate() {
-            let listed = !gateway["jwtAuth"]["providers"].is_badvalue();
-            let path = if listed {
-                format!("gateways.{name}.jwtAuth.providers[{i}]")
+            let path = if gateway["jwtAuth"]["providers"].is_badvalue() {
+                path.clone()
             } else {
-                format!("gateways.{name}.jwtAuth")
+                format!("{path}.providers[{i}]")
             };
             let issue = match provider["issuer"].as_str() {
-                None | Some("") => {
-                    missing = true;
-                    problem(
-                        &format!("{path}.issuer"),
-                        "specify the sign-in issuer".to_owned(),
-                    )
-                }
-                Some(id) if Some(id) != issuer => continue,
+                None | Some("") => problem(
+                    &format!("{path}.issuer"),
+                    "specify the sign-in issuer".to_owned(),
+                ),
+                Some(id) if !sources.contains(&id) => continue,
                 _ => match provider["audiences"].as_vec() {
                     Some(list)
                         if !list.is_empty()
@@ -89,118 +225,8 @@ fn check_sign_in(
             }
         }
     }
-    missing
-}
-
-/// Offline validation cannot discover arbitrary token endpoints. Accept a direct
-/// connection to the issuer with a known token path beneath that exact realm.
-fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
-    let Ok(uri) = issuer.parse::<http::Uri>() else {
-        return false;
-    };
-    let (Some(authority), Some(host), Some(path)) = (
-        uri.authority(),
-        exchange["host"].as_str(),
-        exchange["path"].as_str(),
-    ) else {
-        return false;
-    };
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || uri.query().is_some()
-        || authority.as_str().contains('@')
-        || issuer.contains(['#', '%', '\\'])
-        || uri.path().split('/').any(|s| matches!(s, "." | ".."))
-        || !host.eq_ignore_ascii_case(authority.as_str())
-        || !exchange["service"].is_badvalue()
-        || !exchange["backend"].is_badvalue()
-    {
-        return false;
-    }
-    let policies = &exchange["policies"];
-    let transport_ok = match uri.scheme_str() {
-        Some("http") => policies.is_badvalue(),
-        Some("https") => {
-            policies.as_hash().is_some_and(|p| p.len() == 1)
-                && policies["backendTLS"].as_hash().is_some_and(|tls| {
-                    tls.iter().all(|(key, value)| {
-                        matches!(key.as_str(), Some("insecure" | "insecureHost"))
-                            && value.as_bool() == Some(false)
-                    })
-                })
-        }
-        _ => false,
-    };
-    transport_ok
-        && matches!(
-            path.strip_prefix(uri.path().trim_end_matches('/')),
-            Some("/token" | "/oauth/token" | "/oauth2/token" | "/protocol/openid-connect/token")
-        )
-}
-
-pub(super) fn check_exchange(
-    auth: &Yaml,
-    gateways: &[(&Yaml, &Yaml)],
-    local: Option<&Yaml>,
-    base: &str,
-    problems: &mut Vec<Problem>,
-) {
-    let exchange = &auth["oauthTokenExchange"];
-    if exchange.is_badvalue() {
-        return;
-    }
-    let base = format!("{base}.oauthTokenExchange");
-    let common = match local {
-        Some(gateway) => issuer(gateway),
-        None => gateways
-            .first()
-            .and_then(|(_, g)| issuer(g))
-            .filter(|id| gateways.iter().all(|(_, g)| issuer(g) == Some(*id))),
-    };
-    let source = &exchange["subjectToken"]["source"];
-    if source.as_hash().is_none_or(|fields| fields.len() != 1)
-        || source["expression"].as_str() != Some(VERIFIED_SUBJECT)
-    {
-        problems.push(problem(
-            &format!("{base}.subjectToken.source"),
-            "use only the verified caller's access token as the exchange subject".to_owned(),
-        ));
-    }
-    // RFC 8693 allows multiple targets through either audience or resource.
-    // A second target would let one server use the token at another.
-    let target = match exchange["audiences"].as_vec().map(Vec::as_slice) {
-        Some([Yaml::String(value)])
-            if !value.is_empty() && !value.contains(char::is_whitespace) =>
-        {
-            Some(value.as_str())
-        }
-        _ => {
-            problems.push(problem(
-                &format!("{base}.audiences"),
-                "specify exactly one exchange audience".to_owned(),
-            ));
-            None
-        }
-    };
-    let missing_issuer = check_sign_in(gateways, common, target, &base, problems);
-    let destination_error = match common {
-        Some(id) if !id.is_empty() => !targets_issuer(exchange, id),
-        _ => !missing_issuer,
-    };
-    if destination_error {
-        problems.push(problem(
-            &base,
-            "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
-             Shared routes require one common issuer. Percent-encoded issuers are unsupported"
-                .to_owned(),
-        ));
-    }
-    for field in ["resources", "additionalParams"] {
-        if !exchange[field].is_badvalue() {
-            problems.push(problem(
-                &format!("{base}.{field}"),
-                "omit extra exchange parameters that can add another target".to_owned(),
-            ));
-        }
+    if untrusted {
+        problems.push(problem(&base, "use the approved --token-endpoint URL for every sign-in issuer on this route and verify HTTPS certificates".to_owned()));
     }
 }
 
@@ -228,8 +254,13 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             {
                 return false;
             }
-            ["gateways", _, "apiKey", "keys", _, "metadata", ..]
-            | [.., "policies", "apiKey", "keys", _, "metadata", _] => return false,
+            _ if keys
+                .windows(4)
+                .any(|p| matches!(p, ["apiKey", "keys", _, "metadata"]))
+                || keys.windows(2).any(|p| p == ["jwtSign", "claims"]) =>
+            {
+                return false;
+            }
             _ => {}
         }
         // Only expression-bearing settings in the supported configuration can
@@ -238,61 +269,62 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             ["gateways", _, rest @ ..] => rest,
             rest => rest,
         };
-        let expression_field = settings
-            .windows(2)
-            .any(|pair| pair == ["ai", "transformations"])
-            || matches!(
-                settings,
-                [
+        let expression = matches!(
+            settings,
+            [
+                ..,
+                "expression"
+                    | "condition"
+                    | "precondition"
+                    | "bodyExpression"
+                    | "unhealthyExpression"
+            ] | [
+                ..,
+                "requestHeaderModifier" | "responseHeaderModifier",
+                "set" | "add",
+                _
+            ] | [
+                ..,
+                "request" | "response" | "requestTransformation",
+                "body" | "replace"
+            ] | [
+                ..,
+                "request" | "response" | "requestTransformation",
+                "add" | "set" | "metadata",
+                _
+            ] | [.., "directResponse" | "webhook" | "callout", "headers", _]
+                | [.., "directResponse", "conditional", _, "headers", _]
+                | [.., "callout", "body"]
+                | [.., "protocol", "grpc", "metadata", _]
+                | [.., "protocol", "http", "body" | "path" | "redirect"]
+                | [.., "protocol", "http", "addRequestHeaders", _]
+                | [.., "mcpGuardrails", "processors", _, "metadata", _]
+                | [.., "rules", _, "allow" | "deny" | "require", _]
+                | [.., "rules", _, "allow" | "deny" | "require"]
+                | [.., "delay", "duration"]
+                | [.., "dynamic", "target"]
+                | [.., "sessionAffinity", "source"]
+                | [.., "cache", "key" | "ttl"]
+                | [.., "cache", "key", _]
+                | [.., "localRateLimit", _, "key"]
+                | [.., "localRateLimit", "conditional", _, "key"]
+                | [.., "entries", _, "value"]
+                | [
                     ..,
-                    "requestHeaderModifier" | "responseHeaderModifier",
-                    "set" | "add",
-                    _
-                ] | [
-                    ..,
-                    "request" | "response" | "requestTransformation",
-                    "body" | "replace"
-                ] | [
-                    ..,
-                    "request" | "response" | "requestTransformation",
-                    "add" | "set" | "metadata",
-                    _
-                ] | [.., "directResponse", "headers", _]
-                    | [.., "directResponse", "conditional", _, "headers", _]
-                    | [.., "protocol", "grpc", "metadata", _]
-                    | [.., "protocol", "http", "body" | "path" | "redirect"]
-                    | [.., "protocol", "http", "addRequestHeaders", _]
-                    | [.., "mcpGuardrails", "processors", _, "metadata", _]
-            );
-        if !expression_field
-            && !settings.iter().any(|key| {
-                matches!(
-                    *key,
-                    "expression"
-                        | "condition"
-                        | "precondition"
+                    "additionalParams"
                         | "customFunctions"
-                        | "finalTransformations"
-                        | "transformation"
-                        | "authorization"
-                        | "networkAuthorization"
-                        | "sessionAffinity"
-                        | "extProc"
-                        | "bodyExpression"
-                        | "remoteRateLimit"
-                        | "localRateLimit"
-                        | "callout"
-                        | "unhealthyExpression"
-                        | "delay"
-                        | "webhook"
-                        | "dynamic"
-                        | "additionalParams"
-                        | "cache"
-                        | "jwtSign"
-                        | "standardAttributes"
-                )
-            })
-        {
+                        | "metadataContext"
+                        | "requestAttributes"
+                        | "responseAttributes",
+                    _
+                ]
+        ) || settings.windows(2).any(|pair| {
+            matches!(
+                pair,
+                ["ai", "transformations" | "finalTransformations"] | ["callout", "transformation"]
+            )
+        });
+        if !expression {
             return false;
         }
     }
@@ -318,7 +350,10 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 .rsplit(|c| !identifier(c))
                 .next()
                 .unwrap_or_default();
-            if (!word.is_empty() && word != "in") || receiver.ends_with([')', ']']) {
+            let operator = word == "in"
+                || (word.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && &word[super::after_number(word.as_bytes(), 0)..] == "in");
+            if (!word.is_empty() && !operator) || receiver.ends_with([')', ']']) {
                 return false;
             }
         }

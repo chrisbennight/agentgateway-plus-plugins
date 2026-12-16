@@ -102,6 +102,14 @@ pub const DEFAULT_COMPANION_CHECK: &str = "companion:9000";
 /// service's check address (`host:port`), which every `extAuthz` must call. Returns every problem
 /// found, or an empty list if the file keeps all the rules.
 pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
+    check_with_endpoints(text, companion_check, &[])
+}
+
+pub fn check_with_endpoints(
+    text: &str,
+    companion_check: &str,
+    endpoints: &[(String, String)],
+) -> Vec<Problem> {
     let documents = match YamlLoader::load_from_str(text) {
         Ok(documents) => documents,
         Err(error) => {
@@ -141,6 +149,7 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
         root,
         &mut Vec::new(),
         Within {
+            endpoints,
             gateways: &gateways,
             ..Within::default()
         },
@@ -205,9 +214,9 @@ fn join(path: &[String]) -> String {
 /// Where in the file [`walk`] is.
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
-    /// A shared route can exchange only when every gateway uses the same issuer.
+    endpoints: &'a [(String, String)],
+    route_auth: Option<&'a Yaml>,
     gateways: &'a [(&'a Yaml, &'a Yaml)],
-    /// A gateway-local route has just one source but shares its issuer's trust boundary.
     gateway: Option<&'a Yaml>,
     /// Inside an `extAuthz` mapping.
     ext_authz: bool,
@@ -266,6 +275,14 @@ fn walk(
     }
     match node {
         Yaml::Hash(entries) => {
+            let mut within = within;
+            if path.last().is_some_and(|p| p.starts_with('['))
+                && path.iter().rev().nth(1).is_some_and(|p| p == "routes")
+            {
+                within.route_auth = node["policies"]["jwtAuth"]
+                    .as_hash()
+                    .map(|_| &node["policies"]["jwtAuth"]);
+            }
             for (key, value) in entries {
                 let Some(name) = key.as_str() else {
                     path.push("(key that is not text)".to_owned());
@@ -372,13 +389,6 @@ fn walk(
                         "must leave the caller's token out of forwarded requests".to_owned(),
                     ));
                 }
-                if name == "jwtAuth"
-                    && path.len() > 3
-                    && path.iter().rev().nth(1).is_some_and(|k| k == "policies")
-                    && !within.telemetry
-                {
-                    problems.push(problem(&here, "configure token verification only on the gateway so the sign-in issuer is unambiguous".to_owned()));
-                }
                 if name == "mcpGuardrails" {
                     check_guardrails(value, &here, companion_check, problems);
                 }
@@ -386,13 +396,7 @@ fn walk(
                 // the same name elsewhere, such as a log field, is something else.
                 if name == "backendAuth" && path.len() >= 2 && path[path.len() - 2] == "policies" {
                     check_backend_auth(value, &here, problems);
-                    credentials::check_exchange(
-                        value,
-                        within.gateways,
-                        within.gateway,
-                        &here,
-                        problems,
-                    );
+                    credentials::check_exchange(value, within, &here, problems);
                 }
                 if name == "mcp" {
                     check_mcp_target_transport(value, &here, problems);
@@ -402,7 +406,6 @@ fn walk(
                         && path.len() == 2
                         && matches!(path[0].as_str(), "config" | "frontendPolicies"));
                 let inner = Within {
-                    gateways: within.gateways,
                     gateway: if path.len() == 2 && path[0] == "gateways" {
                         Some(value)
                     } else {
@@ -412,6 +415,7 @@ fn walk(
                     telemetry,
                     telemetry_fields: within.telemetry_fields
                         || (telemetry && TELEMETRY_FIELDS.contains(&name)),
+                    ..within
                 };
                 walk(value, path, inner, companion_check, problems);
                 path.pop();
@@ -641,6 +645,24 @@ const MCP_NAMES: [&str; 8] = [
     "mcp.task",
 ];
 
+fn after_number(bytes: &[u8], mut index: usize) -> usize {
+    let hex = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
+    if hex {
+        index += 2;
+    }
+    while index < bytes.len()
+        && (bytes[index].is_ascii_digit()
+            || (hex && bytes[index].is_ascii_hexdigit())
+            || (!hex && matches!(bytes[index], b'e' | b'E')))
+    {
+        index += 1;
+    }
+    if matches!(bytes.get(index), Some(b'u' | b'U')) {
+        index += 1;
+    }
+    index
+}
+
 /// Whether an expression may read an MCP tool call's arguments or result. String literals are
 /// set aside first, since they read nothing. Then every name path (`a.b.c`) counts:
 ///
@@ -669,20 +691,7 @@ fn reads_tool_payload(text: &str) -> bool {
         // A number (decimal, `0x` hexadecimal, with an exponent, or unsigned with `u`) ends at
         // its last digit, and a name may follow at once, as CEL reads `0in` or `0x1in`.
         if bytes[index].is_ascii_digit() {
-            let hex = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
-            if hex {
-                index += 2;
-            }
-            while index < bytes.len()
-                && (bytes[index].is_ascii_digit()
-                    || (hex && bytes[index].is_ascii_hexdigit())
-                    || (!hex && matches!(bytes[index], b'e' | b'E')))
-            {
-                index += 1;
-            }
-            if matches!(bytes.get(index), Some(b'u' | b'U')) {
-                index += 1;
-            }
+            index = after_number(bytes, index);
             continue;
         }
         boundary = false;
@@ -1371,6 +1380,22 @@ mod tests {
 
     const EXAMPLE: &str = include_str!("../../../examples/agentgateway/config.yaml");
 
+    fn check(text: &str, companion_check: &str) -> Vec<Problem> {
+        let endpoints = [
+            "http://keycloak:8080/realms/agw-plus",
+            "https://keycloak:8080/realms/agw-plus",
+            "https://keycloak:8080/realms/team%20west",
+            "https://keycloak:8080/realms/team@west",
+        ]
+        .map(|issuer| {
+            (
+                issuer.to_owned(),
+                format!("{issuer}/protocol/openid-connect/token"),
+            )
+        });
+        check_with_endpoints(text, companion_check, &endpoints)
+    }
+
     /// Replaces the `occurrence`-th (from 0) match of `from` in the example with `to`.
     fn edit(from: &str, to: &str, occurrence: usize) -> String {
         let (start, _) = EXAMPLE
@@ -1550,7 +1575,7 @@ mod tests {
             ),
             // No timeout on the gateway check.
             (
-                edit("requestTimeout: 300ms", "otherTimeout: 300ms", 0),
+                edit("requestTimeout: 600ms", "otherTimeout: 600ms", 0),
                 "gateways.default.extAuthz.conditional[0].policies.http.requestTimeout",
             ),
             // A model server without its server check.
@@ -2069,7 +2094,7 @@ mod tests {
             "backendAuth: {key: {file: /run/secrets/server-key}}",
             "backendAuth: {key: {value: {file: /run/secrets/server-key}, location: {header: {name: x-api-key}}}}",
             "backendAuth: {credentials: [{location: {header: {name: x-key}}, key: {file: /run/secrets/k}}]}",
-            "backendAuth: {oauthTokenExchange: {host: 'keycloak:8080', path: /realms/agw-plus/token, \
+            "backendAuth: {oauthTokenExchange: {host: 'keycloak:8080', path: /realms/agw-plus/protocol/openid-connect/token, \
              subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [server]}}",
         ] {
             let found = settings(&with_route_policy(policy));
@@ -2086,6 +2111,8 @@ mod tests {
             "json(jwt)",
             ".jwt.rawToken",
             "x in .jwt.rawToken",
+            "0in .jwt.rawToken",
+            "0x1in .jwt.rawToken",
             "jwt.size()",
             "jwt . size ()",
             "(jwt).rawToken",
@@ -2129,6 +2156,76 @@ mod tests {
             .any(|p| p.ends_with(".preserveToken"))
         );
         assert!(settings(&edit("name: group-general", "name: group-jwt-primary", 0)).is_empty());
+    }
+
+    #[test]
+    fn trusted_endpoints_are_independent_of_the_configured_destination() {
+        let issuer = "http://keycloak:8080/realms/agw-plus";
+        let mut text = EXAMPLE
+            .replace("host: keycloak:8080", "host: https://login.example")
+            .replace(
+                "path: /realms/agw-plus/protocol/openid-connect/token",
+                "path: /custom/exchange",
+            );
+        let trusted = [(
+            issuer.to_owned(),
+            "https://login.example/custom/exchange".to_owned(),
+        )];
+        let valid = |config: &str| {
+            check_with_endpoints(config, DEFAULT_COMPANION_CHECK, &trusted).is_empty()
+        };
+        assert!(valid(&text));
+        assert!(!super::check(&text, DEFAULT_COMPANION_CHECK).is_empty());
+        assert!(!valid(
+            &text.replace("https://login.example", "http://login.example")
+        ));
+        assert!(!valid(
+            &text.replace("https://login.example", "login.example:443")
+        ));
+        assert!(!valid(&text.replace("/custom/exchange", "/token")));
+        text = text.replace("host: https://login.example", "host: login.example:443\n                policies: {backendTLS: {root: /etc/ca.pem, hostname: login.example}, http: {requestTimeout: 2s}}");
+        assert!(valid(&text));
+        assert!(!valid(
+            &text.replace("hostname: login.example", "hostname: other.example")
+        ));
+        let same_name = text.replace(
+            "hostname: login.example",
+            "subjectAltNames: [login.example]",
+        );
+        assert!(valid(&same_name));
+        assert!(!valid(
+            &same_name.replace("[login.example]", "[login.example, other.example]")
+        ));
+    }
+
+    #[test]
+    fn provider_options_and_route_verification_preserve_the_verified_caller() {
+        let options = "audiences: [premium]\n                policies: {}\n                resources: []\n                additionalParams: {tenant: jwt.sub}";
+        let text = edit("audiences: [premium]", options, 0);
+        assert!(settings(&text).is_empty());
+        for name in ["requested_subject", "subject_token", "audience", "resource"] {
+            assert!(
+                !settings(&text.replace("tenant: jwt.sub", &format!("{name}: jwt.sub"))).is_empty()
+            );
+        }
+        assert!(!settings(&text.replace("tenant: jwt.sub", "tenant: jwt.rawToken")).is_empty());
+        let policy = "jwtAuth: {issuer: 'http://keycloak:8080/realms/agw-plus', audiences: [agw-plus-gateway]}";
+        assert!(settings(&with_route_policy(policy)).is_empty());
+        let anchor = "    retry: *retry-server-errors\n    ai: *openai-paths";
+        let on_exchange = edit(anchor, &format!("    {policy}\n{anchor}"), 0);
+        assert!(settings(&on_exchange).is_empty());
+        let conflicting = on_exchange.replace(policy, &policy.replace("/agw-plus'", "/other'"));
+        assert!(
+            settings(&conflicting)
+                .iter()
+                .any(|p| p.ends_with(".oauthTokenExchange"))
+        );
+        let no_exchange = with_route_policy(policy);
+        let no_exchange = no_exchange
+            .split_once("- name: group-premium")
+            .expect("exchange routes")
+            .0;
+        assert!(super::check(no_exchange, DEFAULT_COMPANION_CHECK).is_empty());
     }
 
     #[test]
@@ -2187,11 +2284,7 @@ mod tests {
         );
         assert!(settings(&secure).is_empty());
         let encoded = secure.replace("/realms/agw-plus", "/realms/team%20west");
-        assert!(
-            check(&encoded, DEFAULT_COMPANION_CHECK)
-                .iter()
-                .any(|p| p.rule.contains("Percent-encoded"))
-        );
+        assert!(settings(&encoded).is_empty());
         assert!(settings(&secure.replace("/realms/agw-plus", "/realms/team@west")).is_empty());
         assert!(!settings(&secure.replace("keycloak:8080", "user@keycloak:8080")).is_empty());
         for host in ["false", "true"] {
@@ -2313,6 +2406,18 @@ mod tests {
         let errors = settings(&mixed);
         assert!(errors.iter().any(|p| p == "gateways.other.jwtAuth.issuer"));
         assert!(errors.iter().any(|p| p.ends_with(".oauthTokenExchange")));
+        let ambiguous = mixed
+            .replace("host: wrong:8080", "host: keycloak:8080")
+            .replacen(
+                "issuer: http://keycloak:8080/realms/agw-plus",
+                "providers: []",
+                1,
+            );
+        assert!(
+            settings(&ambiguous)
+                .iter()
+                .any(|p| p.ends_with(".oauthTokenExchange"))
+        );
         let independent = local.replacen(
             "issuer: http://keycloak:8080/realms/agw-plus",
             "issuer: http://keycloak:8080/realms/other",
@@ -2489,7 +2594,7 @@ mod tests {
             ),
             // Token exchange may use plain HTTP inside the deployment's network.
             "{name: docs, mcp: {host: 'http://docs:8080/mcp'}, policies: {backendAuth: \
-             {oauthTokenExchange: {host: 'keycloak:8080', path: /realms/agw-plus/token, subjectToken: \
+             {oauthTokenExchange: {host: 'keycloak:8080', path: /realms/agw-plus/protocol/openid-connect/token, subjectToken: \
              {source: {expression: jwt.rawToken.unredacted()}}, audiences: [docs]}}}}"
                 .to_owned(),
         ] {

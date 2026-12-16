@@ -112,6 +112,8 @@ fn companion_settings() -> String {
     let example = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
         .expect("the example settings");
     let edits = [
+        // This fixture moves general-chat to the openai catalog.
+        ("provider = \"custom\"", "provider = \"openai\"".to_owned()),
         (
             "general = [\"general-chat\", \"general-embed\"]",
             "general = [\"general-chat\", \"general-embed\", \"gpt-4o-mini\"]".to_owned(),

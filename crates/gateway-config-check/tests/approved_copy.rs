@@ -56,6 +56,11 @@ fn check(config: &Path, output: &Path) -> Output {
 fn check_command(config: &Path, output: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-config-check"));
     command
+        .args([
+            "--token-endpoint",
+            "http://keycloak:8080/realms/agw-plus",
+            "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token",
+        ])
         .arg("--prices")
         .arg(repository_file("examples/companion/prices.toml"))
         .arg("--output")

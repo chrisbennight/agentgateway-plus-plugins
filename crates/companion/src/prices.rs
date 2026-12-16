@@ -144,6 +144,24 @@ impl Prices {
         }
     }
 
+    pub(crate) fn realtime_rates(&self, model: &str, provider: &str) -> Option<(u64, u64)> {
+        let rates = self.list.as_ref()?.tokens().get(&price_list::ModelKey {
+            model: model.into(),
+            provider: provider.into(),
+        })?;
+        use price_list::RateKind::*;
+        let input = rates.get(&Input)?;
+        let output = rates.get(&Output)?;
+        for (kind, rate) in rates {
+            match kind {
+                CacheRead | CacheWrite if rate != input => return None,
+                Reasoning if rate != output => return None,
+                _ => {}
+            }
+        }
+        Some((input.micros(), output.micros()))
+    }
+
     /// The price list's version, if there is one.
     pub fn version(&self) -> Option<&str> {
         self.list.as_ref().map(PriceList::version)
@@ -602,6 +620,15 @@ mod tests {
                 .is_err()
         );
         assert!(prices.refusal("priced", Tokens).is_none());
+    }
+
+    #[test]
+    fn realtime_rejects_different_cached_prices() {
+        let list = PriceList::parse(
+            b"[tokens.custom.art]\ninput = \"1\"\noutput = \"2\"\ncache_read = \"0.1\"\n",
+        )
+        .expect("list");
+        assert!(Prices::new(list).realtime_rates("art", "custom").is_none());
     }
 
     #[test]

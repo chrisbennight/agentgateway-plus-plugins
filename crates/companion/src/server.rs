@@ -62,12 +62,14 @@ pub fn pipeline(
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
+    let mut routing = ModelRouting::new(config.model_routes()?);
+    routing.realtime = config.realtime.as_ref().map(|s| s.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
             sign_in: SignInRule::from_config(config),
             pool: pool.clone(),
         },
-        routing: ModelRouting::new(config.model_routes()?),
+        routing,
         policy,
         budget: LedgerBudgets {
             pool: pool.clone(),
@@ -139,6 +141,10 @@ pub async fn start(
         shutdown.await;
         let _ = stop_sender.send(true);
     });
+    // The last sender drops after the HTTP router, upgraded sessions and
+    // any charges still committing have all exited.
+    let (active, mut drained) = tokio::sync::mpsc::channel::<()>(1);
+    let realtime_audit = Arc::new(std::sync::OnceLock::new());
     let http_task = tokio::spawn(
         axum::serve(
             http_listener,
@@ -146,7 +152,16 @@ pub async fn start(
                 metrics: metrics.clone(),
                 readiness: readiness.clone(),
                 models: models.clone(),
-            }),
+            })
+            .merge(crate::realtime::router(
+                &config,
+                &prices,
+                (realtime_audit.clone(), charge_pool.clone()),
+                budgets.zone.clone(),
+                metrics.clone(),
+                stop.clone(),
+                active,
+            )?),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future(),
@@ -266,6 +281,9 @@ pub async fn start(
         }
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &prices)?);
+        realtime_audit
+            .set(pipeline.audit.clone())
+            .map_err(|_| "audit writer already set")?;
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
@@ -378,7 +396,9 @@ pub async fn start(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports, admin)
+            let servers = tokio::join!(http, checks, cost_reports, admin);
+            drained.recv().await;
+            servers
         })
         .await
         {
@@ -408,7 +428,7 @@ pub async fn start(
 }
 
 /// How long a stop waits for the calls in progress to finish. Checks take at most the gateway's
-/// 300 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
+/// 600 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
 /// platforms commonly allow before killing a process.
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 
