@@ -62,6 +62,7 @@ impl Settings {
 
 #[derive(Clone)]
 struct Relay {
+    claims: deadpool_postgres::Pool,
     audit: Arc<std::sync::OnceLock<crate::audit::AuditLog>>,
     charge_pool: deadpool_postgres::Pool,
     pool: deadpool_postgres::Pool,
@@ -94,9 +95,15 @@ pub(crate) fn router(
     let (url, rates) = settings.checked(config, prices)?;
     let relay = Relay {
         _active: active,
-        pool: crate::db::pool(
+        claims: crate::db::pool_with_settings(
+            config.database_connection()?,
+            2,
+            &["statement_timeout=1000", "lock_timeout=250"],
+        )?,
+        pool: crate::db::pool_with_settings(
             config.database_connection()?,
             config.database.pool_size.min(4),
+            &["statement_timeout=1000"],
         )?,
         audit: services.0,
         charge_pool: services.1,
@@ -127,38 +134,16 @@ async fn upgrade(
         .filter(|id| crate::is_request_id(id))
         .ok_or(StatusCode::FORBIDDEN)?
         .to_owned();
-    let session = relay
-        .claim(&id)
+    let session = tokio::time::timeout(Duration::from_secs(3), relay.claim(&id))
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    let started = std::time::Instant::now();
-    use crate::metrics::{CheckOutcome, Point, Stage};
-    let (decision, ids, outcome) = match session.refusal(&relay).await {
-        Ok((decision, ids)) => (decision, Some(ids), CheckOutcome::Refused),
-        Err(_) => {
-            relay.metrics.count_stage_error(Stage::Budget);
-            (
-                Some(crate::check::pipeline::Refusal::failed(
-                    "realtime budget check failed",
-                )),
-                None,
-                CheckOutcome::Failed,
-            )
-        }
-    };
-    if let Some(refusal) = decision {
-        let audit = session.audit_refusal(&relay, &refusal, ids).await;
-        relay.metrics.count_check(
-            Point::Server,
-            if audit.is_ok() {
-                outcome
-            } else {
-                CheckOutcome::Failed
-            },
-            started.elapsed().as_secs_f64(),
-        );
-        audit.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Some(refusal) = session
+        .checked_refusal(&relay)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
         return Ok(crate::http::refused(&refusal));
     }
     let (mut backend, _) =
@@ -223,7 +208,7 @@ struct Session {
 }
 impl Relay {
     async fn claim(&self, id: &str) -> Result<Option<Session>, Error> {
-        let client = self.pool.get().await?;
+        let client = self.claims.get().await?;
         let row=client.query_opt("WITH approved AS (
             SELECT a.request_id,a.user_id,a.team_id,a.org_id,a.recorded_at,s.budget_ids,s.caller_kind,s.roles,s.model_group,s.policy_version,s.policy_reason
             FROM audit_log a JOIN audit_log s ON s.request_id=a.request_id
@@ -297,7 +282,11 @@ impl Session {
         r: &Relay,
     ) -> Result<(Option<crate::check::pipeline::Refusal>, Vec<i64>), Error> {
         let now = ledger::epoch_seconds(SystemTime::now());
-        let budgets = ledger::budgets_for(&r.pool, &self.owners, now, &r.zone).await?;
+        let budgets = tokio::time::timeout(
+            Duration::from_secs(3),
+            ledger::budgets_for(&r.pool, &self.owners, now, &r.zone),
+        )
+        .await??;
         let ids = budgets.iter().map(|b| b.id).collect();
         if let Some(budget) = budgets
             .iter()
@@ -322,6 +311,42 @@ impl Session {
             }),
             ids,
         ))
+    }
+
+    async fn checked_refusal(
+        &self,
+        relay: &Relay,
+    ) -> Result<Option<crate::check::pipeline::Refusal>, Error> {
+        let started = std::time::Instant::now();
+        use crate::metrics::{CheckOutcome, Point, Stage};
+        let (decision, ids, outcome) = match self.refusal(relay).await {
+            Ok((decision, ids)) => (decision, Some(ids), CheckOutcome::Refused),
+            Err(_) => {
+                relay.metrics.count_stage_error(Stage::Budget);
+                (
+                    Some(crate::check::pipeline::Refusal::failed(
+                        "realtime budget check failed",
+                    )),
+                    None,
+                    CheckOutcome::Failed,
+                )
+            }
+        };
+        if let Some(refusal) = decision {
+            let audit = self.audit_refusal(relay, &refusal, ids).await;
+            relay.metrics.count_check(
+                Point::Server,
+                if audit.is_ok() {
+                    outcome
+                } else {
+                    CheckOutcome::Failed
+                },
+                started.elapsed().as_secs_f64(),
+            );
+            audit?;
+            return Ok(Some(refusal));
+        }
+        Ok(None)
     }
 
     async fn available(&self, r: &Relay) -> Result<bool, Error> {
@@ -377,7 +402,7 @@ impl Session {
                     Some(Message::Text(text)) => {
                         let mut event: Value = serde_json::from_str(&text)?;
                         match event["type"].as_str() {
-                            Some("response.create") if pending.is_none() && self.available(r).await? => {
+                            Some("response.create") if pending.is_none() && self.checked_refusal(r).await?.is_none() => {
                                 // Only an error tied to this create may release its slot.
                                 let id=crate::check::pipeline::new_request_id()?;
                                 let original=event["event_id"].clone();
