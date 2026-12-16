@@ -121,6 +121,10 @@ impl std::fmt::Display for InputError {
 impl std::error::Error for InputError {}
 
 impl CheckInput {
+    pub(super) fn needs_upload(&self) -> bool {
+        self.point == Point::Gateway && self.path == crate::prices::TRANSCRIPTION_PATH
+    }
+
     pub fn read(request: &CheckRequest) -> Result<Self, InputError> {
         let attributes = request.attributes.as_ref();
         let context = |key: &str| {

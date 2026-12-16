@@ -420,20 +420,19 @@ where
 
         // Do not scan an upload for a caller who has not passed identity checks.
         let mut upload;
-        let input =
-            if input.point == Point::Gateway && input.path == crate::prices::TRANSCRIPTION_PATH {
-                if let Some(refusal) = blocked {
-                    return Ok(Answer::Refuse(refusal));
-                }
-                upload = input.clone();
-                upload.model = match request {
-                    Some(raw) if !input.body_too_large => super::service::upload_model(raw).await,
-                    _ => None,
-                };
-                &upload
-            } else {
-                input
+        let input = if input.needs_upload() {
+            if let Some(refusal) = blocked {
+                return Ok(Answer::Refuse(refusal));
+            }
+            upload = input.clone();
+            upload.model = match request {
+                Some(raw) if !input.body_too_large => super::service::upload_model(raw).await,
+                _ => None,
             };
+            &upload
+        } else {
+            input
+        };
 
         // Routed before a blocked caller is refused, so that refusal also records the model and
         // group asked for.

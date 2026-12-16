@@ -825,6 +825,13 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(costs, [10_000_001_000_000, 1_250_000]);
+    let metrics = receiver.metrics.encode().expect("metrics");
+    for value in [
+        r#"model="voice",kind="input"} 2"#,
+        r#"model="voice",kind="output"} 4"#,
+    ] {
+        assert!(metrics.contains(value), "{value} missing from {metrics}");
+    }
     assert!(
         client
             .query("SELECT model FROM unpriced_models", &[])

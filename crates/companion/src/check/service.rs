@@ -70,9 +70,11 @@ where
                 ))));
             }
         };
+        // Drop text and other metadata before waiting on identity and policy services.
+        let upload = input.needs_upload().then_some(request.into_inner());
         let outcome = self
             .pipeline
-            .check_request(&input, SystemTime::now(), Some(request.into_inner()))
+            .check_request(&input, SystemTime::now(), upload)
             .await;
         let elapsed = started.elapsed();
         if let Some(stage) = outcome.failed_stage {
