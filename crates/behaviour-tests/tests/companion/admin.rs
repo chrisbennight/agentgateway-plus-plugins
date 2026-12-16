@@ -1188,6 +1188,16 @@ async fn an_admin_decides_only_the_tool_version_they_reviewed() {
     let records = Records {
         pool: admin.database.pool.clone(),
     };
+    for (method, path) in [
+        ("GET", "/tool-reviews/invalid"),
+        ("POST", "/tool-reviews/9223372036854775808/approve"),
+        ("POST", "/tool-reviews/invalid/reject"),
+    ] {
+        let response = admin
+            .api(&token, method, path, None, StatusCode::BAD_REQUEST)
+            .await;
+        assert_eq!(response["error"]["type"], "invalid");
+    }
     let cli = |args: &[&str]| {
         let mut child = Command::new("python3")
             .arg(concat!(

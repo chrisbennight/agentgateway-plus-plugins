@@ -756,7 +756,20 @@ async fn pending_tools(State(state): State<AdminState>, RawQuery(raw): RawQuery)
     }
 }
 
-async fn tool_review(State(state): State<AdminState>, Path(id): Path<i64>) -> Response {
+type ReviewId = Result<Path<i64>, axum::extract::rejection::PathRejection>;
+
+fn review_id(path: ReviewId) -> Result<i64, Response> {
+    path.map(|Path(id)| id).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "The review ID must be a whole number.",
+        )
+    })
+}
+
+async fn tool_review(State(state): State<AdminState>, path: ReviewId) -> Response {
+    let id = answer!(review_id(path));
     match store::tool_review(&state.pool, id).await {
         Ok(review) => ok(review),
         Err(error) => failed(error),
@@ -766,8 +779,9 @@ async fn tool_review(State(state): State<AdminState>, Path(id): Path<i64>) -> Re
 async fn approve_tool(
     State(state): State<AdminState>,
     axum::Extension(admin): axum::Extension<Admin>,
-    Path(id): Path<i64>,
+    path: ReviewId,
 ) -> Response {
+    let id = answer!(review_id(path));
     match store::decide_tool(&state.pool, &admin.id, id, true).await {
         Ok(review) => ok(review),
         Err(error) => failed(error),
@@ -777,8 +791,9 @@ async fn approve_tool(
 async fn reject_tool(
     State(state): State<AdminState>,
     axum::Extension(admin): axum::Extension<Admin>,
-    Path(id): Path<i64>,
+    path: ReviewId,
 ) -> Response {
+    let id = answer!(review_id(path));
     match store::decide_tool(&state.pool, &admin.id, id, false).await {
         Ok(review) => ok(review),
         Err(error) => failed(error),
