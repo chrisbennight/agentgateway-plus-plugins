@@ -472,7 +472,10 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                         a.team_id, a.org_id, a.model, s.budget_ids, CASE WHEN a.image_rate_nanos IS NOT NULL AND i.price_source='price_list' THEN a.price_version ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
-                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+                   ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
+                  AND CASE WHEN a.action = 'realtime'
+                      THEN EXISTS (SELECT FROM realtime_sessions r WHERE r.request_id=a.request_id) AND i.price_source = 'price_list' AND strpos(i.request_id, ':') > 0
+                      ELSE a.request_id = i.request_id END
                   AND CASE WHEN a.action = 'speech' THEN i.price_source = 'price_list'
                            WHEN a.action = 'transcribe' THEN i.price_source IN ('price_list','transcription')
                            WHEN a.action IN ('generate_image','edit_image') THEN i.price_source IN ('image','price_list')
@@ -481,7 +484,7 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
                      SELECT budget_ids, price_version FROM audit_log
-                     WHERE request_id = i.request_id AND point = 'server' AND allowed
+                     WHERE request_id = a.request_id AND point = 'server' AND allowed
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
              ),

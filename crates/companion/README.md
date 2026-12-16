@@ -53,7 +53,7 @@ group-k = ["fraud-detector"]
 [policy]
 kind = "cedar"
 url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
-timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 300 ms check timeout
+timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shortest example check timeout of 300 ms
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
@@ -146,7 +146,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Except for [realtime sessions](#realtime-sessions), a request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -211,7 +211,7 @@ role = "admin"                # or "viewer"
 | AuthZEN | Sent |
 |---|---|
 | subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
-| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, realtime is `realtime`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
@@ -269,7 +269,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (whether one tool was shown in a tool list). |
 | `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call or a tool in a tool list. |
 | `tool` | The MCP tool called or listed, as its server names it. |
-| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
+| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `realtime`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
@@ -300,19 +300,22 @@ end, run a job such as this once a day, with a longer interval to keep records l
 
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
+DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 ```
+
+`realtime_sessions` prevents upgrade approvals from being reused. Charges require both the session claim and the audit records. The example cleanup intervals assume the 60-second session limit. If you allow longer sessions, keep both sets of records until every session ends and its final charge finishes.
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
-the same request id, so this lists every decision about a request with what it cost:
+the request id. Realtime charges append a colon and the SHA-256 digest of the response id. Sum those charges for a session.
 
 ```sql
 SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,
        a.reason, c.cost_nanos
-FROM audit_log a LEFT JOIN charges c ON c.request_id = a.request_id
+FROM audit_log a LEFT JOIN LATERAL (SELECT sum(cost_nanos) AS cost_nanos FROM charges WHERE split_part(request_id, ':', 1) = a.request_id) c ON true
 WHERE a.request_id = $1
 ORDER BY a.id;
 ```
@@ -1100,3 +1103,31 @@ These belong to later work; the places they plug in are in place:
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
   added.
+
+## Realtime sessions
+
+Leave out `[realtime]` to disable WebSockets. The example accepts only
+`GET /v1/realtime?model=general-chat` with a WebSocket upgrade.
+Configure one routed model, a provider with flat input and output token rates in the price list, a private `ws://` endpoint, and a positive `max_seconds` value.
+Use a trusted adapter with
+manual response creation, no separately billed transcription, and the same rates for
+cached, audio and text tokens. The example uses an isolated test fixture. Only trusted
+services may share a network with the companion's authorization and cost ports.
+
+Add the `realtime` Cedar action to the schema. The companion checks the signed-in caller
+at the gateway and again for server `realtime`, including recorded spending. The relay
+claims those approvals once and opens a fresh upstream socket without caller credentials.
+For incoming client traffic, the relay uses the WebSocket library defaults of 16 MiB per frame and 64 MiB per complete message. Include the base64 data and JSON wrapper when sizing an audio append.
+It accepts text JSON messages to create conversation items, append, commit or clear
+input audio, and create or cancel a response. Session changes and concurrent response
+requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and
+output integer token counts that fit signed 64-bit counters and charges in `response.usage`. The ledger records each response once under
+`session-request-id:sha256-of-response-id` using the session's approved budgets and price version.
+The session closes if usage is incomplete or a socket write blocks for five seconds. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
+leave work unbilled.
+
+The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. Two separate connections handle upgrade claims. Both pools limit statements to one second. Budget refusals including idle and post-charge closures are audited under the session ID. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
+in the example). **Maximum overspend per session is the cost of one in-flight response**
+with a manual backend that emits one response per request. There is no fixed dollar
+ceiling without a backend limit on response cost. Concurrent sessions can each overshoot.
+The relay does not reserve funds or predict charges.

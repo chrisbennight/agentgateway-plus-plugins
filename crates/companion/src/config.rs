@@ -47,6 +47,7 @@ pub struct Config {
     /// Our price list, and whether models it does not name are refused (see
     /// [`crate::prices`]). Without it, records name no price version.
     pub prices: Option<crate::prices::PriceSettings>,
+    pub realtime: Option<crate::realtime::Settings>,
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
@@ -406,7 +407,7 @@ pub enum Policy {
 }
 
 /// The longest time limit for one question to the policy service, in milliseconds. agentgateway
-/// gives a whole check 300 ms, and the budget and the audit record still need time after the
+/// allows 300 ms per check inside the shared 600 ms deadline, and the budget and the audit record still need time after the
 /// policy answers.
 pub const MAX_POLICY_TIMEOUT_MS: u64 = 250;
 
@@ -548,7 +549,7 @@ impl Config {
             if !(1..=MAX_POLICY_TIMEOUT_MS).contains(&cedar.timeout_ms) {
                 return Err(format!(
                     "policy.timeout_ms must be from 1 to {MAX_POLICY_TIMEOUT_MS}, within \
-                     agentgateway's 300 ms check timeout"
+                     the per-check time allowance"
                 )
                 .into());
             }

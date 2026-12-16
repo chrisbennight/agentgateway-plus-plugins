@@ -237,7 +237,7 @@ async fn kserve_server_path(
 }
 
 /// A refusal as an HTTP answer: its status, JSON body, and headers.
-fn refused(refusal: &Refusal) -> Response {
+pub(crate) fn refused(refusal: &Refusal) -> Response {
     let mut response = (
         StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
         [(header::CONTENT_TYPE, "application/json")],

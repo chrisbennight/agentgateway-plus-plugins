@@ -1491,7 +1491,7 @@ mod tests {
             ),
             // No timeout on the gateway check.
             (
-                edit("requestTimeout: 300ms", "otherTimeout: 300ms", 0),
+                edit("requestTimeout: 600ms", "otherTimeout: 600ms", 0),
                 "gateways.default.extAuthz.conditional[0].policies.http.requestTimeout",
             ),
             // A model server without its server check.

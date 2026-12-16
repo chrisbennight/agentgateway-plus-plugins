@@ -39,8 +39,15 @@ fn main() -> ExitCode {
         }
     };
     if args.check {
-        if let Err(error) = companion::prices::Prices::load(config.prices.as_ref()) {
-            eprintln!("companion: invalid price list: {error}");
+        if let Err(error) =
+            companion::prices::Prices::load(config.prices.as_ref()).and_then(|prices| {
+                if let Some(settings) = &config.realtime {
+                    settings.checked(&config, &prices)?;
+                }
+                Ok(())
+            })
+        {
+            eprintln!("companion: invalid price list or realtime settings: {error}");
             return ExitCode::FAILURE;
         }
         eprintln!("companion: the settings are valid");
