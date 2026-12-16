@@ -413,6 +413,7 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
             "{entry}"
         );
         assert_eq!(entry["gen_ai.request.model"], IMAGE_MODEL, "{entry}");
+        assert_eq!(entry["gen_ai.provider.name"], "custom");
         assert_eq!(entry["gen_ai.usage.input_tokens"], input, "{entry}");
         assert_eq!(
             entry["gen_ai.usage.output_tokens"], IMAGE_OUTPUT_TOKENS,
@@ -508,6 +509,7 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
     assert_eq!(cost(entry), 0.0, "speech is not priced: {entry}");
 
     let entry = &log_entries(&setup.gateway, "/v1/audio/transcriptions", 1).await[0];
+    assert_eq!(entry["gen_ai.provider.name"], "custom");
     assert_eq!(entry["gen_ai.operation.name"], "transcription", "{entry}");
     assert_eq!(
         entry["gen_ai.request.model"], TRANSCRIPTION_MODEL,

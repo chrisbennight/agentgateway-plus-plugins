@@ -275,8 +275,8 @@ id, one record per model it asked about, or one record saying why the list was r
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
 | `input_characters` | Unicode scalar count for speech at the gateway. |
-| `image_count`, `image_rate_nanos` | Requested count and rate per image in billionths of a dollar at the gateway. A charge using this rate records the gateway price version. |
-| `audio_rate_nanos` | Server rate in billionths of a dollar per character for speech or per minute for transcription. |
+| `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
+| `audio_rate_nanos`, `image_rate_nanos` | Historical rates. New approvals leave these empty. |
 | `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. Local per-image charges use the gateway version. All others use the last allowed server version. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
@@ -546,13 +546,11 @@ frontendPolicies:
   a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
   is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and local per-image charges ignore the provider cost field entirely, including malformed values. The saved unit rate and count determine the charge.
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and locally priced images use the saved quantity and the rate in effect when the report arrives.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
-  price version in `charges.price_version`. Local per-image charges use the gateway version. Other charges use the version from the last allowed server check.
-- A record with token counts but no cost, for a token-billed request a server check allowed, is for a model
-  agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
-  that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
+  price version in `charges.price_version`. Local media charges record the version used at report time. Older image approvals with a rate but no size or quality still use their original rate and gateway version. Other charges use the last allowed server version.
+- A token report without a cost can show that a model has no price (see [Prices](#prices)). If the service cannot save the refusal, it returns `UNAVAILABLE` so the collector retries.
 - **KServe inference calls** are passed through unchanged, so agentgateway reads no token counts
   and their records carry no cost. Their record still arrives when the call finishes, with the
   request id, the path (`url.path`), and the status answered to the caller
@@ -579,22 +577,9 @@ a configuration whose prices or tiers differ. The service charges the prices per
 (see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
 startup ([`src/prices.rs`](src/prices.rs)):
 
-- **Version.** The file's SHA-256 digest is written into every audit record (`price_version`)
-  and into each charge from the gateway for local per-image billing or from the last allowed server check otherwise.
-- **Models without a price.** agentgateway charges nothing for a model it has no price for; its
-  report has token counts and no cost. The service then records the model in `unpriced_models`
-  (with the request and price version), logs an error, counts the report in
-  `companion_unpriced_model_reports_total`, and refuses the model with 403
-  (`model_not_priced`) at both checks from then on. Every instance reads the table each second.
-  Requests already past their checks are answered and not charged. Only a request checked under
-  the price list now in force refuses its model: a report of a request checked under another
-  version (queued before the model was priced, delivered after the refusal was lifted) is logged
-  and counted, and refuses nothing.
-- **Each refusal is for one kind of price** (`unpriced_models.price_kind`): `tokens` from a report
-  with token counts and no cost, `per_request` from a successful KServe inference call of a model
-  the list has no price per request for. A model is refused only for requests that need the price
-  it lacks: KServe paths (under `/v2/`) need a price per request, the other model APIs a token
-  price.
+- **Version.** When a price list is configured, every audit record and charge identifies it by the file's SHA-256 digest (`price_version`).
+- **Missing prices.** For standard token-billed calls, a report with token counts and no cost identifies an unpriced model. Image calls also require evidence of a provider mismatch, as described below. The companion writes the model, request, and price version to `unpriced_models`, logs an error, increments `companion_unpriced_model_reports_total`, and refuses later calls with 403 (`model_not_priced`) at both checks. Every instance reads the table once a second. Only requests checked under the current price list can trigger a refusal. A report from an earlier list is logged and counted without blocking the model.
+- **Each refusal applies to a single price kind** (`unpriced_models.price_kind`). The service records `tokens` when token counts arrive without a cost, and `per_request` when a successful KServe call has no per-request rate. Images use a separate `images` refusal when the report identifies a provider with no applicable rate.
 - **Lifting a refusal.** Add the model's price to the price list and restart the service. A
   token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
   `modelCatalog`, and the configuration check must pass; a KServe model priced per request goes
@@ -606,26 +591,9 @@ startup ([`src/prices.rs`](src/prices.rs)):
   the list names it under another provider than agentgateway looks it up under). Deleting a model's
   rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
   restarted; until then the instances that had read it keep refusing it.
-- **Images** use the actions `generate_image` for `/v1/images/generations` and `edit_image` for
-  multipart `/v1/images/edits`. Add both to the Cedar schema on upgrade. In the price list,
-  `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image.
-  An image table requires an exact size and quality match. Omitted values use the literal key
-  `auto`. The gateway check saves the rate and requested count (default one) and the companion
-  charges their product once on success. This assumes the provider bills all requested images
-  on success. Within one export, reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices. A positive reported cost suffices even without token counts. A zero cost requires positive token counts. A successful image report with no billable usage or applicable rate leaves that request uncharged and blocks further image calls for the model until the price list changes. Other APIs remain available. Across separate exports the first committed charge stands, even if a later duplicate supplies different usage.
-  The pinned gateway prices images from tokens. If a custom exporter omits token counts but
-  retains a positive cost, the saved per-image rate still applies. That gateway cost can
-  appear as a reconciliation shortfall because local charges are excluded from the comparison.
-- **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
-  `per_character = "0.000015"` in dollars. Use this only for character-billed models.
-  The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.
-  The provider cost ceiling does not apply to locally counted speech. A successful response charges the recorded input count at the rate recorded by the last allowed server
-  check. Failed requests are free. Duplicate reports cannot add a second charge.
-- **Transcription** at `/v1/audio/transcriptions` requires a multipart upload and one
-  `model` field. Configure `per_audio_minute` at the same rate in every token entry for that name and
-  `perAudioMinute` in the gateway catalog. Use providers that report duration. If the gateway reports zero or omits the cost, the companion
-  charges the reported duration using the saved minute rate.
-  Both audio paths refuse missing rates even without a price list.
+- **Images** use `generate_image` for `/v1/images/generations` and `edit_image` for multipart `/v1/images/edits`. Add both actions to the Cedar schema on upgrade. In the price list, `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image. An image table requires an exact match for size and quality, with omitted values defaulting to `auto`. The gateway records these options and the requested count (default one). On success, the service applies the current rate to all requested images. Within one export, a reported cost with positive token counts takes precedence. If a custom exporter omits those counts, the local image rate still applies and the gateway cost can appear as a reconciliation shortfall. Without an image table, the model needs token prices. A positive cost is enough even without token counts, while a zero cost requires positive token counts. An incomplete report leaves the request uncharged. Only a report identifying an unpriced provider under the current list can disable later token-billed image requests. Across exports, the first committed charge stands.
+- **Speech** at `/v1/audio/speech` uses `per_character = "0.000015"` in `[speech.<model>]` for character-billed models. The service multiplies the recorded Unicode scalar count by the rate in effect when a successful report arrives.
+- **Transcription** at `/v1/audio/transcriptions` requires a multipart upload with one `model` field. Set `per_audio_minute` in each token entry for that model and `perAudioMinute` in the gateway catalog. Providers can have different rates. A positive reported cost takes precedence. When the cost is zero or missing, the service uses `gen_ai.usage.audio_seconds` and the current rate for `gen_ai.provider.name`. Without a matching provider, all listed rates for the model must agree. Missing duration or ambiguous pricing leaves the report uncharged and logs an error. Both audio paths refuse missing rates even without a price list. Local calculations must fit in a signed 64-bit count of nanodollars. The $10,000 ceiling applies only to raw provider costs. Failed requests are free, and duplicates cannot add a second charge.
 
 - **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
   refuse the first request missing the required rate (403, `model_not_priced`). Add any models
@@ -886,7 +854,7 @@ was recorded under:
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
 | `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs used for billing are excluded. |
-| `companion_unpriced_model_reports_total` | `model` | Reports for token-billed actions with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
+| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price. Only reports checked against the current list can trigger a refusal. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |

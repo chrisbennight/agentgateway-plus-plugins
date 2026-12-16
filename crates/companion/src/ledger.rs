@@ -305,32 +305,24 @@ impl BudgetStage for LedgerBudgets {
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
         let kind = PriceKind::for_path(target.path);
-        let mut image_rate_nanos = None;
         let refusal = target.model.and_then(|model| {
             if matches!(target.path, "/v1/images/generations" | "/v1/images/edits") {
-                match self.prices.image_rate(model, target.image) {
-                    Ok(price) => {
-                        image_rate_nanos = price;
-                        None
-                    }
-                    Err(reason) => Some(*reason),
-                }
+                self.prices
+                    .check_image(model, target.image)
+                    .err()
+                    .map(|e| *e)
             } else {
                 self.prices.refusal(model, kind)
             }
         });
         if let Some(refusal) = refusal {
             return Ok(BudgetDecision {
-                audio_rate_nanos: None,
-                image_rate_nanos,
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
             });
         }
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
-                audio_rate_nanos: None,
-                image_rate_nanos,
                 verdict: Verdict::Allow,
                 budget_ids: None,
             });
@@ -343,10 +335,6 @@ impl BudgetStage for LedgerBudgets {
             .filter(|budget| budget.used_up())
             .max_by_key(|budget| budget.period_end);
         Ok(BudgetDecision {
-            image_rate_nanos,
-            audio_rate_nanos: target
-                .model
-                .and_then(|model| self.prices.audio_rate_nanos(model, kind)),
             verdict: match blocking {
                 None => Verdict::Allow,
                 Some(budget) => Verdict::Refuse(used_up(budget, now, &self.zone)),
@@ -393,6 +381,8 @@ pub struct Report {
     /// The token counts the report gives, if any.
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// The provider named in a media completion, if present.
+    pub provider: Option<String>,
     /// Where the cost comes from.
     pub source: PriceSource,
 }
@@ -459,7 +449,7 @@ struct NewCharge {
 
 /// The charge's first statement: for request ids `$1` with costs `$2` from the price sources
 /// `$3`, find each request's gateway allow and its last server allow, insert a `charges` row for
-/// those not yet charged, using the gateway version for local images and the server version otherwise, and return
+/// those not yet charged, using the completion list version $4 for local media, and return
 /// every matched request with whom it is charged to, its model, the budgets its server check
 /// recorded, and whether it was charged now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
@@ -469,7 +459,10 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
              matched AS (
                  SELECT i.request_id, i.cost_nanos,
                         CASE WHEN i.price_source IN ('transcription','image') THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
-                        a.team_id, a.org_id, a.model, s.budget_ids, CASE WHEN a.image_rate_nanos IS NOT NULL AND i.price_source='price_list' THEN a.price_version ELSE s.price_version END AS price_version
+                        a.team_id, a.org_id, a.model, s.budget_ids,
+                        CASE WHEN i.price_source = 'price_list' AND a.image_rate_nanos IS NOT NULL THEN a.price_version
+                             WHEN i.price_source = 'price_list' AND a.action IN ('speech','transcribe','generate_image','edit_image') THEN $4::text
+                             ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
@@ -509,16 +502,24 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
 /// requests inserted now add to the budgets. A request is charged only if the gateway check and
 /// at least one server check allowed it. Its cost is added to exactly the budgets its last
 /// allowed server check read, recorded with that check's decision, in the period (in `zone`) in
-/// which the request started (the time of its gateway allow), and records the price list version
-/// of the gateway check for local images or the last allowed server check otherwise. A budget added after the check is not charged, and a budget removed since
+/// which the request started (the time of its gateway allow). A budget added after the check
+/// is not charged, and a budget removed since
 /// is skipped. If the transaction fails, nothing is
 /// charged and the whole batch can be sent again.
 ///
-/// Nothing in one report can make the whole batch fail: costs are capped per request when they
-/// are parsed, running totals stop at the largest count rather than overflowing, a budget the
+/// Costs must fit the ledger. Running totals stop at the largest count rather than overflowing, a budget the
 /// code cannot read is skipped (its owner's checks are refused on the same budget), and a report
 /// whose request cannot be charged to anyone is counted as unmatched.
 pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<ChargeOutcome, Error> {
+    charge_with_version(pool, reports, zone, None).await
+}
+
+pub(crate) async fn charge_with_version(
+    pool: &Pool,
+    reports: &[Report],
+    zone: &Zone,
+    media_version: Option<&str>,
+) -> Result<ChargeOutcome, Error> {
     let (distinct, within_batch_duplicates) = distinct_reports(reports);
     let request_ids: Vec<&str> = distinct.keys().copied().collect();
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
@@ -534,7 +535,7 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     let transaction = client.transaction().await?;
     let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
     let rows = transaction
-        .query(&insert, &[&request_ids, &costs, &sources])
+        .query(&insert, &[&request_ids, &costs, &sources, &media_version])
         .await?;
     let mut new_charges = Vec::new();
     let mut outcome = ChargeOutcome {
@@ -693,11 +694,11 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action, a.input_characters, s.audio_rate_nanos, a.image_rate_nanos, a.image_count,
+            s.price_version, a.action, a.input_characters, a.image_size, a.image_quality, a.image_count, a.image_rate_nanos,
             EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
      FROM audit_log a
      JOIN LATERAL (
-         SELECT price_version, audio_rate_nanos FROM audit_log
+         SELECT price_version FROM audit_log
          WHERE request_id = a.request_id AND point = 'server' AND allowed
          ORDER BY id DESC LIMIT 1
      ) s ON true
@@ -708,10 +709,12 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
-    pub image_rate_nanos: Option<i64>,
+    /// Legacy approvals have a unit rate but no size or quality.
+    pub legacy_image_rate: Option<i64>,
+    pub image_size: Option<String>,
+    pub image_quality: Option<String>,
     pub image_count: Option<i64>,
     pub charged: bool,
-    pub audio_rate_nanos: Option<i64>,
     pub input_characters: Option<i64>,
     pub owners: Owners,
     pub model: Option<String>,
@@ -741,9 +744,10 @@ pub async fn callers_of(
             price_version: row.try_get(5)?,
             action: row.try_get(6)?,
             input_characters: row.try_get(7)?,
-            audio_rate_nanos: row.try_get(8)?,
-            image_rate_nanos: row.try_get(9)?,
+            image_size: row.try_get(8)?,
+            image_quality: row.try_get(9)?,
             image_count: row.try_get(10)?,
+            legacy_image_rate: row.try_get(11)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }

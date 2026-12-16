@@ -107,6 +107,7 @@ limit = "0.000005"
             stack.sql("SELECT sum(cost_nanos) FROM charges").trim(),
             (4500 * count).to_string()
         );
+        assert_eq!(stack.sql("SELECT count(*) FROM charges c JOIN audit_log a ON a.request_id=split_part(c.request_id, ':', 1) AND a.point='server' AND a.allowed AND c.price_version=a.price_version").trim(),count.to_string());
     }
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), socket.next())

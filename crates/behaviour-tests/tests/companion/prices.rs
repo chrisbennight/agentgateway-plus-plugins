@@ -427,7 +427,9 @@ async fn a_transcription_without_a_minute_rate_is_refused_from_the_first_request
     let prices = Arc::new(Prices::new(list(
         "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
               [tokens.openai.whisper-1]\ninput = \"0\"\noutput = \"0\"\n\
-              per_audio_minute = \"0.006\"\n",
+              per_audio_minute = \"0.006\"\n\
+              [tokens.custom.whisper-1]\ninput = \"0\"\noutput = \"0\"\n\
+              per_audio_minute = \"0.012\"\n",
     )));
     let server = Point::Server {
         label: "a-primary".to_owned(),

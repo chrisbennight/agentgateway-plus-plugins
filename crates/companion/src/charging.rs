@@ -8,9 +8,9 @@
 //! permanent, which would drop the export. Duplicates are harmless, because each request is
 //! charged once. Exports compressed with gzip, the collector's default, are accepted.
 //!
-//! A record with token counts but no cost is for a model agentgateway has no price for. Its model
-//! is recorded as unpriced, and refused from then on (see [`crate::prices`]); if that record
-//! cannot be written, the export is answered `UNAVAILABLE` too, so it is sent again.
+//! A token report without a cost can identify an unpriced model. Images require evidence
+//! of a provider mismatch before the service refuses later image calls (see [`crate::prices`]).
+//! If the service cannot save the refusal, it returns `UNAVAILABLE` so the collector retries.
 //!
 //! **KServe inference calls** pass through agentgateway unchanged, so it reads no token counts
 //! and reports no cost for them. Their access log record is still exported when the request
@@ -133,16 +133,23 @@ impl LogsService for Receiver {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
                     continue;
                 };
+                let rate = caller.legacy_image_rate.or_else(|| {
+                    self.prices.image_nanos(
+                        caller.model.as_deref()?,
+                        caller.image_size.as_deref()?,
+                        caller.image_quality.as_deref()?,
+                    )
+                });
                 let token_usage =
                     report.input_tokens.unwrap_or(0) > 0 || report.output_tokens.unwrap_or(0) > 0;
                 if let Ok(Some(cost_nanos)) = reported
-                    && (token_usage || caller.image_rate_nanos.is_none() && cost_nanos > 0)
+                    && (token_usage || rate.is_none() && cost_nanos > 0)
                 {
                     parsed.reports.push(Report {
                         cost_nanos,
                         ..report
                     });
-                } else if let Some(rate) = caller.image_rate_nanos {
+                } else if let Some(rate) = rate {
                     let cost = caller.image_count.and_then(|count| rate.checked_mul(count));
                     if let Some(cost_nanos) = cost {
                         parsed.reports.push(Report {
@@ -193,14 +200,21 @@ impl LogsService for Receiver {
                     parsed.reports.push(report);
                     continue;
                 }
-                let cost = caller.audio_rate_nanos.and_then(|rate| match duration {
-                    Some(nanos) => i64::try_from(
-                        (i128::from(nanos) * i128::from(rate) + 30_000_000_000) / 60_000_000_000,
-                    )
-                    .ok()
-                    .filter(|cost| *cost <= crate::money::MAX_COST_PER_REQUEST_NANOS),
-                    // Both factors are local. The ceiling on provider reports does not apply.
-                    None => rate.checked_mul(caller.input_characters?),
+                let cost = caller.model.as_deref().and_then(|model| match duration {
+                    Some(nanos) => {
+                        let rate = self
+                            .prices
+                            .minute_nanos(model, report.provider.as_deref())?;
+                        i64::try_from(
+                            (i128::from(nanos) * i128::from(rate) + 30_000_000_000)
+                                / 60_000_000_000,
+                        )
+                        .ok()
+                    }
+                    None => self
+                        .prices
+                        .character_nanos(model)?
+                        .checked_mul(caller.input_characters?),
                 });
                 if let Some(cost_nanos) = cost {
                     parsed.reports.push(Report {
@@ -210,7 +224,7 @@ impl LogsService for Receiver {
                 } else {
                     tracing::error!(
                         request_id = id,
-                        "audio charge missing a rate or count, or above the cost limit"
+                        "audio charge lacks an unambiguous rate or usage count, or exceeds ledger capacity"
                     );
                     self.metrics.count_reports(ReportOutcome::Rejected, 1);
                 }
@@ -231,7 +245,14 @@ impl LogsService for Receiver {
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
-        match ledger::charge(&self.pool, &parsed.reports, &self.zone).await {
+        match ledger::charge_with_version(
+            &self.pool,
+            &parsed.reports,
+            &self.zone,
+            self.prices.version(),
+        )
+        .await
+        {
             Ok(outcome) => {
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(
@@ -306,7 +327,7 @@ impl Receiver {
             .clone()
             .filter_map(|(report, caller)| {
                 // Preserve token metrics for actions billed in other units.
-                if caller.image_rate_nanos.is_some()
+                if caller.legacy_image_rate.is_some()
                     || matches!(
                         caller.action.as_deref(),
                         Some("speech" | "transcribe" | "infer")
@@ -320,7 +341,13 @@ impl Receiver {
                         caller.action.as_deref(),
                         Some("edit_image" | "generate_image")
                     ) {
-                        if report.source != PriceSource::Image {
+                        // A missing cost alone cannot establish a configuration error.
+                        if report.source != PriceSource::Image
+                            || !self.prices.image_provider_unpriced(
+                                caller.model.as_deref()?,
+                                report.provider.as_deref()?,
+                            )
+                        {
                             return None;
                         }
                         PriceKind::Images
@@ -506,7 +533,13 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.rejected += 1;
             continue;
         }
+        let provider = || {
+            string_attribute(&record.attributes, "gen_ai.provider.name")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        };
         let audio = || Report {
+            provider: provider(),
             request_id: request_id.to_owned(),
             input_tokens: count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE),
             output_tokens: count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE),
@@ -547,6 +580,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                         input_tokens,
                         output_tokens,
                         source: PriceSource::Image,
+                        provider: provider(),
                         ..Report::default()
                     },
                     if path == "/v1/images/edits" {
@@ -615,6 +649,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                         input_tokens,
                         output_tokens,
                         source: PriceSource::CostReport,
+                        provider: None,
                     });
                 } else if is_successful_inference(&record.attributes) {
                     parsed.inference.push(request_id.to_owned());
@@ -631,6 +666,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                     cost_nanos,
                     input_tokens,
                     output_tokens,
+                    provider: None,
                     source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
                         == Some(crate::prices::TRANSCRIPTION_PATH)
                     {
@@ -982,6 +1018,7 @@ mod tests {
                 input_tokens: Some(5),
                 output_tokens: None,
                 source: PriceSource::CostReport,
+                provider: None,
             }]
         );
         assert_eq!(parsed.reports[0].input_tokens, Some(11));

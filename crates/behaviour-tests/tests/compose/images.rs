@@ -74,6 +74,13 @@ async fn image_rates_and_reported_usage_are_charged_once() {
         .expect("token edit");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-mock-binary-sample"], "intact");
+    assert_eq!(
+        stack
+            .sql("SELECT count(image_rate_nanos) FROM audit_log")
+            .trim(),
+        "0"
+    );
+    assert_eq!(stack.sql("SELECT image_size, image_quality, image_count FROM audit_log WHERE point='gateway' AND action='generate_image' AND allowed AND model='general-chat'").trim(),"1024x1024|standard|2");
     sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\nedit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
     assert_eq!(stack.sql("SELECT sum(u.spent_nanos) FROM budget_usage u JOIN budgets b ON b.id=u.budget_id WHERE b.owner_kind='team' AND b.owner_id='ml-platform'").trim(),"130004000");
     assert_eq!(stack.sql("SELECT action,status FROM audit_log WHERE point='gateway' AND NOT allowed ORDER BY action,status").trim(),"edit_image|401\ngenerate_image|401\ngenerate_image|403");

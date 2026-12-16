@@ -68,6 +68,12 @@ async fn audio_is_charged_after_success_and_missing_rates_are_refused() {
             assert!(body.contains("model_not_priced"));
         }
     }
+    assert_eq!(
+        stack
+            .sql("SELECT count(audio_rate_nanos) FROM audit_log")
+            .trim(),
+        "0"
+    );
     // Three Unicode scalar values, and twelve seconds at $0.006 per minute.
     sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action", "speech|45000|price_list\ntranscribe|1200000|cost_report").await;
     assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('speech','transcribe')").trim(),"2");

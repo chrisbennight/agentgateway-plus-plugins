@@ -183,7 +183,7 @@ async fn the_charge_finds_gateway_allows_by_index_on_a_filled_ledger() {
     let plan: Vec<String> = client
         .query(
             &format!("EXPLAIN {}", companion::ledger::CHARGE_INSERT),
-            &[&ids, &costs, &sources],
+            &[&ids, &costs, &sources, &None::<&str>],
         )
         .await
         .expect("plan")
