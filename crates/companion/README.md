@@ -960,8 +960,10 @@ The Apple M6 host (12 cores) had a one-minute load average of 2.66 before the bu
 with 13 to 21 during the [earlier busy run](#earlier-measurements). This was still a shared
 machine. Docker 29.5.2 ran in Colima with 8 CPUs and 12.5 GB of memory. Both
 implementations used the same load generator, instant fake model, two agentgateway 1.8.1
-instances, PostgreSQL 19, four audit writers and a pool of 48 database connections. In both
-cases the gateways sent cost reports directly to the service, bypassing the collector.
+instances, PostgreSQL 19 and four audit writers. The prototype shared up to 48 database
+connections across checks, audit writes and charges. The companion had separate pools of up
+to 48 general connections, eight for audit writes and four for charges. In both cases the
+gateways sent cost reports directly to the service, bypassing the collector.
 
 Run from the repository root with Docker Compose and cosign available. Use dedicated
 Compose project names. The scripts remove those projects and their volumes.
@@ -990,12 +992,16 @@ time is the separate `pg_test_fsync` measurement of a single `fdatasync` call.
 | Companion with Cedar | 6,524 | 8.55 / 33.47 ms | 7.65 / 31.29 ms | 6.85 / 5.52 | 0.207 ms |
 
 **Startup and storage.** With Cedar, the first 20 seconds at 32 concurrent requests returned
-102,985 successes and three bursts of 32 HTTP 403s. Before the first measured window, eight
-audit batches took over 500 ms. Checks wait for those writes and the gateway waits only
-300 ms for a check. The counts are consistent with timeouts, but do not identify the cause of
-each refusal. The audit log recorded only allows. During the measured 64-client window the
-median audit write took about 1.4 ms with or without Cedar and no batch exceeded 250 ms
-(from the service's histogram). Check startup separately before admitting traffic. Monitor
+102,985 successes and three bursts of 32 HTTP 403s. By the first histogram snapshot, eight
+audit batches had taken over 500 ms. Checks wait for those writes and the gateway waits only
+300 ms for a check. The audit log recorded only allows. The counts are consistent with
+timeouts, but do not identify the cause of each refusal.
+
+The benchmark starts the timer for the first histogram snapshot before launching the load
+container. The generator starts its own timer after setup. The interval between snapshots
+can therefore include part of the warm-up and extend beyond the 30-second measurement.
+For the 64-client runs the snapshots showed a median audit batch time of about 1.4 ms
+with or without Cedar and no batch over 250 ms. Check startup separately before admitting traffic. Monitor
 gateway refusals as well as audit write latency, especially when PostgreSQL is
 [allocating new log files](../../docs/ledger-prototype.md#findings-along-the-way).
 
@@ -1057,8 +1063,9 @@ we repeated the standard runs with Cedar before the prototype. At 64 clients the
 was 59,988 requests/s (0.98 ms median, 2.72 ms at the 99th percentile). The companion
 managed 4,609 requests/s with 9.31 / 63.70 ms added and 136 HTTP 403s. With Cedar it managed
 2,677 requests/s with 16.21 / 121.33 ms added and 120 HTTP 403s. Both missed the target.
-Both recorded only allows in their audit logs. Eight audit batches exceeded 250 ms in each
-of those 64-client windows.
+Both recorded only allows in their audit logs. Each pair of 64-client histogram snapshots
+showed eight audit batches over 250 ms. The snapshots cannot establish how many occurred
+during the timed requests.
 
 Host load rose from 6.08 before the baseline to 12.22 before the prototype, with VM load
 reaching 15.29. Another Compose test was active when the run ended. Even the unchanged
