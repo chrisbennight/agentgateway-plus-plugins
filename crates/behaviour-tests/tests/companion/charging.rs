@@ -797,6 +797,14 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         ])))
         .await
         .expect("ignore incomplete audio reports");
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            passthrough_record(&id(3), "/v1/audio/transcriptions", 200),
+            99,
+            99,
+        )])))
+        .await
+        .expect("ignore unrelated audio tokens");
     let mut wrong_path = passthrough_record(&id(3), "/v1/audio/transcriptions", 200);
     wrong_path
         .attributes
