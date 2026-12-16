@@ -116,12 +116,17 @@ impl LogsService for Receiver {
             );
         }
         if !parsed.images.is_empty() {
-            let ids: Vec<_> = parsed.images.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: Vec<_> = parsed
+                .images
+                .iter()
+                .map(|(report, _)| report.request_id.as_str())
+                .collect();
             let callers = ledger::callers_of(&self.pool, &ids)
                 .await
                 .map_err(|error| self.retry(ids.len(), "find image callers for", &error))?;
-            for (id, reported) in parsed.images {
-                let Some(caller) = callers.get(&id).filter(|c| {
+            for (report, reported) in parsed.images {
+                let id = report.request_id.as_str();
+                let Some(caller) = callers.get(id).filter(|c| {
                     matches!(c.action.as_deref(), Some("generate_image" | "edit_image"))
                 }) else {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
@@ -131,10 +136,9 @@ impl LogsService for Receiver {
                     let cost = caller.image_count.and_then(|count| rate.checked_mul(count));
                     if let Some(cost_nanos) = cost {
                         parsed.reports.push(Report {
-                            request_id: id,
                             cost_nanos,
                             source: PriceSource::PriceList,
-                            ..Report::default()
+                            ..report
                         });
                     } else {
                         self.metrics.count_reports(ReportOutcome::Rejected, 1);
@@ -143,30 +147,35 @@ impl LogsService for Receiver {
                             "missing image count or charge exceeds the accounting limit"
                         );
                     }
-                } else if let Some(report) = reported {
-                    parsed.reports.push(report);
+                } else if let Some(cost_nanos) = reported {
+                    parsed.reports.push(Report {
+                        cost_nanos,
+                        ..report
+                    });
                 } else {
                     self.metrics.count_reports(ReportOutcome::WithoutCost, 1);
-                    parsed.tokens_only.push(Report {
-                        request_id: id,
-                        ..Report::default()
-                    });
+                    parsed.tokens_only.push(report);
                 }
             }
         }
         if !parsed.audio.is_empty() {
-            let ids: Vec<_> = parsed.audio.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: Vec<_> = parsed
+                .audio
+                .iter()
+                .map(|(report, _)| report.request_id.as_str())
+                .collect();
             let callers = ledger::callers_of(&self.pool, &ids)
                 .await
                 .map_err(|error| self.retry(ids.len(), "find audio callers for", &error))?;
-            for (id, duration) in parsed.audio {
+            for (report, duration) in parsed.audio {
+                let id = report.request_id.as_str();
                 let action = if duration.is_some() {
                     "transcribe"
                 } else {
                     "speech"
                 };
                 let Some(caller) = callers
-                    .get(&id)
+                    .get(id)
                     .filter(|c| c.action.as_deref() == Some(action))
                 else {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
@@ -183,10 +192,8 @@ impl LogsService for Receiver {
                 });
                 if let Some(cost_nanos) = cost {
                     parsed.reports.push(Report {
-                        request_id: id.to_owned(),
                         cost_nanos,
-                        source: PriceSource::PriceList,
-                        ..Report::default()
+                        ..report
                     });
                 } else {
                     tracing::error!(
@@ -270,18 +277,21 @@ impl Receiver {
         let mut callers = ledger::callers_of(&self.pool, &ids)
             .await
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
-        // Missing token cost is immaterial when this action uses another billing unit.
-        callers.retain(|_, caller| {
-            caller.image_rate_nanos.is_none()
-                && !matches!(
-                    caller.action.as_deref(),
-                    Some("speech" | "transcribe" | "infer")
-                )
-        });
+        // A committed charge supersedes incomplete records, including on export retries.
+        callers.retain(|_, caller| !caller.charged);
         let unpriced: Vec<UnpricedReport> = reports
             .iter()
             .filter_map(|report| {
                 let caller = callers.get(report.request_id.as_str())?;
+                // Preserve token metrics for actions billed in other units.
+                if caller.image_rate_nanos.is_some()
+                    || matches!(
+                        caller.action.as_deref(),
+                        Some("speech" | "transcribe" | "infer" | "realtime")
+                    )
+                {
+                    return None;
+                }
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
                     kind: PriceKind::Tokens,
@@ -441,8 +451,9 @@ pub struct Parsed {
     /// request from the price list.
     pub inference: Vec<String>,
     /// Speech has no duration. Transcription carries the reported nanoseconds of audio.
-    pub audio: Vec<(String, Option<i64>)>,
-    pub images: Vec<(String, Option<Report>)>,
+    pub audio: Vec<(Report, Option<i64>)>,
+    /// Successful images and the reported token cost, when available.
+    pub images: Vec<(Report, Option<i64>)>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -463,9 +474,16 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.rejected += 1;
             continue;
         }
+        let audio = || Report {
+            request_id: request_id.to_owned(),
+            input_tokens: count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE),
+            output_tokens: count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE),
+            source: PriceSource::PriceList,
+            ..Report::default()
+        };
         if string_attribute(&record.attributes, PATH_ATTRIBUTE) == Some("/v1/audio/speech") {
             if successful_status(&record.attributes) {
-                parsed.audio.push((request_id.to_owned(), None));
+                parsed.audio.push((audio(), None));
             } else {
                 parsed.without_cost += 1;
             }
@@ -491,15 +509,17 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                     Cost::Number(s) => parse_dollars(&s).ok(),
                     _ => None,
                 }
-                .filter(|_| input_tokens.is_some() || output_tokens.is_some())
-                .map(|cost_nanos| Report {
-                    request_id: request_id.to_owned(),
-                    cost_nanos,
-                    input_tokens,
-                    output_tokens,
-                    source: PriceSource::Image,
-                });
-                parsed.images.push((request_id.to_owned(), report));
+                .filter(|_| input_tokens.is_some() || output_tokens.is_some());
+                parsed.images.push((
+                    Report {
+                        request_id: request_id.to_owned(),
+                        input_tokens,
+                        output_tokens,
+                        source: PriceSource::Image,
+                        ..Report::default()
+                    },
+                    report,
+                ));
             } else {
                 parsed.without_cost += 1;
             }
@@ -523,8 +543,11 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 _ => None,
             };
             if let Some(duration) = duration {
-                parsed.audio.push((request_id.to_owned(), Some(duration)));
+                parsed.audio.push((audio(), Some(duration)));
             } else {
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    parsed.tokens_only.push(audio());
+                }
                 tracing::error!(
                     request_id,
                     "transcription report has neither a cost nor a usable duration"
@@ -768,7 +791,17 @@ mod tests {
             passthrough_record(A, "/v1/audio/speech", 200),
             passthrough_record(B, "/v1/audio/speech", 503),
         ]);
-        assert_eq!(parsed.audio, [(A.to_owned(), None)]);
+        assert_eq!(
+            parsed.audio,
+            [(
+                Report {
+                    request_id: A.to_owned(),
+                    source: PriceSource::PriceList,
+                    ..Report::default()
+                },
+                None
+            )]
+        );
         assert_eq!(parsed.without_cost, 1);
         assert!(parsed.reports.is_empty());
     }

@@ -426,11 +426,7 @@ where
 
         // Do not scan an upload for a caller who has not passed identity checks.
         let mut upload;
-        let input = if input.point == Point::Gateway
-            && matches!(
-                input.path.as_str(),
-                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
-            ) {
+        let input = if input.needs_upload() {
             if let Some(refusal) = blocked {
                 return Ok(Answer::Refuse(refusal));
             }

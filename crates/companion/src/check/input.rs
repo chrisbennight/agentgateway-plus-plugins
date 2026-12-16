@@ -158,6 +158,14 @@ impl ImageOptions {
 }
 
 impl CheckInput {
+    pub(super) fn needs_upload(&self) -> bool {
+        self.point == Point::Gateway
+            && matches!(
+                self.path.as_str(),
+                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
+            )
+    }
+
     pub fn read(request: &CheckRequest) -> Result<Self, InputError> {
         let attributes = request.attributes.as_ref();
         let context = |key: &str| {

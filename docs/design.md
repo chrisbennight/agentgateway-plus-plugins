@@ -247,7 +247,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     `per_audio_minute`, in dollars per minute of input audio, for transcription models that
     report the audio's length rather than tokens (such as `whisper-1`); the configuration check
     requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
-    applies to duration reports. Both checks require a consistent minute rate for a model.\n    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
+    applies to duration reports. Both checks require a consistent minute rate for a model.
+    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
   - **Image generation and editing** use the requested size, quality and count when a model
     has an image table. The gateway check saves the matched unit rate and count. Success
     charges those units once under that price version, even after a restart. The fallback for
@@ -717,6 +718,17 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Realtime.** The companion accepts a WebSocket at /v1/realtime after sign-in,
+  Cedar decisions for the gateway and server, and a budget check. It charges each
+  completed response and enforces the session deadline (compose::realtime).
+- **Images.** JSON generation at /v1/images/generations and multipart editing at
+  /v1/images/edits require sign-in, Cedar approval at both checks and remaining budget.
+  Successful responses use the configured per-image rate or reported token cost
+  (compose::images).
+- **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
+  sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
+  server check. Successful speech is billed by input characters. Transcription uses the
+  reported cost or the reported duration at the saved minute rate (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions

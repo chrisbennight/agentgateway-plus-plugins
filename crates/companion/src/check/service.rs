@@ -29,11 +29,16 @@ const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct CheckService<I, P, B, A> {
     pipeline: Arc<Pipeline<I, P, B, A>>,
     metrics: Arc<Metrics>,
+    upload_bytes: tokio::sync::Semaphore,
 }
 
 impl<I, P, B, A> CheckService<I, P, B, A> {
     pub fn new(pipeline: Arc<Pipeline<I, P, B, A>>, metrics: Arc<Metrics>) -> Self {
-        Self { pipeline, metrics }
+        Self {
+            pipeline,
+            metrics,
+            upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
+        }
     }
 
     /// The service, ready to add to a tonic server.
@@ -70,9 +75,28 @@ where
                 ))));
             }
         };
+        // Drop text and other metadata before waiting on identity and policy services.
+        let upload = input.needs_upload().then_some(request.into_inner());
+        // Bound decoded uploads retained during slow authorizations. Never queue with
+        // the body in memory waiting for another upload to finish.
+        let _permit = if let Some(raw) = &upload {
+            let bytes = raw
+                .attributes
+                .as_ref()
+                .and_then(|a| a.request.as_ref())
+                .and_then(|r| r.http.as_ref())
+                .map_or(0, |h| h.raw_body.len());
+            Some(
+                self.upload_bytes
+                    .try_acquire_many(u32::try_from(bytes).unwrap_or(u32::MAX))
+                    .map_err(|_| Status::resource_exhausted("upload capacity reached"))?,
+            )
+        } else {
+            None
+        };
         let mut outcome = self
             .pipeline
-            .check_request(&input, SystemTime::now(), Some(request.into_inner()))
+            .check_request(&input, SystemTime::now(), upload)
             .await;
         // Realtime has one fixed upstream. Run its server check here, before the
         // exact route hands the socket to the companion. Never select an AI route.
@@ -222,6 +246,31 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
 #[cfg(test)]
 mod tests {
     use super::parse_fields;
+
+    #[tokio::test]
+    async fn image_options_after_the_file_are_checked() {
+        let ty = "multipart/form-data; boundary=part";
+        for (extra, valid) in [
+            ("", true),
+            (
+                "--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n3\r\n",
+                false,
+            ),
+        ] {
+            let form = format!(
+                "--part\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x\"\r\n\r\nxyz\r\n--part\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nart\r\n--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n2\r\n{extra}--part--\r\n"
+            );
+            let fields = parse_fields(ty, form.into_bytes()).await;
+            assert_eq!(fields.is_some(), valid);
+            if let Some(fields) = fields {
+                let options =
+                    crate::check::input::ImageOptions::read(&fields).expect("valid options");
+                assert_eq!(options.count, 2);
+                assert_eq!(options.size, "auto");
+                assert_eq!(options.quality, "auto");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn multipart_needs_one_unambiguous_model() {
