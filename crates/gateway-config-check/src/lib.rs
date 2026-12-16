@@ -2184,6 +2184,8 @@ mod tests {
             "host: keycloak:8080\n                policies: {backendTLS: {}}",
         );
         assert!(settings(&secure).is_empty());
+        assert!(settings(&secure.replace("/realms/agw-plus", "/realms/team@west")).is_empty());
+        assert!(!settings(&secure.replace("keycloak:8080", "user@keycloak:8080")).is_empty());
         for host in ["false", "true"] {
             let tls = format!("backendTLS: {{insecure: false, insecureHost: {host}}}");
             assert_eq!(
@@ -2203,7 +2205,10 @@ mod tests {
     fn literal_gateway_and_server_names_are_not_policies_or_expressions() {
         let labels = EXAMPLE
             .replace("otel-collector:4317", "otel-jwt-collector:4317")
-            .replace("team: ml-platform", "team: group-jwt-primary")
+            .replace(
+                "team: ml-platform",
+                "team: group-jwt-primary\n          authorization: group-jwt-primary",
+            )
             .replace(
                 "agw_plus.api_key.team: 'apiKey.team'",
                 "agw_plus.api_key.team: \"jwt.sub + '-jwt-user' + apiKey.jwt // jwt.rawToken\"",
@@ -2338,7 +2343,9 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_sign_in_audience_points_to_the_gateway_once() {
+    fn missing_sign_in_settings_point_to_the_gateway_once() {
+        let missing = edit("      issuer: http://keycloak:8080/realms/agw-plus", "", 0);
+        assert_eq!(settings(&missing), ["gateways.default.jwtAuth.issuer"]);
         let text = edit(
             "      audiences: [\"http://127.0.0.1:3000\", agw-plus-gateway]",
             "",

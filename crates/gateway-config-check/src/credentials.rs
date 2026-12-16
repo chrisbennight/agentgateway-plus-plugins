@@ -28,11 +28,12 @@ fn issuer(gateway: &Yaml) -> Option<&str> {
 /// route. Report a missing sign-in setting once, regardless of exchange count.
 fn check_sign_in(
     gateways: &[(&Yaml, &Yaml)],
-    issuer: &str,
+    issuer: Option<&str>,
     target: &str,
     base: &str,
     problems: &mut Vec<Problem>,
-) {
+) -> bool {
+    let mut missing = false;
     for (name, gateway) in gateways {
         let name = name.as_str().unwrap_or("(non-text)");
         let Some(entries) = providers(gateway) else {
@@ -53,11 +54,14 @@ fn check_sign_in(
                 format!("gateways.{name}.jwtAuth")
             };
             let issue = match provider["issuer"].as_str() {
-                None => problem(
-                    &format!("{path}.issuer"),
-                    "specify the sign-in issuer".to_owned(),
-                ),
-                Some(id) if id != issuer => continue,
+                None | Some("") => {
+                    missing = true;
+                    problem(
+                        &format!("{path}.issuer"),
+                        "specify the sign-in issuer".to_owned(),
+                    )
+                }
+                Some(id) if Some(id) != issuer => continue,
                 _ => match provider["audiences"].as_vec() {
                     Some(list)
                         if !list.is_empty()
@@ -85,6 +89,7 @@ fn check_sign_in(
             }
         }
     }
+    missing
 }
 
 /// Offline validation cannot discover arbitrary token endpoints. Accept a direct
@@ -102,7 +107,8 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
     };
     if !matches!(uri.scheme_str(), Some("http" | "https"))
         || uri.query().is_some()
-        || issuer.contains(['@', '#', '%', '\\'])
+        || authority.as_str().contains('@')
+        || issuer.contains(['#', '%', '\\'])
         || uri.path().split('/').any(|s| matches!(s, "." | ".."))
         || !host.eq_ignore_ascii_case(authority.as_str())
         || !exchange["service"].is_badvalue()
@@ -150,14 +156,6 @@ pub(super) fn check_exchange(
             .and_then(|(_, g)| issuer(g))
             .filter(|id| gateways.iter().all(|(_, g)| issuer(g) == Some(*id))),
     };
-    if !common.is_some_and(|id| targets_issuer(exchange, id)) {
-        problems.push(problem(
-            &base,
-            "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
-             Shared routes require one common issuer"
-                .to_owned(),
-        ));
-    }
     let source = &exchange["subjectToken"]["source"];
     if source.as_hash().is_none_or(|fields| fields.len() != 1)
         || source["expression"].as_str() != Some(VERIFIED_SUBJECT)
@@ -169,18 +167,27 @@ pub(super) fn check_exchange(
     }
     // RFC 8693 allows multiple targets through either audience or resource.
     // A second target would let one server use the token at another.
-    match exchange["audiences"].as_vec().map(Vec::as_slice) {
+    let missing_issuer = match exchange["audiences"].as_vec().map(Vec::as_slice) {
         Some([Yaml::String(value)])
             if !value.is_empty() && !value.contains(char::is_whitespace) =>
         {
-            if let Some(id) = common {
-                check_sign_in(gateways, id, value, &base, problems);
-            }
+            check_sign_in(gateways, common, value, &base, problems)
         }
-        _ => problems.push(problem(
-            &format!("{base}.audiences"),
-            "specify exactly one exchange audience".to_owned(),
-        )),
+        _ => {
+            problems.push(problem(
+                &format!("{base}.audiences"),
+                "specify exactly one exchange audience".to_owned(),
+            ));
+            false
+        }
+    };
+    if !missing_issuer && !common.is_some_and(|id| targets_issuer(exchange, id)) {
+        problems.push(problem(
+            &base,
+            "use the sign-in issuer's host, port and realm with verified TLS for HTTPS. \
+             Shared routes require one common issuer"
+                .to_owned(),
+        ));
     }
     for field in ["resources", "additionalParams"] {
         if !exchange[field].is_badvalue() {
@@ -216,6 +223,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             {
                 return false;
             }
+            ["gateways", _, "apiKey", "keys", _, "metadata", ..] => return false,
             _ => {}
         }
         // Only expression-bearing settings in the supported configuration can
