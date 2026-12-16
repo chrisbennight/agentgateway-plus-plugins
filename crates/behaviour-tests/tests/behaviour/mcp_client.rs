@@ -157,6 +157,14 @@ impl<'a> McpClient<'a> {
     /// Starts a session: `initialize`, then `notifications/initialized`. Fails the test unless
     /// the gateway accepts both and hands out a session id.
     pub async fn connect(gateway: &'a Gateway, token: Option<&str>) -> Self {
+        Self::connect_with_answers(gateway, token).await.0
+    }
+
+    /// Keep both replies so tests can check the whole handshake for disclosure.
+    pub async fn connect_with_answers(
+        gateway: &'a Gateway,
+        token: Option<&str>,
+    ) -> (Self, [Answer; 2]) {
         let mut client = Self::new(gateway, token);
         let answer = client.initialize().await;
         assert_eq!(
@@ -179,7 +187,7 @@ impl<'a> McpClient<'a> {
             "initialized notification: {}",
             notified.body
         );
-        client
+        (client, [answer, notified])
     }
 
     /// Sends `initialize` and keeps the session id the gateway hands out.

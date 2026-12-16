@@ -130,6 +130,13 @@ impl Gateway {
         Self::launch(Configuration::Text(config.to_owned()), files, &[]).await
     }
 
+    /// Like [`Gateway::start`] (which adds the readiness and stats addresses), with each of
+    /// `files` written into the configuration directory, at a path relative to
+    /// `/etc/agentgateway` inside the container, for settings that read files, such as secrets.
+    pub async fn start_with_files(config: Value, files: &[(&str, &[u8])]) -> Result<Self> {
+        Self::launch(Configuration::Json(config), files, &[]).await
+    }
+
     async fn launch(
         config: Configuration,
         files: &[(&str, &[u8])],

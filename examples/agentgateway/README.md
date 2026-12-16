@@ -123,8 +123,10 @@ written-out `frontendPolicies.http.maxBufferSize` or a gateway check model entry
 that marks a body over it, an admin address
 that is not loopback, MCP or A2A settings, and (for good, also once MCP is served)
 agentgateway's own MCP access rules and any logging, tracing, or metrics expression that reads an
-MCP tool call's arguments or result (or the request or response body), and environment
-references such as `${NAME}`, which agentgateway would replace before reading the file. Given our price list (`--prices FILE`), it also
+MCP tool call's arguments or result (or the request or response body), environment
+references such as `${NAME}`, which agentgateway would replace before reading the file, and
+forwarding the caller's own token (`backendAuth.passthrough`), or a stored key not read from a
+file (or sent to an MCP server without verified HTTPS). Given our price list (`--prices FILE`), it also
 refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
 entry that differs, so the prices agentgateway charges are the list's. The Compose stack
 ([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
