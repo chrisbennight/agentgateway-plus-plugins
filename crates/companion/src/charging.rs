@@ -162,9 +162,7 @@ impl LogsService for Receiver {
                     tracing::warn!(request_id = id, "invalid image cost");
                 } else {
                     self.metrics.count_reports(ReportOutcome::WithoutCost, 1);
-                    if token_usage {
-                        parsed.tokens_only.push(report);
-                    }
+                    parsed.tokens_only.push(report);
                 }
             }
         }
@@ -316,7 +314,17 @@ impl Receiver {
                 }
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
-                    kind: PriceKind::Tokens,
+                    kind: if matches!(
+                        caller.action.as_deref(),
+                        Some("edit_image" | "generate_image")
+                    ) {
+                        if report.source != PriceSource::Image {
+                            return None;
+                        }
+                        PriceKind::Images
+                    } else {
+                        PriceKind::Tokens
+                    },
                     request_id: report.request_id.clone(),
                     price_version: caller.price_version.clone(),
                 })

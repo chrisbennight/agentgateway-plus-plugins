@@ -211,7 +211,7 @@ role = "admin"                # or "viewer"
 | AuthZEN | Sent |
 |---|---|
 | subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
-| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
@@ -609,7 +609,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   An image table requires an exact size and quality match. Omitted values use the literal key
   `auto`. The gateway check saves the rate and requested count (default one) and the companion
   charges their product once on success. This assumes the provider bills all requested images
-  on success. Reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply.
+  on success. Reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply. A successful image report with no billable usage or applicable rate leaves that request uncharged and blocks further image calls for the model until the price list changes. Other APIs remain available.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.

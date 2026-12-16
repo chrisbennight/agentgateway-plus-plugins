@@ -924,11 +924,25 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
             (id(5), 3_000_000, "cost_report".into())
         ]
     );
+    let rows = client
+        .query(
+            "SELECT price_kind FROM unpriced_models WHERE model='art'",
+            &[],
+        )
+        .await
+        .expect("missing prices");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "images");
     assert!(
-        client
-            .query("SELECT model FROM unpriced_models", &[])
-            .await
-            .expect("missing prices")
-            .is_empty()
+        receiver
+            .prices
+            .refusal("art", companion::prices::PriceKind::Tokens)
+            .is_none()
+    );
+    assert!(
+        receiver
+            .prices
+            .refusal("art", companion::prices::PriceKind::Images)
+            .is_some()
     );
 }
