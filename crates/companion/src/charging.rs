@@ -240,10 +240,18 @@ impl Receiver {
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
         // A committed charge supersedes incomplete records, including on export retries.
         callers.retain(|_, caller| !caller.charged);
-        let unpriced: Vec<UnpricedReport> = reports
-            .iter()
-            .filter_map(|report| {
-                let caller = callers.get(report.request_id.as_str())?;
+        let matched = reports.iter().filter_map(|report| {
+            let caller = callers.get(report.request_id.as_str())?;
+            if report.source == PriceSource::Transcription
+                && caller.action.as_deref() != Some("transcribe")
+            {
+                return None;
+            }
+            Some((report, caller))
+        });
+        let unpriced: Vec<UnpricedReport> = matched
+            .clone()
+            .filter_map(|(report, caller)| {
                 // Preserve token metrics for actions billed in other units.
                 if matches!(
                     caller.action.as_deref(),
@@ -263,15 +271,13 @@ impl Receiver {
             .record_unpriced(&self.pool, &unpriced, &self.metrics)
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
-        for report in reports {
-            if let Some(caller) = callers.get(report.request_id.as_str()) {
-                self.metrics.count_tokens(
-                    &caller.owners,
-                    &caller.model,
-                    report.input_tokens,
-                    report.output_tokens,
-                );
-            }
+        for (report, caller) in matched {
+            self.metrics.count_tokens(
+                &caller.owners,
+                &caller.model,
+                report.input_tokens,
+                report.output_tokens,
+            );
         }
         Ok(())
     }
@@ -477,7 +483,10 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 parsed.audio.push((audio(), Some(duration)));
             } else {
                 if input_tokens.is_some() || output_tokens.is_some() {
-                    parsed.tokens_only.push(audio());
+                    parsed.tokens_only.push(Report {
+                        source: PriceSource::Transcription,
+                        ..audio()
+                    });
                 }
                 tracing::error!(
                     request_id,

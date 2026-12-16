@@ -539,14 +539,14 @@ frontendPolicies:
 - Charging uses a connection pool of its own (`database.charge_pool_size`), so a burst of checks
   cannot keep cost reports from being charged, nor a burst of reports keep checks waiting.
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
-  a cost that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
+  a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
   is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech ignores the provider cost field entirely, including malformed values. Only the saved character rate determines its charge.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
   price list version its request's last allowed server check recorded (`charges.price_version`).
-- A record with token counts but no cost, for a request a server check allowed, is for a model
+- A record with token counts but no cost, for a token-billed request a server check allowed, is for a model
   agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
   that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
 - **KServe inference calls** are passed through unchanged, so agentgateway reads no token counts
@@ -871,7 +871,7 @@ was recorded under:
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs are excluded. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs used for billing are excluded. |
 | `companion_unpriced_model_reports_total` | `model` | Reports for token-billed actions with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
