@@ -675,6 +675,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
+  and the Cedar `responses` action at both checks. The server check enforces budgets.
+  The companion charges reported usage and records both decisions
+  (`first_slice::responses_api_requests_are_checked_charged_and_budgeted`).
 - **Anthropic messages (`/v1/messages`).** The same checks; agentgateway translates the request
   to a chat completion for the example servers, and the call is charged
   (`compose::` stack test, through `paths_around_the_checks_are_closed`).
