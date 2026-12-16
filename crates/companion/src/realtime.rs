@@ -127,12 +127,22 @@ async fn upgrade(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    if !session
-        .available(&relay)
+    let started = std::time::Instant::now();
+    if let Some(refusal) = session
+        .refusal(&relay)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        session
+            .audit_refusal(&relay, &refusal)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        relay.metrics.count_check(
+            crate::metrics::Point::Server,
+            crate::metrics::CheckOutcome::Refused,
+            started.elapsed().as_secs_f64(),
+        );
+        return Ok(crate::http::refused(&refusal));
     }
     let (mut backend, _) =
         tokio::time::timeout(Duration::from_secs(5), connect_async(&relay.endpoint))
@@ -225,15 +235,61 @@ impl Relay {
 }
 
 impl Session {
-    async fn available(&self, r: &Relay) -> Result<bool, Error> {
+    // An intervening charge or reset can invalidate the earlier approval. Append
+    // that decision under the original request so request history shows the refusal.
+    async fn audit_refusal(
+        &self,
+        r: &Relay,
+        refusal: &crate::check::pipeline::Refusal,
+    ) -> Result<(), Error> {
+        let client = r.pool.get().await?;
+        let status = i16::try_from(refusal.status)?;
+        let written = client
+            .execute(
+                "INSERT INTO audit_log (recorded_at,request_id,point,server_label,caller_kind,
+                 user_id,team_id,org_id,model,model_group,allowed,status,reason,
+                 policy_version,policy_reason,action,roles,price_version,budget_ids)
+             SELECT now(),request_id,point,server_label,caller_kind,user_id,team_id,org_id,
+                 model,model_group,false,$2,$3,policy_version,policy_reason,action,roles,
+                 price_version,budget_ids FROM audit_log
+             WHERE request_id=$1 AND point='server' AND action='realtime' AND allowed
+             ORDER BY id DESC LIMIT 1",
+                &[&self.id, &status, &refusal.reason],
+            )
+            .await?;
+        if written != 1 {
+            return Err("missing realtime approval".into());
+        }
+        Ok(())
+    }
+
+    async fn refusal(&self, r: &Relay) -> Result<Option<crate::check::pipeline::Refusal>, Error> {
         let now = ledger::epoch_seconds(SystemTime::now());
         let budgets = ledger::budgets_for(&r.pool, &self.owners, now, &r.zone).await?;
-        Ok(budgets.len() == self.budget_ids.len()
+        if let Some(budget) = budgets
+            .iter()
+            .filter(|b| b.used_up())
+            .max_by_key(|b| b.period_end)
+        {
+            return Ok(Some(ledger::used_up(budget, now, &r.zone)));
+        }
+        let unchanged = budgets.len() == self.budget_ids.len()
             && budgets.iter().all(|b| {
                 self.budget_ids.contains(&b.id)
-                    && !b.used_up()
                     && (b.period_start..b.period_end).contains(&self.start)
-            }))
+            });
+        Ok((!unchanged).then(|| {
+            crate::check::pipeline::Refusal::new(
+                409,
+                "budget_changed",
+                "Budgets changed. Reconnect to start a new session.",
+                "budget period or membership changed",
+            )
+        }))
+    }
+
+    async fn available(&self, r: &Relay) -> Result<bool, Error> {
+        Ok(self.refusal(r).await?.is_none())
     }
 
     async fn run(
