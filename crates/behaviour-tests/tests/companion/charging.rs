@@ -790,6 +790,7 @@ async fn queued_audio_reports_use_completion_rates_and_match_the_provider() {
         (4, "transcribe", 1),
         (5, "transcribe", 1),
         (6, "transcribe", 1),
+        (7, "transcribe", 1),
     ] {
         client.execute("INSERT INTO audit_log
             (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, input_characters, audio_rate_nanos)
@@ -860,10 +861,21 @@ per_audio_minute = "100"
         });
         transcription
     };
-    let mut positive = passthrough_record(&id(6), "/v1/audio/transcriptions", 200);
-    positive
-        .attributes
-        .extend(record(None, Some("0.123")).attributes);
+    let positive = |index| {
+        let mut report = passthrough_record(&id(index), "/v1/audio/transcriptions", 200);
+        report
+            .attributes
+            .extend(record(None, Some("0.123")).attributes);
+        report
+    };
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            transcription(5, 12.5),
+            7,
+            11,
+        )])))
+        .await
+        .expect("count tokens without guessing a price");
     for _ in 0..2 {
         receiver
             .export(tonic::Request::new(export(vec![
@@ -878,8 +890,10 @@ per_audio_minute = "100"
                 passthrough_record(&id(1), "/v1/audio/speech", 200),
                 with_tokens(from_provider(transcription(2, 12.5), "custom"), 3, 5),
                 from_provider(transcription(4, 6060.0), "openai"),
-                transcription(5, 12.5),
-                positive.clone(),
+                from_provider(transcription(6, 60.0), "custom"),
+                positive(6),
+                positive(7),
+                from_provider(transcription(7, 60.0), "custom"),
             ])))
             .await
             .expect("charge audio");
@@ -899,6 +913,7 @@ per_audio_minute = "100"
             1_250_000,
             5_000_000,
             10_100_000_000_000,
+            123_000_000,
             123_000_000
         ]
     );
@@ -915,8 +930,8 @@ per_audio_minute = "100"
     }
     let metrics = receiver.metrics.encode().expect("metrics");
     for value in [
-        r#"model="voice",kind="input"} 3"#,
-        r#"model="voice",kind="output"} 5"#,
+        r#"model="voice",kind="input"} 10"#,
+        r#"model="voice",kind="output"} 16"#,
     ] {
         assert!(metrics.contains(value), "{value} missing from {metrics}");
     }

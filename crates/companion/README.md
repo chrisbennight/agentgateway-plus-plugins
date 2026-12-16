@@ -277,7 +277,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `input_characters` | Unicode scalar count for speech at the gateway. |
 | `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
 | `audio_rate_nanos`, `image_rate_nanos` | Historical rates. New approvals leave these empty. |
-| `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. Local per-image charges use the gateway version. All others use the last allowed server version. |
+| `price_version` | The SHA-256 digest of the price list at decision time, prefixed with `sha256:`. Empty when no list is configured. New local audio and image charges record the list version used when the completion report arrives. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
 or result: identity comes from the verified claims agentgateway sends, and only the claims named
