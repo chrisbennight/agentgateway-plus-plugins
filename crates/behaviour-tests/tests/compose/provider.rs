@@ -269,6 +269,20 @@ impl IdentityProvider {
     /// Exchanges `token`, as the gateway's client, for a token addressed to the server group
     /// `audience`, as the gateway does before a request reaches that group.
     pub(crate) async fn exchanged_token(&self, token: &str, audience: &str) -> String {
+        access_token(self.exchange(token, audience).await, "token exchange")
+    }
+
+    /// Only the Keycloak realm limits the gateway client's audience by scope.
+    /// Navikt copies the requested audience into the token.
+    pub(crate) async fn check_exchange_scope(&self, token: &str) {
+        if self.is_keycloak() {
+            let (status, body) = self.exchange(token, "agw-plus-demo-cli").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"], "invalid_request");
+        }
+    }
+
+    async fn exchange(&self, token: &str, audience: &str) -> (StatusCode, Value) {
         let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
         let form = [
             (
@@ -284,12 +298,7 @@ impl IdentityProvider {
             ),
             ("audience", audience),
         ];
-        token_request(
-            self.request(reqwest::Method::POST, self.token_url()),
-            &form,
-            "token exchange",
-        )
-        .await
+        token_response(self.request(reqwest::Method::POST, self.token_url()), &form).await
     }
 
     /// A token the provider signs for the gateway's audience, for the demo user `user`, whose
@@ -474,8 +483,6 @@ fn provider_client() -> reqwest::Client {
         .expect("client")
 }
 
-/// Sends `form` to the token endpoint `endpoint` and returns the access token. A failure shows
-/// the provider's error code, never a token.
 /// Send the form to the provider and return its access token. On failure, report only the
 /// provider's error code.
 async fn token_request(
@@ -483,6 +490,13 @@ async fn token_request(
     form: &[(&str, &str)],
     what: &str,
 ) -> String {
+    access_token(token_response(request, form).await, what)
+}
+
+async fn token_response(
+    request: reqwest::RequestBuilder,
+    form: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let body = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
         .finish();
@@ -494,6 +508,10 @@ async fn token_request(
         .expect("the identity provider answers");
     let status = response.status();
     let body: Value = response.json().await.expect("a JSON answer");
+    (status, body)
+}
+
+fn access_token((status, body): (StatusCode, Value), what: &str) -> String {
     assert_eq!(status, StatusCode::OK, "{what}: {}", body["error"]);
     body["access_token"]
         .as_str()

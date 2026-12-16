@@ -479,7 +479,16 @@ cargo test -p behaviour-tests --locked --test compose -- --ignored --exact \
 
 ### Testing another identity provider
 
-Run the same command with `AGW_PLUS_TEST_PROVIDER=navikt` to use [Navikt’s mock OAuth server](https://github.com/navikt/mock-oauth2-server/tree/8.1.0). The [test override](tests/compose/navikt/compose.yaml) replaces Keycloak and pins the image by digest. [The token source](tests/compose/provider.rs) builds the gateway and companion settings from the example files, updating the issuer, signing keys, and exchange destination for this test. The example deployment remains unchanged.
+Run the shared tests with [Navikt’s mock OAuth server](https://github.com/navikt/mock-oauth2-server) using this command.
+
+```sh
+AGW_PLUS_TEST_PROVIDER=navikt cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
+    --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
+```
+
+The [test override](tests/compose/navikt/compose.yaml) replaces Keycloak with the image pinned in [deploy/navikt.image](../../deploy/navikt.image). [The token source](tests/compose/provider.rs) builds the gateway and companion settings from the example files and updates the issuer, signing keys, and exchange destination for this test. The example deployment stays unchanged.
+
+Only Keycloak verifies that the gateway client cannot exchange a user's token for an audience outside its allowed scopes. Because Navikt uses the requested audience directly, the test skips that check for Navikt.
 
 The tests read the mounted gateway issuer and use OpenID Connect discovery. The mock server issues real signed test tokens through the authorization code flow with S256 PKCE, which binds each code to the client’s one-time verifier. The [test clients](tests/compose/navikt/claims.json) choose scripted identities, roles, and audiences without a login screen. The exchange mapping uses the requested audience and client identifier. This verifies how the stack handles discovery, keys, and claims from an independent implementation. It does not prove that a production provider will issue those same claims.
 

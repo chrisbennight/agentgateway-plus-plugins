@@ -312,7 +312,11 @@ impl Stack {
                     "--file",
                     "crates/behaviour-tests/tests/compose/navikt/compose.yaml",
                 ])
-                .env("AGW_PLUS_TEST_COMPANION_CONFIG", file);
+                .env("AGW_PLUS_TEST_COMPANION_CONFIG", file)
+                .env(
+                    "AGW_PLUS_NAVIKT_IMAGE",
+                    include_str!("../../../../deploy/navikt.image").trim(),
+                );
         }
         if let Some(file) = &self.override_file {
             command.arg("--file").arg(file);
@@ -1113,6 +1117,7 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
     let other_audience = provider
         .exchanged_token(&alice, "kserve-fraud-primary")
         .await;
+    provider.check_exchange_scope(&alice).await;
     let exchanged: Value =
         jsonwebtoken::dangerous::insecure_decode_claims(&other_audience).expect("claims");
     assert!(
