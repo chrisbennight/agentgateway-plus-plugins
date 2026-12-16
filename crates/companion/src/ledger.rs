@@ -672,7 +672,8 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action, a.input_characters, s.audio_rate_nanos
+            s.price_version, a.action, a.input_characters, s.audio_rate_nanos,
+            EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
      FROM audit_log a
      JOIN LATERAL (
          SELECT price_version, audio_rate_nanos FROM audit_log
@@ -686,6 +687,7 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
+    pub charged: bool,
     pub audio_rate_nanos: Option<i64>,
     pub input_characters: Option<i64>,
     pub owners: Owners,
@@ -706,6 +708,7 @@ pub async fn callers_of(
     let mut callers = HashMap::with_capacity(rows.len());
     for row in &rows {
         let caller = RequestCaller {
+            charged: row.try_get("charged")?,
             owners: Owners {
                 user: row.try_get(1)?,
                 team: row.try_get(2)?,

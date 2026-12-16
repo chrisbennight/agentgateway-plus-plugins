@@ -247,7 +247,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     `per_audio_minute`, in dollars per minute of input audio, for transcription models that
     report the audio's length rather than tokens (such as `whisper-1`); the configuration check
     requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
-    applies to duration reports. Both checks require a consistent minute rate for a model.\n    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
+    applies to duration reports. Both checks require a consistent minute rate for a model.
+    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
   - **Speech** uses the `speech` action and a `[speech.<model>]` price in dollars per
     input character. The companion records only the Unicode scalar count. On a 2xx speech
     report it applies the rate saved at the last server check instead of the gateway's zero cost. This uses the same
