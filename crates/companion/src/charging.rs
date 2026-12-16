@@ -420,6 +420,13 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+            == Some(crate::prices::TRANSCRIPTION_PATH)
+            && !successful_status(&record.attributes)
+        {
+            parsed.without_cost += 1;
+            continue;
+        }
         let reported = cost_attribute(&record.attributes);
         // A provider outside the model's catalog entries may report duration with zero cost.
         if string_attribute(&record.attributes, PATH_ATTRIBUTE)
@@ -656,6 +663,19 @@ mod tests {
                 audio: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn failed_transcriptions_never_charge_a_reported_cost() {
+        for cost in ["0", "0.1"] {
+            let mut failed = passthrough_record(A, crate::prices::TRANSCRIPTION_PATH, 503);
+            failed
+                .attributes
+                .extend(record(None, Some(cost)).attributes);
+            let parsed = parse_records([failed]);
+            assert_eq!(parsed.without_cost, 1);
+            assert!(parsed.reports.is_empty() && parsed.audio.is_empty());
+        }
     }
 
     #[test]
