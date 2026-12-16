@@ -50,6 +50,7 @@ server|general-chat|429|budget 2 is used up|
 
 ## Status
 
+This project is in early development and has yet to publish its first release.
 The [core gateway](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/1) runs
 on Docker Compose with Linux containers. CI tests on Ubuntu 24.04 with
 [agentgateway v1.8.1](deploy/agentgateway.image). The [release workflow](RELEASING.md)
@@ -80,7 +81,8 @@ changes Alice's budget and removes any zero-dollar hourly budget she has.
 ```sh
 git clone https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
-docker compose --env-file .env.example up --wait
+cp .env.example .env
+docker compose up --wait
 python3 examples/clients/python-examples.py
 ```
 
@@ -90,7 +92,7 @@ wait a few seconds for cost reports, then run this in the same directory. The co
 where the check ran, the model, HTTP status, reason and charge.
 
 ```sh
-docker compose --env-file .env.example exec -T postgres psql -U companion -d companion -At -c "
+docker compose exec -T postgres psql -U companion -d companion -At -c "
   SELECT point, model, status, reason, cost_nanos
   FROM audit_log LEFT JOIN charges USING (request_id)
   WHERE point = 'server' OR NOT allowed ORDER BY id"
@@ -100,7 +102,7 @@ Stop the demo and delete its containers, networks and data volumes with the comm
 Docker keeps the images. Recreating Keycloak resets its demo realm, including console edits.
 
 ```sh
-docker compose --env-file .env.example down -v
+docker compose down -v
 ```
 
 ## How it works
@@ -128,16 +130,19 @@ or Frank (view). Keep real credentials out of the checkout. Replace demo credent
 configure encrypted connections before using real accounts.
 
 PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volume. The collector
-uses `collector-queue` for pending reports. Monitor [spending and missing cost reports](crates/companion/README.md#metrics)
-on the companion's internal `/metrics` endpoint.
+uses `collector-queue` for pending reports. Use the companion's internal
+[`/metrics` endpoint](crates/companion/README.md#metrics) to monitor spending. The
+[reconciliation alert](crates/companion/README.md#prices) compares the ledger with
+agentgateway's reported costs. It cannot detect missing KServe charges because the
+companion prices those requests locally.
 
 The [configuration checker](crates/gateway-config-check/src/lib.rs) checks access settings and
 the [price list](examples/companion/prices.toml). The gateway loads only the copy it approves.
 To apply a gateway edit, run both commands together so a failed check prevents the restart.
 
 ```sh
-docker compose --env-file .env.example run --rm gateway-config-check &&
-  docker compose --env-file .env.example restart agentgateway
+docker compose run --rm gateway-config-check &&
+  docker compose restart agentgateway
 ```
 
 A failed check removes the approved copy. A running gateway keeps its previous configuration,
@@ -145,7 +150,7 @@ but cannot restart until a check succeeds. Restarting alone skips validation and
 approved copy if present.
 
 To change model access, edit the [Cedar policies or schema](examples/cedar/README.md) and run
-`docker compose --env-file .env.example kill --signal SIGHUP cedar-pdp`. If validation fails,
+`docker compose kill --signal SIGHUP cedar-pdp`. If validation fails,
 the service keeps the previous policies.
 
 Follow the [upgrade checks](docs/upgrading-agentgateway.md) before changing the pinned image.
