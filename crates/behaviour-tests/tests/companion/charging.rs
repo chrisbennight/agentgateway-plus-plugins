@@ -733,11 +733,14 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
     assert_eq!(unpriced, [("model-x".to_owned(), "per_request".to_owned())]);
     // model-x is refused for inference, which needs a price per request, and not for the token
     // APIs, whose price it was not found to lack.
-    assert!(
+    // The list alone would also refuse inference. Check that the receiver applied the report.
+    assert_eq!(
         receiver
             .prices
             .refusal("model-x", PriceKind::PerRequest)
-            .is_some()
+            .expect("refused")
+            .reason,
+        "a successful inference call showed the model has no price per request"
     );
     assert!(
         receiver
