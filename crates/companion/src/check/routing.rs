@@ -206,7 +206,7 @@ fn upgrade_refusal() -> Refusal {
     Refusal::new(
         400,
         "upgrade_not_supported",
-        "This path does not support protocol upgrades. send the request without an Upgrade header.",
+        "This path does not support protocol upgrades. Send the request without an Upgrade header.",
         "the request asks to switch protocols",
     )
 }

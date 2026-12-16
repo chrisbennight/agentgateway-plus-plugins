@@ -304,7 +304,7 @@ DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 ```
 
-`realtime_sessions` prevents reuse of upgrade approvals. Its rows can expire after a day because a session lasts at most one hour.
+`realtime_sessions` prevents upgrade approvals from being reused. Charges require both the session claim and the audit records. The example cleanup intervals assume the 60-second session limit. If you allow longer sessions, keep both sets of records until every session ends and its final charge finishes.
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
@@ -1107,9 +1107,9 @@ These belong to later work; the places they plug in are in place:
 ## Realtime sessions
 
 Leave out `[realtime]` to disable WebSockets. The example accepts only
-`GET /v1/realtime?model=general-chat` with a WebSocket upgrade. Configure one routed
-model, a provider with flat input and output token rates in the price list, a private
-`ws://` endpoint and `max_seconds` from 1 through 3600. Use a trusted adapter with
+`GET /v1/realtime?model=general-chat` with a WebSocket upgrade.
+Configure one routed model, a provider with flat input and output token rates in the price list, a private `ws://` endpoint, and a positive `max_seconds` value.
+Use a trusted adapter with
 manual response creation, no separately billed transcription, and the same rates for
 cached, audio and text tokens. The example uses an isolated test fixture. Only trusted
 services may share a network with the companion's authorization and cost ports.
@@ -1117,13 +1117,12 @@ services may share a network with the companion's authorization and cost ports.
 Add the `realtime` Cedar action to the schema. The companion checks the signed-in caller
 at the gateway and again for server `realtime`, including recorded spending. The relay
 claims those approvals once and opens a fresh upstream socket without caller credentials.
-Each process admits up to 32 simultaneous backend connections, including connection attempts. Further upgrades receive HTTP 503 until a slot opens.
 It accepts text JSON messages to create conversation items, append, commit or clear
 input audio, and create or cancel a response. Session changes and concurrent response
 requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and
 output integer token counts that fit signed 64-bit counters and charges in `response.usage`. The ledger records each response once under
 `session-request-id:sha256-of-response-id` using the session's approved budgets and price version.
-Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
+The session closes if usage is incomplete or a socket write blocks for five seconds. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 
 The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. Two separate connections handle upgrade claims. Both pools limit statements to one second. Budget refusals including idle and post-charge closures are audited under the session ID. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds

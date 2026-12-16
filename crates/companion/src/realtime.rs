@@ -32,7 +32,7 @@ pub struct Settings {
     pub endpoint: String,
     pub model: String,
     pub provider: String,
-    pub max_seconds: u32,
+    pub max_seconds: std::num::NonZeroU32,
 }
 
 impl Settings {
@@ -47,10 +47,9 @@ impl Settings {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || !(1..=3600).contains(&self.max_seconds)
             || !config.model_routes()?.contains_key(&self.model)
         {
-            return Err("realtime requires a private ws endpoint without credentials, query or fragment, a routed model and 1 to 3600 seconds".into());
+            return Err("Realtime requires a routed model and a private ws endpoint without credentials, query, or fragment.".into());
         }
         url.query_pairs_mut().append_pair("model", &self.model);
         let rates = prices
@@ -62,7 +61,6 @@ impl Settings {
 
 #[derive(Clone)]
 struct Relay {
-    slots: Arc<tokio::sync::Semaphore>,
     claims: deadpool_postgres::Pool,
     audit: Arc<std::sync::OnceLock<crate::audit::AuditLog>>,
     charge_pool: deadpool_postgres::Pool,
@@ -95,7 +93,6 @@ pub(crate) fn router(
     };
     let (url, rates) = settings.checked(config, prices)?;
     let relay = Relay {
-        slots: Arc::new(tokio::sync::Semaphore::new(32)),
         _active: active,
         claims: crate::db::pool_with_settings(
             config.database_connection()?,
@@ -116,14 +113,14 @@ pub(crate) fn router(
         rates,
         model: settings.model.clone(),
         version: prices.version().ok_or("missing price version")?.into(),
-        duration: Duration::from_secs(settings.max_seconds.into()),
+        duration: Duration::from_secs(settings.max_seconds.get().into()),
     };
     Ok(Router::new()
         .route("/v1/realtime", get(upgrade))
         .with_state(relay))
 }
 
-const WRITE_LIMIT: Duration = Duration::from_millis(500);
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 const LIMIT: usize = 1024 * 1024;
 async fn upgrade(
     State(relay): State<Relay>,
@@ -148,11 +145,6 @@ async fn upgrade(
     {
         return Ok(crate::http::refused(&refusal));
     }
-    let slot = relay
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (mut backend, _) =
         tokio::time::timeout(Duration::from_secs(5), connect_async(&relay.endpoint))
             .await
@@ -163,7 +155,6 @@ async fn upgrade(
         .max_message_size(LIMIT)
         .max_frame_size(LIMIT)
         .on_upgrade(move |mut client| async move {
-            let _slot = slot;
             let mut stop = relay.stop.clone();
             let mut delivered = std::collections::HashSet::new();
             tokio::select! {
@@ -508,6 +499,17 @@ fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_duration_must_be_positive_and_can_exceed_one_hour() {
+        let settings = |seconds: u32| {
+            toml::from_str::<Settings>(&format!(
+                "endpoint = 'ws://mock'\nmodel = 'chat'\nprovider = 'custom'\nmax_seconds = {seconds}"
+            ))
+        };
+        assert!(settings(0).is_err());
+        assert_eq!(settings(7200).expect("two hours").max_seconds.get(), 7200);
+    }
 
     #[test]
     fn completed_usage_requires_an_id_and_both_counts_and_rounds_once() {
