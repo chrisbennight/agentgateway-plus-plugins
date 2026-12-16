@@ -58,7 +58,8 @@ timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shorte
 #                             # Only for tests and trying things out; never a default.
 
 [sign_in]
-model_resource = "https://models.example"  # required with admin
+model_resource = "https://models.example"  # required with admin or MCP
+# mcp_resource = "https://mcp.example.test/mcp"
 
 [sign_in.claims]              # optional; the defaults match examples/keycloak
 user = "sub"                  # the caller is issuer#<this claim>
@@ -387,7 +388,7 @@ The service answers agentgateway's `ExtMcp` hook on the check address. The [test
 
 Use upstream servers that handle 2026-07-28 requests without initialization. A server that requires a legacy session cannot participate, including alongside a modern server.
 
-- **Sign-in.** `mcpAuthentication` verifies the access token on every request against the gateway MCP audience. The processor sends the verified claims and token type to the companion. The same identity rules used for models apply, and blocked callers and teams are refused.
+- **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as the sole incoming audience across all upstreams. The companion also requires `sign_in.model_resource` to distinguish model tokens and rejects mixed API audiences before dispatch. The processor forwards verified claims and the token type on every request. Blocked callers and teams are refused.
 - **Discovery and tool lists.** `server/discover` and `tools/list` run after sign-in. Cedar filters the combined tool list to tools it can permit. When multiple servers are configured, tool names start with the server name followed by `_`.
 - **Calls.** Cedar evaluates every `tools/call` against the caller, server, tool, and arguments. Hidden, unknown, and refused tools return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
@@ -672,18 +673,9 @@ web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway'
 (15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
 itself.
 
-**Signing in.** Admins use separate OAuth access tokens for the admin API, sent as
-`Authorization: Bearer <token>`. The service verifies each token itself
-([`src/admin/auth.rs`](src/admin/auth.rs)), with the rules the gateway and the checks apply to
-callers: the issuer must be in `admin.issuers`; the signature must verify with a key the issuer
-publishes at `jwks_url`, chosen by the token's `kid`, with an algorithm that key is for (RSA,
-elliptic-curve, or Ed25519 keys; never a shared secret, so a token signed with HMAC under the
-published public key is refused); `iss` must be the issuer, `aud` must name the admin URL or one of its
-issuer-specific aliases and must exclude the model audience, `exp` must be present and not passed and `nbf`, if present, reached (30 seconds of
-clock difference allowed); the token type must be one `sign_in.issuers` accepts for the issuer
-(by default `at+jwt` and `application/at+jwt`); and the user claim (`sign_in.claims.user`) names
-the admin, recorded as `issuer#user`. Then only a claim value in `sign_in.admin_claims` grants a
-role: **admin** may read and change, **viewer** may only read.
+**Signing in.**
+
+The admin API requires `Authorization: Bearer <token>`, and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claims listed in `sign_in.admin_claims` grant a role. An **admin** can read and change settings, and a **viewer** can only read.
 
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or a
   viewer on a changing endpoint (every `POST`, `PATCH`, and `DELETE`): 403. Both are decided

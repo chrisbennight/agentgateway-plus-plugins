@@ -290,8 +290,10 @@ pub struct BudgetEntry {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
-    /// Required when the admin API is enabled. Otherwise the gateway can check audiences alone.
+    /// Required when the admin API or MCP is enabled.
     pub model_resource: Option<String>,
+    /// The public MCP URL, shared by every tool and server behind the gateway.
+    pub mcp_resource: Option<String>,
     /// Issuer-specific token types and additional model audience identifiers.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
@@ -490,6 +492,30 @@ impl Config {
         let mut config: Self = toml::from_str(text).map_err(|error| describe_toml(text, &error))?;
         if let Some(model) = &config.sign_in.model_resource {
             check_resource(model)?;
+        }
+        if let Some(mcp) = &config.sign_in.mcp_resource {
+            check_resource(mcp)?;
+            let model = config
+                .sign_in
+                .model_resource
+                .as_ref()
+                .ok_or("MCP requires sign_in.model_resource")?;
+            if mcp == model
+                || config
+                    .sign_in
+                    .issuers
+                    .iter()
+                    .any(|issuer| issuer.audiences.contains(mcp))
+                || config.admin.as_ref().is_some_and(|admin| {
+                    mcp == &admin.resource
+                        || admin
+                            .issuers
+                            .iter()
+                            .any(|issuer| issuer.audiences.contains(mcp))
+                })
+            {
+                return Err("the MCP URL cannot be a model or admin audience".into());
+            }
         }
         if let Some(admin) = &mut config.admin {
             check_resource(&admin.resource)?;
@@ -855,10 +881,12 @@ mod tests {
 
     #[test]
     fn each_api_accepts_its_url_and_only_its_own_issuer_aliases() {
+        use crate::check::identity::Api;
         let text = format!(
             r#"{MINIMAL}
             [sign_in]
             model_resource = "https://models"
+            mcp_resource = "https://gateway/mcp"
             [[sign_in.issuers]]
             issuer = "https://issuer"
             audiences = ["model-id"]
@@ -872,32 +900,52 @@ mod tests {
         );
         let config = Config::parse(&text).expect("separate audiences");
         let rule = crate::check::identity::SignInRule::from_config(&config);
-        for (aud, model, admin) in [
-            (serde_json::json!("https://models"), true, false),
-            (serde_json::json!("https://admin"), false, true),
-            (serde_json::json!(["model-id", "account"]), true, false),
-            (serde_json::json!("admin-id"), false, true),
-            (serde_json::json!(["admin-id", "model-id"]), false, false),
+        for (aud, allowed) in [
+            (serde_json::json!("https://models"), Some(Api::Model)),
+            (serde_json::json!("https://admin"), Some(Api::Admin)),
+            (serde_json::json!("https://gateway/mcp"), Some(Api::Mcp)),
             (
-                serde_json::json!(["https://admin", "https://models"]),
-                false,
-                false,
+                serde_json::json!(["https://gateway/mcp", "account"]),
+                Some(Api::Mcp),
             ),
-            (serde_json::json!(["model-id", 1]), false, false),
-            (serde_json::json!(null), false, false),
+            (serde_json::json!(["model-id", "account"]), Some(Api::Model)),
+            (serde_json::json!("admin-id"), Some(Api::Admin)),
+            (serde_json::json!(["admin-id", "model-id"]), None),
+            (serde_json::json!(["https://admin", "https://models"]), None),
+            (
+                serde_json::json!(["https://models", "https://gateway/mcp"]),
+                None,
+            ),
+            (
+                serde_json::json!(["https://admin", "https://gateway/mcp"]),
+                None,
+            ),
+            (serde_json::json!(["admin-id", "https://gateway/mcp"]), None),
+            (serde_json::json!(["model-id", "https://gateway/mcp"]), None),
+            (serde_json::json!(["model-id", 1]), None),
+            (serde_json::json!(null), None),
         ] {
-            assert_eq!(
-                rule.valid_audience("https://issuer", Some(&aud), false),
-                model
-            );
-            assert_eq!(
-                rule.valid_audience("https://issuer", Some(&aud), true),
-                admin
-            );
+            for api in [Api::Model, Api::Admin, Api::Mcp] {
+                assert_eq!(
+                    rule.valid_audience("https://issuer", Some(&aud), api),
+                    Some(api) == allowed,
+                    "{aud}"
+                );
+            }
         }
         let both = serde_json::json!(["https://models", "https://admin"]);
-        assert!(!rule.valid_audience("https://other", Some(&both), false));
-        assert!(!rule.valid_audience("https://other", Some(&serde_json::json!("model-id")), false));
+        assert!(!rule.valid_audience("https://other", Some(&both), Api::Model));
+        assert!(!rule.valid_audience(
+            "https://other",
+            Some(&serde_json::json!("model-id")),
+            Api::Model
+        ));
+        for overlap in ["https://models", "https://admin"] {
+            assert!(Config::parse(&text.replace("https://gateway/mcp", overlap)).is_err());
+        }
+        for id in ["model-id", "admin-id"] {
+            assert!(Config::parse(&text.replace(id, "https://gateway/mcp")).is_err());
+        }
         for bad in [
             "invalid",
             "https://models?q",

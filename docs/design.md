@@ -88,16 +88,13 @@ the other items, such as token exchange and custom prices.
 
 ## Token audiences
 
-An audience identifies the API allowed to use an access token. Set `sign_in.model_resource`
-and `admin.resource` to the public URLs clients use. The companion requires both when admin
-is enabled. Without admin or a model URL, the gateway alone checks the model audience.
+An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
 
-Each URL is accepted by default. If an issuer uses other identifiers, add them under
-`sign_in.issuers[].audiences` for models or `admin.issuers[].audiences` for admin.
-Set the gateway's `jwtAuth.audiences` to the model URL and its aliases for that issuer.
-The companion refuses overlapping identifiers for the same issuer at startup. Both APIs
-return 401 for a token naming the other API, including one that names both. A valid admin
-token without the required role gets 403. API keys still work for models.
+Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models and `admin.issuers[].audiences` for admin. Set `jwtAuth.audiences` on the gateway to the model URL and its aliases for that issuer. The MCP gateway uses a single incoming audience across all tools and servers. Set both `mcpAuthentication.resourceMetadata.resource` and the sole entry in `mcpAuthentication.audiences` to that URL.
+
+At startup, the companion rejects overlapping API identifiers. At request time, it rejects tokens that name more than one configured API. A single API audience can appear alongside an unrelated provider audience. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. API keys continue to work for models. MCP sign-in responds with a metadata challenge when a token is missing or targets another API. If the gateway accepts a token naming both MCP and another API, the companion refuses it in the MCP hook before dispatch.
+
+Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, and the configuration integration in #98 must enforce this across routes.
 
 To migrate, configure the issuer to issue separate tokens first. Give the admin client
 only the admin audience and keep the existing model audience on the model client. Remove
@@ -451,6 +448,7 @@ deployment supports them.
   resource and the metadata URL are built from the request's `Host` header, so a deployment must
   always set the resource. The metadata also carries a fixed `mcp_protocol_version: 2025-06-18`,
   which is not part of RFC 9728. The caller's token does not reach the MCP servers.
+- **Direct sign-in.** Setting `mcpAuthentication.clientId` causes the pinned image to advertise the gateway as the authorization server, whether or not `provider` is set. Omit both fields and register clients directly with the identity provider. Any metadata overrides must still specify the configured issuer and resource. The tested stateless route uses `/mcp` and serves metadata at `/.well-known/oauth-protected-resource/mcp`. Match the public resource path to this route because the gateway constructs its challenge URL from the configured authority and the request path. The configuration check continues to reject MCP routes until integration finishes.
 - **The policy hook sees every tool call** (tested). An `mcpGuardrails` processor of kind
   `remote` calls the `ExtMcp` gRPC service (`ext_mcp.proto`) before each `tools/call`, with the
   tool name as the server knows it (without the prefix), the one target in `service_names`, the

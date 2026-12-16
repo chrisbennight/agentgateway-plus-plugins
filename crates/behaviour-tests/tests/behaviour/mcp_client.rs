@@ -157,10 +157,6 @@ impl<'a> McpClient<'a> {
     }
 
     /// A 2026-07-28 client. Each request carries its own protocol metadata.
-    #[allow(
-        dead_code,
-        reason = "Only the companion test binary uses this constructor"
-    )]
     pub fn stateless(gateway: &'a Gateway, token: Option<&str>) -> Self {
         Self {
             stateless: true,
