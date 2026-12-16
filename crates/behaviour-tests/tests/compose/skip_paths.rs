@@ -59,8 +59,6 @@ fn unsupported_requests() -> Vec<Refused> {
         post("/v1/images/generations", &chat),
         post("/v1/images/edits", &chat),
         post("/v1/images/variations", &chat),
-        post("/v1/audio/speech", &chat),
-        post("/v1/audio/transcriptions", &chat),
         post("/v1/audio/translations", &chat),
         post("/v1/responses/compact", &chat),
         post("/v1/completions", &chat),

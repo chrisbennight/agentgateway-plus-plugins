@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+multer = "3.1.0"
 deadpool-postgres = "0.15.0"
 envoy-types = "0.8.0"
 # Reads the query strings of the admin interface. Already in the lockfile through the URL parser.

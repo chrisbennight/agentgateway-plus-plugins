@@ -27,6 +27,11 @@ output = "75"
 [tokens.custom.general-embed]
 input = "0.02"
 output = "0"
+per_audio_minute = "0.006"
+
+# The mock server also accepts speech on general-chat and transcription on general-embed.
+[speech.general-chat]
+per_character = "0.000015"
 
 # KServe inference calls carry no token counts, so agentgateway reports no cost for them. The
 # companion service charges this price, in US dollars, for every inference call a model server

@@ -7,6 +7,8 @@ permit (
   action in [
     Action::"chat",
     Action::"responses",
+    Action::"speech",
+    Action::"transcribe",
     Action::"embeddings",
     Action::"messages",
     Action::"list"

@@ -658,7 +658,7 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action
+            s.price_version, a.action, a.input_characters
      FROM audit_log a
      JOIN LATERAL (
          SELECT price_version FROM audit_log
@@ -672,6 +672,7 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
+    pub input_characters: Option<i64>,
     pub owners: Owners,
     pub model: Option<String>,
     pub action: Option<String>,
@@ -698,6 +699,7 @@ pub async fn callers_of(
             model: row.try_get(4)?,
             price_version: row.try_get(5)?,
             action: row.try_get(6)?,
+            input_characters: row.try_get(7)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }

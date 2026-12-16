@@ -18,7 +18,7 @@ entity Model {
   server?: String,
 };
 
-action chat, responses, embeddings, messages, infer, list appliesTo {
+action chat, responses, speech, transcribe, embeddings, messages, infer, list appliesTo {
   principal: User,
   resource: Model,
 };

@@ -186,6 +186,7 @@ pub struct AuditRecord {
     pub server_label: Option<String>,
     /// The MCP tool called or listed, as its server names it.
     pub tool: Option<String>,
+    pub input_characters: Option<i64>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -224,6 +225,7 @@ impl AuditRecord {
             point,
             server_label: None,
             tool: None,
+            input_characters: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,
@@ -308,6 +310,7 @@ where
             },
             &input.path,
         );
+        record.input_characters = input.input_characters;
         record.server_label = match &input.point {
             Point::Gateway => None,
             Point::Server { label } => Some(label.clone()),
@@ -641,6 +644,7 @@ mod tests {
             request_id: Some("chosen-by-the-caller".to_owned()),
             model: model.map(str::to_owned),
             body_too_large: false,
+            input_characters: None,
             routed_model: None,
             token: None,
             api_key: None,

@@ -30,6 +30,7 @@
 //! exact images it is about to publish instead of images built from this checkout.
 
 mod admin;
+mod audio;
 mod budgets;
 mod kserve;
 mod prices;
@@ -86,7 +87,7 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
         "failureMode: deny",
         "failureMode: allow",
         0,
-        "gateways.default.extAuthz.failureMode",
+        "gateways.default.extAuthz.conditional[0].failureMode",
     ),
     (
         "a server check that allows requests when it fails",
@@ -97,15 +98,15 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
     ),
     (
         "a decision cache on the gateway check",
-        "      failureMode: deny\n      policies: &check-timeout",
-        "      failureMode: deny\n      cache: {}\n      policies: &check-timeout",
+        "        failureMode: deny\n        policies: &check-timeout",
+        "        failureMode: deny\n        cache: {}\n        policies: &check-timeout",
         0,
         "gateways.default.extAuthz.cache",
     ),
     (
         "no gateway check",
-        "    extAuthz:\n      host: companion:9000\n      # Refuse",
-        "    notExtAuthz:\n      host: companion:9000\n      # Refuse",
+        "    extAuthz:\n      conditional:\n      - condition:",
+        "    notExtAuthz:\n      conditional:\n      - condition:",
         0,
         "gateways.default.extAuthz",
     ),
@@ -132,8 +133,8 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
     ),
     (
         "a gateway check sent somewhere other than the companion service",
-        "    extAuthz:\n      host: companion:9000\n",
-        "    extAuthz:\n      host: elsewhere:9000\n",
+        "        host: companion:9000\n",
+        "        host: elsewhere:9000\n",
         0,
         "gateways.default.extAuthz.host",
     ),

@@ -47,6 +47,14 @@
 //! check requires them. The price list itself has no tiers: a model is charged its list rates
 //! whatever the context length or service tier.
 //!
+//! **Speech** uses a separate table in dollars per Unicode scalar value. The companion
+//! charges the input count after a successful response.
+//!
+//! ```toml
+//! [speech.voice]
+//! per_character = "0.000015"
+//! ```
+//!
 //! **Prices per request** (`[inference.<model>]`) are for KServe inference calls, which carry no
 //! token counts, so agentgateway reports no cost for them. The companion service charges these
 //! itself, once for every inference call a model server answered successfully. The configuration
@@ -283,6 +291,7 @@ pub struct PriceList {
     version: String,
     tokens: BTreeMap<ModelKey, BTreeMap<RateKind, Rate>>,
     inference: BTreeMap<String, RequestPrice>,
+    speech: BTreeMap<String, RequestPrice>,
 }
 
 /// The file as written.
@@ -293,6 +302,14 @@ struct File {
     tokens: BTreeMap<String, BTreeMap<String, TokenEntry>>,
     #[serde(default)]
     inference: BTreeMap<String, InferenceEntry>,
+    #[serde(default)]
+    speech: BTreeMap<String, SpeechEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechEntry {
+    per_character: String,
 }
 
 #[derive(Deserialize)]
@@ -422,11 +439,29 @@ impl PriceList {
             })?;
             inference.insert(model, price);
         }
+        let mut speech = BTreeMap::new();
+        for (model, entry) in file.speech {
+            if !is_name(&model) {
+                return Err(PriceListError("invalid speech model name".into()));
+            }
+            let rate = RequestPrice::parse(&entry.per_character).ok_or_else(|| {
+                PriceListError(format!(
+                    "speech.{model}.per_character must be a non-negative price in dollars"
+                ))
+            })?;
+            speech.insert(model, rate);
+        }
         Ok(Self {
+            speech,
             version: version_of(bytes),
             tokens,
             inference,
         })
+    }
+
+    /// Dollars per Unicode scalar value of speech input.
+    pub fn per_character(&self, model: &str) -> Option<RequestPrice> {
+        self.speech.get(model).copied()
     }
 
     /// The version: `sha256:` and the SHA-256 digest of the file, in lowercase hexadecimal.
@@ -470,7 +505,9 @@ impl PriceList {
 
     /// True if the list prices `model`: by tokens for any provider, or per request.
     pub fn prices_model(&self, model: &str) -> bool {
-        self.inference.contains_key(model) || self.tokens.keys().any(|key| key.model == model)
+        self.speech.contains_key(model)
+            || self.inference.contains_key(model)
+            || self.tokens.keys().any(|key| key.model == model)
     }
 
     /// Every model name the list prices, by tokens for any provider or per request, sorted, each
@@ -479,6 +516,7 @@ impl PriceList {
         self.tokens
             .keys()
             .map(|key| key.model.as_str())
+            .chain(self.speech.keys().map(String::as_str))
             .chain(self.inference.keys().map(String::as_str))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()

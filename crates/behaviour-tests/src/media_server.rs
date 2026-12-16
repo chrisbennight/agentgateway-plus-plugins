@@ -52,7 +52,10 @@ impl MediaServer {
     pub async fn start() -> Result<Self> {
         let (listener, port) = bind_any_port().await?;
         let recorder = Recorder::default();
-        let app = Router::new().fallback(handle).with_state(recorder.clone());
+        let app = Router::new()
+            .fallback(handle)
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+            .with_state(recorder.clone());
         let task = tokio::spawn(async move {
             // The server only stops when the test drops it; a serve error fails the test's
             // requests, which the test reports.

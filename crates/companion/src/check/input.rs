@@ -84,6 +84,7 @@ pub struct CheckInput {
     pub model: Option<String>,
     /// Whether the policy's expression marked the body as larger than the gateway holds.
     pub body_too_large: bool,
+    pub input_characters: Option<i64>,
     /// The routed model header as the gateway passed it on, if any. Only the server check trusts
     /// it, because the gateway check replaces any value the caller sent.
     pub routed_model: Option<String>,
@@ -185,12 +186,23 @@ impl CheckInput {
             Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
             _ => None,
         };
+        let path_is_speech = point == Point::Gateway && path == "/v1/audio/speech";
         Ok(Self {
             point,
             path,
             request_id,
             model,
             body_too_large,
+            input_characters: if path_is_speech {
+                field(MODEL_ENTRY, "input").and_then(|value| match &value.kind {
+                    Some(Kind::StringValue(text)) if !text.is_empty() => {
+                        i64::try_from(text.chars().count()).ok()
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            },
             routed_model,
             token,
             api_key,

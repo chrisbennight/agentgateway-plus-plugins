@@ -218,7 +218,7 @@ async fn metrics_until(stack: &Stack, what: &str, done: impl Fn(&str) -> bool) -
 }
 
 /// Waits until the SQL query answers `expected`.
-async fn sql_until(stack: &Stack, query: &str, expected: &str) {
+pub(super) async fn sql_until(stack: &Stack, query: &str, expected: &str) {
     let mut found = String::new();
     for _ in 0..120 {
         found = stack.sql(query);

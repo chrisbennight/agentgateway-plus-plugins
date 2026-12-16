@@ -78,7 +78,7 @@ config:
               rates: {input: "15", output: "75"}
               tiers: *no-built-in-tiers
             general-embed:
-              rates: {input: "0.02", output: "0"}
+              rates: {input: "0.02", output: "0", perAudioMinute: "0.006"}
               tiers: *no-built-in-tiers
 
 frontendPolicies:
@@ -171,29 +171,38 @@ gateways:
     # refused with 413, and a request that names no model is allowed only on the exact paths
     # routed to the companion service below.
     extAuthz:
-      host: companion:9000
-      # Refuse the request when the companion service cannot answer: unreachable, failing, or
-      # slower than the timeout. This is agentgateway's default, written out because sign-in
-      # depends on it: never set a failure mode that allows requests.
-      failureMode: deny
-      policies: &check-timeout
-        http:
-          # agentgateway's default is 2 seconds.
-          requestTimeout: 300ms
-      protocol:
-        grpc:
-          context: {check: gateway}
-          # Metadata entries are CEL expressions. The model comes from the body; for KServe the
-          # companion service reads it from the path instead. A body larger than the gateway holds
-          # is left out of `request.body`, and the entry then marks it as too large. The other three entries carry the
-          # verified identity: the token's claims (null without a token), its type header (left
-          # out when the token has none; `jwtAuth` has already verified the token), and the API
-          # key's metadata (null without a key; the key itself is redacted).
-          metadata:
-            agw-plus: "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}"
-            agw-plus-token: &token-entry "{'claims': jwt}"
-            agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
-            agw-plus-key: &key-entry "{'apiKey': apiKey}"
+      conditional:
+      - condition: "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].startsWith('multipart/form-data')"
+        includeRequestBody:
+          maxRequestBytes: 16777216
+          packAsBytes: true
+          allowPartialMessage: false
+        host: companion:9000
+        # Refuse the request when the companion service cannot answer: unreachable, failing, or
+        # slower than the timeout. This is agentgateway's default, written out because sign-in
+        # depends on it: never set a failure mode that allows requests.
+        failureMode: deny
+        policies: &check-timeout
+          http:
+            # agentgateway's default is 2 seconds.
+            requestTimeout: 300ms
+        protocol: &gateway-protocol
+          grpc:
+            context: {check: gateway}
+            # Metadata entries are CEL expressions. The model comes from the body; for KServe the
+            # companion service reads it from the path instead. A body larger than the gateway holds
+            # is left out of `request.body`, and the entry then marks it as too large. The other three entries carry the
+            # verified identity: the token's claims (null without a token), its type header (left
+            # out when the token has none; `jwtAuth` has already verified the token), and the API
+            # key's metadata (null without a key; the key itself is redacted).
+            metadata:
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' ? {'model': json(request.body).model, 'input': json(request.body).input} : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
+              agw-plus-token: &token-entry "{'claims': jwt}"
+              agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
+              agw-plus-key: &key-entry "{'apiKey': apiKey}"
+      - host: companion:9000
+        policies: *check-timeout
+        protocol: *gateway-protocol
       # No `cache`: a cached decision would skip both the decision and the audit record.
 
 routes:
@@ -234,6 +243,8 @@ routes:
       routes:
         /v1/chat/completions: completions
         /v1/responses: responses
+        /v1/audio/speech: detect
+        /v1/audio/transcriptions: detect
         /v1/embeddings: embeddings
         /v1/messages: messages
   backends:

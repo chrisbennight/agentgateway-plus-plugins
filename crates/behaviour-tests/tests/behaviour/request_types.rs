@@ -648,3 +648,66 @@ async fn realtime_keeps_only_the_last_responses_usage_and_logs_when_the_session_
     // One record for the whole session.
     assert_eq!(wait_for_access_log(&setup.gateway, 1).await.len(), 1);
 }
+
+/// An upload may put the model after binary data beyond the default 8 KiB body limit.
+/// Only multipart requests should send their bodies to the gateway check.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_check_receives_only_multipart_bodies_in_full() {
+    let checks = ExtAuthzServer::start().await.expect("start checks");
+    let media = MediaServer::start().await.expect("start media server");
+    let gateway = Gateway::start(json!({
+        "frontendPolicies": {"http":{"maxBufferSize":16777216}},
+        "gateways": {"default": {"port": LISTENER_PORT, "extAuthz": {"conditional": [
+            {
+                "condition": "request.headers['content-type'].startsWith('multipart/form-data')",
+                "host": checks.address_from_gateway(),
+                "protocol": {"grpc": {}},
+                "includeRequestBody": {"maxRequestBytes": 16777216, "packAsBytes": true, "allowPartialMessage": false}
+            },
+            {"host": checks.address_from_gateway(), "protocol": {"grpc": {}}}
+        ]}}},
+        "routes": [{"name": "media", "backends": [{"host": media.address_from_gateway()}]}]
+    })).await.expect("start gateway");
+    let upload = multipart(&[
+        Part::File(
+            "file",
+            "sample.wav",
+            "audio/wav",
+            &vec![0xff; 5 * 1024 * 1024],
+        ),
+        Part::Field("model", TRANSCRIPTION_MODEL),
+    ]);
+    let (status, _) = send(
+        gateway
+            .client()
+            .post(gateway.url("/v1/audio/transcriptions"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(upload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response = gateway
+        .client()
+        .post(gateway.url("/v1/audio/speech"))
+        .json(&json!({"model": SPEECH_MODEL, "input":"hello"}))
+        .send()
+        .await
+        .expect("speech");
+    assert_eq!(response.status(), StatusCode::OK);
+    let records = checks.checks();
+    assert_eq!(records.len(), 2);
+    for (record, expected) in records.iter().zip([upload.as_slice(), &[]]) {
+        let http = record
+            .attributes
+            .as_ref()
+            .and_then(|a| a.request.as_ref())
+            .and_then(|r| r.http.as_ref())
+            .expect("HTTP check");
+        assert!(http.raw_body == expected);
+        assert!(http.body.is_empty());
+    }
+    assert!(media.requests()[0].body == upload.as_slice());
+}

@@ -146,7 +146,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (images, audio, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (images, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -211,7 +211,7 @@ role = "admin"                # or "viewer"
 | AuthZEN | Sent |
 |---|---|
 | subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
-| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
@@ -361,27 +361,12 @@ hiding a model does not replace checking it.
 
 Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
 and keeps agentgateway's default failure mode, which refuses the request when the service is slow
-or unreachable. The gateway check, at the listener:
-
-```yaml
-gateways:
-  default:
-    jwtAuth: {mode: optional, ...}     # sign-in runs before the check; tokens in Authorization
-    apiKey: {mode: optional, location: {header: {name: x-api-key}}, ...}
-    extAuthz:
-      host: companion:9000
-      policies: {http: {requestTimeout: 300ms}}
-      protocol:
-        grpc:
-          context: {check: gateway}
-          metadata:
-            agw-plus: "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}"
-            agw-plus-token: "{'claims': jwt}"
-            agw-plus-token-type: >-
-              {'typ': unvalidatedJwtPayload("x." +
-              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
-            agw-plus-key: "{'apiKey': apiKey}"
-```
+or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
+uses conditional authorization. Multipart transcription sends the complete upload as raw bytes
+to the companion. The fallback sends no raw body. Speech metadata contains the input string
+so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
+into the audit log. Keep the body and upload limits equal, up to 16 MiB. The authorization
+message limit is 17 MiB including metadata.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
 `agw-plus: "{'model': llm.requestModel}"` (for KServe groups,
@@ -471,7 +456,7 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   attempt is refused with 429 before it reaches a model. When several are used up, the refusal
   names the one that resets last. Every charge counts toward every budget the check read, and each
   budget resets on its own schedule.
-- **Check first, charge after.** Nothing is reserved and no request body is read: the cost is
+- **Check first, charge after.** Nothing is reserved and the budget check uses recorded spending: the cost is
   charged when agentgateway's cost report arrives (see [Cost reports](#cost-reports)). A caller can
   therefore go over a limit by the cost of their requests not yet charged when it ran out.
 - **Periods start in one time zone.** `budgets.time_zone` (an IANA name, UTC by default) decides
@@ -615,19 +600,19 @@ startup ([`src/prices.rs`](src/prices.rs)):
   the list names it under another provider than agentgateway looks it up under). Deleting a model's
   rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
   restarted; until then the instances that had read it keep refusing it.
-- **Transcriptions need a per-audio-minute rate** (`per_audio_minute`) in every
-  `[tokens.<provider>.<model>]` entry that names the model, since requests are matched to prices
-  by model name alone. The gateway currently returns 404 (`unsupported_path`) for
-  `/v1/audio/transcriptions` before checking prices. Once routing is enabled, a configured
-  price list will cause both checks to refuse a model without a minute rate from its first
-  transcription request. agentgateway reports a cost of zero for audio
-  it has no minute rate for, so no report could show the rate is missing. Without a price list,
-  the companion skips the minute-rate check. Previously recorded price refusals for token
-  and KServe requests still apply after a restart.
+- **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
+  `per_character = "0.000015"` in dollars. Use this only for character-billed models.
+  A successful response charges the recorded input count at the rate loaded when the report
+  arrives. Failed requests are free. Duplicate reports cannot add a second charge.
+- **Transcription** at `/v1/audio/transcriptions` requires a multipart upload and one
+  `model` field. Configure `per_audio_minute` in every token entry for that name and
+  `perAudioMinute` in the gateway catalog. Use providers that report duration.
+  Both audio paths refuse missing rates even without a price list.
+
 - **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
   refuse the first request missing the required rate (403, `model_not_priced`). Add any models
   previously relying on built-in prices before restarting. KServe needs a per-request price,
-  transcription a minute rate and other model APIs token prices. Without a list, the service
+  transcription a minute rate, speech a character rate and other model APIs token prices. Without a list, the service
   still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.

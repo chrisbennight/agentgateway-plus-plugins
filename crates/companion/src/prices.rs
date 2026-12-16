@@ -69,6 +69,7 @@ pub enum PriceKind {
     /// missing cost, for audio it has no minute rate for, so no report can show the price is
     /// missing: a model without one is refused from its first request.
     AudioMinutes,
+    Characters,
 }
 
 /// The path of transcription requests, which are priced per minute of input audio.
@@ -79,6 +80,8 @@ impl PriceKind {
     pub fn for_path(path: &str) -> Self {
         if path.starts_with("/v2/") {
             Self::PerRequest
+        } else if path == "/v1/audio/speech" {
+            Self::Characters
         } else if path == TRANSCRIPTION_PATH {
             Self::AudioMinutes
         } else {
@@ -92,6 +95,7 @@ impl PriceKind {
             Self::Tokens => "tokens",
             Self::PerRequest => "per_request",
             Self::AudioMinutes => "audio_minutes",
+            Self::Characters => "characters",
         }
     }
 
@@ -117,7 +121,7 @@ pub struct Prices {
 }
 
 impl Prices {
-    /// No price list: nothing is refused for its price, and records name no price version.
+    /// Without a list, audio requests lack required rates. Records name no price version.
     pub fn none() -> Self {
         Self::default()
     }
@@ -149,6 +153,10 @@ impl Prices {
         i64::try_from(price.nanos()).ok()
     }
 
+    pub fn character_nanos(&self, model: &str) -> Option<i64> {
+        i64::try_from(self.list.as_ref()?.per_character(model)?.nanos()).ok()
+    }
+
     /// The refusal of `model` for a request that needs a price of `kind`, if it may not be used:
     /// a report showed it has no such price, or the configured price list does not
     /// price it that way.
@@ -160,7 +168,7 @@ impl Prices {
                 "This model has no price, so its use cannot be charged to a budget. It is \
                  refused until an administrator adds its price.",
                 match kind {
-                    PriceKind::Tokens | PriceKind::AudioMinutes => {
+                    PriceKind::Tokens | PriceKind::Characters | PriceKind::AudioMinutes => {
                         "a cost report showed the model has no price"
                     }
                     PriceKind::PerRequest => {
@@ -169,14 +177,18 @@ impl Prices {
                 },
             ));
         }
-        let list = self.list.as_ref()?;
         let listed = match kind {
-            PriceKind::Tokens => list.prices_tokens(model),
-            PriceKind::PerRequest => list.per_request(model).is_some(),
-            PriceKind::AudioMinutes => list.prices_audio_minutes(model),
+            PriceKind::Characters => self.character_nanos(model).is_some(),
+            PriceKind::Tokens => self.list.as_ref()?.prices_tokens(model),
+            PriceKind::PerRequest => self.list.as_ref()?.per_request(model).is_some(),
+            PriceKind::AudioMinutes => self
+                .list
+                .as_ref()
+                .is_some_and(|list| list.prices_audio_minutes(model)),
         };
         if !listed {
             let message = match kind {
+                PriceKind::Characters => "Speech requires a price per input character.",
                 PriceKind::Tokens => "The configured price list has no token rate for this model.",
                 PriceKind::PerRequest => {
                     "The configured price list has no price per request for this model."
@@ -491,8 +503,7 @@ mod tests {
             refusal.reason
         );
         assert!(prices.refusal("unknown", AudioMinutes).is_some());
-        // Without a price list nothing is refused for its price, as for the other kinds.
-        assert_eq!(Prices::none().refusal("whisper-1", AudioMinutes), None);
+        assert!(Prices::none().refusal("whisper-1", AudioMinutes).is_some());
     }
 
     #[test]
@@ -505,7 +516,10 @@ mod tests {
             PriceKind::for_path("/v1/audio/transcriptions"),
             AudioMinutes
         );
-        assert_eq!(PriceKind::for_path("/v1/audio/speech"), Tokens);
+        assert_eq!(
+            PriceKind::for_path("/v1/audio/speech"),
+            PriceKind::Characters
+        );
         assert_eq!(PriceKind::from_stored(Tokens.stored()), Some(Tokens));
         assert_eq!(
             PriceKind::from_stored(PerRequest.stored()),

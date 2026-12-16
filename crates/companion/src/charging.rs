@@ -115,6 +115,41 @@ impl LogsService for Receiver {
                  not charged and mark no model as unpriced"
             );
         }
+        if !parsed.speech.is_empty() {
+            let ids: Vec<_> = parsed.speech.iter().map(String::as_str).collect();
+            let callers = ledger::callers_of(&self.pool, &ids)
+                .await
+                .map_err(|error| self.retry(ids.len(), "find speech callers for", &error))?;
+            for id in ids {
+                let Some(caller) = callers
+                    .get(id)
+                    .filter(|c| c.action.as_deref() == Some("speech"))
+                else {
+                    self.metrics.count_reports(ReportOutcome::Unmatched, 1);
+                    continue;
+                };
+                let cost = caller
+                    .model
+                    .as_deref()
+                    .and_then(|model| self.prices.character_nanos(model))
+                    .and_then(|rate| rate.checked_mul(caller.input_characters?))
+                    .filter(|cost| *cost <= crate::money::MAX_COST_PER_REQUEST_NANOS);
+                if let Some(cost_nanos) = cost {
+                    parsed.reports.push(Report {
+                        request_id: id.to_owned(),
+                        cost_nanos,
+                        source: PriceSource::PriceList,
+                        ..Report::default()
+                    });
+                } else {
+                    tracing::error!(
+                        request_id = id,
+                        "speech charge missing a rate or count, or above the cost limit"
+                    );
+                    self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                }
+            }
+        }
         let inference = self.price_inference(&parsed.inference).await?;
         parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
@@ -345,6 +380,7 @@ pub struct Parsed {
     /// counts for an inference path, answered with a 2xx status. They are charged a price per
     /// request from the price list.
     pub inference: Vec<String>,
+    pub speech: Vec<String>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -363,6 +399,14 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         };
         if !is_request_id(request_id) {
             parsed.rejected += 1;
+            continue;
+        }
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE) == Some("/v1/audio/speech") {
+            if successful_status(&record.attributes) {
+                parsed.speech.push(request_id.to_owned());
+            } else {
+                parsed.without_cost += 1;
+            }
             continue;
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
@@ -413,14 +457,17 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
 /// True if the record is for a KServe inference path and its answer to the caller had a 2xx
 /// status.
 fn is_successful_inference(attributes: &[KeyValue]) -> bool {
-    let path = string_attribute(attributes, PATH_ATTRIBUTE);
+    successful_status(attributes)
+        && string_attribute(attributes, PATH_ATTRIBUTE).and_then(action_for_path)
+            == Some(INFER_ACTION)
+}
+
+fn successful_status(attributes: &[KeyValue]) -> bool {
     let status = attributes
         .iter()
         .find(|attribute| attribute.key == STATUS_ATTRIBUTE)
         .and_then(|attribute| attribute.value.as_ref()?.value.as_ref());
-    let success =
-        matches!(status, Some(any_value::Value::IntValue(code)) if (200..300).contains(code));
-    success && path.and_then(action_for_path) == Some(INFER_ACTION)
+    matches!(status, Some(any_value::Value::IntValue(code)) if (200..300).contains(code))
 }
 
 /// A record's cost attribute, as agentgateway may write it.
@@ -567,8 +614,20 @@ mod tests {
                 rejected: 1,
                 tokens_only: Vec::new(),
                 inference: Vec::new(),
+                speech: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn only_successful_speech_is_charged_by_character() {
+        let parsed = parse_records([
+            passthrough_record(A, "/v1/audio/speech", 200),
+            passthrough_record(B, "/v1/audio/speech", 503),
+        ]);
+        assert_eq!(parsed.speech, [A]);
+        assert_eq!(parsed.without_cost, 1);
+        assert!(parsed.reports.is_empty());
     }
 
     #[test]
