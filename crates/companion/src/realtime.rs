@@ -35,12 +35,39 @@ pub struct Settings {
     pub max_seconds: u32,
 }
 
+impl Settings {
+    pub fn checked(
+        &self,
+        config: &Config,
+        prices: &Prices,
+    ) -> Result<(reqwest::Url, (u64, u64)), Error> {
+        let mut url = reqwest::Url::parse(&self.endpoint)?;
+        if url.scheme() != "ws"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(1..=3600).contains(&self.max_seconds)
+            || !config.model_routes()?.contains_key(&self.model)
+        {
+            return Err("realtime requires a private ws endpoint without credentials, query or fragment, a routed model and 1 to 3600 seconds".into());
+        }
+        url.query_pairs_mut().append_pair("model", &self.model);
+        let rates = prices
+            .realtime_rates(&self.model, &self.provider)
+            .ok_or("realtime requires input and output rates")?;
+        Ok((url, rates))
+    }
+}
+
 #[derive(Clone)]
 struct Relay {
+    charge_pool: deadpool_postgres::Pool,
     pool: deadpool_postgres::Pool,
     zone: Zone,
     metrics: Arc<Metrics>,
     stop: watch::Receiver<bool>,
+    _active: tokio::sync::mpsc::Sender<()>,
     endpoint: String,
     rates: (u64, u64),
     version: String,
@@ -51,31 +78,20 @@ struct Relay {
 pub(crate) fn router(
     config: &Config,
     prices: &Prices,
-    pool: deadpool_postgres::Pool,
+    pools: (deadpool_postgres::Pool, deadpool_postgres::Pool),
     zone: Zone,
     metrics: Arc<Metrics>,
     stop: watch::Receiver<bool>,
+    active: tokio::sync::mpsc::Sender<()>,
 ) -> Result<Router, Error> {
     let Some(settings) = &config.realtime else {
         return Ok(Router::new());
     };
-    let mut url = reqwest::Url::parse(&settings.endpoint)?;
-    if url.scheme() != "ws"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !(1..=3600).contains(&settings.max_seconds)
-        || !config.model_routes()?.contains_key(&settings.model)
-    {
-        return Err("realtime requires a private ws endpoint without credentials, query or fragment, a routed model and 1 to 3600 seconds".into());
-    }
-    url.query_pairs_mut().append_pair("model", &settings.model);
-    let rates = prices
-        .realtime_rates(&settings.model, &settings.provider)
-        .ok_or("realtime requires input and output rates")?;
+    let (url, rates) = settings.checked(config, prices)?;
     let relay = Relay {
-        pool,
+        _active: active,
+        pool: pools.0,
+        charge_pool: pools.1,
         zone,
         metrics,
         stop,
@@ -114,10 +130,11 @@ async fn upgrade(
     {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let (backend, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(&relay.endpoint))
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let (mut backend, _) =
+        tokio::time::timeout(Duration::from_secs(5), connect_async(&relay.endpoint))
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let deadline = tokio::time::Instant::now() + relay.duration;
     Ok(ws
         .max_message_size(LIMIT)
@@ -126,20 +143,40 @@ async fn upgrade(
             let mut stop = relay.stop.clone();
             tokio::select! {
                 biased;
-                _ = stop.changed() => {},
+                _ = stop.wait_for(|value| *value) => {},
                 _ = tokio::time::sleep_until(deadline) => {},
-                result = session.run(&relay, &mut client, backend) => {
+                result = session.run(&relay, &mut client, &mut backend) => {
                     if result.is_err() {
                         tracing::warn!("closing realtime session after relay or accounting error");
                     }
                 },
             }
+            // Close upstream first. A completion may already be queued when the
+            // client disconnects, a deadline expires or the service stops.
+            let _ = tokio::time::timeout(Duration::from_millis(100), backend.close(None)).await;
             // Drop the socket even if the peer stops reading the close frame.
             let _ = tokio::time::timeout(
                 Duration::from_millis(200),
                 client.send(Message::Close(None)),
             )
             .await;
+            drop(client);
+            let drain = async {
+                while let Some(Ok(frame)) = backend.next().await {
+                    if let Upstream::Text(text) = frame
+                        && let Ok(event) = serde_json::from_str::<Value>(&text)
+                        && event["type"] == "response.done"
+                    {
+                        return usage(&session.id, &event["response"], relay.rates);
+                    }
+                }
+                None
+            };
+            if let Ok(Some(report)) = tokio::time::timeout(Duration::from_millis(500), drain).await
+                && record(relay, report).await.is_err()
+            {
+                tracing::error!("failed to record final realtime response");
+            }
         }))
 }
 
@@ -185,7 +222,7 @@ impl Session {
         &self,
         r: &Relay,
         client: &mut WebSocket,
-        mut backend: tokio_tungstenite::WebSocketStream<
+        backend: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     ) -> Result<(), Error> {
@@ -193,22 +230,8 @@ impl Session {
         let mut pending = false;
         loop {
             tokio::select! {
+                biased;
                 _ = tick.tick() => if !self.available(r).await? { break },
-                message = client.recv() => match message.transpose()? {
-                    Some(Message::Text(text)) => {
-                        let event: Value = serde_json::from_str(&text)?;
-                        match event["type"].as_str() {
-                            Some("response.create") if !pending && self.available(r).await? => pending = true,
-                            Some("conversation.item.create" | "input_audio_buffer.append" |
-                                "input_audio_buffer.commit" | "input_audio_buffer.clear" | "response.cancel") => {},
-                            _ => break,
-                        }
-                        // Forward the parsed object so duplicate keys cannot change its meaning.
-                        backend.send(Upstream::Text(event.to_string().into())).await?;
-                    }
-                    Some(Message::Ping(_) | Message::Pong(_)) => {},
-                    _ => break,
-                },
                 message = backend.next() => match message.transpose()? {
                     Some(Upstream::Text(text)) => {
                         let event: Value = serde_json::from_str(&text)?;
@@ -229,7 +252,22 @@ impl Session {
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,
-                }
+                },
+                message = client.recv() => match message.transpose()? {
+                    Some(Message::Text(text)) => {
+                        let event: Value = serde_json::from_str(&text)?;
+                        match event["type"].as_str() {
+                            Some("response.create") if !pending && self.available(r).await? => pending = true,
+                            Some("conversation.item.create" | "input_audio_buffer.append" |
+                                "input_audio_buffer.commit" | "input_audio_buffer.clear" | "response.cancel") => {},
+                            _ => break,
+                        }
+                        // Forward the parsed object so duplicate keys cannot change its meaning.
+                        backend.send(Upstream::Text(event.to_string().into())).await?;
+                    }
+                    Some(Message::Ping(_) | Message::Pong(_)) => {},
+                    _ => break,
+                },
             }
         }
         Ok(())
@@ -237,7 +275,31 @@ impl Session {
 }
 
 async fn record(relay: Relay, report: Report) -> Result<bool, Error> {
-    let outcome = ledger::charge(&relay.pool, &[report], &relay.zone).await?;
+    // A retry uses the same response key, including after an uncertain commit.
+    let attempt = async {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            match ledger::charge(
+                &relay.charge_pool,
+                std::slice::from_ref(&report),
+                &relay.zone,
+            )
+            .await
+            {
+                Ok(outcome) => break outcome,
+                Err(_) => {
+                    tracing::warn!("retrying realtime charge after database error");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(10), attempt)
+        .await
+        .inspect_err(|_| {
+            tracing::error!("realtime charge could not be confirmed within ten seconds");
+        })?;
     if outcome.unmatched > 0 {
         return Err("unmatched realtime charge".into());
     }

@@ -93,7 +93,10 @@ pub fn router(listed_models: Vec<String>) -> Router {
 /// and recover without restarting it.
 pub fn router_failing_while(listed_models: Vec<String>, fail_file: Option<PathBuf>) -> Router {
     Router::new()
-        .route("/v1/realtime",get(|ws:axum::extract::ws::WebSocketUpgrade|async move{
+        .route("/v1/realtime",get(|State(settings):State<Arc<Settings>>,ws:axum::extract::ws::WebSocketUpgrade|async move{
+            if settings.fail_file.as_ref().is_some_and(|p|p.try_exists().unwrap_or(false)){
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             ws.on_upgrade(|mut socket| async move {
                 use axum::extract::ws::Message;
                 let mut index=0u64;

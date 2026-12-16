@@ -307,12 +307,12 @@ DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
-the same request id, so this lists every decision about a request with what it cost:
+the request id. Realtime charges append a colon and response id. Sum those charges for a session.
 
 ```sql
 SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,
        a.reason, c.cost_nanos
-FROM audit_log a LEFT JOIN charges c ON c.request_id = a.request_id
+FROM audit_log a LEFT JOIN LATERAL (SELECT sum(cost_nanos) AS cost_nanos FROM charges WHERE split_part(request_id, ':', 1) = a.request_id) c ON true
 WHERE a.request_id = $1
 ORDER BY a.id;
 ```
@@ -1119,7 +1119,7 @@ input audio, and create or cancel a response. Session changes and concurrent res
 requests close the socket. Each `response.done` needs an id and nonnegative input and
 output token counts in `response.usage`. The ledger records each response once under
 `session-request-id:response-id` using the session's approved budgets and price version.
-Incomplete usage closes the session. A disconnect before the backend reports usage can
+Incomplete usage closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 
 The relay checks spending before each response, after charging, and every second while

@@ -141,6 +141,9 @@ pub async fn start(
         shutdown.await;
         let _ = stop_sender.send(true);
     });
+    // The last sender drops after the HTTP router, upgraded sessions and
+    // any charges still committing have all exited.
+    let (active, mut drained) = tokio::sync::mpsc::channel::<()>(1);
     let http_task = tokio::spawn(
         axum::serve(
             http_listener,
@@ -152,10 +155,11 @@ pub async fn start(
             .merge(crate::realtime::router(
                 &config,
                 &prices,
-                charge_pool.clone(),
+                (pool.clone(), charge_pool.clone()),
                 budgets.zone.clone(),
                 metrics.clone(),
                 stop.clone(),
+                active,
             )?),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
@@ -388,7 +392,9 @@ pub async fn start(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports, admin)
+            let servers = tokio::join!(http, checks, cost_reports, admin);
+            drained.recv().await;
+            servers
         })
         .await
         {

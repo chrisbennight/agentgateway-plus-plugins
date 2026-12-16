@@ -828,11 +828,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   report charges budgets. In the Compose stack they listen on every interface of the companion's
   container, and the containers sharing a network with it are agentgateway, the collector and
   Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
-  the model servers cannot reach them (`compose::` stack test). Anything that can reach them
+  the trusted realtime test fixture also shares the internal network `realtime-private`. It must be trusted like the gateway. The ordinary model servers cannot reach them (`compose::` stack test). Anything that can reach them
   must be trusted like the gateway itself.
 - **The admin interface from the containers beside the companion service.** In the Compose
   stack the admin port (9200) listens on every interface of the companion's container, so
-  agentgateway, the collector, Keycloak, Postgres, and the Cedar policy service can open
+  agentgateway, the collector, Keycloak, Postgres, the realtime fixture and the Cedar policy service can open
   connections to it directly, not only through the port published on 127.0.0.1. Restricting
   the listener to one network would need a fixed address on that network, which Compose can
   only give with a fixed subnet that may collide with the host's own networks, so it is not
