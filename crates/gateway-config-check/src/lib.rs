@@ -132,11 +132,16 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
 
     let mut problems = Vec::new();
     check_environment_references(text, &mut problems);
+    let gateways: Vec<_> = root["gateways"]
+        .as_hash()
+        .into_iter()
+        .flat_map(|g| g.values())
+        .collect();
     walk(
         root,
         &mut Vec::new(),
         Within {
-            issuer: credentials::shared_issuer(root),
+            gateways: &gateways,
             ..Within::default()
         },
         companion_check,
@@ -201,7 +206,7 @@ fn join(path: &[String]) -> String {
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
     /// A shared route can exchange only when every gateway uses the same issuer.
-    issuer: Option<&'a str>,
+    gateways: &'a [&'a Yaml],
     /// Inside an `extAuthz` mapping.
     ext_authz: bool,
     /// Inside logging, tracing, or metrics settings (see [`TELEMETRY_SECTIONS`]).
@@ -360,6 +365,7 @@ fn walk(
                     ));
                 }
                 if name == "jwtAuth"
+                    && path.len() > 3
                     && path.iter().rev().nth(1).is_some_and(|k| k == "policies")
                     && !within.telemetry
                 {
@@ -372,7 +378,7 @@ fn walk(
                 // the same name elsewhere, such as a log field, is something else.
                 if name == "backendAuth" && path.len() >= 2 && path[path.len() - 2] == "policies" {
                     check_backend_auth(value, &here, problems);
-                    credentials::check_exchange(value, within.issuer, &here, problems);
+                    credentials::check_exchange(value, within.gateways, &here, problems);
                 }
                 if name == "mcp" {
                     check_mcp_target_transport(value, &here, problems);
@@ -382,10 +388,10 @@ fn walk(
                         && path.len() == 2
                         && matches!(path[0].as_str(), "config" | "frontendPolicies"));
                 let inner = Within {
-                    issuer: if path.len() == 2 && path[0] == "gateways" {
-                        credentials::issuer(value)
+                    gateways: if path.len() == 2 && path[0] == "gateways" {
+                        std::slice::from_ref(&value)
                     } else {
-                        within.issuer
+                        within.gateways
                     },
                     ext_authz: name == "extAuthz",
                     telemetry,
@@ -2150,15 +2156,29 @@ mod tests {
         );
         assert!(settings(&secure).is_empty());
         assert!(
+            settings(&secure.replace("backendTLS: {}", "backendTLS: {insecure: false}")).is_empty()
+        );
+        assert!(
             !settings(&secure.replace("backendTLS: {}", "backendTLS: {insecure: true}")).is_empty()
         );
     }
 
     #[test]
     fn literal_gateway_and_server_names_are_not_policies_or_expressions() {
-        let text = edit("  default:\n    port:", "  jwtAuth:\n    port:", 0)
-            .replace("general-primary", "group-jwt-primary");
-        assert!(settings(&text).is_empty());
+        let single = edit(
+            "  - host: companion:9100",
+            "  - ai: {name: group-jwt-primary}",
+            0,
+        );
+        let found = settings(&single);
+        assert!(found.iter().any(|p| p.ends_with(".ai.policies.extAuthz")));
+        assert!(!found.iter().any(|p| p.ends_with(".ai.name")));
+        for name in ["jwtAuth", "policies", "metadata"] {
+            let text = edit("  default:\n    port:", &format!("  {name}:\n    port:"), 0)
+                .replace("general-primary", "group-jwt-primary")
+                .replace("exact: general", "exact: group-jwt-primary");
+            assert!(settings(&text).is_empty(), "{name}");
+        }
     }
 
     #[test]
@@ -2176,6 +2196,8 @@ mod tests {
             );
         }
         for targets in [
+            "audiences: [agw-plus-gateway]",
+            "audiences: [premium]\n                additionalParams: {resource: other}",
             "audiences: [premium, other]",
             "audiences: ['premium other']",
             "audiences: [premium]\n                resources: [other]",
@@ -2188,6 +2210,28 @@ mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    #[test]
+    fn shared_routes_check_every_gateways_sign_in_audiences() {
+        let other = "  other:\n    jwtAuth:\n      issuer: http://keycloak:8080/realms/agw-plus\n      audiences: [premium]\n";
+        let text = edit("gateways:\n", &format!("gateways:\n{other}"), 0);
+        let found = settings(&text);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.ends_with(".oauthTokenExchange.audiences"))
+        );
+        assert!(!found.iter().any(|p| p.ends_with(".oauthTokenExchange")));
+        assert!(
+            settings(&text.replacen(
+                "issuer: http://keycloak:8080/realms/agw-plus",
+                "issuer: http://keycloak:8080/realms/other",
+                1
+            ))
+            .iter()
+            .any(|p| p.ends_with(".oauthTokenExchange"))
+        );
     }
 
     #[test]

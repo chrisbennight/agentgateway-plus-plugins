@@ -6,7 +6,7 @@ use super::{
 
 const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
 
-pub(super) fn issuer(gateway: &Yaml) -> Option<&str> {
+fn issuer(gateway: &Yaml) -> Option<&str> {
     let auth = &gateway["jwtAuth"];
     if !auth["providers"].is_badvalue() {
         return None;
@@ -14,12 +14,17 @@ pub(super) fn issuer(gateway: &Yaml) -> Option<&str> {
     auth["issuer"].as_str()
 }
 
-pub(super) fn shared_issuer(root: &Yaml) -> Option<&str> {
-    let mut gateways = root["gateways"].as_hash()?.values();
-    let first = issuer(gateways.next()?)?;
-    gateways
-        .all(|gateway| issuer(gateway) == Some(first))
-        .then_some(first)
+fn separate_audience(gateway: &Yaml, target: &str) -> bool {
+    // With an empty audience list the gateway accepts tokens for any target.
+    gateway["jwtAuth"]["audiences"]
+        .as_vec()
+        .is_some_and(|accepted| {
+            !accepted.is_empty()
+                && accepted.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|aud| !aud.trim().is_empty() && aud != target)
+                })
+        })
 }
 
 /// Offline validation cannot discover arbitrary token endpoints. Accept a direct
@@ -50,9 +55,11 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
         Some("http") => policies.is_badvalue(),
         Some("https") => {
             policies.as_hash().is_some_and(|p| p.len() == 1)
-                && policies["backendTLS"]
-                    .as_hash()
-                    .is_some_and(|tls| tls.is_empty())
+                && policies["backendTLS"].as_hash().is_some_and(|tls| {
+                    tls.is_empty()
+                        || (tls.len() == 1
+                            && policies["backendTLS"]["insecure"].as_bool() == Some(false))
+                })
         }
         _ => false,
     };
@@ -65,7 +72,7 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
 
 pub(super) fn check_exchange(
     auth: &Yaml,
-    issuer: Option<&str>,
+    gateways: &[&Yaml],
     base: &str,
     problems: &mut Vec<Problem>,
 ) {
@@ -74,7 +81,10 @@ pub(super) fn check_exchange(
         return;
     }
     let base = format!("{base}.oauthTokenExchange");
-    if !issuer.is_some_and(|issuer| targets_issuer(exchange, issuer)) {
+    let common = gateways.first().and_then(|g| issuer(g));
+    if !common.is_some_and(|id| {
+        gateways.iter().all(|g| issuer(g) == Some(id)) && targets_issuer(exchange, id)
+    }) {
         problems.push(problem(&base,"use the sign-in issuer's exact host, port and realm with its token endpoint, and backendTLS: {} for HTTPS. Shared routes require one common issuer".to_owned()));
     }
     let source = &exchange["subjectToken"]["source"];
@@ -89,11 +99,13 @@ pub(super) fn check_exchange(
     // RFC 8693 allows multiple targets through either audience or resource.
     // A second target would let one server use the token at another.
     if !matches!(exchange["audiences"].as_vec().map(Vec::as_slice), Some([Yaml::String(value)])
-        if !value.is_empty() && !value.contains(char::is_whitespace))
+        if !value.is_empty() && !value.contains(char::is_whitespace)
+            && gateways.iter().all(|g| separate_audience(g,value)))
         || !exchange["resources"].is_badvalue()
+        || !exchange["additionalParams"].is_badvalue()
     {
         problems.push(problem(&format!("{base}.audiences"),
-            "must name one audience without additional resource targets so only the intended server group can use the token".to_owned()));
+            "use one audience distinct from all gateway sign-in audiences and omit resources and additionalParams".to_owned()));
     }
 }
 
@@ -121,11 +133,51 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             {
                 return false;
             }
-            [.., "extAuthz", "protocol", "grpc", "context", "server"]
-            | [.., "routes", _, "name"]
-            | [.., "providers", _, "name" | "hostOverride"]
-            | [.., "targets", _, "name"] => return false,
             _ => {}
+        }
+        // Only expression-bearing settings in the supported configuration can
+        // evaluate jwt. Literal route matches, addresses and labels cannot.
+        let settings = match keys.as_slice() {
+            ["gateways", _, rest @ ..] => rest,
+            rest => rest,
+        };
+        if !settings.iter().any(|key| {
+            matches!(
+                *key,
+                "expression"
+                    | "condition"
+                    | "precondition"
+                    | "customFunctions"
+                    | "requestHeaderModifier"
+                    | "responseHeaderModifier"
+                    | "transformations"
+                    | "finalTransformations"
+                    | "requestTransformation"
+                    | "metadata"
+                    | "authorization"
+                    | "networkAuthorization"
+                    | "sessionAffinity"
+                    | "extProc"
+                    | "directResponse"
+                    | "remoteRateLimit"
+                    | "localRateLimit"
+                    | "callout"
+                    | "unhealthyExpression"
+                    | "delay"
+                    | "webhook"
+                    | "dynamic"
+                    | "additionalParams"
+                    | "cache"
+                    | "mcpGuardrails"
+                    | "protocol"
+                    | "jwtSign"
+                    | "standardAttributes"
+            )
+        }) || matches!(
+            settings,
+            [.., "extAuthz", "protocol", "grpc", "context", "server"]
+        ) {
+            return false;
         }
     }
     // These fixed expressions test only whether a credential is present.
