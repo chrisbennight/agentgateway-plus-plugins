@@ -119,20 +119,31 @@ impl LogsService for Receiver {
             let ids: Vec<_> = parsed
                 .images
                 .iter()
-                .map(|(report, _)| report.request_id.as_str())
+                .map(|(report, _, _)| report.request_id.as_str())
                 .collect();
             let callers = ledger::callers_of(&self.pool, &ids)
                 .await
                 .map_err(|error| self.retry(ids.len(), "find image callers for", &error))?;
-            for (report, reported) in parsed.images {
+            for (report, action, reported) in parsed.images {
                 let id = report.request_id.as_str();
-                let Some(caller) = callers.get(id).filter(|c| {
-                    matches!(c.action.as_deref(), Some("generate_image" | "edit_image"))
-                }) else {
+                let Some(caller) = callers
+                    .get(id)
+                    .filter(|c| c.action.as_deref() == Some(action))
+                else {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
                     continue;
                 };
-                if let Some(rate) = caller.image_rate_nanos {
+                let token_usage =
+                    report.input_tokens.unwrap_or(0) > 0 || report.output_tokens.unwrap_or(0) > 0;
+                if let Ok(Some(cost_nanos)) = reported
+                    && (caller.image_rate_nanos.is_none() && (cost_nanos > 0 || token_usage)
+                        || token_usage && cost_nanos > 0)
+                {
+                    parsed.reports.push(Report {
+                        cost_nanos,
+                        ..report
+                    });
+                } else if let Some(rate) = caller.image_rate_nanos {
                     let cost = caller.image_count.and_then(|count| rate.checked_mul(count));
                     if let Some(cost_nanos) = cost {
                         parsed.reports.push(Report {
@@ -147,14 +158,14 @@ impl LogsService for Receiver {
                             "missing image count or charge exceeds the accounting limit"
                         );
                     }
-                } else if let Some(cost_nanos) = reported {
-                    parsed.reports.push(Report {
-                        cost_nanos,
-                        ..report
-                    });
+                } else if reported.is_err() {
+                    self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                    tracing::warn!(request_id = id, "invalid image cost");
                 } else {
                     self.metrics.count_reports(ReportOutcome::WithoutCost, 1);
-                    parsed.tokens_only.push(report);
+                    if token_usage {
+                        parsed.tokens_only.push(report);
+                    }
                 }
             }
         }
@@ -443,6 +454,8 @@ fn price_call(caller: Option<&RequestCaller>, prices: &Prices) -> CallPrice {
     }
 }
 
+pub type ImageReport = (Report, &'static str, Result<Option<i64>, ()>);
+
 /// The reports of one export, and counts of the records that cannot be charged.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -463,7 +476,7 @@ pub struct Parsed {
     /// Only transcription priced from duration carries nanoseconds of audio.
     pub audio: Vec<(Report, Option<i64>)>,
     /// Successful images and the reported token cost, when available.
-    pub images: Vec<(Report, Option<i64>)>,
+    pub images: Vec<ImageReport>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -509,17 +522,16 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             continue;
         }
         let reported = cost_attribute(&record.attributes);
-        if matches!(
-            string_attribute(&record.attributes, PATH_ATTRIBUTE),
-            Some("/v1/images/generations" | "/v1/images/edits")
-        ) {
+        if let Some(path @ ("/v1/images/generations" | "/v1/images/edits")) =
+            string_attribute(&record.attributes, PATH_ATTRIBUTE)
+        {
             if successful_status(&record.attributes) {
                 let report = match reported {
-                    Cost::Text(s) => parse_dollars(s).ok(),
-                    Cost::Number(s) => parse_dollars(&s).ok(),
-                    _ => None,
-                }
-                .filter(|_| input_tokens.is_some() || output_tokens.is_some());
+                    Cost::Text(s) => parse_dollars(s).map(Some).map_err(|_| ()),
+                    Cost::Number(s) => parse_dollars(&s).map(Some).map_err(|_| ()),
+                    Cost::Missing => Ok(None),
+                    Cost::Unreadable => Err(()),
+                };
                 parsed.images.push((
                     Report {
                         request_id: request_id.to_owned(),
@@ -527,6 +539,11 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                         output_tokens,
                         source: PriceSource::Image,
                         ..Report::default()
+                    },
+                    if path == "/v1/images/edits" {
+                        "edit_image"
+                    } else {
+                        "generate_image"
                     },
                     report,
                 ));

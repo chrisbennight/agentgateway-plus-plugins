@@ -251,7 +251,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
   - **Image generation and editing** use the requested size, quality and count when a model
     has an image table. The gateway check saves the matched unit rate and count. Success
-    charges those units once under that price version, even after a restart. The fallback for
+    charges those units once under that price version unless the provider reports a positive cost with token usage. The fallback for
     a model without an image table is reported token usage. Neither path reserves funds.
   - **Speech** uses the `speech` action and a `[speech.<model>]` price in dollars per
     input character. The companion records only the Unicode scalar count. On a 2xx speech

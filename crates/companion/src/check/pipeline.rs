@@ -440,7 +440,9 @@ where
                         "upload capacity reached",
                     )));
                 }
-                Ok(Some(raw)) if !input.body_too_large => super::service::upload_fields(raw).await,
+                Ok(Some(raw)) if !input.body_too_large => {
+                    super::service::upload_fields(raw, input.path == "/v1/images/edits").await
+                }
                 _ => None,
             };
             upload.model = fields

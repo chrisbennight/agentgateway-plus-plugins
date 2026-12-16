@@ -140,21 +140,27 @@ impl Upload {
 /// Invalid or ambiguous forms leave the request without a routable model.
 pub(super) async fn upload_fields(
     request: Upload,
+    image: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    parse_fields(&request.content_type, request.bytes).await
+    parse_fields(&request.content_type, request.bytes, image).await
 }
 
 async fn parse_fields(
     content_type: &str,
     body: Vec<u8>,
+    image: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let boundary = multer::parse_boundary(content_type).ok()?;
     let stream = axum::body::Body::from(body).into_data_stream();
-    let limits = multer::SizeLimit::new()
-        .for_field("model", crate::config::MAX_NAME_BYTES as u64)
-        .for_field("size", 128)
-        .for_field("quality", 128)
-        .for_field("n", 16);
+    let limits = multer::SizeLimit::new().for_field("model", crate::config::MAX_NAME_BYTES as u64);
+    let limits = if image {
+        limits
+            .for_field("size", 128)
+            .for_field("quality", 128)
+            .for_field("n", 16)
+    } else {
+        limits
+    };
     let mut form = multer::Multipart::with_constraints(
         stream,
         boundary,
@@ -163,6 +169,9 @@ async fn parse_fields(
     let mut fields = serde_json::Map::new();
     while let Some(field) = form.next_field().await.ok()? {
         if let Some(name @ ("model" | "size" | "quality" | "n")) = field.name() {
+            if !image && name != "model" {
+                continue;
+            }
             if fields.contains_key(name) || field.file_name().is_some() {
                 return None;
             }
@@ -249,7 +258,14 @@ mod tests {
             let form = format!(
                 "--part\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x\"\r\n\r\nxyz\r\n--part\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nart\r\n--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n2\r\n{extra}--part--\r\n"
             );
-            let fields = parse_fields(ty, form.into_bytes()).await;
+            assert_eq!(
+                parse_fields(ty, form.as_bytes().to_vec(), false)
+                    .await
+                    .expect("audio ignores image fields")
+                    .len(),
+                1
+            );
+            let fields = parse_fields(ty, form.into_bytes(), true).await;
             assert_eq!(fields.is_some(), valid);
             if let Some(fields) = fields {
                 let options =
@@ -268,17 +284,24 @@ mod tests {
         let end = "--example--\r\n";
         let body = format!("{field}{end}").into_bytes();
         assert_eq!(
-            parse_fields(content, body.clone()).await.expect("fields")["model"].as_str(),
+            parse_fields(content, body.clone(), false)
+                .await
+                .expect("fields")["model"]
+                .as_str(),
             Some("voice")
         );
-        assert!(parse_fields("application/json", body).await.is_none());
         assert!(
-            parse_fields(content, format!("{field}{field}{end}").into_bytes())
+            parse_fields("application/json", body, false)
                 .await
                 .is_none()
         );
         assert!(
-            parse_fields(content, field.as_bytes().to_vec())
+            parse_fields(content, format!("{field}{field}{end}").into_bytes(), false)
+                .await
+                .is_none()
+        );
+        assert!(
+            parse_fields(content, field.as_bytes().to_vec(), false)
                 .await
                 .is_none()
         );

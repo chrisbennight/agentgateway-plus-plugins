@@ -543,7 +543,7 @@ frontendPolicies:
   a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
   is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and per-image billing ignore the provider cost field entirely, including malformed values. The saved unit rate and count determine the charge.
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and local per-image charges ignore the provider cost field entirely, including malformed values. The saved unit rate and count determine the charge.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
   price list version its request's last allowed server check recorded (`charges.price_version`).
@@ -609,7 +609,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   An image table requires an exact size and quality match. Omitted values use the literal key
   `auto`. The gateway check saves the rate and requested count (default one) and the companion
   charges their product once on success. This assumes the provider bills all requested images
-  on success. Without an image table the model needs token prices and usage in the reply.
+  on success. Positive reported costs with token usage take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.
