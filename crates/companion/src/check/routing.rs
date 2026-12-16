@@ -109,7 +109,10 @@ impl ModelRouting {
         if PATHS_WITHOUT_A_MODEL.contains(&path) {
             return Route::WithoutModel;
         }
-        if matches!(path, "/v1/images/generations" | "/v1/images/edits") && check.image.is_none() {
+        if matches!(path, "/v1/images/generations" | "/v1/images/edits")
+            && check.model.is_some()
+            && check.image.is_none()
+        {
             return Route::Refuse(Refusal::new(
                 400,
                 "invalid_image_options",
