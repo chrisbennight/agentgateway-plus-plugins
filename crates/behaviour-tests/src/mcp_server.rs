@@ -1,7 +1,8 @@
 //! A fake MCP server that speaks the Streamable HTTP transport.
 //!
-//! It serves a fixed list of tools at [`MCP_PATH`]. It answers `initialize` with the protocol
-//! version the client asked for and a new session id in the `Mcp-Session-Id` header, accepts
+//! It serves a fixed list of tools at [`MCP_PATH`]. The stateless server uses `server/discover`.
+//! The legacy server requires a session ID from `initialize`. The default historical fixture
+//! answers `initialize` with a new session ID but does not require it. The server accepts
 //! notifications with 202, lists its tools, and answers each tool call with a text naming the
 //! server and the tool, so a test can tell which server ran it. Answers are plain JSON
 //! (`application/json`), which the transport allows in place of an event stream. It records
@@ -26,6 +27,16 @@ pub const MCP_PATH: &str = "/mcp";
 
 /// The header that carries the session id in the Streamable HTTP transport.
 pub const SESSION_HEADER: &str = "mcp-session-id";
+pub const STATELESS_VERSION: &str = "2026-07-28";
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Transport {
+    /// Loose handshake rules used by the historical gateway behaviour tests.
+    Historical,
+    Stateless,
+    /// Refuses discovery and requires an initialized session for subsequent requests.
+    Legacy,
+}
 
 #[derive(Clone)]
 struct ServerState {
@@ -33,6 +44,7 @@ struct ServerState {
     tools: Vec<String>,
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
+    transport: Transport,
 }
 
 /// A running fake MCP server. It stops when dropped.
@@ -46,12 +58,17 @@ pub struct McpServer {
 impl McpServer {
     /// Starts a server called `name` that offers `tools`, each taking any arguments.
     pub async fn start(name: &str, tools: &[&str]) -> Result<Self> {
+        Self::with_transport(name, tools, Transport::Historical).await
+    }
+
+    pub async fn with_transport(name: &str, tools: &[&str], transport: Transport) -> Result<Self> {
         let (listener, port) = bind_any_port().await?;
         let state = ServerState {
             name: name.to_owned(),
             tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
             requests: Recorder::default(),
             sessions: Arc::default(),
+            transport,
         };
         let requests = state.requests.clone();
         let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
@@ -130,7 +147,7 @@ async fn serve(
     state.requests.push(RecordedRequest::new(
         method.clone(),
         &uri,
-        headers,
+        headers.clone(),
         body.clone(),
     ));
     match method {
@@ -148,6 +165,49 @@ async fn serve(
         // A response to a request the server never sent.
         return StatusCode::ACCEPTED.into_response();
     };
+    match state.transport {
+        Transport::Historical => {}
+        Transport::Stateless => {
+            if headers.contains_key(SESSION_HEADER)
+                || headers
+                    .get("mcp-protocol-version")
+                    .and_then(|h| h.to_str().ok())
+                    != Some(STATELESS_VERSION)
+                || message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                    != STATELESS_VERSION
+                || rpc_method == "initialize"
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if rpc_method == "server/discover" {
+                return rpc_result(
+                    id,
+                    json!({
+                        "resultType": "complete",
+                        "supportedVersions": [STATELESS_VERSION],
+                    "ttlMs": 0,
+                    "cacheScope": "private",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": state.name, "version": "1.0.0"},
+                    }),
+                );
+            }
+        }
+        Transport::Legacy if rpc_method != "initialize" => {
+            if rpc_method == "server/discover" {
+                return rpc_error(id, -32601, "method not found");
+            }
+            let count = *state
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let session = headers.get(SESSION_HEADER).and_then(|h| h.to_str().ok());
+            if !(1..=count).any(|n| session == Some(&format!("{}-session-{n}", state.name))) {
+                return rpc_error(id, -32600, "initialize first");
+            }
+        }
+        Transport::Legacy => {}
+    }
     if id.is_null() {
         // Notifications get no answer.
         return StatusCode::ACCEPTED.into_response();
@@ -187,13 +247,24 @@ async fn serve(
                     })
                 })
                 .collect();
-            rpc_result(id, json!({"tools": tools}))
+            if state.transport == Transport::Stateless {
+                rpc_result(
+                    id,
+                    json!({"resultType":"complete", "tools": tools, "ttlMs":0, "cacheScope":"private"}),
+                )
+            } else {
+                rpc_result(id, json!({"tools": tools}))
+            }
         }
         "tools/call" => {
             let tool = message["params"]["name"].as_str().unwrap_or_default();
             if state.tools.iter().any(|known| known == tool) {
                 let text = result_text(&state.name, tool);
-                rpc_result(id, json!({"content": [{"type": "text", "text": text}]}))
+                let mut result = json!({"content": [{"type": "text", "text": text}]});
+                if state.transport == Transport::Stateless {
+                    result["resultType"] = json!("complete");
+                }
+                rpc_result(id, result)
             } else {
                 rpc_error(id, -32602, &format!("unknown tool {tool}"))
             }

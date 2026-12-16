@@ -8,16 +8,17 @@ use std::time::Duration;
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TOKEN_PATH, TokenIssuer};
-use behaviour_tests::mcp_server::McpServer;
+use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::wait::poll_until;
 use companion::config::{CedarSettings, Policy};
 use companion::mcp::{CLAIMS_ENTRY, REFUSED, TOKEN_TYPE_ENTRY};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::first_slice::PolicyService;
-use crate::mcp_client::{McpClient, mcp_route, mcp_sign_in};
+use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, mcp_route, mcp_sign_in};
 use crate::support::{Database, config};
 
 /// The token type header, read from the raw token, as a deployment's processor sends it.
@@ -55,7 +56,7 @@ fn subject_of(token: &str) -> Option<String> {
     claims["sub"].as_str().map(str::to_owned)
 }
 
-/// 32 random bytes as hexadecimal: a session key or a stored key for a throwaway gateway.
+/// A stored key for a throwaway gateway.
 fn random_hex() -> String {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).expect("random bytes");
@@ -71,7 +72,7 @@ impl Drop for Slice {
 }
 
 impl Slice {
-    async fn start() -> Self {
+    async fn start(docs_transport: Transport) -> Self {
         let database = Database::empty().await;
         let policy = PolicyService::start().await;
         let mut settings = config(&database.url);
@@ -98,24 +99,25 @@ impl Slice {
         assert!(ready.is_some(), "the companion service never became ready");
 
         let issuer = TokenIssuer::start().await.expect("issuer");
-        let docs = McpServer::start("docs", &["search"]).await.expect("docs");
-        let tickets = McpServer::start("tickets", &["read", "close", "delete"])
+        let docs = McpServer::with_transport("docs", &["search"], docs_transport)
             .await
-            .expect("tickets");
+            .expect("docs");
+        let tickets = McpServer::with_transport(
+            "tickets",
+            &["read", "close", "delete"],
+            Transport::Stateless,
+        )
+        .await
+        .expect("tickets");
         let policies = json!({
             "mcpAuthentication": mcp_sign_in(&issuer, DEFAULT_AUDIENCE, json!({})),
+            // The HTTP route checks transport before MCP dispatch, even for methods that
+            // bypass the hook. The gateway checks the method header against the JSON body.
+            "authorization": {"rules": [{"allow": include_str!("../../../../examples/agentgateway/mcp-transport.cel")}]},
             "mcpGuardrails": {"processors": [{
                 "kind": "remote",
                 "host": address_from_gateway(started.checks.port()),
-                // Every request is checked, and the tool list again when it comes back.
-                // agentgateway checks three kinds of request only after the server answers.
-                "methods": {
-                    "*": "request",
-                    "tools/list": "full",
-                    "resources/subscribe": "response",
-                    "resources/unsubscribe": "response",
-                    "completion/complete": "response",
-                },
+                "methods": {"server/discover": "request", "tools/call": "request", "tools/list": "full"},
                 "metadata": {
                     CLAIMS_ENTRY: "jwt",
                     TOKEN_TYPE_ENTRY: TOKEN_TYPE_EXPRESSION,
@@ -123,13 +125,14 @@ impl Slice {
                 "policies": {"http": {"requestTimeout": "300ms"}},
             }]},
         });
-        // A session key, as a deployment must set: without one agentgateway accepts session ids
-        // the client made up. A fresh random key for this throwaway gateway.
-        let key = random_hex();
         // Each server gets a credential of its own: docs trusts the same identity provider and
         // gets a token exchanged for its audience; tickets gets a stored key, read from a file
         // as a deployment mounts it from its secret store (a fresh random one here).
-        let mut route = mcp_route(&[&docs, &tickets], Value::Null, policies);
+        let mut route = mcp_route(
+            &[&docs, &tickets],
+            json!({"statefulMode":"stateless"}),
+            policies,
+        );
         route["backends"][0]["mcp"]["targets"][0]["policies"] = json!({"backendAuth": {
             "oauthTokenExchange": {
                 "host": issuer.address_from_gateway(),
@@ -144,7 +147,7 @@ impl Slice {
         let tickets_key = random_hex();
         let gateway = Gateway::start_with_files(
             json!({
-                "config": {"session": {"key": key}},
+                "config": {"session": {"key":"disabled"}},
                 "gateways": {"default": {"port": LISTENER_PORT}},
                 "routes": [route],
             }),
@@ -214,19 +217,132 @@ struct AuditRow {
     policy_version: Option<String>,
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_stateless_requests_reach_servers() {
+    let slice = Slice::start(Transport::Stateless).await;
+    let token = slice.token("dave", "support");
+    let gateway = &slice.gateway;
+    let metadata = gateway
+        .client()
+        .get(gateway.url(METADATA_PATH))
+        .send()
+        .await
+        .expect("metadata");
+    assert_eq!(metadata.status(), StatusCode::OK);
+    let mut legacy = McpClient::new(gateway, Some(&token));
+    let init = legacy.initialize().await;
+    assert!(init.status.is_client_error());
+    assert!(legacy.session.is_none());
+    legacy.session = Some("old-session".into());
+    assert!(legacy.list_tools().await.status.is_client_error());
+    assert!(legacy.delete().await.is_client_error());
+    let stream = gateway
+        .client()
+        .get(gateway.url(GATEWAY_MCP_PATH))
+        .bearer_auth(&token)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .expect("GET");
+    assert!(stream.status().is_client_error());
+    let mut client = McpClient::stateless(gateway, Some(&token));
+    client.session = legacy.session;
+    assert!(client.list_tools().await.status.is_client_error());
+    client.session = None;
+    let notification = client
+        .post(&json!({"jsonrpc":"2.0", "method":"tools/list", "params":{}}))
+        .await;
+    assert!(notification.status.is_client_error());
+    for (method, params) in [
+        ("resources/subscribe", json!({"uri":"docs+file:///a"})),
+        ("resources/unsubscribe", json!({"uri":"docs+file:///a"})),
+        (
+            "subscriptions/listen",
+            json!({"notifications":{"toolsListChanged":true}}),
+        ),
+        (
+            "completion/complete",
+            json!({"ref":{"type":"ref/prompt","name":"docs_search"},"argument":{"name":"text","value":"a"}}),
+        ),
+    ] {
+        let answer = client.request(method, params).await;
+        assert!(answer.status.is_client_error(), "{method}");
+    }
+    // A routing header naming a supported method cannot authorize a different body.
+    let mismatch = gateway.client().post(gateway.url(GATEWAY_MCP_PATH))
+        .bearer_auth(&token)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", STATELESS_VERSION)
+        .header("mcp-method", "tools/list")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{
+            "ref":{"type":"ref/prompt","name":"docs_search"},"argument":{"name":"text","value":"a"},
+            "_meta":{"io.modelcontextprotocol/protocolVersion":STATELESS_VERSION}
+        }})).send().await.expect("POST");
+    assert!(mismatch.status().is_client_error());
+    assert!(slice.docs.requests().is_empty());
+    assert!(slice.tickets.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modern_requests_cannot_initialize_a_legacy_only_target() {
+    let slice = Slice::start(Transport::Legacy).await;
+    let token = slice.token("dave", "support");
+    let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+    let discover = client.request("server/discover", json!({})).await;
+    assert_eq!(discover.error()["code"], -32601);
+    let list = client.list_tools().await;
+    assert!(
+        list.message
+            .as_ref()
+            .is_some_and(|m| m.get("error").is_some())
+    );
+    assert_eq!(slice.docs.requests_for("server/discover").len(), 1);
+    assert_eq!(slice.docs.requests_for("tools/list").len(), 1);
+    assert!(slice.docs.requests_for("initialize").is_empty());
+    assert!(slice.tickets.requests_for("initialize").is_empty());
+    assert!(
+        slice
+            .docs
+            .requests()
+            .iter()
+            .all(|r| r.header(SESSION_HEADER).is_none())
+    );
+}
+
 /// Cedar decides every tool call and filters every tool list through the hook; a hidden tool and
-/// a refused one get the same answer; a session serves only the caller who began it; every
+/// a refused one get the same answer. Every request signs in independently. Every
 /// decision is in the audit log, without the arguments; and when the hook cannot be reached,
 /// calls are refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
-    let mut slice = Slice::start().await;
+    let mut slice = Slice::start(Transport::Stateless).await;
     let support = slice.token("dave", "support");
     let platform = slice.token("alice", "ml-platform");
-    let (mut dave, dave_start) =
-        McpClient::connect_with_answers(&slice.gateway, Some(&support)).await;
-    let (mut alice, alice_start) =
-        McpClient::connect_with_answers(&slice.gateway, Some(&platform)).await;
+    let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
+    let mut alice = McpClient::stateless(&slice.gateway, Some(&platform));
+    let discover = dave.request("server/discover", json!({})).await;
+    assert_eq!(
+        discover.result()["supportedVersions"],
+        json!([STATELESS_VERSION])
+    );
+    let dave_first = slice.docs.requests().len();
+    assert_eq!(dave_first, 1);
+    let mut anonymous = McpClient::stateless(&slice.gateway, None);
+    for answer in [
+        anonymous.request("server/discover", json!({})).await,
+        anonymous.list_tools().await,
+        anonymous
+            .call_tool("docs_search", json!({"query":"x"}))
+            .await,
+    ] {
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            answer
+                .header("www-authenticate")
+                .is_some_and(|value| value.contains(METADATA_PATH))
+        );
+    }
+    assert_eq!(slice.docs.requests().len(), dave_first);
 
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never the undeclared `delete`. The close tool is shown to
@@ -236,6 +352,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         dave_list.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
+    let first_alice_request = slice.docs.requests().len();
     let alice_list = alice.list_tools().await;
     assert_eq!(alice_list.tool_names(), ["docs_search"]);
 
@@ -271,24 +388,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     }
     assert_eq!(slice.tickets.tool_calls().len(), before);
 
-    // Alice presenting dave's session is refused, and nothing reaches a server.
-    let mut hijack = McpClient::new(&slice.gateway, Some(&platform));
-    hijack.session.clone_from(&dave.session);
-    let hijacked_answer = hijack.call_tool("docs_search", json!({"query": "x"})).await;
-    assert_eq!(hijacked_answer.content_text(), REFUSED);
-    let hijacked_list = hijack.list_tools().await;
-    assert!(hijacked_list.message.is_some(), "{hijacked_list:?}");
-    assert!(
-        hijacked_list
-            .message
-            .as_ref()
-            .unwrap()
-            .get("error")
-            .is_some(),
-        "{hijacked_list:?}"
-    );
-    assert_eq!(slice.docs.tool_calls().len(), 1);
-    // Dave's own session still works.
+    // A different caller can use the same tool on the next request.
+    let before_dave_search = slice.docs.requests().len();
     let dave_search = dave.call_tool("docs_search", json!({"query": "x"})).await;
     assert_eq!(dave_search.tool_text(), slice.docs.result_text("search"));
 
@@ -347,56 +448,30 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             && issued_for(&support).contains(&docs_calls[1]),
         "a docs call did not carry its own caller's exchanged token"
     );
-    // Every docs request, not only the calls, carries its own caller's token: within each of
-    // docs' sessions, which agentgateway keeps for one client session, all tokens are exchanged
-    // from one caller's token.
+    // Discovery and both lists also carry their own caller's exchanged token.
     let (alice_tokens, dave_tokens) = (issued_for(&platform), issued_for(&support));
-    let mut sessions: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for request in slice.docs.requests() {
-        if let Some(session) = request.header("mcp-session-id") {
-            sessions.entry(session.to_owned()).or_default().push(
-                request
-                    .header("authorization")
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
-        }
-    }
-    assert!(!sessions.is_empty(), "docs saw no session");
-    // Requests before a session exists (dave connected first, then alice) carry dave's tokens,
-    // then alice's, never the other way round.
-    let unsessioned: Vec<String> = slice
-        .docs
-        .requests()
-        .iter()
-        .filter(|request| request.header("mcp-session-id").is_none())
-        .map(|request| {
-            request
-                .header("authorization")
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .collect();
-    let switch = unsessioned
-        .iter()
-        .position(|token| alice_tokens.contains(token))
-        .expect("alice's connection reached docs");
-    assert!(
-        switch > 0
-            && unsessioned[..switch]
-                .iter()
-                .all(|token| dave_tokens.contains(token))
-            && unsessioned[switch..]
-                .iter()
-                .all(|token| alice_tokens.contains(token)),
-        "a docs request before its session carried another caller's token"
-    );
-    for tokens in sessions.values() {
+    let requests = slice.docs.requests();
+    assert_eq!(slice.docs.requests_for("tools/list").len(), 2);
+    for (index, request) in requests.iter().enumerate() {
+        let tokens = if (first_alice_request..before_dave_search).contains(&index) {
+            &alice_tokens
+        } else {
+            &dave_tokens
+        };
         assert!(
-            tokens.iter().all(|token| alice_tokens.contains(token))
-                || tokens.iter().all(|token| dave_tokens.contains(token)),
-            "a docs session carried another caller's token"
+            tokens
+                .iter()
+                .any(|token| Some(token.as_str()) == request.header("authorization"))
         );
+    }
+    for server in [&slice.docs, &slice.tickets] {
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| request.header(SESSION_HEADER).is_none())
+        );
+        assert!(server.requests_for("initialize").is_empty());
     }
     for (token, user) in [(&docs_calls[0], "alice"), (&docs_calls[1], "dave")] {
         assert_eq!(
@@ -470,8 +545,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             (Some("tickets"), Some("delete"), false),
             (Some("tickets"), Some("read"), false),
             (Some("tickets"), Some("read"), false),
-            // The hijacked session's call, refused, still names what it asked for.
-            (Some("docs"), Some("search"), false),
             (Some("docs"), Some("search"), true),
         ]
     );
@@ -499,16 +572,13 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             &alice_user
         ]
     );
-    let hijacked: Vec<&AuditRow> = records
-        .iter()
-        .filter(|row| row.reason == "the session belongs to another caller")
-        .collect();
-    assert_eq!(hijacked.len(), 2, "{records:?}");
-    assert!(hijacked.iter().all(|row| {
-        row.user
-            .as_deref()
-            .is_some_and(|user| user.ends_with("#alice"))
-    }));
+    assert!(
+        records
+            .iter()
+            .any(|row| row.action.as_deref() == Some("server/discover")
+                && row.allowed
+                && row.user.as_deref() == Some(&dave_user))
+    );
     let mut listed: Vec<(&str, Option<&str>, bool)> = records
         .iter()
         .filter(|row| {
@@ -540,10 +610,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert!(
         records
             .iter()
-            .filter(|row| {
-                row.action.as_deref() == Some("tools/call")
-                    && row.reason != "the session belongs to another caller"
-            })
+            .filter(|row| { row.action.as_deref() == Some("tools/call") })
             .all(|row| row.policy_version.is_some()),
         "every tool call that reached the policy names its version"
     );
@@ -579,13 +646,10 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         &read,
         &close,
         &search,
-        &hijacked_answer,
-        &hijacked_list,
+        &discover,
         &dave_search,
     ]
     .into_iter()
-    .chain(&dave_start)
-    .chain(&alice_start)
     .chain(refused.iter())
     {
         let headers = format!("{:?}", answer.headers);

@@ -383,51 +383,16 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 
 ## The MCP hook
 
-The service also answers agentgateway's MCP policy hook: an `mcpGuardrails` processor of kind
-`remote` calls the `ExtMcp` gRPC service (agentgateway's `ext_mcp.proto`) on the check address.
-Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs)):
+The service answers agentgateway's `ExtMcp` hook on the check address. The [tested route](../behaviour-tests/tests/companion/mcp.rs) uses a `remote` processor and the [HTTP transport rule](../../examples/agentgateway/mcp-transport.cel) as its sole `policies.authorization.rules` entry under `allow`. Set `statefulMode: stateless` on the MCP backend. The rule allows GET requests for the protected resource metadata and POST requests for MCP 2026-07-28 on `/mcp` that include an ID and omit a session header. Before dispatch, it blocks initialization, session reuse, event stream GETs, deletion, notifications, subscriptions, and completions. Agentgateway verifies that the method header matches the JSON body. No session key is needed.
 
-- **Who is calling.** agentgateway's MCP sign-in (`mcpAuthentication`) verifies the token,
-  including its audience, which is the MCP server's own resource; the processor sends the claims
-  and the type header, and the sign-in rule applies as for a model request (accepted token types,
-  an issuer URL, a user, storable values). MCP sign-in has no API keys. A blocked user or team is
-  refused.
-- **Whose session.** agentgateway serves anyone who presents a session id, so the hook binds
-  each session to the first caller whose request carries its id and refuses anyone else on it
-  (the MCP security best practices: bind session ids to the user from the verified token). The
-  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest (so agentgateway must
-  have a session key, `config.session.key` or `SESSION_KEY`: without one it accepts ids a client
-  made up, and two ids can name the same server sessions) and never deleted by the
-  service, since agentgateway accepts an id for as long as its session key is unchanged (after
-  changing that key, the rows may be deleted). `initialize` carries no session id and the hook
-  does not see the id agentgateway hands out, so the session is bound by the client's next
-  checked request, not at its start; and `DELETE`, which ends a session, does not pass the hook.
-- **Tool calls.** Every `tools/call` is asked about with the caller, the server, the tool, and the
-  arguments (see [MCP tools](../cedar-pdp/README.md#mcp-tools)); a hidden tool is decided like any
-  other. A refused call, a call to a hidden or unknown tool, and a call from another caller's
-  session all get the same tool error, `This request is not allowed.`, so a caller cannot tell
-  them apart.
-- **Tool lists.** Each tool in a `tools/list` result is kept only if some arguments could be
-  permitted. With several servers behind one endpoint, names carry the server's name and `_`;
-  a name naming none of the servers is hidden.
-- **Everything else.** `initialize`, `ping`, `tools/list`, and `logging/setLevel` reach no tool
-  and are allowed. Every other request (prompts, resources, completions, tasks) is refused: no
-  policy can permit it yet. agentgateway checks `resources/subscribe`, `resources/unsubscribe`,
-  and `completion/complete` only once the server has answered, so their answers are refused
-  instead, after the server has acted on them. Notifications and `GET` streams do not pass the
-  hook either.
-- **Records and failures.** Every decision is in the audit log: one record (point `mcp`) per
-  request and one (point `mcp_list`) per tool of a tool list, with no argument or result. Only
-  the Cedar policy decides: with `kind = "allow-signed-in"` every tool call and every tool list
-  fails, though `initialize`, `ping`, and `logging/setLevel` still pass. When the
-  caller's records, the session store, the policy service, or the audit log fails, the hook
-  answers with a gRPC error, and agentgateway's default failure mode refuses the request with
-  the JSON-RPC error -32603 `guardrail check failed`.
+Use upstream servers that handle 2026-07-28 requests without initialization. A server that requires a legacy session cannot participate, including alongside a modern server.
 
-The processor runs on every request, again on the tool list, and on the answers of the three
-requests agentgateway checks only afterwards; it sends the identity as metadata,
-and keeps agentgateway's default failure mode, `failClosed`; set a short timeout, because
-agentgateway otherwise waits up to 10 seconds:
+- **Sign-in.** `mcpAuthentication` verifies the access token on every request against the gateway MCP audience. The processor sends the verified claims and token type to the companion. The same identity rules used for models apply, and blocked callers and teams are refused.
+- **Discovery and tool lists.** `server/discover` and `tools/list` run after sign-in. Cedar filters the combined tool list to tools it can permit. When multiple servers are configured, tool names start with the server name followed by `_`.
+- **Calls.** Cedar evaluates every `tools/call` against the caller, server, tool, and arguments. Hidden, unknown, and refused tools return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
+
+The processor checks each supported request and filters the returned tool list.
 
 ```yaml
 mcpGuardrails:
@@ -435,11 +400,9 @@ mcpGuardrails:
   - kind: remote
     host: companion:9000
     methods:
-      "*": request
+      server/discover: request
+      tools/call: request
       tools/list: full
-      resources/subscribe: response
-      resources/unsubscribe: response
-      completion/complete: response
     metadata:
       claims: jwt
       tokenType: >-
