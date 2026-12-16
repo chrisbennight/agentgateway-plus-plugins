@@ -166,7 +166,9 @@ discovery document before deploying. The checker does not contact the provider.
 
 For an HTTPS issuer set `policies: {backendTLS: {}}` on the exchange. The local HTTP example
 uses no exchange policies. Service and backend references are unsupported for exchange.
-List the intended upstream audiences explicitly. The provider controls the token it issues.
+Name exactly one upstream audience and omit additional resource targets. Set
+`subjectToken.source.expression` to `jwt.rawToken.unredacted()` so the exchange always represents
+the caller verified at sign-in. The provider controls the token it issues.
 
 Leave `preserveToken` off. Read individual claims such as `jwt.sub` in expressions. Only the
 fixed identity metadata for the companion and the exchange subject can use the full token.

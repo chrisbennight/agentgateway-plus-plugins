@@ -4,6 +4,8 @@ use super::{
     Problem, Yaml, problem,
 };
 
+const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
+
 pub(super) fn issuer(gateway: &Yaml) -> Option<&str> {
     let auth = &gateway["jwtAuth"];
     if !auth["providers"].is_badvalue() {
@@ -75,11 +77,23 @@ pub(super) fn check_exchange(
     if !issuer.is_some_and(|issuer| targets_issuer(exchange, issuer)) {
         problems.push(problem(&base,"use the sign-in issuer's exact host, port and realm with its token endpoint, and backendTLS: {} for HTTPS. Shared routes require one common issuer".to_owned()));
     }
-    if !matches!(&exchange["audiences"], Yaml::Array(values)
-        if !values.is_empty() && values.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())))
+    let source = &exchange["subjectToken"]["source"];
+    if source.as_hash().is_none_or(|fields| fields.len() != 1)
+        || source["expression"].as_str() != Some(VERIFIED_SUBJECT)
+    {
+        problems.push(problem(
+            &format!("{base}.subjectToken.source"),
+            "use only the verified caller's access token as the exchange subject".to_owned(),
+        ));
+    }
+    // RFC 8693 allows multiple targets through either audience or resource.
+    // A second target would let one server use the token at another.
+    if !matches!(exchange["audiences"].as_vec().map(Vec::as_slice), Some([Yaml::String(value)])
+        if !value.is_empty() && !value.contains(char::is_whitespace))
+        || !exchange["resources"].is_badvalue()
     {
         problems.push(problem(&format!("{base}.audiences"),
-            "must list the intended audiences because an unrestricted exchange can issue a token for unrelated servers".to_owned()));
+            "must name one audience without additional resource targets so only the intended server group can use the token".to_owned()));
     }
 }
 
@@ -101,14 +115,15 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 "subjectToken",
                 "source",
                 "expression",
-            ] if text == "jwt.rawToken.unredacted()" => return false,
+            ] if text == VERIFIED_SUBJECT => return false,
             [.., "protocol", "grpc", "metadata", name]
                 if keys.contains(&"extAuthz") && IDENTITY_METADATA.contains(&(*name, text)) =>
             {
                 return false;
             }
-            [.., "routes", _, "name"]
-            | [.., "providers", _, "name"]
+            [.., "extAuthz", "protocol", "grpc", "context", "server"]
+            | [.., "routes", _, "name"]
+            | [.., "providers", _, "name" | "hostOverride"]
             | [.., "targets", _, "name"] => return false,
             _ => {}
         }

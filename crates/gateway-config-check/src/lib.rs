@@ -360,7 +360,7 @@ fn walk(
                     ));
                 }
                 if name == "jwtAuth"
-                    && !(path.len() == 3 && path[0] == "gateways")
+                    && path.iter().rev().nth(1).is_some_and(|k| k == "policies")
                     && !within.telemetry
                 {
                     problems.push(problem(&here, "configure token verification only on the gateway so the sign-in issuer is unambiguous".to_owned()));
@@ -2152,6 +2152,42 @@ mod tests {
         assert!(
             !settings(&secure.replace("backendTLS: {}", "backendTLS: {insecure: true}")).is_empty()
         );
+    }
+
+    #[test]
+    fn literal_gateway_and_server_names_are_not_policies_or_expressions() {
+        let text = edit("  default:\n    port:", "  jwtAuth:\n    port:", 0)
+            .replace("general-primary", "group-jwt-primary");
+        assert!(settings(&text).is_empty());
+    }
+
+    #[test]
+    fn exchanges_cannot_change_the_caller_or_add_targets() {
+        for source in [
+            "{header: {name: x-other}}",
+            "{}",
+            "{expression: jwt.sub}",
+            "{expression: jwt.rawToken.unredacted(), header: {name: x-other}}",
+        ] {
+            let found = settings(&edit("{expression: jwt.rawToken.unredacted()}", source, 0));
+            assert!(
+                found.iter().any(|p| p.ends_with(".subjectToken.source")),
+                "{found:?}"
+            );
+        }
+        for targets in [
+            "audiences: [premium, other]",
+            "audiences: ['premium other']",
+            "audiences: [premium]\n                resources: [other]",
+        ] {
+            let found = settings(&edit("audiences: [premium]", targets, 0));
+            assert!(
+                found
+                    .iter()
+                    .any(|p| p.ends_with(".oauthTokenExchange.audiences")),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]
