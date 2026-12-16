@@ -172,4 +172,4 @@ Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request
 
 Route-level `jwtAuth` can stay if it preserves the verified identity for exchange. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. The checker inspects known expression fields for the pinned gateway version and reserves full token access for the verified exchange subject and fixed companion identity metadata. This text check does not evaluate expressions or prove what arbitrary code will do.
 
-For optional sign-in, use `jwt != null` or `null != jwt`. You can select a fixed claim using a name like `jwt['team-id']`. Quoted claim names may contain ASCII letters, digits, underscores, periods, and hyphens. The checker rejects computed and escaped keys because it cannot verify their names without evaluating them.
+For optional sign-in, use `jwt != null` or `null != jwt`. For a fixed claim, use a name like `jwt['team-id']` or `jwt['https://example.org/team']`. The checker rejects computed and escaped keys because it cannot verify their names without evaluating them.

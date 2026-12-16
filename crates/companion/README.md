@@ -383,51 +383,16 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 
 ## The MCP hook
 
-The service also answers agentgateway's MCP policy hook: an `mcpGuardrails` processor of kind
-`remote` calls the `ExtMcp` gRPC service (agentgateway's `ext_mcp.proto`) on the check address.
-Through it, Cedar decides every MCP request ([`src/mcp/mod.rs`](src/mcp/mod.rs)):
+The service answers agentgateway's `ExtMcp` hook on the check address. The [tested route](../behaviour-tests/tests/companion/mcp.rs) uses a `remote` processor and the [HTTP transport rule](../../examples/agentgateway/mcp-transport.cel) as its sole `policies.authorization.rules` entry under `allow`. Set `statefulMode: stateless` on the MCP backend. The rule allows GET requests for the protected resource metadata and POST requests for MCP 2026-07-28 on `/mcp` that include an ID and omit a session header. Before dispatch, it blocks initialization, session reuse, event stream GETs, deletion, notifications, subscriptions, and completions. Agentgateway verifies that the method header matches the JSON body. No session key is needed.
 
-- **Who is calling.** agentgateway's MCP sign-in (`mcpAuthentication`) verifies the token,
-  including its audience, which is the MCP server's own resource; the processor sends the claims
-  and the type header, and the sign-in rule applies as for a model request (accepted token types,
-  an issuer URL, a user, storable values). MCP sign-in has no API keys. A blocked user or team is
-  refused.
-- **Whose session.** agentgateway serves anyone who presents a session id, so the hook binds
-  each session to the first caller whose request carries its id and refuses anyone else on it
-  (the MCP security best practices: bind session ids to the user from the verified token). The
-  binding is kept in the `mcp_sessions` table as the id's SHA-256 digest (so agentgateway must
-  have a session key, `config.session.key` or `SESSION_KEY`: without one it accepts ids a client
-  made up, and two ids can name the same server sessions) and never deleted by the
-  service, since agentgateway accepts an id for as long as its session key is unchanged (after
-  changing that key, the rows may be deleted). `initialize` carries no session id and the hook
-  does not see the id agentgateway hands out, so the session is bound by the client's next
-  checked request, not at its start; and `DELETE`, which ends a session, does not pass the hook.
-- **Tool calls.** Every `tools/call` is asked about with the caller, the server, the tool, and the
-  arguments (see [MCP tools](../cedar-pdp/README.md#mcp-tools)); a hidden tool is decided like any
-  other. A refused call, a call to a hidden or unknown tool, and a call from another caller's
-  session all get the same tool error, `This request is not allowed.`, so a caller cannot tell
-  them apart.
-- **Tool lists.** Each tool in a `tools/list` result is kept only if some arguments could be
-  permitted. With several servers behind one endpoint, names carry the server's name and `_`;
-  a name naming none of the servers is hidden.
-- **Everything else.** `initialize`, `ping`, `tools/list`, and `logging/setLevel` reach no tool
-  and are allowed. Every other request (prompts, resources, completions, tasks) is refused: no
-  policy can permit it yet. agentgateway checks `resources/subscribe`, `resources/unsubscribe`,
-  and `completion/complete` only once the server has answered, so their answers are refused
-  instead, after the server has acted on them. Notifications and `GET` streams do not pass the
-  hook either.
-- **Records and failures.** Every decision is in the audit log: one record (point `mcp`) per
-  request and one (point `mcp_list`) per tool of a tool list, with no argument or result. Only
-  the Cedar policy decides: with `kind = "allow-signed-in"` every tool call and every tool list
-  fails, though `initialize`, `ping`, and `logging/setLevel` still pass. When the
-  caller's records, the session store, the policy service, or the audit log fails, the hook
-  answers with a gRPC error, and agentgateway's default failure mode refuses the request with
-  the JSON-RPC error -32603 `guardrail check failed`.
+Use upstream servers that handle 2026-07-28 requests without initialization. A server that requires a legacy session cannot participate, including alongside a modern server.
 
-The processor runs on every request, again on the tool list, and on the answers of the three
-requests agentgateway checks only afterwards; it sends the identity as metadata,
-and keeps agentgateway's default failure mode, `failClosed`; set a short timeout, because
-agentgateway otherwise waits up to 10 seconds:
+- **Sign-in.** `mcpAuthentication` verifies the access token on every request against the gateway MCP audience. The processor sends the verified claims and token type to the companion. The same identity rules used for models apply, and blocked callers and teams are refused.
+- **Discovery and tool lists.** `server/discover` and `tools/list` run after sign-in. Cedar filters the combined tool list to tools it can permit. When multiple servers are configured, tool names start with the server name followed by `_`.
+- **Calls.** Cedar evaluates every `tools/call` against the caller, server, tool, and arguments. Hidden, unknown, and refused tools return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
+
+The processor checks each supported request and filters the returned tool list.
 
 ```yaml
 mcpGuardrails:
@@ -435,11 +400,9 @@ mcpGuardrails:
   - kind: remote
     host: companion:9000
     methods:
-      "*": request
+      server/discover: request
+      tools/call: request
       tools/list: full
-      resources/subscribe: response
-      resources/unsubscribe: response
-      completion/complete: response
     metadata:
       claims: jwt
       tokenType: >-
@@ -785,11 +748,13 @@ role: **admin** may read and change, **viewer** may only read.
 | `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
 | `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
 | `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
-| `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's decision and the last decision after it (a server check's, or the model list's), the outcome (refused when either refused; a model hidden from a served list does not count), and its cost once charged. |
-| `GET /decisions?request_id=` | viewer | Every audit log decision of one request; or, with `user` or `team` instead, the decisions of the caller's latest requests. |
+| `GET /requests?user=` or `?team=` | viewer | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
+| `GET /decisions?request_id=` | viewer | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
+
+Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
 A budget or default budget answer includes its `version`, which counts its changes. A change or
 removal must give the version it read, and is refused with 409 (with the budget as it is now) if
@@ -858,8 +823,8 @@ Compose stack, as an admin and as a viewer, and checks that it requests nothing 
 
 **Looking up requests** by caller and by request id uses three indexes on the audit log: one
 on the request id of every record, and one each on the user and the team of gateway check
-records. Each audit record written therefore updates up to three more indexes; the speed figures
-below were measured before they existed.
+records. Each audit record written therefore updates up to three more indexes. See the
+[measurement of the index cost](#why-the-prototype-is-faster).
 
 **Where to run it.** Keep the admin port off the gateway's path and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
@@ -947,7 +912,134 @@ need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tes
 5,000 requests per second across two gateway instances on comparable hardware; and it causes no
 refusals in steady state.
 
-**Result: not shown reliably on the machine available.** Two runs on the same shared laptop
+**The first standard run on 2026-12-16 met the target, including with Cedar.**
+At 64 concurrent requests on [cb589ea](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/cb589ea787f1bea954b9571d08492e6743d92bab2b957eb991bf4fad7498dec9),
+the two gateways returned HTTP 200 for all 226,720 requests with the
+companion alone and all 195,711 with Cedar. A cold start was different. In the first 20 seconds
+of the Cedar run the gateways refused 96 requests. Later tests also saw refusals under load.
+The service cannot guarantee this rate on shared hardware.
+
+### Measurements on a quieter host
+
+The Apple M6 host (12 cores) had a one-minute load average of 2.66 before the build, compared
+with 13 to 21 during the [earlier busy run](#earlier-measurements). This was still a shared
+machine. Docker 29.5.2 ran in Colima with 8 CPUs and 12.5 GB of memory. Both
+implementations used the same load generator, instant fake model, two agentgateway 1.8.1
+instances, PostgreSQL 19 and four audit writers. The prototype shared up to 48 database
+connections across checks, audit writes and charges. The companion had separate pools of up
+to 48 general connections, eight for audit writes and four for charges. In both cases the
+gateways sent cost reports directly to the service, bypassing the collector.
+
+Run from the repository root with Docker Compose and cosign available. Use dedicated
+Compose project names. The scripts remove those projects and their volumes.
+
+```sh
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh build
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput baseline companion
+COMPOSE_PROJECT_NAME=ledger-prototype-bench-47 crates/ledger-prototype/bench/run.sh throughput direct
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput cedar
+```
+
+Each configuration starts with a fresh database, 20 seconds of traffic and a checkpoint.
+Each row below is the 30-second measurement at 64 concurrent requests after the runs at 1 and
+16, with an additional five seconds of warm-up at each concurrency. Throughput counts successful
+responses. Latency covers those successes only. Added latency subtracts the corresponding
+percentile of the companion's gateway baseline, before rounding. The prototype uses a
+different route, so the comparison with that baseline includes the route difference.
+The load columns are the one-minute averages on the host and VM just before each run. Flush
+time is the separate `pg_test_fsync` measurement of a single `fdatasync` call.
+
+| Configuration | Requests/s | Median / 99th percentile | Added median / 99th percentile | Host / VM load | Flush |
+|---|---:|---|---|---|---:|
+| Gateways alone | 67,187 | 0.90 / 2.18 ms | — | 5.58 / 6.43 | 0.159 ms |
+| Companion, allow signed-in callers | 7,557 | 7.35 / 26.94 ms | 6.45 / 24.76 ms | 4.75 / 5.93 | 0.175 ms |
+| Ledger prototype, direct | 11,146 | 5.33 / 12.47 ms | 4.43 / 10.29 ms | 6.57 / 7.04 | 0.826 ms |
+| Companion with Cedar | 6,524 | 8.55 / 33.47 ms | 7.65 / 31.29 ms | 6.85 / 5.52 | 0.207 ms |
+
+**Startup and storage.** With Cedar, the first 20 seconds at 32 concurrent requests returned
+102,985 successes and three bursts of 32 HTTP 403s. By the first histogram snapshot, eight
+audit batches had taken over 500 ms. Checks wait for those writes and the gateway waits only
+300 ms for a check. The audit log recorded only allows. The counts are consistent with
+timeouts, but do not identify the cause of each refusal.
+
+The benchmark starts the timer for the first histogram snapshot before launching the load
+container. The generator starts its own timer after setup. The interval between snapshots
+can therefore include part of the warm-up and extend beyond the 30-second measurement.
+For the 64-client runs the snapshots showed a median audit batch time of about 1.4 ms
+with or without Cedar and no batch over 250 ms. Check startup separately before admitting traffic. Monitor
+gateway refusals as well as audit write latency, especially when PostgreSQL is
+[allocating new log files](../../docs/ledger-prototype.md#findings-along-the-way).
+
+### Why the prototype is faster
+
+The companion handled 32% fewer requests per second than the direct prototype in the first
+standard run. To narrow down the cost, we also changed one factor at a time on disposable
+benchmark stacks at cb589ea. Each started from an empty database, ran 32 clients
+for 20 seconds and checkpointed. We then went straight to 64 clients for five seconds of
+warm-up and 30 seconds of measurement. We repeated each comparison in reverse order. The
+numbers below are successful requests per second. Parentheses show HTTP 403 counts where
+nonzero. The modified settings were diagnostic only.
+
+| Configuration | First pass | Second pass | Database log bytes per decision, first / second |
+|---|---:|---:|---:|
+| Companion without Cedar | 7,762 | 5,807 (50) | 1,568 / 1,338 |
+| Same, with the test model name fixed at the listener | 7,253 | 7,529 | 1,594 / 1,578 |
+| Same as original companion, with smaller identity metadata | 8,070 (49) | 7,640 | 1,559 / 1,534 |
+| Direct prototype | 11,357 | 11,543 | 675 / 673 |
+| Prototype with larger audit rows | 11,149 | 11,318 (12) | 831 / 826 |
+| Larger rows plus five audit indexes | 9,413 | 9,175 | 1,479 / 1,481 |
+
+- **Audit rows and indexes.** Adding a generated UUID and 59 bytes of text to each
+  prototype decision increased its average row size from 158 to 234 bytes
+  (`pg_column_size`), matching the companion without Cedar. Throughput fell about 2%.
+  Adding indexes for the decision ID, request lookup, allowed server attempts, user and
+  team histories then cost another 16–19%. These follow the companion's
+  [audit migrations](src/migrations/), using the prototype's route and backend stages.
+  Index space rose from about 60 to 299 bytes per decision, close to the companion's
+  295–303. These indexes support charge matching and administrator lookups. Keeping them
+  is worth the measured cost.
+- **Reading the request.** Substituting the single test model for
+  `json(request.body).model` at the listener made throughput worse in one pass and
+  better in the other. Sending only issuer, subject, team and organization instead of
+  all claims and omitting the unused key field at both checks kept token type checks
+  intact. It gained 4% in the first pass. The second comparison includes the slower
+  companion run with refusals. Neither change consistently recovered the gap to the
+  prototype. Keep the model and identity checks for the full range of callers.
+- **Storage.** Both databases used `fsync`, synchronous commits, full page writes,
+  `fdatasync` and the same 80 MB minimum and 1 GB maximum write-ahead log sizes.
+  The last column divides the change in the log insertion position by new audit rows
+  from the checkpoint through the timed load, including its warm-up and a second to
+  drain reports. It includes all database writes, including charges. The extra
+  indexes account for much of the increase. Three audit batches exceeded 250 ms in
+  the slower companion pass after the checkpoint, compared with none in the first
+  pass. The shorter warm-up did not consistently prevent refusals. Keep durable writes
+  and check both flush times and the slowest audit batches on the deployment's storage.
+
+These short trials cannot assign the remaining difference to a single cause. Even with
+similar audit rows and indexes, the prototype handles a narrower check and charge path.
+It lacks the companion's model routing and administrative block checks. We accept the
+remaining throughput difference for this workload because the companion met the target
+in the first standard run while retaining those checks.
+
+### Repeat on a busier host
+
+On [e7278f9](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/e7278f93af9d793b249017bba632c1c11d9b6930f5922cf6541743bed12f3e8f)
+we repeated the standard runs with Cedar before the prototype. At 64 clients the baseline
+was 59,988 requests/s (0.98 ms median, 2.72 ms at the 99th percentile). The companion
+managed 4,609 requests/s with 9.31 / 63.70 ms added and 136 HTTP 403s. With Cedar it managed
+2,677 requests/s with 16.21 / 121.33 ms added and 120 HTTP 403s. Both missed the target.
+Both recorded only allows in their audit logs. Each pair of 64-client histogram snapshots
+showed eight audit batches over 250 ms. The snapshots cannot establish how many occurred
+during the timed requests.
+
+Host load rose from 6.08 before the baseline to 12.22 before the prototype, with VM load
+reaching 15.29. Another Compose test was active when the run ended. Even the unchanged
+prototype fell to 2,929 requests/s and the flush test took 0.948 ms. The revision and load
+both changed, so this is unsuitable for measuring the effect of the code change.
+
+### Earlier measurements
+
+Two runs on the same shared laptop
 within an hour gave opposite answers (see below). Both used
 [`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`) on 2026-12-09:
 Postgres, the service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
@@ -986,8 +1078,7 @@ reports) at the same concurrency. The first run:
 - The service is slower than the prototype under the same conditions (2,526 against 4,158
   requests per second). Known differences: the gateway check runs at the listener and buffers
   the body to read the model, each check carries three more metadata entries (decoding the token
-  header twice), and audit records are larger. The target must be confirmed on a quiet machine
-  with storage whose flush time stays low before the service carries production traffic.
+  header twice), and audit records are larger. See the [later comparison](#why-the-prototype-is-faster) for the measured costs.
 
 **Time each check takes.** A second run of the service alone (`run.sh throughput companion`),
 about half an hour after the first, saved the service's own check duration histogram before
@@ -1011,13 +1102,9 @@ account for most of that. The first run, on the same machine, missed the target 
 two, so neither run settles it. The 16-request row, with fewer requests per second than the
 64-request row, shows how much the machine's load changed from minute to minute.
 
-**Follow-up.** Remeasure on a quiet machine with fast storage, and investigate the gap of about
-40% to the prototype under identical conditions: the gateway check reading the body at the
-listener, the larger check metadata, and the larger audit records.
-
 ### With the Cedar policy service
 
-The runs above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
+The two December 9 runs immediately above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
 `run.sh throughput cedar` measures the same setup with
 [`bench/companion-cedar.toml`](bench/companion-cedar.toml): both checks ask the policy service
 ([`crates/cedar-pdp`](../cedar-pdp/README.md), the example schema, and the one policy in
@@ -1062,8 +1149,7 @@ core at 64 concurrent requests.
   300 ms limit (`failureMode: deny`). They came in bursts: 123 of them in one second, in which
   the gateways answered a fifth of their usual number of requests, so something stalled for
   longer than 300 ms. The second run, and the run without Cedar, had no refusals. The prototype
-  had refusals of the same kind on this machine (see above). Whether they come from the busy
-  machine or from the service needs a run on a quiet machine.
+  had refusals of the same kind on this machine (see above). See the [quieter run](#measurements-on-a-quieter-host) for the startup results.
 - **Noisy at one request at a time:** the two runs' slowest 1% at one request differ fivefold
   (13.8 ms and 2.7 ms added), while the medians agree within 0.3 ms. The machine's load changed
   from minute to minute (see [the measurements above](#speed)).

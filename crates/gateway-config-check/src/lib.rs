@@ -790,9 +790,7 @@ fn without_string_literals(text: &str, mark_claims: bool) -> String {
                 let literal = &characters[start..index];
                 if mark_claims
                     && !literal.is_empty()
-                    && literal
-                        .iter()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && !literal.contains(&'\\')
                     && !literal.iter().copied().eq("rawToken".chars())
                 {
                     code.push('#');
@@ -2183,6 +2181,13 @@ mod tests {
             0,
         );
         assert!(settings(&text).is_empty());
+        for expression in [
+            "{'signedIn': null != jwt}",
+            "jwt['https://example.org/team']",
+        ] {
+            let policy = format!("transformations: {{response: {{body: \"{expression}\"}}}}");
+            assert!(settings(&with_route_policy(&policy)).is_empty());
+        }
         for condition in [
             "jwt != null ? jwt.sub : 'anonymous'",
             "jwt == null ? 'anonymous' : jwt.sub",
@@ -2219,7 +2224,11 @@ mod tests {
             check_with_endpoints(config, DEFAULT_COMPANION_CHECK, &trusted).is_empty()
         };
         assert!(valid(&text));
-        assert!(!super::check(&text, DEFAULT_COMPANION_CHECK).is_empty());
+        assert!(
+            super::check(&text, DEFAULT_COMPANION_CHECK)
+                .iter()
+                .any(|p| p.rule.contains("--token-endpoint"))
+        );
         assert!(!valid(
             &text.replace("https://login.example", "http://login.example")
         ));
@@ -2229,9 +2238,12 @@ mod tests {
         assert!(!valid(&text.replace("/custom/exchange", "/token")));
         text = text.replace("host: https://login.example", "host: login.example:443\n                policies: {backendTLS: {root: /etc/ca.pem, hostname: login.example}, http: {requestTimeout: 2s}}");
         assert!(valid(&text));
-        assert!(!valid(
-            &text.replace("hostname: login.example", "hostname: other.example")
-        ));
+        let wrong_name = text.replace("hostname: login.example", "hostname: other.example");
+        assert!(
+            check_with_endpoints(&wrong_name, DEFAULT_COMPANION_CHECK, &trusted)
+                .iter()
+                .any(|p| p.rule.contains("hostname"))
+        );
         let same_name = text.replace(
             "hostname: login.example",
             "subjectAltNames: [login.example]",
@@ -2325,7 +2337,10 @@ mod tests {
         let encoded = secure.replace("/realms/agw-plus", "/realms/team%20west");
         assert!(settings(&encoded).is_empty());
         assert!(settings(&secure.replace("/realms/agw-plus", "/realms/team@west")).is_empty());
-        assert!(!settings(&secure.replace("keycloak:8080", "user@keycloak:8080")).is_empty());
+        assert!(
+            !settings(&secure.replace("host: keycloak:8080", "host: user@keycloak:8080"))
+                .is_empty()
+        );
         for host in ["false", "true"] {
             let tls = format!("backendTLS: {{insecure: false, insecureHost: {host}}}");
             assert_eq!(
@@ -2487,6 +2502,23 @@ mod tests {
             ))
             .iter()
             .any(|p| p.ends_with(".oauthTokenExchange"))
+        );
+    }
+
+    #[test]
+    fn companion_processor_metadata_keeps_the_verified_identity() {
+        let policy = r#"mcpGuardrails: {processors: [{kind: remote, host: 'companion:9000', metadata: {claims: jwt, tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'}}]}"#;
+        let text = with_route_policy(policy);
+        assert_eq!(settings(&text), ["routes[0].policies.mcpGuardrails"]);
+        assert!(
+            settings(&text.replace("host: 'companion:9000'", "host: 'other:9000'"))
+                .iter()
+                .any(|p| p.ends_with(".processors[0].host"))
+        );
+        assert!(
+            settings(&text.replace("claims: jwt", "claims: jwt.rawToken"))
+                .iter()
+                .any(|p| p.ends_with(".metadata.claims"))
         );
     }
 

@@ -2,6 +2,8 @@
 use super::{IDENTITY_METADATA, Problem, Yaml, join, problem};
 
 const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
+const PROCESSOR_TOKEN_TYPE: &str =
+    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
 /// The two supported ways of declaring sign-in providers. Never ignore
 /// one declaration if the configuration mixes both forms.
@@ -17,10 +19,7 @@ fn providers_from_auth(auth: &Yaml) -> Option<&[Yaml]> {
     }
 }
 
-fn endpoint_matches(exchange: &Yaml, issuer: &str, endpoints: &[(String, String)]) -> bool {
-    let Some((_, approved)) = endpoints.iter().find(|(id, _)| id == issuer) else {
-        return false;
-    };
+fn endpoint_matches(exchange: &Yaml, approved: &str) -> bool {
     let Ok(url) = approved.parse::<http::Uri>() else {
         return false;
     };
@@ -159,10 +158,6 @@ pub(super) fn check_exchange(
         .flat_map(|(_, gateway)| providers(gateway).unwrap_or_default())
         .filter_map(|provider| provider["issuer"].as_str())
         .collect();
-    let untrusted = within.gateways.is_empty()
-        || sources
-            .iter()
-            .any(|id| !id.is_empty() && !endpoint_matches(exchange, id, within.endpoints));
     if let Some((route, depth)) = within.route_auth
         && (!route["location"].is_badvalue()
             || route["mode"].as_str() == Some("permissive")
@@ -232,8 +227,19 @@ pub(super) fn check_exchange(
             }
         }
     }
-    if untrusted {
-        problems.push(problem(&base, "use the approved --token-endpoint URL for every sign-in issuer on this route and verify HTTPS certificates".to_owned()));
+    for issuer in sources.iter().filter(|id| !id.is_empty()) {
+        let Some((_, approved)) = within.endpoints.iter().find(|(id, _)| id == issuer) else {
+            problems.push(problem(
+                &base,
+                "provide --token-endpoint ISSUER URL for every sign-in issuer on this route"
+                    .to_owned(),
+            ));
+            break;
+        };
+        if !endpoint_matches(exchange, approved) {
+            problems.push(problem(&base, "match host, port, path and connection policies to the approved endpoint. For HTTPS check policies.backendTLS, including hostname and certificate verification".to_owned()));
+            break;
+        }
     }
 }
 
@@ -256,6 +262,14 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 "source",
                 "expression",
             ] if text.trim() == VERIFIED_SUBJECT => return false,
+            [.., "mcpGuardrails", "processors", _, "metadata", name]
+                if matches!(
+                    (*name, text.trim()),
+                    ("claims", "jwt") | ("tokenType", PROCESSOR_TOKEN_TYPE)
+                ) =>
+            {
+                return false;
+            }
             [.., "protocol", "grpc", "metadata", name]
                 if keys.contains(&"extAuthz") && IDENTITY_METADATA.contains(&(*name, text)) =>
             {
@@ -366,7 +380,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 .trim_end()
                 .strip_suffix("null")
                 .is_some_and(|prior| !prior.ends_with(identifier))
-            && (rest.is_empty() || rest.starts_with(['?', ')', '&', '|']))
+            && !rest.starts_with(['.', '[', '('])
         {
             return false;
         }
