@@ -609,7 +609,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   An image table requires an exact size and quality match. Omitted values use the literal key
   `auto`. The gateway check saves the rate and requested count (default one) and the companion
   charges their product once on success. This assumes the provider bills all requested images
-  on success. Positive reported costs with token usage take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply.
+  on success. Reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.

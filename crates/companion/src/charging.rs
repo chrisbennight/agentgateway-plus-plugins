@@ -136,8 +136,7 @@ impl LogsService for Receiver {
                 let token_usage =
                     report.input_tokens.unwrap_or(0) > 0 || report.output_tokens.unwrap_or(0) > 0;
                 if let Ok(Some(cost_nanos)) = reported
-                    && (caller.image_rate_nanos.is_none() && (cost_nanos > 0 || token_usage)
-                        || token_usage && cost_nanos > 0)
+                    && (token_usage || caller.image_rate_nanos.is_none() && cost_nanos > 0)
                 {
                     parsed.reports.push(Report {
                         cost_nanos,
