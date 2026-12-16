@@ -185,8 +185,8 @@ async fn serve(
                     json!({
                         "resultType": "complete",
                         "supportedVersions": [STATELESS_VERSION],
-                    "ttlMs": 0,
-                    "cacheScope": "private",
+                        "ttlMs": 0,
+                        "cacheScope": "private",
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": state.name, "version": "1.0.0"},
                     }),

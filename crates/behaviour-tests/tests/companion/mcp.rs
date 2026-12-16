@@ -235,7 +235,9 @@ async fn only_stateless_requests_reach_servers() {
     assert!(legacy.session.is_none());
     legacy.session = Some("old-session".into());
     assert!(legacy.list_tools().await.status.is_client_error());
-    assert!(legacy.delete().await.is_client_error());
+    // The route must refuse DELETE before MCP can decode a session or contact a target.
+    // An invalid session alone would produce a different response.
+    assert_eq!(legacy.delete().await, StatusCode::FORBIDDEN);
     let stream = gateway
         .client()
         .get(gateway.url(GATEWAY_MCP_PATH))
@@ -268,15 +270,18 @@ async fn only_stateless_requests_reach_servers() {
         let answer = client.request(method, params).await;
         assert!(answer.status.is_client_error(), "{method}");
     }
-    // A routing header naming a supported method cannot authorize a different body.
+    // Both methods are supported. Only the mismatch should prevent dispatch.
     let mismatch = gateway.client().post(gateway.url(GATEWAY_MCP_PATH))
         .bearer_auth(&token)
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", STATELESS_VERSION)
         .header("mcp-method", "tools/list")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{
-            "ref":{"type":"ref/prompt","name":"docs_search"},"argument":{"name":"text","value":"a"},
-            "_meta":{"io.modelcontextprotocol/protocolVersion":STATELESS_VERSION}
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{
+            "_meta":{
+                "io.modelcontextprotocol/protocolVersion":STATELESS_VERSION,
+                "io.modelcontextprotocol/clientInfo":{"name":"behaviour-tests","version":"1.0.0"},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }
         }})).send().await.expect("POST");
     assert!(mismatch.status().is_client_error());
     assert!(slice.docs.requests().is_empty());
