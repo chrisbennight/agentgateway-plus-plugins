@@ -183,7 +183,7 @@ impl IdentityProvider {
     pub(crate) async fn exchanged_token(&self, token: &str, audience: &str) -> String {
         match self.tokens {
             TokenSource::KeycloakDemoRealm => {
-                let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
+                let secret = example_setting("TOKEN_EXCHANGE_CLIENT_SECRET");
                 let form = [
                     (
                         "grant_type",

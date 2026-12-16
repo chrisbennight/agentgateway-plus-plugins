@@ -10,6 +10,8 @@ tokens for tokens addressed to each server group that needs the caller's identit
 group and the KServe groups). [Configure token exchange with
 Keycloak](#configure-token-exchange-with-keycloak) explains how to set this up for your own groups.
 
+For other providers, see [Identity provider requirements](../../docs/design.md#identity-provider-requirements). The [registered MCP clients](../clients/README.md#registered-mcp-clients) require separate registrations. The password grant used here is only a local demo shortcut.
+
 ## Files
 
 - [`agw-plus-realm.json`](agw-plus-realm.json): the realm `agw-plus`, imported at startup.
@@ -199,7 +201,7 @@ Create a confidential OpenID Connect client for the gateway (here `agw-plus-gate
 client authentication on and every sign-in flow off. Under its Capability config, turn on
 **Standard Token Exchange** (client attribute `standard.token.exchange.enabled: "true"`). Keep its
 secret in a secret store and give it to agentgateway as a file (here
-`/etc/agentgateway/secrets/keycloak-client-secret`).
+`/etc/agentgateway/secrets/token-exchange-client-secret`).
 
 ### 2. The caller's token must name the gateway
 
@@ -243,7 +245,7 @@ policies:
       clientAuth:
         clientId: agw-plus-gateway
         clientSecret:
-          file: /etc/agentgateway/secrets/keycloak-client-secret
+          file: /etc/agentgateway/secrets/token-exchange-client-secret
         method: clientSecretBasic
 ```
 

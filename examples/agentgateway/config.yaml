@@ -364,7 +364,7 @@ routes:
                   # Read from a file so the secret is not in this configuration. Mount it from
                   # a secret store; examples/keycloak documents the demo value.
                   clientSecret:
-                    file: /etc/agentgateway/secrets/keycloak-client-secret
+                    file: /etc/agentgateway/secrets/token-exchange-client-secret
                   method: clientSecretBasic
             extAuthz:
               host: companion:9000

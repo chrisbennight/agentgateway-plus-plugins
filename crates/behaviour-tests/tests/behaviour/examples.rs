@@ -25,7 +25,7 @@ const EXAMPLE_AUDIENCE: &str = "agw-plus-gateway";
 
 /// The file the example reads the token exchange client secret from, relative to
 /// `/etc/agentgateway`.
-const CLIENT_SECRET_FILE: &str = "secrets/keycloak-client-secret";
+const CLIENT_SECRET_FILE: &str = "secrets/token-exchange-client-secret";
 
 /// The `agentgateway` log lines at warning level or above, other than request log entries.
 fn startup_problems(logs: &str) -> Vec<&str> {

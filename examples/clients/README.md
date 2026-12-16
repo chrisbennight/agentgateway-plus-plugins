@@ -1,5 +1,43 @@
 # Client examples: signing in and sending requests
 
+## Registered MCP clients
+
+These examples assume an issuer that supports resource indicators and a gateway at `https://mcp.example.test/mcp`. Register these clients with that issuer first, separately from the demo realm. Use the issuer's discovered authorization and token endpoints, and follow the [identity provider requirements](../../docs/design.md#identity-provider-requirements).
+
+**For a person**, register `agw-plus-mcp-user` as a public client with authorization code, S256 PKCE, and the exact redirect URI `http://127.0.0.1:8765/callback`. Use an OAuth library to generate a fresh verifier, challenge, and state. Send the browser to the authorization endpoint with the query fields below. These examples show decoded values, so let the library URL-encode them.
+
+```text
+client_id=agw-plus-mcp-user
+response_type=code
+redirect_uri=http://127.0.0.1:8765/callback
+resource=https://mcp.example.test/mcp
+state=<fresh state>
+code_challenge=<S256 challenge>
+code_challenge_method=S256
+```
+
+Check the returned state and issuer, then POST these form fields to the token endpoint.
+
+```text
+grant_type=authorization_code
+client_id=agw-plus-mcp-user
+code=<returned code>
+redirect_uri=http://127.0.0.1:8765/callback
+resource=https://mcp.example.test/mcp
+code_verifier=<original verifier>
+```
+
+**For a program**, register `agw-plus-mcp-service` as a confidential client with client credentials and `client_secret_basic`. Grant the service its own permissions. Use the OAuth library to authenticate it with HTTP Basic over HTTPS, using its registered ID and a secret from your secret store. POST these form fields to the token endpoint.
+
+```text
+grant_type=client_credentials
+resource=https://mcp.example.test/mcp
+```
+
+Include any scopes your issuer requires, and send the resulting access token as a bearer token to the MCP URL. Both clients need the same gateway audience.
+
+## Compose demo shortcut
+
 **Not for production.** These scripts sign in with the published demo passwords of
 [`examples/keycloak`](../keycloak/README.md) and talk to the stack over plain HTTP.
 

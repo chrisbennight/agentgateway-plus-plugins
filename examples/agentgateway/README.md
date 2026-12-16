@@ -92,7 +92,7 @@ configuration.
 ## Running it
 
 The file expects the services under the placeholder names, and reads the token exchange client
-secret from `/etc/agentgateway/secrets/keycloak-client-secret` (for the example realm, the demo
+secret from `/etc/agentgateway/secrets/token-exchange-client-secret` (for the example realm, the demo
 value `demo-gateway-secret-change-me`):
 
 Run it on the same Docker network as the Keycloak example (see that README), so the name
@@ -102,7 +102,7 @@ Run it on the same Docker network as the Keycloak example (see that README), so 
 docker network create agw-plus-example   # once
 docker run --rm --network agw-plus-example -p 127.0.0.1:3000:3000 -p 127.0.0.1:15021:15021 \
   -v "$PWD/examples/agentgateway/config.yaml:/etc/agentgateway/config.yaml:ro" \
-  -v "<directory holding keycloak-client-secret>:/etc/agentgateway/secrets:ro" \
+  -v "<directory holding token-exchange-client-secret>:/etc/agentgateway/secrets:ro" \
   "$(cat deploy/agentgateway.image)" --file /etc/agentgateway/config.yaml
 ```
 
