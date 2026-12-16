@@ -12,6 +12,13 @@ async fn audio_is_charged_after_success_and_missing_rates_are_refused() {
         .await
         .user_token("dave")
         .await;
+    let anonymous = client()
+        .post(format!("http://{gateway}/v1/audio/speech"))
+        .json(&json!({"model":"general-chat","input":"hello"}))
+        .send()
+        .await
+        .expect("speech refusal");
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
     for (model, expected) in [
         ("general-chat", StatusCode::OK),
         ("general-embed", StatusCode::FORBIDDEN),
@@ -36,6 +43,14 @@ async fn audio_is_charged_after_success_and_missing_rates_are_refused() {
     ] {
         let mut upload = b"--sample\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hello.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x00\xff".to_vec();
         upload.extend_from_slice(format!("\r\n--sample\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--sample--\r\n").as_bytes());
+        let anonymous = client()
+            .post(format!("http://{gateway}/v1/audio/transcriptions"))
+            .header("content-type", "multipart/form-data; boundary=sample")
+            .body(upload.clone())
+            .send()
+            .await
+            .expect("upload refusal");
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
         let response = client()
             .post(format!("http://{gateway}/v1/audio/transcriptions"))
             .bearer_auth(&token)

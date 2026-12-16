@@ -856,7 +856,7 @@ fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>
 /// The gateway check's model entry: the model from the body, or, when the body is larger than the
 /// gateway holds before choosing a route (`request.body` is then left out), a mark that the
 /// companion service refuses with 413.
-const GATEWAY_MODEL_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' ? {'model': json(request.body).model, 'input': json(request.body).input} : {'model': json(request.body).model}) : {'bodyTooLarge': true}";
+const GATEWAY_MODEL_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}";
 
 /// The server check's model entry: agentgateway's own parsed model, or for KServe, which names
 /// the model in the path `/v2/models/{name}/...`, that path segment. Either way it is read from
@@ -991,7 +991,7 @@ fn check_gateways(
             if policy.as_hash().map(|map| map.len()) != Some(1)
                 || upload["condition"].as_str()
                     != Some(
-                        "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
+                        "(jwt != null || apiKey != null) && request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
                     )
                 || !fallback["condition"].is_badvalue()
                 || !fallback["includeRequestBody"].is_badvalue()
@@ -1048,31 +1048,34 @@ fn check_gateways(
             check_identity_metadata(upload, &format!("{location}.conditional[0]"), problems);
             upload
         } else {
-            problems.push(problem(
-                &format!("{base}.extAuthz"),
-                "use conditional authorization with an upload policy and a fallback".into(),
-            ));
+            // Older deployments without audio may use the original metadata-only policy.
+            if !policy["conditional"].is_badvalue() || !policy["includeRequestBody"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{base}.extAuthz"),
+                    "body forwarding requires conditional authorization".into(),
+                ));
+            }
             policy
         };
         if matches!(check, Yaml::Hash(_)) {
-            require_timeout(check, &format!("{base}.extAuthz.conditional[0]"), problems);
-            require_context(
-                check,
-                &format!("{base}.extAuthz.conditional[0]"),
-                "check",
-                Some("gateway"),
-                problems,
-            );
+            let (location, expression) = if policy["conditional"].is_badvalue() {
+                (
+                    format!("{base}.extAuthz"),
+                    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+                )
+            } else {
+                (
+                    format!("{base}.extAuthz.conditional[0]"),
+                    GATEWAY_MODEL_EXPRESSION,
+                )
+            };
+            require_timeout(check, &location, problems);
+            require_context(check, &location, "check", Some("gateway"), problems);
             let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
-            if model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
+            if model.as_str() != Some(expression) {
                 problems.push(problem(
-                    &format!(
-                        "{base}.extAuthz.conditional[0].protocol.grpc.metadata.{MODEL_METADATA}"
-                    ),
-                    format!(
-                        "must be exactly `{GATEWAY_MODEL_EXPRESSION}`, so a body over the size \
-                         limit is refused with 413"
-                    ),
+                    &format!("{location}.protocol.grpc.metadata.{MODEL_METADATA}"),
+                    format!("must be exactly `{expression}` to preserve routing and size checks"),
                 ));
             }
         } else {
@@ -1338,6 +1341,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_metadata_only_policy_cannot_forward_bodies() {
+        let start = EXAMPLE.find("      conditional:").expect("conditional");
+        let host = EXAMPLE[start..]
+            .find("        host: companion:9000")
+            .expect("upload host")
+            + start;
+        let fallback = EXAMPLE[host..]
+            .find("      - host: companion:9000")
+            .expect("fallback")
+            + host;
+        let end = EXAMPLE[fallback..]
+            .find("      # No `cache`")
+            .expect("end of policy")
+            + fallback;
+        let direct = format!(
+            "{}{}{}",
+            &EXAMPLE[..start],
+            &EXAMPLE[host..fallback],
+            &EXAMPLE[end..]
+        )
+        .replace(
+            GATEWAY_MODEL_EXPRESSION,
+            "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+        );
+        assert!(settings(&direct).is_empty());
+        let unsafe_body = direct.replacen(
+            "        host: companion:9000",
+            "        includeRequestBody: {}\n        host: companion:9000",
+            1,
+        );
+        assert!(!settings(&unsafe_body).is_empty());
+    }
+
+    #[test]
     fn multipart_requires_complete_bytes_and_an_unconditional_fallback() {
         assert!(
             settings(&edit(
@@ -1402,7 +1439,7 @@ mod tests {
             // A gateway check model entry that does not mark a body over the limit.
             (
                 edit(
-                    "has(request.body) ? (request.path == '/v1/audio/speech' ? {'model': json(request.body).model, 'input': json(request.body).input} : {'model': json(request.body).model}) : {'bodyTooLarge': true}",
+                    "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}",
                     "{'model': json(request.body).model}",
                     0,
                 ),

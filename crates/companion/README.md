@@ -362,7 +362,8 @@ hiding a model does not replace checking it.
 Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
 and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
-uses conditional authorization. Multipart transcription sends the complete upload as raw bytes
+uses conditional authorization. Legacy metadata-only configurations cannot serve audio.
+Speech bodies are limited to 16 MiB even with a larger general buffer. Authenticated multipart transcription sends the complete upload as raw bytes
 to the companion. The fallback sends no raw body. Speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
 into the audit log. Set the upload limit to the smaller of the body limit and 16 MiB. The authorization
