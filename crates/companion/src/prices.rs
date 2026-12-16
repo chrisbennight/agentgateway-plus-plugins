@@ -581,6 +581,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_image_usage_stops_only_image_calls() {
+        let prices = prices();
+        assert!(prices.image_rate("priced", None).is_ok());
+        prices.add_unpriced(
+            [("priced".to_owned(), PriceKind::Images)],
+            &Metrics::default(),
+        );
+        assert!(prices.image_rate("priced", None).is_err());
+        assert!(
+            prices
+                .image_rate(
+                    "priced",
+                    Some(&crate::check::input::ImageOptions {
+                        size: "auto".into(),
+                        quality: "auto".into(),
+                        count: 1
+                    })
+                )
+                .is_err()
+        );
+        assert!(prices.refusal("priced", Tokens).is_none());
+    }
+
+    #[test]
     fn the_price_kind_follows_the_path() {
         assert_eq!(PriceKind::for_path("/v2/models/m/infer"), PerRequest);
         assert_eq!(PriceKind::for_path("/v2/models/m/ready"), PerRequest);
