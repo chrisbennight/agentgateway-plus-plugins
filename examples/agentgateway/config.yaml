@@ -172,7 +172,7 @@ gateways:
     # routed to the companion service below.
     extAuthz:
       conditional:
-      - condition: "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].startsWith('multipart/form-data')"
+      - condition: "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
         includeRequestBody:
           maxRequestBytes: 16777216
           packAsBytes: true

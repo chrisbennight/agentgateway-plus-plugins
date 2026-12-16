@@ -153,7 +153,28 @@ impl Prices {
         i64::try_from(price.nanos()).ok()
     }
 
-    pub fn character_nanos(&self, model: &str) -> Option<i64> {
+    /// Save a unit rate with each server decision so delayed reports survive price changes.
+    pub fn audio_rate_nanos(&self, model: &str, kind: PriceKind) -> Option<i64> {
+        match kind {
+            PriceKind::Characters => self.character_nanos(model),
+            PriceKind::AudioMinutes => {
+                let list = self.list.as_ref()?;
+                let mut rates = list
+                    .tokens()
+                    .iter()
+                    .filter(|(key, _)| key.model == model)
+                    .map(|(_, rates)| rates.get(&price_list::RateKind::AudioMinute));
+                let rate = rates.next()??;
+                if !rates.all(|other| other == Some(rate)) {
+                    return None;
+                }
+                i64::try_from(rate.micros()).ok()?.checked_mul(1000)
+            }
+            _ => None,
+        }
+    }
+
+    fn character_nanos(&self, model: &str) -> Option<i64> {
         i64::try_from(self.list.as_ref()?.per_character(model)?.nanos()).ok()
     }
 
@@ -181,10 +202,7 @@ impl Prices {
             PriceKind::Characters => self.character_nanos(model).is_some(),
             PriceKind::Tokens => self.list.as_ref()?.prices_tokens(model),
             PriceKind::PerRequest => self.list.as_ref()?.per_request(model).is_some(),
-            PriceKind::AudioMinutes => self
-                .list
-                .as_ref()
-                .is_some_and(|list| list.prices_audio_minutes(model)),
+            PriceKind::AudioMinutes => self.audio_rate_nanos(model, kind).is_some(),
         };
         if !listed {
             let message = match kind {

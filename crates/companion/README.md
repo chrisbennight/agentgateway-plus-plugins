@@ -554,8 +554,7 @@ frontendPolicies:
   per request from the price list, in the same transaction as the export's other charges and
   with the same rules (once per request, to the budgets of the last allowed server check), if the
   request's gateway check recorded the action `infer` and a server check allowed an attempt. The
-  charge is recorded with `charges.price_source = 'price_list'` (`cost_report` for every other
-  charge) and counted in the spending metrics under the model's name. Failed calls (any other
+  charge is recorded with `charges.price_source = 'price_list'` (also used for speech and locally priced transcription) and counted in the spending metrics under the model's name. Failed calls (any other
   status) and the metadata, readiness, and health paths are not charged. A successful call of a
   model the price list has no price per request for is not charged, and the model is refused
   from then on, as above. The price is the one in the list the service runs with when the
@@ -602,11 +601,11 @@ startup ([`src/prices.rs`](src/prices.rs)):
   restarted; until then the instances that had read it keep refusing it.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
-  A successful response charges the recorded input count at the rate loaded when the report
-  arrives. Failed requests are free. Duplicate reports cannot add a second charge.
+  A successful response charges the recorded input count at the rate recorded by the last allowed server
+  check. Failed requests are free. Duplicate reports cannot add a second charge.
 - **Transcription** at `/v1/audio/transcriptions` requires a multipart upload and one
-  `model` field. Configure `per_audio_minute` in every token entry for that name and
-  `perAudioMinute` in the gateway catalog. Use providers that report duration.
+  `model` field. Configure `per_audio_minute` at the same rate in every token entry for that name and
+  `perAudioMinute` in the gateway catalog. Use providers that report duration. If the gateway reports zero or omits the cost, the companion\n  charges the reported duration using the saved minute rate.
   Both audio paths refuse missing rates even without a price list.
 
 - **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now

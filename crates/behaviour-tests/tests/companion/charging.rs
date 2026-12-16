@@ -767,3 +767,52 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
         assert!(metrics.contains(line), "{line} missing from\n{metrics}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
+    let database = Database::migrated().await;
+    let client = database.pool.get().await.expect("connection");
+    for (index, action, rate) in [(1, "speech", 15000_i64), (2, "transcribe", 6000000)] {
+        client.execute("INSERT INTO audit_log
+            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, input_characters, audio_rate_nanos)
+            VALUES (now(), $1, 'gateway', NULL, 'alice', 'voice', $2, true, 200, 'test', CASE WHEN $2 = 'speech' THEN 3 END, NULL),
+                   (now(), $1, 'server', 'primary', 'alice', 'voice', $2, true, 200, 'test', NULL, $3)",
+            &[&id(index), &action, &rate]).await.expect("record approvals");
+    }
+    drop(client);
+    let receiver = Receiver {
+        pool: database.pool.clone(),
+        metrics: Arc::new(Metrics::default()),
+        zone: Zone::utc(),
+        prices: Arc::new(companion::prices::Prices::none()),
+    };
+    let mut transcription = passthrough_record(&id(2), "/v1/audio/transcriptions", 200);
+    transcription
+        .attributes
+        .extend(record(None, Some("0")).attributes);
+    transcription.attributes.push(KeyValue {
+        key: "gen_ai.usage.audio_seconds".into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::DoubleValue(12.5)),
+        }),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        receiver
+            .export(tonic::Request::new(export(vec![
+                passthrough_record(&id(1), "/v1/audio/speech", 200),
+                transcription.clone(),
+            ])))
+            .await
+            .expect("charge audio");
+    }
+    let client = database.pool.get().await.expect("connection");
+    let costs: Vec<i64> = client
+        .query("SELECT cost_nanos FROM charges ORDER BY request_id", &[])
+        .await
+        .expect("charges")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(costs, [45_000, 1_250_000]);
+}

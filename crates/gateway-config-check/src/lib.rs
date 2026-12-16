@@ -991,7 +991,7 @@ fn check_gateways(
             if policy.as_hash().map(|map| map.len()) != Some(1)
                 || upload["condition"].as_str()
                     != Some(
-                        "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].startsWith('multipart/form-data')",
+                        "request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
                     )
                 || !fallback["condition"].is_badvalue()
                 || !fallback["includeRequestBody"].is_badvalue()
@@ -1044,12 +1044,10 @@ fn check_gateways(
             check_identity_metadata(upload, &location, problems);
             upload
         } else {
-            if !policy["conditional"].is_badvalue() {
-                problems.push(problem(
-                    &format!("{base}.extAuthz"),
-                    "conditional must be a list".into(),
-                ));
-            }
+            problems.push(problem(
+                &format!("{base}.extAuthz"),
+                "use conditional authorization with an upload policy and a fallback".into(),
+            ));
             policy
         };
         if matches!(check, Yaml::Hash(_)) {

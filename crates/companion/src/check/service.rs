@@ -58,7 +58,7 @@ where
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
         let started = Instant::now();
-        let mut input = match CheckInput::read(request.get_ref()) {
+        let input = match CheckInput::read(request.get_ref()) {
             Ok(input) => input,
             Err(error) => {
                 // A fault in the gateway's configuration: nothing identifies the check, so there
@@ -70,12 +70,10 @@ where
                 ))));
             }
         };
-        if input.point == crate::check::input::Point::Gateway
-            && input.path == crate::prices::TRANSCRIPTION_PATH
-        {
-            input.model = upload_model(request.into_inner()).await;
-        }
-        let outcome = self.pipeline.check(&input, SystemTime::now()).await;
+        let outcome = self
+            .pipeline
+            .check_request(&input, SystemTime::now(), Some(request.into_inner()))
+            .await;
         let elapsed = started.elapsed();
         if let Some(stage) = outcome.failed_stage {
             self.metrics.count_stage_error(stage);
@@ -98,7 +96,7 @@ where
 
 /// Read only the model from the entire upload, including fields after the file.
 /// Invalid or ambiguous forms leave the request without a routable model.
-async fn upload_model(request: CheckRequest) -> Option<String> {
+pub(super) async fn upload_model(request: CheckRequest) -> Option<String> {
     let http = request.attributes?.request?.http?;
     parse_model(http.headers.get("content-type")?, http.raw_body).await
 }
@@ -106,7 +104,12 @@ async fn upload_model(request: CheckRequest) -> Option<String> {
 async fn parse_model(content_type: &str, body: Vec<u8>) -> Option<String> {
     let boundary = multer::parse_boundary(content_type).ok()?;
     let stream = axum::body::Body::from(body).into_data_stream();
-    let mut form = multer::Multipart::new(stream, boundary);
+    let limits = multer::SizeLimit::new().for_field("model", crate::config::MAX_NAME_BYTES as u64);
+    let mut form = multer::Multipart::with_constraints(
+        stream,
+        boundary,
+        multer::Constraints::new().size_limit(limits),
+    );
     let mut model = None;
     while let Some(field) = form.next_field().await.ok()? {
         if field.name() == Some("model") {

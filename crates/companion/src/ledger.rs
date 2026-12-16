@@ -310,12 +310,14 @@ impl BudgetStage for LedgerBudgets {
             .and_then(|model| self.prices.refusal(model, kind))
         {
             return Ok(BudgetDecision {
+                audio_rate_nanos: None,
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
             });
         }
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
+                audio_rate_nanos: None,
                 verdict: Verdict::Allow,
                 budget_ids: None,
             });
@@ -328,6 +330,9 @@ impl BudgetStage for LedgerBudgets {
             .filter(|budget| budget.used_up())
             .max_by_key(|budget| budget.period_end);
         Ok(BudgetDecision {
+            audio_rate_nanos: target
+                .model
+                .and_then(|model| self.prices.audio_rate_nanos(model, kind)),
             verdict: match blocking {
                 None => Verdict::Allow,
                 Some(budget) => Verdict::Refuse(used_up(budget, now, &self.zone)),
@@ -658,10 +663,10 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action, a.input_characters
+            s.price_version, a.action, a.input_characters, s.audio_rate_nanos
      FROM audit_log a
      JOIN LATERAL (
-         SELECT price_version FROM audit_log
+         SELECT price_version, audio_rate_nanos FROM audit_log
          WHERE request_id = a.request_id AND point = 'server' AND allowed
          ORDER BY id DESC LIMIT 1
      ) s ON true
@@ -672,6 +677,7 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
+    pub audio_rate_nanos: Option<i64>,
     pub input_characters: Option<i64>,
     pub owners: Owners,
     pub model: Option<String>,
@@ -700,6 +706,7 @@ pub async fn callers_of(
             price_version: row.try_get(5)?,
             action: row.try_get(6)?,
             input_characters: row.try_get(7)?,
+            audio_rate_nanos: row.try_get(8)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }
