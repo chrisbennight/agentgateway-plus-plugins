@@ -153,8 +153,6 @@ pub trait PolicyStage: Send + Sync + 'static {
 /// What the budget stage decided, and which budgets it read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetDecision {
-    pub audio_rate_nanos: Option<i64>,
-    pub image_rate_nanos: Option<i64>,
     pub verdict: Verdict,
     /// The ids of every budget that applied, when budgets were read. They are recorded with the
     /// decision, and a request's cost is charged to those of its last allowed server check.
@@ -191,8 +189,8 @@ pub struct AuditRecord {
     pub tool: Option<String>,
     pub input_characters: Option<i64>,
     pub image_count: Option<i64>,
-    pub audio_rate_nanos: Option<i64>,
-    pub image_rate_nanos: Option<i64>,
+    pub image_size: Option<String>,
+    pub image_quality: Option<String>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -233,8 +231,8 @@ impl AuditRecord {
             tool: None,
             input_characters: None,
             image_count: None,
-            audio_rate_nanos: None,
-            image_rate_nanos: None,
+            image_size: None,
+            image_quality: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,
@@ -505,8 +503,8 @@ where
             .check(&caller, &target, now)
             .await
             .map_err(failure(Stage::Budget))?;
-        record.audio_rate_nanos = budgets.audio_rate_nanos;
-        record.image_rate_nanos = budgets.image_rate_nanos;
+        record.image_size = input.image.as_ref().map(|options| options.size.clone());
+        record.image_quality = input.image.as_ref().map(|options| options.quality.clone());
         record.image_count = input.image.as_ref().map(|options| options.count);
         record.budget_ids = budgets.budget_ids;
         if let Verdict::Refuse(refusal) = budgets.verdict {
@@ -664,8 +662,6 @@ mod tests {
             _now: SystemTime,
         ) -> Result<BudgetDecision, Error> {
             Ok(BudgetDecision {
-                audio_rate_nanos: None,
-                image_rate_nanos: None,
                 verdict: self.verdict()?,
                 budget_ids: Some(vec![3, 5]),
             })
