@@ -416,7 +416,9 @@ configuration check does not accept MCP settings yet.
 
 ### Review MCP tool definitions
 
-Every server requires review. On each ordinary `tools/list` response, the companion checks the entire tool definition, including descriptions, schemas, annotations, and extra fields. It sorts object keys before computing a SHA-256 fingerprint. A new or changed definition receives a new review ID and blocks calls immediately. Repeated discovery of the same version preserves the current decision. Rejecting a version keeps it hidden until a different version is observed.
+Every server requires review. For each ordinary `tools/list` response, the companion creates a fingerprint of the entire tool definition, including descriptions, schemas, annotations, and extra fields. It sorts object keys before computing the SHA-256 digest. After PostgreSQL records a new or changed version, that version receives a new review ID and calls are blocked. Discovering the same version again keeps the existing decision. A rejected version stays hidden until PostgreSQL records another version.
+
+If the database cannot record discovery, the companion rejects the list. After recovery, calls continue using the last recorded approval until discovery succeeds. Each server must give its tools distinct names. If a server returns multiple definitions for the same name, only one version is available for review. Before returning any definition, the companion checks every one against the approved fingerprint.
 
 Run the [review command](../../examples/clients/mcp-review.py) with Python 3. Pass the admin service origin using `--url`. HTTPS works for remote access, while plain HTTP works only on loopback. Pipe an admin API access token to standard input for each command. The examples use 42 as the review ID.
 
