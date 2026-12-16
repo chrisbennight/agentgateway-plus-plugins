@@ -599,9 +599,10 @@ end in `companion::mcp`, which runs one server of each kind):
 - **Never the caller's token.** agentgateway removes the caller's token before forwarding, and
   the configuration check refuses `backendAuth.passthrough` on every backend. Other
   settings cannot preserve the bearer token or use the whole `jwt` object or its raw token
-  in expressions. The exceptions are the fixed identity expressions sent to the companion
-  and the subject of a checked exchange. Remote MCP processors must use the companion check
-  address. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations)
+  in expressions. The current exceptions are the model checks' fixed `extAuthz` identity
+  metadata and the subject of a checked exchange. The checker still refuses MCP configuration,
+  including the example processor metadata. It also checks the remote processor address
+  against the companion check address. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations)
   describes the issuer, endpoint and audience checks.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any

@@ -2084,6 +2084,8 @@ mod tests {
             "jwt. rawToken",
             "jwt['raw' + 'Token']",
             "json(jwt)",
+            ".jwt.rawToken",
+            "x in .jwt.rawToken",
             "jwt.size()",
             "jwt . size ()",
             "(jwt).rawToken",
@@ -2129,6 +2131,23 @@ mod tests {
 
     #[test]
     fn exchanges_are_scoped_to_the_sign_in_issuer() {
+        let start = EXAMPLE.find("      issuer:").expect("example issuer");
+        let end = EXAMPLE[start..].find("    apiKey:").expect("next policy") + start;
+        let mut listed = EXAMPLE[..start].to_owned();
+        listed.push_str("      providers:\n");
+        for line in EXAMPLE[start..end].lines() {
+            if let Some(value) = line.strip_prefix("      issuer:") {
+                listed.push_str("      - issuer:");
+                listed.push_str(value);
+            } else {
+                listed.push_str("  ");
+                listed.push_str(line);
+            }
+            listed.push('\n');
+        }
+        listed.push_str(&EXAMPLE[end..]);
+        assert!(settings(&listed).is_empty());
+        assert!(!settings(&listed.replace("agw-plus-gateway]", "premium]")).is_empty());
         for (from, to) in [
             ("host: keycloak:8080", "host: other:8080"),
             ("host: keycloak:8080", "host: keycloak:8443"),
@@ -2187,7 +2206,7 @@ mod tests {
             .replace("team: ml-platform", "team: group-jwt-primary")
             .replace(
                 "agw_plus.api_key.team: 'apiKey.team'",
-                "agw_plus.api_key.team: \"jwt.sub + '-jwt-user' // jwt.rawToken\"",
+                "agw_plus.api_key.team: \"jwt.sub + '-jwt-user' + apiKey.jwt // jwt.rawToken\"",
             );
         assert!(settings(&labels).is_empty());
         let single = edit(
@@ -2497,6 +2516,8 @@ mod tests {
 
     #[test]
     fn the_companion_check_address_can_be_given() {
+        let proxy = EXAMPLE.replace("companion:", "auth-jwt-proxy:");
+        assert_eq!(check(&proxy, "auth-jwt-proxy:9000"), vec![]);
         let moved = EXAMPLE.replace("companion:", "authz.internal:");
         assert_eq!(check(&moved, "authz.internal:9000"), vec![]);
         // The example's checks and plain backend do not call the companion service there.

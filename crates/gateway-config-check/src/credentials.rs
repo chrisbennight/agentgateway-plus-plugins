@@ -6,29 +6,32 @@ use super::{
 
 const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
 
-fn issuer(gateway: &Yaml) -> Option<&str> {
+/// The two supported ways of declaring sign-in providers. Never ignore
+/// one declaration if the configuration mixes both forms.
+fn providers(gateway: &Yaml) -> Option<&[Yaml]> {
     let auth = &gateway["jwtAuth"];
-    if !auth["providers"].is_badvalue() {
-        return None;
+    match &auth["providers"] {
+        Yaml::BadValue => Some(std::slice::from_ref(auth)),
+        Yaml::Array(list) if auth["issuer"].is_badvalue() && !list.is_empty() => Some(list),
+        _ => None,
     }
-    auth["issuer"].as_str()
+}
+
+fn issuer(gateway: &Yaml) -> Option<&str> {
+    let [provider] = providers(gateway)? else {
+        return None;
+    };
+    provider["issuer"].as_str()
 }
 
 fn separate_audience(gateway: &Yaml, source: Option<&str>, target: &str) -> bool {
-    let sign_in = &gateway["jwtAuth"];
-    let separate = |provider: &Yaml| {
-        let Some(id) = provider["issuer"].as_str() else {
-            return false;
-        };
-        Some(id) != source || excludes_target(provider, target)
-    };
-    match &sign_in["providers"] {
-        Yaml::BadValue => separate(sign_in),
-        Yaml::Array(providers) if sign_in["issuer"].is_badvalue() && !providers.is_empty() => {
-            providers.iter().all(separate)
-        }
-        _ => false,
-    }
+    providers(gateway).is_some_and(|entries| {
+        entries.iter().all(|provider| {
+            provider["issuer"]
+                .as_str()
+                .is_some_and(|id| Some(id) != source || excludes_target(provider, target))
+        })
+    })
 }
 
 fn excludes_target(provider: &Yaml, target: &str) -> bool {
@@ -167,41 +170,45 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             ["gateways", _, rest @ ..] => rest,
             rest => rest,
         };
-        if !settings.iter().any(|key| {
-            matches!(
-                *key,
-                "expression"
-                    | "condition"
-                    | "precondition"
-                    | "customFunctions"
-                    | "requestHeaderModifier"
-                    | "responseHeaderModifier"
-                    | "transformations"
-                    | "finalTransformations"
-                    | "requestTransformation"
-                    | "authorization"
-                    | "networkAuthorization"
-                    | "sessionAffinity"
-                    | "extProc"
-                    | "directResponse"
-                    | "remoteRateLimit"
-                    | "localRateLimit"
-                    | "callout"
-                    | "unhealthyExpression"
-                    | "delay"
-                    | "webhook"
-                    | "dynamic"
-                    | "additionalParams"
-                    | "cache"
-                    | "mcpGuardrails"
-                    | "extAuthz"
-                    | "jwtSign"
-                    | "standardAttributes"
-            )
-        }) || matches!(
+        let hook_expression = matches!(
             settings,
-            [.., "extAuthz", "protocol", "grpc", "context", "server"]
-        ) {
+            [.., "protocol", "grpc", "metadata", _]
+                | [.., "protocol", "http", "body" | "path" | "redirect"]
+                | [.., "protocol", "http", "addRequestHeaders", _]
+                | [.., "mcpGuardrails", "processors", _, "metadata", _]
+        );
+        if !hook_expression
+            && !settings.iter().any(|key| {
+                matches!(
+                    *key,
+                    "expression"
+                        | "condition"
+                        | "precondition"
+                        | "customFunctions"
+                        | "requestHeaderModifier"
+                        | "responseHeaderModifier"
+                        | "transformations"
+                        | "finalTransformations"
+                        | "requestTransformation"
+                        | "authorization"
+                        | "networkAuthorization"
+                        | "sessionAffinity"
+                        | "extProc"
+                        | "directResponse"
+                        | "remoteRateLimit"
+                        | "localRateLimit"
+                        | "callout"
+                        | "unhealthyExpression"
+                        | "delay"
+                        | "webhook"
+                        | "dynamic"
+                        | "additionalParams"
+                        | "cache"
+                        | "jwtSign"
+                        | "standardAttributes"
+                )
+            })
+        {
             return false;
         }
     }
@@ -218,6 +225,18 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
         let rest = &code[at + 3..];
         if code[..at].ends_with(identifier) || rest.starts_with(identifier) {
             return false;
+        }
+        // A selected field belongs to another object. Keep checking absolute
+        // names such as .jwt and the right operand of the CEL operator in.
+        if let Some(before) = code[..at].trim_end().strip_suffix('.') {
+            let receiver = before.trim_end();
+            let word = receiver
+                .rsplit(|c| !identifier(c))
+                .next()
+                .unwrap_or_default();
+            if (!word.is_empty() && word != "in") || receiver.ends_with([')', ']']) {
+                return false;
+            }
         }
         let Some(field) = rest.trim_start().strip_prefix('.') else {
             return true;

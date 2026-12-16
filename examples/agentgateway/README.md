@@ -158,7 +158,7 @@ key got 401.
 
 ## Token exchange destinations
 
-The offline configuration check uses the gateway's `jwtAuth.issuer`. An exchange on a shared
+The offline configuration check uses `jwtAuth.issuer` or a single entry in `jwtAuth.providers`. An exchange on a shared
 route requires the same issuer on every gateway. Configure one issuer per gateway for exchange.
 Use the exact issuer host and port and append `/token`, `/oauth/token`, `/oauth2/token` or
 `/protocol/openid-connect/token` to its realm path. Verify the endpoint against the provider's
@@ -173,4 +173,4 @@ Omit `resources` and `additionalParams` to prevent extra targets. Set
 the caller verified at sign-in. The provider controls the token it issues.
 
 Leave `preserveToken` off. Read individual claims such as `jwt.sub` in expressions. Only the
-fixed identity metadata for the companion and the exchange subject can use the full token.
+fixed `extAuthz` identity metadata for the companion and the exchange subject can use the full token.
