@@ -930,12 +930,23 @@ runs had 143 refusals by agentgateway's 300 ms check timeout, in bursts; see
 **Target.** The gateway check and the server check together add at most 10 ms at the median and
 50 ms for the slowest 1% of requests at 64 concurrent requests, with at least 5,000 requests per
 second across two gateway instances and no refusals caused by the companion service in steady
-state. Two measurements of the companion service on the same shared, busy laptop within an hour did
-not agree: the first missed the target (2,526 requests per second, 19.5 ms added at the median
-and 58 ms for the slowest 1%), and the second met it (5,533 requests per second, about 6.7 ms and
-33 ms added, with each check taking 2 to 3 ms at the median and about 24 ms for the slowest 1%
-inside the service). Neither caused a refusal. The target still needs confirming on a quiet
-machine; see [the companion service's README](../crates/companion/README.md#speed).
+state.
+
+**Measured on 2026-12-16.** On a quieter 12-core Apple M6 host with eight CPUs assigned to
+Docker, the companion handled 7,557 requests per second at 64 concurrent requests. The two
+checks added 6.45 ms at the median and 24.76 ms at the 99th percentile. With Cedar, the figures
+were 6,524 requests per second and 7.65 / 31.29 ms added. All measured requests succeeded in
+that first run. There were 96 refusals while warming up the fresh Cedar stack. A busier repeat
+missed the throughput and latency targets and had refusals during measurement. Measure
+cold starts and sustained traffic separately on the intended storage.
+
+The direct ledger prototype handled 11,146 requests per second in the first comparison.
+Matching the size of the companion's audit rows reduced prototype throughput by about 2%.
+Adding the five corresponding indexes cost a further 16–19%. Keep the indexes for decision
+IDs, charging and administrator lookups. Reading the model from the request and passing
+identity information did not explain the whole gap. See the
+[benchmark conditions and results](../crates/companion/README.md#measurements-on-a-quieter-host)
+and [comparison experiments](../crates/companion/README.md#why-the-prototype-is-faster).
 
 ## Order of work
 

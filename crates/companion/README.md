@@ -858,8 +858,8 @@ Compose stack, as an admin and as a viewer, and checks that it requests nothing 
 
 **Looking up requests** by caller and by request id uses three indexes on the audit log: one
 on the request id of every record, and one each on the user and the team of gateway check
-records. Each audit record written therefore updates up to three more indexes; the speed figures
-below were measured before they existed.
+records. Each audit record written therefore updates up to three more indexes. See the
+[measurement of the index cost](#why-the-prototype-is-faster).
 
 **Where to run it.** Keep the admin port off the gateway's path and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
@@ -947,7 +947,127 @@ need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tes
 5,000 requests per second across two gateway instances on comparable hardware; and it causes no
 refusals in steady state.
 
-**Result: not shown reliably on the machine available.** Two runs on the same shared laptop
+**The first standard run on 2026-12-16 met the target, including with Cedar.**
+At 64 concurrent requests on [cb589ea](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/cb589ea787f1bea954b9571d08492e6743d92bab2b957eb991bf4fad7498dec9),
+the two gateways returned HTTP 200 for all 226,720 requests with the
+companion alone and all 195,711 with Cedar. A cold start was different. In the first 20 seconds
+of the Cedar run the gateways refused 96 requests. Later tests also saw refusals under load.
+The service cannot guarantee this rate on shared hardware.
+
+### Measurements on a quieter host
+
+The Apple M6 host (12 cores) had a one-minute load average of 2.66 before the build, compared
+with 13 to 21 during the [earlier busy run](#earlier-measurements). This was still a shared
+machine. Docker 29.5.2 ran in Colima with 8 CPUs and 12.5 GB of memory. Both
+implementations used the same load generator, instant fake model, two agentgateway 1.8.1
+instances, PostgreSQL 19, four audit writers and a pool of 48 database connections. In both
+cases the gateways sent cost reports directly to the service, bypassing the collector.
+
+Run from the repository root with Docker Compose and cosign available. Use dedicated
+Compose project names. The scripts remove those projects and their volumes.
+
+```sh
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh build
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput baseline companion
+COMPOSE_PROJECT_NAME=ledger-prototype-bench-47 crates/ledger-prototype/bench/run.sh throughput direct
+COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput cedar
+```
+
+Each configuration starts with a fresh database, 20 seconds of traffic and a checkpoint.
+Each row below is the 30-second measurement at 64 concurrent requests after the runs at 1 and
+16, with an additional five seconds of warm-up at each concurrency. Throughput counts successful
+responses. Latency covers those successes only. Added latency subtracts the corresponding
+percentile of the companion's gateway baseline, before rounding. The prototype uses a
+different route, so the comparison with that baseline includes the route difference.
+The load columns are the one-minute averages on the host and VM just before each run. Flush
+time is the separate `pg_test_fsync` measurement of a single `fdatasync` call.
+
+| Configuration | Requests/s | Median / 99th percentile | Added median / 99th percentile | Host / VM load | Flush |
+|---|---:|---|---|---|---:|
+| Gateways alone | 67,187 | 0.90 / 2.18 ms | — | 5.58 / 6.43 | 0.159 ms |
+| Companion, allow signed-in callers | 7,557 | 7.35 / 26.94 ms | 6.45 / 24.76 ms | 4.75 / 5.93 | 0.175 ms |
+| Ledger prototype, direct | 11,146 | 5.33 / 12.47 ms | 4.43 / 10.29 ms | 6.57 / 7.04 | 0.826 ms |
+| Companion with Cedar | 6,524 | 8.55 / 33.47 ms | 7.65 / 31.29 ms | 6.85 / 5.52 | 0.207 ms |
+
+**Startup and storage.** With Cedar, the first 20 seconds at 32 concurrent requests returned
+102,985 successes and three bursts of 32 HTTP 403s. Before the first measured window, eight
+audit batches took over 500 ms. Checks wait for those writes and the gateway waits only
+300 ms for a check. The counts are consistent with timeouts, but do not identify the cause of
+each refusal. The audit log recorded only allows. During the measured 64-client window the
+median audit write took about 1.4 ms with or without Cedar and no batch exceeded 250 ms
+(from the service's histogram). Check startup separately before admitting traffic. Monitor
+gateway refusals as well as audit write latency, especially when PostgreSQL is
+[allocating new log files](../../docs/ledger-prototype.md#findings-along-the-way).
+
+### Why the prototype is faster
+
+The companion handled 32% fewer requests per second than the direct prototype in the first
+standard run. To narrow down the cost, we also changed one factor at a time on disposable
+benchmark stacks at cb589ea. Each started from an empty database, ran 32 clients
+for 20 seconds and checkpointed. We then went straight to 64 clients for five seconds of
+warm-up and 30 seconds of measurement. We repeated each comparison in reverse order. The
+numbers below are successful requests per second. Parentheses show HTTP 403 counts where
+nonzero. The modified settings were diagnostic only.
+
+| Configuration | First pass | Second pass | Database log bytes per decision, first / second |
+|---|---:|---:|---:|
+| Companion without Cedar | 7,762 | 5,807 (50) | 1,568 / 1,338 |
+| Same, with the test model name fixed at the listener | 7,253 | 7,529 | 1,594 / 1,578 |
+| Same as original companion, with smaller identity metadata | 8,070 (49) | 7,640 | 1,559 / 1,534 |
+| Direct prototype | 11,357 | 11,543 | 675 / 673 |
+| Prototype with larger audit rows | 11,149 | 11,318 (12) | 831 / 826 |
+| Larger rows plus five audit indexes | 9,413 | 9,175 | 1,479 / 1,481 |
+
+- **Audit rows and indexes.** Adding a generated UUID and 59 bytes of text to each
+  prototype decision increased its average row size from 158 to 234 bytes
+  (`pg_column_size`), matching the companion without Cedar. Throughput fell about 2%.
+  Adding indexes for the decision ID, request lookup, allowed server attempts, user and
+  team histories then cost another 16–19%. These follow the companion's
+  [audit migrations](src/migrations/), using the prototype's route and backend stages.
+  Index space rose from about 60 to 299 bytes per decision, close to the companion's
+  295–303. These indexes support charge matching and administrator lookups. Keeping them
+  is worth the measured cost.
+- **Reading the request.** Substituting the single test model for
+  `json(request.body).model` at the listener made throughput worse in one pass and
+  better in the other. Sending only issuer, subject, team and organization instead of
+  all claims and omitting the unused key field at both checks kept token type checks
+  intact. It gained 4% in the first pass. The second comparison includes the slower
+  companion run with refusals. Neither change consistently recovered the gap to the
+  prototype. Keep the model and identity checks for the full range of callers.
+- **Storage.** Both databases used `fsync`, synchronous commits, full page writes,
+  `fdatasync` and the same 80 MB minimum and 1 GB maximum write-ahead log sizes.
+  The last column divides the change in the log insertion position by new audit rows
+  from the checkpoint through the timed load, including its warm-up and a second to
+  drain reports. It includes all database writes, including charges. The extra
+  indexes account for much of the increase. Three audit batches exceeded 250 ms in
+  the slower companion pass after the checkpoint, compared with none in the first
+  pass. The shorter warm-up did not consistently prevent refusals. Keep durable writes
+  and check both flush times and the slowest audit batches on the deployment's storage.
+
+These short trials cannot assign the remaining difference to a single cause. Even with
+similar audit rows and indexes, the prototype handles a narrower check and charge path.
+It lacks the companion's model routing and administrative block checks. We accept the
+remaining throughput difference for this workload because the companion met the target
+in the first standard run while retaining those checks.
+
+### Repeat on a busier host
+
+On [e7278f9](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/e7278f93af9d793b249017bba632c1c11d9b6930f5922cf6541743bed12f3e8f)
+we repeated the standard runs with Cedar before the prototype. At 64 clients the baseline
+was 59,988 requests/s (0.98 ms median, 2.72 ms at the 99th percentile). The companion
+managed 4,609 requests/s with 9.31 / 63.70 ms added and 136 HTTP 403s. With Cedar it managed
+2,677 requests/s with 16.21 / 121.33 ms added and 120 HTTP 403s. Both missed the target.
+Both recorded only allows in their audit logs. Eight audit batches exceeded 250 ms in each
+of those 64-client windows.
+
+Host load rose from 6.08 before the baseline to 12.22 before the prototype, with VM load
+reaching 15.29. Another Compose test was active when the run ended. Even the unchanged
+prototype fell to 2,929 requests/s and the flush test took 0.948 ms. The revision and load
+both changed, so this is unsuitable for measuring the effect of the code change.
+
+### Earlier measurements
+
+Two runs on the same shared laptop
 within an hour gave opposite answers (see below). Both used
 [`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`) on 2026-12-09:
 Postgres, the service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
@@ -986,8 +1106,7 @@ reports) at the same concurrency. The first run:
 - The service is slower than the prototype under the same conditions (2,526 against 4,158
   requests per second). Known differences: the gateway check runs at the listener and buffers
   the body to read the model, each check carries three more metadata entries (decoding the token
-  header twice), and audit records are larger. The target must be confirmed on a quiet machine
-  with storage whose flush time stays low before the service carries production traffic.
+  header twice), and audit records are larger. See the [later comparison](#why-the-prototype-is-faster) for the measured costs.
 
 **Time each check takes.** A second run of the service alone (`run.sh throughput companion`),
 about half an hour after the first, saved the service's own check duration histogram before
@@ -1011,13 +1130,9 @@ account for most of that. The first run, on the same machine, missed the target 
 two, so neither run settles it. The 16-request row, with fewer requests per second than the
 64-request row, shows how much the machine's load changed from minute to minute.
 
-**Follow-up.** Remeasure on a quiet machine with fast storage, and investigate the gap of about
-40% to the prototype under identical conditions: the gateway check reading the body at the
-listener, the larger check metadata, and the larger audit records.
-
 ### With the Cedar policy service
 
-The runs above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
+The two December 9 runs immediately above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
 `run.sh throughput cedar` measures the same setup with
 [`bench/companion-cedar.toml`](bench/companion-cedar.toml): both checks ask the policy service
 ([`crates/cedar-pdp`](../cedar-pdp/README.md), the example schema, and the one policy in
@@ -1062,8 +1177,7 @@ core at 64 concurrent requests.
   300 ms limit (`failureMode: deny`). They came in bursts: 123 of them in one second, in which
   the gateways answered a fifth of their usual number of requests, so something stalled for
   longer than 300 ms. The second run, and the run without Cedar, had no refusals. The prototype
-  had refusals of the same kind on this machine (see above). Whether they come from the busy
-  machine or from the service needs a run on a quiet machine.
+  had refusals of the same kind on this machine (see above). See the [quieter run](#measurements-on-a-quieter-host) for the startup results.
 - **Noisy at one request at a time:** the two runs' slowest 1% at one request differ fivefold
   (13.8 ms and 2.7 ms added), while the medians agree within 0.3 ms. The machine's load changed
   from minute to minute (see [the measurements above](#speed)).
