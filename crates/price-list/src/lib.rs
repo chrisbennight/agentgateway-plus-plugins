@@ -49,7 +49,7 @@
 //!
 //! **Images** use dollars per image. For example, in a table named
 //! [images.art."1024x1024"], standard = "0.04" sets the price for standard quality.
-//! Both omitted fields use the key auto. Models without an image table need token usage.
+//! Both omitted fields use the key auto. Models without an image table need token rates and a reported cost.
 //!
 //! **Speech** uses a separate table in dollars per Unicode scalar value. The companion
 //! charges the input count after a successful response.
