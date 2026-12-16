@@ -789,7 +789,7 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
     receiver
         .export(tonic::Request::new(export(vec![
             record(Some(&id(1)), Some("0")),
-            record(Some(&id(2)), Some("0")),
+            record(Some(&id(2)), Some("0.01")),
         ])))
         .await
         .expect("ignore incomplete audio reports");
@@ -807,6 +807,8 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
     for _ in 0..2 {
         receiver
             .export(tonic::Request::new(export(vec![
+                record(Some(&id(1)), Some("0")),
+                record(Some(&id(2)), Some("0")),
                 passthrough_record(&id(1), "/v1/audio/speech", 200),
                 transcription.clone(),
             ])))

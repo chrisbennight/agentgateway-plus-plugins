@@ -389,6 +389,8 @@ pub enum PriceSource {
     /// The cost agentgateway reported, which its cost metric also counts.
     #[default]
     CostReport,
+    /// A positive cost reported for a successful transcription.
+    Transcription,
     /// A price per request from our price list, for a call agentgateway reports no cost for
     /// (KServe inference). agentgateway's cost metric does not count it, so the comparison with
     /// that metric leaves it out.
@@ -399,7 +401,7 @@ impl PriceSource {
     /// The name stored in `charges.price_source`.
     pub fn stored(self) -> &'static str {
         match self {
-            Self::CostReport => "cost_report",
+            Self::Transcription | Self::CostReport => "cost_report",
             Self::PriceList => "price_list",
         }
     }
@@ -449,14 +451,15 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                      AS t(request_id, cost_nanos, price_source)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos, i.price_source, a.recorded_at, a.user_id,
+                 SELECT i.request_id, i.cost_nanos,
+                        CASE WHEN i.price_source = 'transcription' THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
                         a.team_id, a.org_id, a.model, s.budget_ids, s.price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
-                  AND (i.price_source = 'price_list' OR
-                       (a.action IS DISTINCT FROM 'speech' AND
-                        (a.action IS DISTINCT FROM 'transcribe' OR i.cost_nanos > 0)))
+                  AND CASE WHEN a.action = 'speech' THEN i.price_source = 'price_list'
+                           WHEN a.action = 'transcribe' THEN i.price_source IN ('price_list','transcription')
+                           ELSE i.price_source <> 'transcription' END
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
@@ -501,7 +504,10 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
     let sources: Vec<&str> = distinct
         .values()
-        .map(|report| report.source.stored())
+        .map(|report| match report.source {
+            PriceSource::Transcription => "transcription",
+            source => source.stored(),
+        })
         .collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;

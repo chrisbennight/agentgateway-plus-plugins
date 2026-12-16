@@ -158,6 +158,11 @@ impl LogsService for Receiver {
                 }
             }
         }
+        // Keep a successful audio report ahead of incomplete generic records with
+        // the same id when the ledger takes the first report in a batch.
+        parsed
+            .reports
+            .sort_by_key(|report| report.source == PriceSource::CostReport);
         let inference = self.price_inference(&parsed.inference).await?;
         parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
@@ -491,7 +496,13 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 cost_nanos,
                 input_tokens,
                 output_tokens,
-                source: PriceSource::CostReport,
+                source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+                    == Some(crate::prices::TRANSCRIPTION_PATH)
+                {
+                    PriceSource::Transcription
+                } else {
+                    PriceSource::CostReport
+                },
             }),
             Err(_) => parsed.rejected += 1,
         }
