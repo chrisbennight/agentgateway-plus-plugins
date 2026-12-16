@@ -897,6 +897,7 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
             .export(tonic::Request::new(export(vec![
                 passthrough_record(&id(1), "/v1/images/generations", 200),
                 passthrough_record(&id(1), "/v1/images/edits", 500),
+                edit(2, None),
                 with_tokens(edit(2, Some("0.002")), 1, 2),
                 edit(3, None),
                 with_tokens(edit(4, Some("invalid")), 1, 2),

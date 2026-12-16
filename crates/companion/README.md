@@ -277,7 +277,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `input_characters` | Unicode scalar count for speech at the gateway. |
 | `image_count`, `image_rate_nanos` | Requested count and rate per image in billionths of a dollar at the gateway. A charge using this rate records the gateway price version. |
 | `audio_rate_nanos` | Server rate in billionths of a dollar per character for speech or per minute for transcription. |
-| `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. A charge records the version of its request's last allowed server check. |
+| `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. Local per-image charges use the gateway version. All others use the last allowed server version. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
 or result: identity comes from the verified claims agentgateway sends, and only the claims named
@@ -546,7 +546,7 @@ frontendPolicies:
   allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and local per-image charges ignore the provider cost field entirely, including malformed values. The saved unit rate and count determine the charge.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
-  price list version its request's last allowed server check recorded (`charges.price_version`).
+  price version in `charges.price_version`. Local per-image charges use the gateway version. Other charges use the version from the last allowed server check.
 - A record with token counts but no cost, for a token-billed request a server check allowed, is for a model
   agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
   that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
@@ -577,7 +577,7 @@ a configuration whose prices or tiers differ. The service charges the prices per
 startup ([`src/prices.rs`](src/prices.rs)):
 
 - **Version.** The file's SHA-256 digest is written into every audit record (`price_version`)
-  and, through the request's last allowed server check, into every charge.
+  and into each charge from the gateway for local per-image billing or from the last allowed server check otherwise.
 - **Models without a price.** agentgateway charges nothing for a model it has no price for; its
   report has token counts and no cost. The service then records the model in `unpriced_models`
   (with the request and price version), logs an error, counts the report in
@@ -609,7 +609,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   An image table requires an exact size and quality match. Omitted values use the literal key
   `auto`. The gateway check saves the rate and requested count (default one) and the companion
   charges their product once on success. This assumes the provider bills all requested images
-  on success. Reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply. A successful image report with no billable usage or applicable rate leaves that request uncharged and blocks further image calls for the model until the price list changes. Other APIs remain available.
+  on success. Within one export, reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices and usage in the reply. A successful image report with no billable usage or applicable rate leaves that request uncharged and blocks further image calls for the model until the price list changes. Other APIs remain available. Across separate exports the first committed charge stands, even if a later duplicate supplies different usage.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.
