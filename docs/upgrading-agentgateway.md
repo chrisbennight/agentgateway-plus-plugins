@@ -18,8 +18,14 @@ upgrades it automatically.
 
 ## How upgrades arrive
 
-Renovate ([`renovate.json`](../renovate.json)) watches both files and proposes a new release in one
-pull request, on the branch `renovate/agentgateway`, that changes both. It never merges it.
+To enable automatic upgrade proposals, a maintainer must configure
+[self-hosted Renovate](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/3)
+to run against `chrisbennight/agentgateway-plus-plugins`. After the first run, check that
+Renovate created the **Dependency Dashboard** issue in this repository. Until then, follow
+the procedure below and update both files by hand in step 4.
+
+[`renovate.json`](../renovate.json) tells Renovate to propose a new release in one pull request
+on the branch `renovate/agentgateway` that changes both files. Renovate never merges it.
 
 Renovate cannot apply its seven-day wait to this image itself: the image registry (GHCR) gives
 Renovate no release dates, so without help it would either hold the upgrade forever or propose it
@@ -28,9 +34,6 @@ is at least seven days old" (
 [`deploy/check-agentgateway-release.sh`](../deploy/check-agentgateway-release.sh)) fails until the
 GitHub release is seven days old, and for any pre-release. The job reads the date when it runs, so
 re-run it on the pull request once the week has passed.
-
-Renovate only does this once its GitHub app is installed on the repository. Until then, make the
-same change by hand (step 4 below).
 
 ## Upgrade procedure
 
