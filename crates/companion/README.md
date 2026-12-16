@@ -300,8 +300,11 @@ end, run a job such as this once a day, with a longer interval to keep records l
 
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
+DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 ```
+
+`realtime_sessions` prevents reuse of upgrade approvals. Its rows can expire after a day because a session lasts at most one hour.
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
@@ -1123,7 +1126,7 @@ Incomplete usage or a socket write blocked for 500 milliseconds closes the sessi
 leave work unbilled.
 
 The relay checks spending before each response, after charging, and every second while
-idle. It closes at budget exhaustion, period rollover or the session deadline (60 seconds
+idle. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
 in the example). **Maximum overspend per session is the cost of one in-flight response**
 with a manual backend that emits one response per request. There is no fixed dollar
 ceiling without a backend limit on response cost. Concurrent sessions can each overshoot.

@@ -142,11 +142,12 @@ async fn upgrade(
         .max_frame_size(LIMIT)
         .on_upgrade(move |mut client| async move {
             let mut stop = relay.stop.clone();
+            let mut delivered = std::collections::HashSet::new();
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|value| *value) => {},
                 _ = tokio::time::sleep_until(deadline) => {},
-                result = session.run(&relay, &mut client, &mut backend) => {
+                result = session.run(&relay, &mut client, &mut backend,&mut delivered) => {
                     if result.is_err() {
                         tracing::warn!("closing realtime session after relay or accounting error");
                     }
@@ -167,8 +168,10 @@ async fn upgrade(
                     if let Upstream::Text(text) = frame
                         && let Ok(event) = serde_json::from_str::<Value>(&text)
                         && event["type"] == "response.done"
+                        && let Some(report) = usage(&session.id, &event["response"], relay.rates)
+                        && !delivered.contains(&report.request_id)
                     {
-                        return usage(&session.id, &event["response"], relay.rates);
+                        return Some(report);
                     }
                 }
                 None
@@ -185,18 +188,25 @@ struct Session {
     id: String,
     owners: ledger::Owners,
     start: i64,
+    budget_ids: std::collections::HashSet<i64>,
 }
 impl Relay {
     async fn claim(&self, id: &str) -> Result<Option<Session>, Error> {
         let client = self.pool.get().await?;
-        let row=client.query_opt("WITH approved AS (SELECT a.* FROM audit_log a
- WHERE a.point='gateway' AND a.allowed AND a.action='realtime' AND a.request_id=$1
- AND a.model=$2 AND a.recorded_at > now()-interval '15 seconds'
- AND EXISTS (SELECT 1 FROM audit_log s WHERE s.point='server' AND s.allowed AND s.action=a.action
- AND s.server_label='realtime' AND s.request_id=a.request_id AND s.model=a.model AND s.price_version=$3)
- ),
- claimed AS (INSERT INTO realtime_sessions SELECT request_id FROM approved ON CONFLICT DO NOTHING RETURNING request_id)
- SELECT a.user_id,a.team_id,a.org_id,floor(extract(epoch FROM a.recorded_at))::bigint FROM approved a JOIN claimed USING (request_id)",&[&id,&self.model,&self.version]).await?;
+        let row=client.query_opt("WITH approved AS (
+            SELECT a.request_id,a.user_id,a.team_id,a.org_id,a.recorded_at,s.budget_ids
+            FROM audit_log a JOIN audit_log s ON s.request_id=a.request_id
+            WHERE a.point='gateway' AND a.allowed AND a.action='realtime' AND a.request_id=$1
+              AND a.model=$2 AND a.recorded_at > now()-interval '15 seconds'
+              AND s.point='server' AND s.allowed AND s.action=a.action
+              AND s.server_label='realtime' AND s.model=a.model AND s.price_version=$3
+            ORDER BY s.id DESC LIMIT 1
+        ), claimed AS (
+            INSERT INTO realtime_sessions (request_id) SELECT request_id FROM approved
+            ON CONFLICT DO NOTHING RETURNING request_id
+        )
+        SELECT a.user_id,a.team_id,a.org_id,floor(extract(epoch FROM a.recorded_at))::bigint,a.budget_ids
+        FROM approved a JOIN claimed USING (request_id)",&[&id,&self.model,&self.version]).await?;
         let Some(row) = row else { return Ok(None) };
         Ok(Some(Session {
             id: id.into(),
@@ -206,6 +216,7 @@ impl Relay {
                 org: row.try_get(2)?,
             },
             start: row.try_get(3)?,
+            budget_ids: row.try_get::<_, Vec<i64>>(4)?.into_iter().collect(),
         }))
     }
 }
@@ -214,9 +225,10 @@ impl Session {
     async fn available(&self, r: &Relay) -> Result<bool, Error> {
         let now = ledger::epoch_seconds(SystemTime::now());
         let budgets = ledger::budgets_for(&r.pool, &self.owners, now, &r.zone).await?;
-        Ok(budgets
-            .iter()
-            .all(|b| !b.used_up() && b.period_start <= self.start))
+        Ok(budgets.len() == self.budget_ids.len()
+            && budgets.iter().all(|b| {
+                self.budget_ids.contains(&b.id) && !b.used_up() && b.period_start <= self.start
+            }))
     }
 
     async fn run(
@@ -226,11 +238,11 @@ impl Session {
         backend: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
+        delivered: &mut std::collections::HashSet<String>,
     ) -> Result<(), Error> {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut pending = false;
         // A repeated frame differs from a retry of the same database transaction.
-        let mut delivered = std::collections::HashSet::new();
         loop {
             tokio::select! {
                 biased;
