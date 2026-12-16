@@ -535,10 +535,7 @@ end in `companion::mcp`, which runs one server of each kind):
   approved copy any local user can read) or computed from the request, and refuses a target
   sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
   skipping certificate checks.
-- **Never the caller's token.** agentgateway removes the caller's token before forwarding, and
-  the configuration check refuses `backendAuth.passthrough` on every backend. Keeping other
-  settings (header changes, transformations, log fields) from copying the token, and tying token
-  exchange to the sign-in issuer, is tracked in #118.
+- **Never forward the caller's token.** agentgateway removes the token before forwarding. The configuration checker rejects `backendAuth.passthrough`, token retention, and expressions that copy the entire `jwt` object or its raw token. The exceptions are the fixed companion identity metadata and the verified exchange subject. The credential check allows the companion's fixed `claims` and `tokenType` expressions and requires a remote processor at the companion address. A separate rule still rejects MCP configuration. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations) explains the issuer, endpoint, and audience checks.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any
 server (refusing any call no policy permits), and the audit log records the caller of each call.

@@ -1,6 +1,6 @@
 //! Checks an agentgateway configuration file and exits 0 only if it keeps every rule.
 //!
-//!   gateway-config-check [--companion-check HOST:PORT] [--prices PRICE_LIST] [--output COPY] FILE
+//!   gateway-config-check [--companion-check HOST:PORT] [--token-endpoint ISSUER URL]... [--prices PRICE_LIST] [--output COPY] FILE
 //!
 //! `--companion-check` is the companion service's check address, which every `extAuthz` in the
 //! file must call; left out, it is `companion:9000`, the address in the example configuration.
@@ -24,26 +24,31 @@ use std::process::ExitCode;
 use gateway_config_check::approved;
 
 const USAGE: &str = "usage: gateway-config-check [--companion-check HOST:PORT] \
-                     [--prices PRICE_LIST] [--output COPY] FILE";
+                     [--token-endpoint ISSUER URL]... [--prices PRICE_LIST] [--output COPY] FILE";
 
-/// The options, each followed by its value.
-const OPTIONS: [&str; 3] = ["--companion-check", "--prices", "--output"];
+const OPTIONS: [&str; 4] = [
+    "--companion-check",
+    "--token-endpoint",
+    "--prices",
+    "--output",
+];
 
 /// The arguments, read.
 struct Arguments {
     companion_check: String,
+    endpoints: Vec<(String, String)>,
     prices: Option<OsString>,
     output: Option<OsString>,
     path: OsString,
 }
 
-/// Reads the arguments: each option at most once, in any order, then the file.
 fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
     let path = args.pop()?;
     if OPTIONS.iter().any(|option| path == *option) {
         return None;
     }
     let mut companion_check = None;
+    let mut endpoints = Vec::new();
     let mut prices = None;
     let mut output = None;
     let mut options = args.into_iter();
@@ -54,6 +59,10 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
                 Some(address) if !address.is_empty() => companion_check = Some(address.to_owned()),
                 _ => return None,
             }
+        } else if option == "--token-endpoint" {
+            let issuer = value.into_string().ok()?;
+            let url = options.next()?.into_string().ok()?;
+            endpoints.push((issuer, url));
         } else if option == "--prices" && prices.is_none() && !value.is_empty() {
             prices = Some(value);
         } else if option == "--output" && output.is_none() && !value.is_empty() {
@@ -63,6 +72,7 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
         }
     }
     Some(Arguments {
+        endpoints,
         companion_check: companion_check
             .unwrap_or_else(|| gateway_config_check::DEFAULT_COMPANION_CHECK.to_owned()),
         prices,
@@ -138,7 +148,11 @@ fn main() -> ExitCode {
         eprintln!("cannot read the agentgateway configuration {shown}: it is not UTF-8 text");
         return ExitCode::from(2);
     };
-    let mut problems = gateway_config_check::check(text, &arguments.companion_check);
+    let mut problems = gateway_config_check::check_with_endpoints(
+        text,
+        &arguments.companion_check,
+        &arguments.endpoints,
+    );
     if let Some(path) = &arguments.prices {
         match price_list::PriceList::load(Path::new(path)) {
             Ok(prices) => problems.extend(gateway_config_check::check_prices(text, &prices)),
