@@ -97,11 +97,7 @@ pub(super) fn check_exchange(
     // RFC 8693 allows multiple targets through either audience or resource.
     // A second target would let one server use the token at another.
     let target = match exchange["audiences"].as_vec().map(Vec::as_slice) {
-        Some([Yaml::String(value)])
-            if !value.is_empty() && !value.contains(char::is_whitespace) =>
-        {
-            Some(value.as_str())
-        }
+        Some([Yaml::String(value)]) if !value.trim().is_empty() => Some(value.as_str()),
         _ => {
             problems.push(problem(
                 &format!("{base}.audiences"),

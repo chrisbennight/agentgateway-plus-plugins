@@ -87,11 +87,20 @@ impl Accepted {
     }
 }
 
+/// The API receiving a token, independent of which tools or models the caller can use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Api {
+    Model,
+    Admin,
+    Mcp,
+}
+
 /// The sign-in rule described in the module documentation.
 #[derive(Clone, Debug)]
 pub struct SignInRule {
     model_resource: Option<String>,
     admin_resource: Option<String>,
+    mcp_resource: Option<String>,
     model_aliases: HashMap<String, Vec<String>>,
     admin_audiences: HashMap<String, Vec<String>>,
     issuers: HashMap<String, Accepted>,
@@ -116,6 +125,7 @@ impl SignInRule {
         Self {
             model_resource: settings.model_resource.clone(),
             admin_resource: None,
+            mcp_resource: settings.mcp_resource.clone(),
             model_aliases: settings
                 .issuers
                 .iter()
@@ -157,13 +167,14 @@ impl SignInRule {
         &self.claims.user
     }
 
-    /// A token may also name a provider service, but must never name both of our APIs.
-    pub(crate) fn valid_audience(&self, issuer: &str, aud: Option<&Value>, admin: bool) -> bool {
+    /// The audience can include a provider service, but only one of the gateway's APIs.
+    pub(crate) fn valid_audience(&self, issuer: &str, aud: Option<&Value>, api: Api) -> bool {
         let Some(resource) = &self.model_resource else {
-            return !admin;
+            return api == Api::Model;
         };
         let mut model_match = false;
         let mut admin_match = false;
+        let mut mcp_match = false;
         let values = match aud {
             Some(value @ Value::String(_)) => std::slice::from_ref(value),
             Some(Value::Array(values)) => values.as_slice(),
@@ -183,8 +194,10 @@ impl SignInRule {
                     .admin_audiences
                     .get(issuer)
                     .is_some_and(|ids| ids.contains(name));
+            mcp_match |= self.mcp_resource.as_ref() == Some(name);
         }
-        (model_match, admin_match) == (!admin, admin)
+        (model_match, admin_match, mcp_match)
+            == (api == Api::Model, api == Api::Admin, api == Api::Mcp)
     }
 
     /// Applies the rule to one check.
@@ -193,7 +206,7 @@ impl SignInRule {
             return refused("the request carries both an access token and an API key");
         }
         if let Some(token) = &check.token {
-            return self.identify_token(token, true);
+            return self.identify_token(token, Api::Model);
         }
         if let Some(key) = &check.api_key {
             let claims = &self.claims;
@@ -220,19 +233,16 @@ impl SignInRule {
 }
 
 impl SignInRule {
-    /// Applies the token part of the rule to a verified MCP caller's token. agentgateway's MCP
-    /// sign-in checks the token's audience against the MCP server's own resource, so the model
-    /// API's audience is not required here; everything else is as for a model request. An MCP
-    /// caller always has a token: MCP sign-in has no API keys.
+    /// MCP sign-in requires a token. The gateway checks that the MCP audience is present.
+    /// The companion also checks that the token names no other gateway API.
     pub fn identify_mcp(&self, token: Option<&Token>) -> Identified {
         match token {
-            Some(token) => self.identify_token(token, false),
+            Some(token) => self.identify_token(token, Api::Mcp),
             None => refused("no verified access token"),
         }
     }
 
-    /// The rule for a verified token; `model_audience` says whether it must name the model API.
-    fn identify_token(&self, token: &Token, model_audience: bool) -> Identified {
+    fn identify_token(&self, token: &Token, api: Api) -> Identified {
         let issuer = text(&token.claims, "iss");
         let accepted = issuer
             .and_then(|issuer| self.issuers.get(issuer))
@@ -252,8 +262,12 @@ impl SignInRule {
                 "the token's issuer is not an http or https URL with a host and no query or fragment",
             );
         }
-        if model_audience && !self.valid_audience(issuer, token.claims.get("aud"), false) {
-            return refused("the token audience is not valid for the model API");
+        if !self.valid_audience(issuer, token.claims.get("aud"), api) {
+            return refused(if api == Api::Mcp {
+                "the token audience is not valid for the MCP gateway"
+            } else {
+                "the token audience is not valid for the model API"
+            });
         }
         let user = format!("{issuer}#{subject}");
         match (
@@ -426,6 +440,7 @@ mod tests {
             }],
             admin_claims: Vec::new(),
             model_resource: None,
+            mcp_resource: None,
         })
     }
 
@@ -578,6 +593,7 @@ mod tests {
             },
             admin_claims: Vec::new(),
             model_resource: None,
+            mcp_resource: None,
         });
         let claims = json!({"iss": "https://issuer", "sub": "x", "preferred_username": "alice",
                             "org": "acme", "organization": "ignored"});

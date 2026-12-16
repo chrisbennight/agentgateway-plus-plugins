@@ -40,7 +40,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
-use crate::check::identity::{AdminAccess, MAX_IDENTITY_BYTES, SignInRule};
+use crate::check::identity::{AdminAccess, Api, MAX_IDENTITY_BYTES, SignInRule};
 use crate::config::{AdminIssuer, AdminRole, Config};
 
 /// Clock difference allowed when checking `exp` and `nbf`.
@@ -231,7 +231,7 @@ impl Verifier {
         let claims = self.check_signature(issuer, &header, token).await?;
         if !self
             .sign_in
-            .valid_audience(issuer_name, claims.get("aud"), true)
+            .valid_audience(issuer_name, claims.get("aud"), Api::Admin)
         {
             return Err(Refused::Unauthenticated("invalid admin token audience"));
         }

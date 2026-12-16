@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, DEFAULT_AUDIENCE, TOKEN_PATH, TokenIssuer};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::wait::poll_until;
 use companion::config::{CedarSettings, Policy};
@@ -19,7 +19,12 @@ use tokio::task::JoinHandle;
 
 use crate::first_slice::PolicyService;
 use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, mcp_route, mcp_sign_in};
-use crate::support::{Database, config};
+use crate::support::{Database, config_with};
+
+const RESOURCE: &str = "https://mcp.example.test/mcp";
+const METADATA_URL: &str = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
+const MODEL_RESOURCE: &str = "https://models.example.test";
+const ADMIN_RESOURCE: &str = "https://admin.example.test";
 
 /// The token type header, read from the raw token, as a deployment's processor sends it.
 const TOKEN_TYPE_EXPRESSION: &str =
@@ -75,7 +80,26 @@ impl Slice {
     async fn start(docs_transport: Transport) -> Self {
         let database = Database::empty().await;
         let policy = PolicyService::start().await;
-        let mut settings = config(&database.url);
+        let issuer = TokenIssuer::start().await.expect("issuer");
+        let mut settings = config_with(
+            &database.url,
+            &format!(
+                r#"
+            [sign_in]
+            model_resource = "{MODEL_RESOURCE}"
+            mcp_resource = "{RESOURCE}"
+            [admin]
+            resource = "{ADMIN_RESOURCE}"
+            listen = "127.0.0.1:0"
+            [[admin.issuers]]
+            issuer = "{}"
+            jwks_url = "http://127.0.0.1:{}/.well-known/jwks.json"
+            allow_insecure_http_for_demo = true
+            "#,
+                issuer.issuer(),
+                issuer.port()
+            ),
+        );
         settings.policy = Policy::Cedar(CedarSettings {
             url: format!("http://{}", policy.address),
             timeout_ms: 150,
@@ -98,7 +122,6 @@ impl Slice {
         .await;
         assert!(ready.is_some(), "the companion service never became ready");
 
-        let issuer = TokenIssuer::start().await.expect("issuer");
         let docs = McpServer::with_transport("docs", &["search"], docs_transport)
             .await
             .expect("docs");
@@ -110,7 +133,7 @@ impl Slice {
         .await
         .expect("tickets");
         let policies = json!({
-            "mcpAuthentication": mcp_sign_in(&issuer, DEFAULT_AUDIENCE, json!({})),
+            "mcpAuthentication": mcp_sign_in(&issuer, RESOURCE, json!({"resource": RESOURCE})),
             // The HTTP route checks transport before MCP dispatch, even for methods that
             // bypass the hook. The gateway checks the method header against the JSON body.
             "authorization": {"rules": [{"allow": include_str!("../../../../examples/agentgateway/mcp-transport.cel")}]},
@@ -171,6 +194,7 @@ impl Slice {
     /// An access token for the MCP endpoint, for a member of `team`.
     fn token(&self, subject: &str, team: &str) -> String {
         let mut claims = self.issuer.standard_claims(subject);
+        claims["aud"] = json!(RESOURCE);
         claims["team"] = json!(team);
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
@@ -218,6 +242,46 @@ struct AuditRow {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
+    let slice = Slice::start(Transport::Stateless).await;
+    for api in [MODEL_RESOURCE, ADMIN_RESOURCE] {
+        let mut claims = slice.issuer.standard_claims("dave");
+        claims["team"] = json!("support");
+        claims["aud"] = json!(api);
+        let token = slice
+            .issuer
+            .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+            .expect("token");
+        let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+        let answer = client.list_tools().await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            answer.header("www-authenticate").is_some_and(
+                |value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
+            )
+        );
+
+        // A gateway audience match alone is insufficient if the token also names another API.
+        claims["aud"] = json!([RESOURCE, api]);
+        let token = slice
+            .issuer
+            .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+            .expect("token");
+        let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+        let answer = client.request("server/discover", json!({})).await;
+        assert_eq!(answer.error()["code"], -32001);
+    }
+    let records = slice.audit().await;
+    assert_eq!(records.len(), 2);
+    assert!(
+        records.iter().all(|row| !row.allowed
+            && row.reason == "the token audience is not valid for the MCP gateway")
+    );
+    assert!(slice.docs.requests().is_empty());
+    assert!(slice.tickets.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_stateless_requests_reach_servers() {
     let slice = Slice::start(Transport::Stateless).await;
     let token = slice.token("dave", "support");
@@ -225,10 +289,17 @@ async fn only_stateless_requests_reach_servers() {
     let metadata = gateway
         .client()
         .get(gateway.url(METADATA_PATH))
+        .header("host", "elsewhere.example.test")
         .send()
         .await
         .expect("metadata");
     assert_eq!(metadata.status(), StatusCode::OK);
+    let metadata: Value = metadata.json().await.expect("JSON metadata");
+    assert_eq!(metadata["resource"], RESOURCE);
+    assert_eq!(
+        metadata["authorization_servers"],
+        json!([slice.issuer.issuer()])
+    );
     let mut legacy = McpClient::new(gateway, Some(&token));
     let init = legacy.initialize().await;
     assert!(init.status.is_client_error());
@@ -342,9 +413,9 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     ] {
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
         assert!(
-            answer
-                .header("www-authenticate")
-                .is_some_and(|value| value.contains(METADATA_PATH))
+            answer.header("www-authenticate").is_some_and(
+                |value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
+            )
         );
     }
     assert_eq!(slice.docs.requests().len(), dave_first);

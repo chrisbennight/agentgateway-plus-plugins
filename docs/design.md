@@ -88,16 +88,13 @@ the other items, such as token exchange and custom prices.
 
 ## Token audiences
 
-An audience identifies the API allowed to use an access token. Set `sign_in.model_resource`
-and `admin.resource` to the public URLs clients use. The companion requires both when admin
-is enabled. Without admin or a model URL, the gateway alone checks the model audience.
+An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
 
-Each URL is accepted by default. If an issuer uses other identifiers, add them under
-`sign_in.issuers[].audiences` for models or `admin.issuers[].audiences` for admin.
-Set the gateway's `jwtAuth.audiences` to the model URL and its aliases for that issuer.
-The companion refuses overlapping identifiers for the same issuer at startup. Both APIs
-return 401 for a token naming the other API, including one that names both. A valid admin
-token without the required role gets 403. API keys still work for models.
+Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models and `admin.issuers[].audiences` for admin. Set `jwtAuth.audiences` on the gateway to the model URL and its aliases for that issuer. The MCP gateway uses a single incoming audience across all tools and servers. Set both `mcpAuthentication.resourceMetadata.resource` and the sole entry in `mcpAuthentication.audiences` to that URL.
+
+At startup, the companion rejects overlapping API identifiers. At request time, it rejects tokens that name more than one configured API. A single API audience can appear alongside an unrelated provider audience. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. API keys continue to work for models. MCP sign-in responds with a metadata challenge when a token is missing or targets another API. If the gateway accepts a token naming both MCP and another API, the companion refuses it in the MCP hook before dispatch.
+
+Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, and the configuration integration in #98 must enforce this across routes.
 
 To migrate, configure the issuer to issue separate tokens first. Give the admin client
 only the admin audience and keep the existing model audience on the model client. Remove
@@ -220,45 +217,12 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     carries tiers with empty rates for every service tier, which replace the built-in ones and
     change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
-  - **Its version** is the SHA-256 digest of the file (`sha256:<hex>`). The companion service
-    records it in every audit record (`price_version`) and with every charge (the gateway
-    version for local per-image charges, the last allowed server version otherwise), so every charged cost links to its request,
-    its audit records, and the prices in force. The companion charging test checks the two image billing modes with different versions at each check.
-  - **Reports with token counts and no cost.** Both checks match rates by model name.
-    If the list names the wrong provider, agentgateway can still apply a built-in rate for
-    the serving provider. If it finds no rate, it reports token counts without a cost. If the
-    request was checked under the price list now in force, the companion service records the
-    model as unpriced in Postgres, logs an error, counts it in
-    `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
-    then on; every instance reads the record within a second. A late report of a request checked
-    under an earlier list is only counted. Its first request is answered and
-    not charged. Adding its price to the list and restarting the companion service lifts the
-    refusal (tested end to end); a token price goes in agentgateway's configuration too, a price
-    per request (KServe) in the list only, since the configuration check refuses a catalog entry
-    the list has no token price for. A refusal recorded under the list version still in force
-    stays, because that list already named the model. Each refusal is for the kind of price the
-    model lacked (by tokens, or per request), and refuses only the requests that need that kind.
-  - **A configured price list** refuses, from its first request, every request
-    whose model the list does not price the way the request needs: a KServe path needs a price
-    per request, transcription a minute rate, speech a character rate and the remaining APIs token prices, so a KServe model listed only with token
-    prices is refused rather than run uncharged (tested end to end for token prices; both kinds
-    in `companion::prices`).
-  - **Audio-minute rates.** A `[tokens.<provider>.<model>]` entry may also give
-    `per_audio_minute`, in dollars per minute of input audio, for transcription models that
-    report the audio's length rather than tokens (such as `whisper-1`); the configuration check
-    requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
-    applies to duration reports. Both checks require a consistent minute rate for a model.
-    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
-  - **Image generation and editing** use the requested size, quality and count when a model
-    has an image table. The gateway check saves the matched unit rate and count. Success
-    charges those units once under that price version unless the provider reports a cost with positive token counts. The fallback for
-    a model without an image table is reported token usage. Neither path reserves funds.
-  - **Speech** uses the `speech` action and a `[speech.<model>]` price in dollars per
-    input character. The companion records only the Unicode scalar count. On a 2xx speech
-    report it applies the rate saved at the last server check instead of the gateway's zero cost. This uses the same
-    one-charge-per-request ledger as inference. A failed response adds no charge.
-    A missing report can leave speech uncharged because the gateway's cost metric is zero.
-    Neither audio path accepts an unpriced model. Neither reserves funds.
+  - **Price versions.** Each decision records the price file's SHA-256 digest in `price_version`. Locally calculated audio and image charges use the price list in effect when the completion report arrives. Older image approvals without size or quality keep their recorded rate and gateway version. Other charges use the last allowed server version.
+  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. Add the missing rate to the list and restart the companion to lift the refusal. Token prices must also match agentgateway's catalog. A refusal recorded under the current version stays in place until the list changes.
+  - **Before dispatch**, a configured list must cover the required unit. KServe requires a per-request price, transcription requires a per-minute rate, speech requires a per-character rate, and images require either a matching image table entry or token pricing. Other model requests require token pricing. Checks confirm that pricing is available without estimating spend.
+  - **Transcription.** Set `per_audio_minute` in each `[tokens.<provider>.<model>]` entry and `rates.perAudioMinute` in agentgateway's `modelCatalog`. Each provider can have a different rate. A successful response with a positive reported cost uses that cost. When the cost is zero or missing, the service needs a reported duration and a rate for `gen_ai.provider.name`. Without a provider match, the service uses a rate only if all entries for the model agree.
+  - **Images.** The gateway records size, quality, and count. On success, the companion uses the current image rate or the reported token cost. A report with positive token counts and a cost takes precedence over local pricing. An incomplete report alone cannot disable a model, but a confirmed missing provider price can still block future token-billed image calls.
+  - **Speech.** For the `speech` action, the service records the Unicode scalar count and applies the current `[speech.<model>]` character rate on success. Failed calls are free. Missing reports can leave work uncharged. No media path reserves funds.
 
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does
@@ -484,6 +448,7 @@ deployment supports them.
   resource and the metadata URL are built from the request's `Host` header, so a deployment must
   always set the resource. The metadata also carries a fixed `mcp_protocol_version: 2025-06-18`,
   which is not part of RFC 9728. The caller's token does not reach the MCP servers.
+- **Direct sign-in.** Setting `mcpAuthentication.clientId` causes the pinned image to advertise the gateway as the authorization server, whether or not `provider` is set. Omit both fields and register clients directly with the identity provider. Any metadata overrides must still specify the configured issuer and resource. The tested stateless route uses `/mcp` and serves metadata at `/.well-known/oauth-protected-resource/mcp`. Match the public resource path to this route because the gateway constructs its challenge URL from the configured authority and the request path. The configuration check continues to reject MCP routes until integration finishes.
 - **The policy hook sees every tool call** (tested). An `mcpGuardrails` processor of kind
   `remote` calls the `ExtMcp` gRPC service (`ext_mcp.proto`) before each `tools/call`, with the
   tool name as the server knows it (without the prefix), the one target in `service_names`, the
@@ -698,8 +663,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (compose::images).
 - **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
   sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
-  server check. Successful speech is billed by input characters. Transcription uses the
-  reported cost or the reported duration at the saved minute rate (`compose::audio`).
+  server check. Successful speech is billed by input characters. Transcription uses the reported cost, or calculates the charge from the reported duration when the report arrives (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions

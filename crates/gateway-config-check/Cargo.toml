@@ -12,7 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Parse the sign-in issuer with the same URI type used by our HTTP services.
+# Match the gateway's metadata key conversion and HTTP challenge URL parser.
+heck = "0.5.0"
 http = "1.6.0"
 # Our price list, which the configuration's prices must equal.
 price-list = { path = "../price-list", version = "0.1.0" }

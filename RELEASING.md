@@ -23,8 +23,9 @@ workflow's own check that the commit is on `main`, and get a signed release. The
 only guards against mistakes. Two things close the gap, and both are required:
 
 - **Only release maintainers can create `v*` tags, and nobody can move or delete one.** Two
-  repository rulesets enforce this (below). `main` must also only change through reviewed pull
-  requests, as it already does.
+  repository rulesets enforce this (below). Before each release, confirm that all changes to
+  `main` included in the release went through reviewed pull requests. Passing CI checks alone
+  does not establish that review took place.
 - **Verification does not trust the workflow.** [`deploy/verify-release-image.sh`](deploy/verify-release-image.sh)
   (see [Verify a release](#verify-a-release)) reads the commit each image was built from out of
   its signed provenance, and fails unless that commit is on `main`.
