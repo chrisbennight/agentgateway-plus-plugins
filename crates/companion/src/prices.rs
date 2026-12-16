@@ -258,7 +258,7 @@ impl Prices {
                     "The configured price list has no price per request for this model."
                 }
                 PriceKind::AudioMinutes => {
-                    "The configured price list has no per-audio-minute rate for this model."
+                    "Transcription requires the same usable per-audio-minute rate under every provider for this model."
                 }
             };
             return Some(Refusal::new(403, "model_not_priced", message, message));

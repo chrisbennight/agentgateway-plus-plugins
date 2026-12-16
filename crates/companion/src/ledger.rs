@@ -403,6 +403,10 @@ pub enum PriceSource {
     /// The cost agentgateway reported, which its cost metric also counts.
     #[default]
     CostReport,
+    /// A positive cost reported for a successful transcription.
+    Transcription,
+    /// A successful image response with reported token usage.
+    Image,
     /// A price per request from our price list, for a call agentgateway reports no cost for
     /// (KServe inference). agentgateway's cost metric does not count it, so the comparison with
     /// that metric leaves it out.
@@ -413,7 +417,7 @@ impl PriceSource {
     /// The name stored in `charges.price_source`.
     pub fn stored(self) -> &'static str {
         match self {
-            Self::CostReport => "cost_report",
+            Self::Image | Self::Transcription | Self::CostReport => "cost_report",
             Self::PriceList => "price_list",
         }
     }
@@ -463,15 +467,19 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                      AS t(request_id, cost_nanos, price_source)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos, i.price_source, a.recorded_at, a.user_id,
-                        a.team_id, a.org_id, a.model, s.budget_ids,
-                        CASE WHEN a.image_rate_nanos IS NOT NULL THEN a.price_version ELSE s.price_version END AS price_version
+                 SELECT i.request_id, i.cost_nanos,
+                        CASE WHEN i.price_source IN ('transcription','image') THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
+                        a.team_id, a.org_id, a.model, s.budget_ids, CASE WHEN a.image_rate_nanos IS NOT NULL THEN a.price_version ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
                   AND CASE WHEN a.action = 'realtime'
                       THEN EXISTS (SELECT FROM realtime_sessions r WHERE r.request_id=a.request_id) AND i.price_source = 'price_list' AND strpos(i.request_id, ':') > 0
                       ELSE a.request_id = i.request_id END
+                  AND CASE WHEN a.action = 'speech' THEN i.price_source = 'price_list'
+                           WHEN a.action = 'transcribe' THEN i.price_source IN ('price_list','transcription')
+                           WHEN a.action IN ('generate_image','edit_image') THEN i.price_source IN ('image','price_list')
+                           ELSE i.price_source NOT IN ('transcription','image') END
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
@@ -516,7 +524,11 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
     let sources: Vec<&str> = distinct
         .values()
-        .map(|report| report.source.stored())
+        .map(|report| match report.source {
+            PriceSource::Transcription => "transcription",
+            PriceSource::Image => "image",
+            source => source.stored(),
+        })
         .collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;

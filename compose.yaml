@@ -319,17 +319,9 @@ services:
         condition: service_healthy
       mock-model:
         condition: service_healthy
-      # Trusted test fixture on its own internal network. Regular model servers
-  # remain isolated from the companion.
-  realtime-fixture:
-    image: agw-plus-mock-model-server:local
-    pull_policy: build
-    build:
-      context: .
-      dockerfile: examples/mock-model-server/Dockerfile
-    networks: [realtime-private]
-
-  mock-model-fallback:
+      realtime-fixture:
+        condition: service_healthy
+      mock-model-fallback:
         condition: service_healthy
       kserve-model:
         condition: service_healthy

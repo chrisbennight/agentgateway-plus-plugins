@@ -678,7 +678,7 @@ noisy. Moving the check to the listener costs nothing measurable.
   `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB, and the
   configuration check requires it to be written out). A larger body is left out of
   `request.body` in CEL, which marks the body as too large. The gateway refuses oversized
-  uploads without forwarding a partial body. The caller receives 413 before dispatch
+  uploads without forwarding a partial body. The tests for oversized JSON requests check for 413 before dispatch
   (`model_groups::bodies_over_the_buffer_limit_are_refused_with_413`,
   `gateway::a_body_over_the_size_limit_is_refused_with_413`). Set the limit to the largest request
   body the deployment accepts, for example one with images.
