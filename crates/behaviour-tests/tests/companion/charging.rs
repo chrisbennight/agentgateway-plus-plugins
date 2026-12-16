@@ -964,7 +964,7 @@ high = "0.04"
         client.execute("INSERT INTO audit_log
             (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos,price_version,image_size,image_quality)
             VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2,'gateway-version',$5,$6),
-                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL,CASE WHEN $2::bigint IS NULL THEN $4 ELSE 'server-version' END,NULL,NULL)",
+                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL,CASE WHEN $2::bigint IS NULL AND $5::text IS NULL THEN $4 ELSE 'server-version' END,NULL,NULL)",
             &[&id(index), &(index<=2 || index==6).then_some(100_i64),&if index==7 {"local"} else {"art"}, &prices.version(), &(index==7).then_some("large"), &(index==7).then_some("high")]).await.expect("allow");
     }
     drop(client);
