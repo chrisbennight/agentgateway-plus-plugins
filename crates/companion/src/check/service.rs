@@ -198,6 +198,31 @@ mod tests {
     use super::parse_fields;
 
     #[tokio::test]
+    async fn image_options_after_the_file_are_checked() {
+        let ty = "multipart/form-data; boundary=part";
+        for (extra, valid) in [
+            ("", true),
+            (
+                "--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n3\r\n",
+                false,
+            ),
+        ] {
+            let form = format!(
+                "--part\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x\"\r\n\r\nxyz\r\n--part\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nart\r\n--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n2\r\n{extra}--part--\r\n"
+            );
+            let fields = parse_fields(ty, form.into_bytes()).await;
+            assert_eq!(fields.is_some(), valid);
+            if let Some(fields) = fields {
+                let options =
+                    crate::check::input::ImageOptions::read(&fields).expect("valid options");
+                assert_eq!(options.count, 2);
+                assert_eq!(options.size, "auto");
+                assert_eq!(options.quality, "auto");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn multipart_needs_one_unambiguous_model() {
         let content = "multipart/form-data; boundary=example";
         let field = "--example\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nvoice\r\n";

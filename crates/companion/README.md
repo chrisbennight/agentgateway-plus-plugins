@@ -617,7 +617,8 @@ startup ([`src/prices.rs`](src/prices.rs)):
   check. Failed requests are free. Duplicate reports cannot add a second charge.
 - **Transcription** at `/v1/audio/transcriptions` requires a multipart upload and one
   `model` field. Configure `per_audio_minute` at the same rate in every token entry for that name and
-  `perAudioMinute` in the gateway catalog. Use providers that report duration. If the gateway reports zero or omits the cost, the companion\n  charges the reported duration using the saved minute rate.
+  `perAudioMinute` in the gateway catalog. Use providers that report duration. If the gateway reports zero or omits the cost, the companion
+  charges the reported duration using the saved minute rate.
   Both audio paths refuse missing rates even without a price list.
 
 - **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
@@ -878,8 +879,8 @@ was recorded under:
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Tokens of requests a server check allowed, when their report gives them, whether or not the report has a cost. |
-| `companion_unpriced_model_reports_total` | `model` | Reports with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs are excluded. |
+| `companion_unpriced_model_reports_total` | `model` | Reports for token-billed actions with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
