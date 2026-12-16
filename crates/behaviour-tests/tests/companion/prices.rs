@@ -1,5 +1,5 @@
 //! Our price list in the companion service, against Postgres: a model reported without a price is
-//! refused by every instance until the price list prices it, strict mode refuses models the list
+//! refused by every instance until the price list prices it, a configured list refuses models the list
 //! does not name from their first request, and every decision and charge records the price list's
 //! version.
 
@@ -140,16 +140,16 @@ fn checked_under(index: u32, version: Option<&str>) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_is_priced() {
     let database = Database::migrated().await;
-    let without = pricing(&["model-b"]);
+    let initial = pricing(&["model-a", "model-b", "model-c"]);
     database
         .execute(&format!(
             "{}{}",
-            checked_under(1, Some(without.version())),
-            checked_under(2, Some(without.version()))
+            checked_under(1, Some(initial.version())),
+            checked_under(2, Some(initial.version()))
         ))
         .await;
-    let receiving = Arc::new(Prices::new(without.clone(), false));
-    let other = Arc::new(Prices::new(without.clone(), false));
+    let receiving = Arc::new(Prices::new(initial.clone()));
+    let other = Arc::new(Prices::new(initial.clone()));
     let metrics = Arc::new(Metrics::default());
     let receiver = Receiver {
         pool: database.pool.clone(),
@@ -189,7 +189,7 @@ async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_
         vec![(
             "model-a".to_owned(),
             id(1),
-            Some(without.version().to_owned())
+            Some(initial.version().to_owned())
         )]
     );
     let text = metrics.encode().expect("metrics");
@@ -220,7 +220,7 @@ async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_
         [None, None]
     );
     // A refresh that keeps running reads it as well.
-    let running = Arc::new(Prices::new(without.clone(), false));
+    let running = Arc::new(Prices::new(initial.clone()));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(running.clone().keep_refreshed(
         database.pool.clone(),
@@ -258,8 +258,8 @@ async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_
     };
     assert_eq!(counts, (1, 1));
 
-    // Starting with a price list that prices model-a lifts the refusal.
-    let with = Prices::new(pricing(&["model-a", "model-b"]), false);
+    // Starting with a revised price list that prices model-a lifts the refusal.
+    let with = Prices::new(pricing(&["model-a", "model-b"]));
     assert_eq!(
         with.lift_priced(&database.pool).await.expect("lifted"),
         vec!["model-a".to_owned()]
@@ -269,9 +269,9 @@ async fn a_model_reported_without_a_price_is_refused_by_every_instance_until_it_
         .await
         .expect("refreshed");
     assert_eq!(both_checks(&database, &with, "model-a").await, [None, None]);
-    // A list that does not price it lifts nothing.
+    // With no outstanding refusal there is nothing to lift.
     assert!(
-        Prices::new(without, false)
+        Prices::new(initial)
             .lift_priced(&database.pool)
             .await
             .expect("nothing to lift")
@@ -307,7 +307,7 @@ async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
             checked_under(2, Some(current.version()))
         ))
         .await;
-    let prices = Arc::new(Prices::new(current.clone(), false));
+    let prices = Arc::new(Prices::new(current.clone()));
     let metrics = Arc::new(Metrics::default());
     let receiver = Receiver {
         pool: database.pool.clone(),
@@ -349,7 +349,7 @@ async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
     // This list names model-a, yet agentgateway had no price for it under this very list (as
     // when the list names it under another provider), so starting again with the same list
     // lifts nothing; a changed list that prices it does.
-    let restarted = Arc::new(Prices::new(current, false));
+    let restarted = Arc::new(Prices::new(current));
     assert!(
         restarted
             .lift_priced(&database.pool)
@@ -365,40 +365,35 @@ async fn a_late_report_checked_under_an_earlier_price_list_refuses_nothing() {
         both_checks(&database, &restarted, "model-a").await,
         refused()
     );
-    let changed = Prices::new(pricing(&["model-a", "model-c"]), false);
+    let changed = Prices::new(pricing(&["model-a", "model-c"]));
     assert_eq!(
         changed.lift_priced(&database.pool).await.expect("lifted"),
         vec!["model-a".to_owned()]
     );
 }
 
-/// In strict mode, a model the price list does not name is refused at both checks from its first
+/// A model the price list does not name is refused at both checks from its first
 /// request; a model it names is allowed.
 #[tokio::test(flavor = "multi_thread")]
-async fn strict_mode_refuses_models_the_price_list_does_not_name_from_the_first_request() {
+async fn a_configured_list_refuses_models_the_price_list_does_not_name_from_the_first_request() {
     let database = Database::migrated().await;
-    let strict = Arc::new(Prices::new(pricing(&["model-a"]), true));
+    let configured = Arc::new(Prices::new(pricing(&["model-a"])));
     assert_eq!(
-        both_checks(&database, &strict, "model-a").await,
+        both_checks(&database, &configured, "model-a").await,
         [None, None]
     );
-    assert_eq!(both_checks(&database, &strict, "model-b").await, refused());
-    let lenient = Arc::new(Prices::new(pricing(&["model-a"]), false));
     assert_eq!(
-        both_checks(&database, &lenient, "model-b").await,
-        [None, None]
+        both_checks(&database, &configured, "model-b").await,
+        refused()
     );
 
     // The kind of price matters: model-a has token prices only, model-k a price per request
     // only. A KServe call needs a price per request, so model-a is refused on a KServe path,
     // where its inference could not be charged, and model-k on a chat path.
-    let mixed = Arc::new(Prices::new(
-        list(
-            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+    let mixed = Arc::new(Prices::new(list(
+        "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
               [inference.model-k]\nper_request = \"0.001\"\n",
-        ),
-        true,
-    ));
+    )));
     let server = Point::Server {
         label: "k-primary".to_owned(),
     };
@@ -422,20 +417,17 @@ async fn strict_mode_refuses_models_the_price_list_does_not_name_from_the_first_
 }
 
 /// A transcription needs a per-audio-minute rate: a model without one is refused at both checks
-/// from its first request, also without strict mode, because agentgateway reports a cost of zero
+/// from its first request, because agentgateway reports a cost of zero
 /// rather than no cost for audio it has no minute rate for. The same model's chat requests,
 /// priced by tokens, are allowed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transcription_without_a_minute_rate_is_refused_from_the_first_request() {
     let database = Database::migrated().await;
-    let prices = Arc::new(Prices::new(
-        list(
-            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+    let prices = Arc::new(Prices::new(list(
+        "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
               [tokens.openai.whisper-1]\ninput = \"0\"\noutput = \"0\"\n\
               per_audio_minute = \"0.006\"\n",
-        ),
-        false,
-    ));
+    )));
     let server = Point::Server {
         label: "a-primary".to_owned(),
     };
@@ -472,7 +464,7 @@ async fn a_refusal_is_lifted_only_by_the_kind_of_price_it_lacked() {
             id(2),
         ))
         .await;
-    let tokens_only = Prices::new(pricing(&["model-k"]), false);
+    let tokens_only = Prices::new(pricing(&["model-k"]));
     assert!(
         tokens_only
             .lift_priced(&database.pool)
@@ -480,10 +472,7 @@ async fn a_refusal_is_lifted_only_by_the_kind_of_price_it_lacked() {
             .expect("lifted")
             .is_empty()
     );
-    let per_request = Prices::new(
-        list("[inference.model-a]\nper_request = \"0.001\"\n"),
-        false,
-    );
+    let per_request = Prices::new(list("[inference.model-a]\nper_request = \"0.001\"\n"));
     assert!(
         per_request
             .lift_priced(&database.pool)
@@ -491,13 +480,10 @@ async fn a_refusal_is_lifted_only_by_the_kind_of_price_it_lacked() {
             .expect("lifted")
             .is_empty()
     );
-    let both = Prices::new(
-        list(
-            "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
+    let both = Prices::new(list(
+        "[tokens.custom.model-a]\ninput = \"1\"\noutput = \"2\"\n\
               [inference.model-k]\nper_request = \"0.001\"\n",
-        ),
-        false,
-    );
+    ));
     assert_eq!(
         both.lift_priced(&database.pool).await.expect("lifted"),
         ["model-a", "model-k"]

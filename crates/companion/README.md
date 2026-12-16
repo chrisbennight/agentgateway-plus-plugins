@@ -95,7 +95,6 @@ limit = "2.00"
 
 [prices]                      # optional; see "Prices" below
 file = "/etc/companion/prices.toml"   # our price list (crates/price-list)
-strict = false                # optional: refuse every model the list does not name
 
 [reconciliation]              # optional; see "Prices" below
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
@@ -621,14 +620,15 @@ startup ([`src/prices.rs`](src/prices.rs)):
   by model name alone. The gateway currently returns 404 (`unsupported_path`) for
   `/v1/audio/transcriptions` before checking prices. Once routing is enabled, a configured
   price list will cause both checks to refuse a model without a minute rate from its first
-  transcription request, even outside strict mode. agentgateway reports a cost of zero for audio
+  transcription request. agentgateway reports a cost of zero for audio
   it has no minute rate for, so no report could show the rate is missing. Without a price list,
   the companion skips the minute-rate check. Previously recorded price refusals for token
   and KServe requests still apply after a restart.
-- **Strict mode** (`strict = true`) refuses, from its first request and at both checks, every
-  request whose model the price list does not price the way the request needs: KServe paths need
-  a price per request, the other model APIs a token price. A KServe model listed only with token
-  prices is refused, since its inference could never be charged.
+- **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
+  refuse the first request missing the required rate (403, `model_not_priced`). Add any models
+  previously relying on built-in prices before restarting. KServe needs a per-request price,
+  transcription a minute rate and other model APIs token prices. Without a list, the service
+  still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
 - To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start

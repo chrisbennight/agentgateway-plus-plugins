@@ -36,11 +36,10 @@ timeout_ms = 150
 # Our price list (examples/companion/prices.toml, mounted here by compose.yaml): the file
 # agentgateway's prices are checked against. Its version is recorded with every decision in the
 # audit log and every charge, and the service charges KServe inference calls the list's price
-# per request. A model a cost report shows has no price is refused from then on; with
-# `strict = true`, every model the list does not name is refused from its first request.
+# per request. Both checks refuse models missing the required rate from the first request.
+# Remove the old strict setting when upgrading.
 [prices]
 file = "/etc/companion/prices.toml"
-strict = false
 
 # Compare the ledger with agentgateway's cost metric, read from its metrics port on the stack's
 # private network: every `interval_seconds`, how much the metric grew; once an interval is

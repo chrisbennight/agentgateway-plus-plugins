@@ -1094,8 +1094,7 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
-        let prices = config.prices.expect("a price list");
-        assert!(!prices.strict);
+        config.prices.expect("a price list");
         config
             .reconciliation
             .expect("a reconciliation")
