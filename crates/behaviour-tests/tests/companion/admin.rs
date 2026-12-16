@@ -1085,6 +1085,96 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_history_keeps_each_requests_decisions_together() {
+    let admin = Admin::start().await;
+    let viewer = admin.token("vic", &["gateway-viewer"]);
+    let model = "00000000000000000000000000000001";
+    let call = "00000000000000000000000000000002";
+    let list = "00000000000000000000000000000003";
+    let refused = "00000000000000000000000000000004";
+    admin
+        .database
+        .pool
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, model,
+                                server_label, tool, action, allowed, status, reason, policy_version)
+         VALUES (now(), $1, 'gateway', 'alice', 'blue', 'model-a', NULL, NULL,
+                 'chat', true, 200, 'allowed', 'v1'),
+                (now(), $1, 'server', 'alice', 'blue', 'model-a', 'primary', NULL,
+                 'chat', true, 200, 'allowed', 'v1'),
+                (now(), $2, 'mcp', 'alice', 'blue', NULL, 'tickets', 'read',
+                 'tools/call', true, 200, 'allowed', 'v1'),
+                (now(), $3, 'mcp_list', 'alice', 'blue', NULL, 'tickets', 'create',
+                 'tools/list', false, 200, 'hidden', 'v2'),
+                (now(), $3, 'mcp_list', 'alice', 'blue', NULL, 'tickets', 'close',
+                 'tools/list', false, 200, 'hidden', 'v2'),
+                (now(), $4, 'mcp', 'bob', 'blue', NULL, 'tickets', 'close',
+                 'tools/call', false, 403, 'refused', 'v2')",
+            &[&model, &call, &list, &refused],
+        )
+        .await
+        .expect("history");
+
+    let get = async |path: &str| admin.api(&viewer, "GET", path, None, StatusCode::OK).await;
+    let first = get("/requests?team=blue&limit=2").await;
+    let items = first["items"].as_array().expect("requests");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["request_id"], refused);
+    assert_eq!(items[0]["outcome"], "refused");
+    assert_eq!(items[0]["gateway"], Value::Null);
+    assert_eq!(items[0]["last_decision"]["tool"], "close");
+    assert_eq!(items[0]["last_decision"]["status"], 403);
+    assert_eq!(items[1]["request_id"], list);
+    assert_eq!(items[1]["outcome"], "allowed");
+    assert_eq!(items[1]["last_decision"]["allowed"], false);
+    let before = &first["next_before"];
+    let next = get(&format!("/requests?team=blue&before={before}")).await;
+    assert_eq!(next["items"].as_array().expect("requests").len(), 2);
+    assert_eq!(next["items"][0]["request_id"], call);
+    assert_eq!(next["items"][0]["outcome"], "allowed");
+    assert_eq!(next["items"][1]["request_id"], model);
+    assert_eq!(next["items"][1]["gateway"]["allowed"], true);
+    let by_user = get("/requests?user=alice").await;
+    assert_eq!(by_user["items"].as_array().expect("requests").len(), 3);
+
+    let tools = get("/decisions?user=alice&limit=1").await;
+    assert_eq!(tools, get(&format!("/decisions?request_id={list}")).await);
+    let rows = tools["items"].as_array().expect("tools");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], *before);
+    assert_eq!(rows[0]["tool"], "create");
+    assert_eq!(rows[1]["tool"], "close");
+    for tool in rows {
+        assert_eq!(tool["point"], "mcp_list");
+        assert_eq!(tool["action"], "tools/list");
+        assert_eq!(tool["allowed"], false);
+    }
+    let page = get(&format!("/decisions?team=blue&before={before}&limit=2")).await;
+    let rows = page["items"].as_array().expect("decisions");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["request_id"], call);
+    assert_eq!(rows[1]["point"], "gateway");
+    assert_eq!(rows[2]["point"], "server");
+    assert_eq!(rows[2]["tool"], Value::Null);
+    for (id, tool, allowed, version) in
+        [(call, "read", true, "v1"), (refused, "close", false, "v2")]
+    {
+        let result = get(&format!("/decisions?request_id={id}")).await;
+        let decision = &result["items"][0];
+        assert_eq!(decision["point"], "mcp");
+        assert_eq!(decision["server"], "tickets");
+        assert_eq!(decision["tool"], tool);
+        assert_eq!(decision["action"], "tools/call");
+        assert_eq!(decision["allowed"], allowed);
+        assert_eq!(decision["policy_version"], version);
+        assert!(decision.get("arguments").is_none() && decision.get("result").is_none());
+    }
+}
+
 /// Export and import hold to one limit, so every export can be imported again: with more
 /// budgets than a file may hold, the export is refused with 422 (`too_large`), and so is an
 /// import of a file that large (400).

@@ -785,11 +785,13 @@ role: **admin** may read and change, **viewer** may only read.
 | `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
 | `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
 | `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
-| `GET /requests?user=` or `?team=` | viewer | A caller's latest requests, newest first: when each started, its model, the gateway check's decision and the last decision after it (a server check's, or the model list's), the outcome (refused when either refused; a model hidden from a served list does not count), and its cost once charged. |
-| `GET /decisions?request_id=` | viewer | Every audit log decision of one request; or, with `user` or `team` instead, the decisions of the caller's latest requests. |
+| `GET /requests?user=` or `?team=` | viewer | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
+| `GET /decisions?request_id=` | viewer | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
+
+Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
 A budget or default budget answer includes its `version`, which counts its changes. A change or
 removal must give the version it read, and is refused with 409 (with the budget as it is now) if
