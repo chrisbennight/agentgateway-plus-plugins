@@ -10,7 +10,7 @@ async fn image_rates_and_reported_usage_are_charged_once() {
     let gateway = stack.published("agentgateway", "3000");
     let token = IdentityProvider::discover(&stack)
         .await
-        .user_token("dave")
+        .user_token("alice")
         .await;
     let anonymous = client()
         .post(format!("http://{gateway}/v1/images/generations"))
@@ -75,5 +75,7 @@ async fn image_rates_and_reported_usage_are_charged_once() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-mock-binary-sample"], "intact");
     sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\nedit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
+    assert_eq!(stack.sql("SELECT sum(u.spent_nanos) FROM budget_usage u JOIN budgets b ON b.id=u.budget_id WHERE b.owner_kind='team' AND b.owner_id='ml-platform'").trim(),"130004000");
+    assert_eq!(stack.sql("SELECT action,status FROM audit_log WHERE point='gateway' AND NOT allowed ORDER BY action,status").trim(),"edit_image|401\ngenerate_image|401\ngenerate_image|403");
     assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"4");
 }

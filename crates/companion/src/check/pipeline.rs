@@ -445,6 +445,14 @@ where
                 }
                 _ => None,
             };
+            if fields.is_none() && input.path == "/v1/images/edits" && !input.body_too_large {
+                return Ok(Answer::Refuse(Refusal::new(
+                    400,
+                    "invalid_image_form",
+                    "Provide a valid multipart image edit with each option set at most once.",
+                    "invalid or ambiguous image edit form",
+                )));
+            }
             upload.model = fields
                 .as_ref()
                 .and_then(|f| f.get("model")?.as_str().map(str::to_owned));
