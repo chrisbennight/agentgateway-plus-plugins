@@ -610,6 +610,9 @@ startup ([`src/prices.rs`](src/prices.rs)):
   `auto`. The gateway check saves the rate and requested count (default one) and the companion
   charges their product once on success. This assumes the provider bills all requested images
   on success. Within one export, reported costs with positive token counts take precedence over local image rates and are reconciled against gateway spending. Without an image table the model needs token prices. A positive reported cost suffices even without token counts. A zero cost requires positive token counts. A successful image report with no billable usage or applicable rate leaves that request uncharged and blocks further image calls for the model until the price list changes. Other APIs remain available. Across separate exports the first committed charge stands, even if a later duplicate supplies different usage.
+  The pinned gateway prices images from tokens. If a custom exporter omits token counts but
+  retains a positive cost, the saved per-image rate still applies. That gateway cost can
+  appear as a reconciliation shortfall because local charges are excluded from the comparison.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.
@@ -624,7 +627,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
 - **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
   refuse the first request missing the required rate (403, `model_not_priced`). Add any models
   previously relying on built-in prices before restarting. KServe needs a per-request price,
-  transcription a minute rate, speech a character rate and other model APIs token prices. Without a list, the service
+  transcription a minute rate and speech a character rate. Images need either matching per-image rates or token prices with reported costs. Other model APIs need token prices. Without a list, the service
   still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
