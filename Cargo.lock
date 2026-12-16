@@ -1112,6 +1112,8 @@ dependencies = [
 name = "gateway-config-check"
 version = "0.1.0"
 dependencies = [
+ "heck",
+ "http",
  "price-list",
  "yaml-rust2",
 ]

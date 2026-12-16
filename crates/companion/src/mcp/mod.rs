@@ -830,9 +830,9 @@ mod tests {
 
     fn hook(world: &Arc<World>) -> McpHook<Fake, Fake, Fake> {
         McpHook {
-            // A model audience that MCP tokens never name: MCP sign-in checks their audience.
             sign_in: SignInRule::new(&SignIn {
                 model_resource: Some("https://models.example".to_owned()),
+                mcp_resource: Some("https://mcp.example/mcp".to_owned()),
                 ..SignIn::default()
             }),
             standing: Fake(world.clone()),
