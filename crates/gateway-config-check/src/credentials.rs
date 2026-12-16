@@ -19,16 +19,11 @@ fn providers_from_auth(auth: &Yaml) -> Option<&[Yaml]> {
     }
 }
 
-fn endpoint_matches(exchange: &Yaml, approved: &str) -> bool {
-    let Ok(url) = approved.parse::<http::Uri>() else {
-        return false;
-    };
+fn endpoint_matches(exchange: &Yaml, url: &http::Uri) -> bool {
     let (Some(authority), Some(host)) = (url.authority(), exchange["host"].as_str()) else {
         return false;
     };
-    if approved.contains(['#', '\\'])
-        || authority.as_str().contains('@')
-        || !exchange["service"].is_badvalue()
+    if !exchange["service"].is_badvalue()
         || !exchange["backend"].is_badvalue()
         || exchange["path"].as_str().unwrap_or("/")
             != url.path_and_query().map_or("/", |p| p.as_str())
@@ -40,10 +35,10 @@ fn endpoint_matches(exchange: &Yaml, approved: &str) -> bool {
     let Ok(destination) = host.parse::<http::Uri>() else {
         return false;
     };
-    let (port, auto_tls) = match destination.scheme_str() {
-        Some("https") => (destination.port_u16().unwrap_or(443), true),
-        Some("http") => (destination.port_u16().unwrap_or(80), false),
-        None if let Some(port) = destination.port_u16() => (port, false),
+    let (port, auto_tls) = match (destination.scheme_str(), destination.port_u16()) {
+        (Some("https"), port) => (port.unwrap_or(443), true),
+        (Some("http"), port) => (port.unwrap_or(80), false),
+        (None, Some(port)) => (port, false),
         _ => return false,
     };
     let secure = auto_tls || tls.as_hash().is_some();
@@ -320,8 +315,6 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                 | [.., "protocol", "http", "body" | "path" | "redirect"]
                 | [.., "protocol", "http", "addRequestHeaders", _]
                 | [.., "mcpGuardrails", "processors", _, "metadata", _]
-                | [.., "rules", _, "allow" | "deny" | "require", _]
-                | [.., "rules", _, "allow" | "deny" | "require"]
                 | [.., "delay", "duration"]
                 | [.., "dynamic", "target"]
                 | [.., "sessionAffinity", "source"]

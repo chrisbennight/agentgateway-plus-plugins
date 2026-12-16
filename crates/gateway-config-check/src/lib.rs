@@ -110,6 +110,24 @@ pub fn check_with_endpoints(
     companion_check: &str,
     endpoints: &[(String, String)],
 ) -> Vec<Problem> {
+    let mut approved = Vec::new();
+    for (issuer, endpoint) in endpoints {
+        let Ok(url) = endpoint.parse::<http::Uri>() else {
+            return vec![problem(
+                "--token-endpoint",
+                "provide an absolute HTTP or HTTPS endpoint URL".to_owned(),
+            )];
+        };
+        if issuer.is_empty()
+            || approved.iter().any(|(id, _)| id == issuer)
+            || !matches!(url.scheme_str(), Some("http" | "https"))
+            || url.authority().is_none_or(|a| a.as_str().contains('@'))
+            || endpoint.contains(['#', '\\'])
+        {
+            return vec![problem("--token-endpoint", "provide one absolute HTTP or HTTPS endpoint URL per issuer, without user information or fragments".to_owned())];
+        }
+        approved.push((issuer.as_str(), url));
+    }
     let documents = match YamlLoader::load_from_str(text) {
         Ok(documents) => documents,
         Err(error) => {
@@ -149,7 +167,7 @@ pub fn check_with_endpoints(
         root,
         &mut Vec::new(),
         Within {
-            endpoints,
+            endpoints: &approved,
             gateways: &gateways,
             ..Within::default()
         },
@@ -214,7 +232,7 @@ fn join(path: &[String]) -> String {
 /// Where in the file [`walk`] is.
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
-    endpoints: &'a [(String, String)],
+    endpoints: &'a [(&'a str, http::Uri)],
     route_auth: Option<(&'a Yaml, usize)>,
     gateways: &'a [(&'a Yaml, &'a Yaml)],
     gateway: Option<&'a Yaml>,
@@ -2171,6 +2189,18 @@ mod tests {
             .any(|p| p.ends_with(".preserveToken"))
         );
         assert!(settings(&edit("name: group-general", "name: group-jwt-primary", 0)).is_empty());
+    }
+
+    #[test]
+    fn authorization_predicates_decide_without_forwarding_credentials() {
+        let predicate = r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ in ["at+jwt", "application/at+jwt"]"#;
+        for rule in [
+            format!("'{predicate}'"),
+            format!("{{allow: '{predicate}'}}"),
+        ] {
+            let policy = format!("authorization: {{rules: [{rule}]}}");
+            assert!(settings(&with_route_policy(&policy)).is_empty());
+        }
     }
 
     #[test]

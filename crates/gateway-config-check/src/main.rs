@@ -62,10 +62,6 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
         } else if option == "--token-endpoint" {
             let issuer = value.into_string().ok()?;
             let url = options.next()?.into_string().ok()?;
-            if issuer.is_empty() || url.is_empty() || endpoints.iter().any(|(id, _)| id == &issuer)
-            {
-                return None;
-            }
             endpoints.push((issuer, url));
         } else if option == "--prices" && prices.is_none() && !value.is_empty() {
             prices = Some(value);
