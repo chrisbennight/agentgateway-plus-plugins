@@ -367,12 +367,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let Some(Value::Array(tools)) = result.get_mut("tools") else {
             return Err(failed(Stage::Request)("the tool list has no tools".into()));
         };
-        // Every entry gets a record, so the whole list is bounded, not only the names asked about.
-        if tools.len() > crate::check::policy::MAX_TOOLS {
-            return Err(failed(Stage::Request)(
-                "the tool list holds more tools than the hook decides at once".into(),
-            ));
-        }
         let raw_names: Vec<Option<String>> = tools
             .iter()
             .map(|tool| {
@@ -392,7 +386,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
-        let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
         let definitions: Vec<_> = names
             .iter()
             .zip(tools.iter_mut())
@@ -401,10 +394,17 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .map(|(server, tool)| reviews::Definition::new(server, tool, value))
             })
             .collect();
+        // Observe changes before enforcing the policy batch limit. Oversized lists still receive a single refusal record instead of an audit record for each tool.
         self.standing
             .observe(&definitions)
             .await
             .map_err(failed(Stage::Policy))?;
+        if tools.len() > crate::check::policy::MAX_TOOLS {
+            return Err(failed(Stage::Request)(
+                "the tool list holds more tools than the hook decides at once".into(),
+            ));
+        }
+        let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
         let listing = self
             .policy
             .list_tools(&caller, &asked)
@@ -726,6 +726,7 @@ mod tests {
         /// Tools the policy says could be permitted, as `server/tool`.
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
+        observed: Mutex<usize>,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -738,7 +739,8 @@ mod tests {
     }
 
     impl reviews::Reviews for Fake {
-        async fn observe(&self, _: &[reviews::Definition<'_>]) -> Result<(), Error> {
+        async fn observe(&self, tools: &[reviews::Definition<'_>]) -> Result<(), Error> {
+            *self.0.observed.lock().unwrap() += tools.len();
             Ok(())
         }
 
@@ -1264,18 +1266,21 @@ mod tests {
                 .await
                 .is_err()
         );
-        let names: Vec<String> = (0..=crate::check::policy::MAX_TOOLS)
+        let names: Vec<String> = (0..crate::check::policy::MAX_TOOLS)
             .map(|index| format!("unknown_{index}"))
             .collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("files_read");
         let healthy = self::world(|_| {});
         assert!(
             hook(&healthy)
                 .check_response(list(&["files", "docs"], &names))
                 .await
                 .is_err(),
-            "an oversized list is refused before anything is recorded per tool"
+            "The hook refuses an oversized list before writing decisions for individual tools."
         );
+        assert_eq!(*healthy.observed.lock().unwrap(), 1);
+        assert_eq!(healthy.records.lock().unwrap().len(), 1);
         let mut anonymous = list(&["files"], &["read"]);
         anonymous.metadata_context = None;
         assert!(hook(&healthy).check_response(anonymous).await.is_err());

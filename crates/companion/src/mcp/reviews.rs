@@ -49,25 +49,22 @@ impl Reviews for Records {
         let names: Vec<_> = tools.iter().map(|t| t.tool).collect();
         let fingerprints: Vec<_> = tools.iter().map(|t| t.fingerprint.as_str()).collect();
         let texts: Vec<_> = tools.iter().map(|t| t.text.as_str()).collect();
+        // When a list repeats a tool name, pick a changed definition for review even if the last entry matches the approved one.
         self.pool
             .get()
             .await?
             .execute(
-                "WITH observed AS (
-                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
-                         WITH ORDINALITY AS t(server, tool, fingerprint, definition, position)
-                 )
-                 INSERT INTO mcp_tool_reviews AS current (server, tool, fingerprint, definition)
-                 SELECT DISTINCT ON (server, tool) server, tool, fingerprint, definition
-                 FROM observed ORDER BY server, tool, position DESC
+                "INSERT INTO mcp_tool_reviews AS current (server, tool, fingerprint, definition)
+                 SELECT DISTINCT ON (t.server, t.tool) t.server, t.tool, t.fingerprint, t.definition
+                 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                     WITH ORDINALITY AS t(server, tool, fingerprint, definition, position)
+                 LEFT JOIN mcp_tool_reviews AS previous USING (server, tool)
+                 ORDER BY t.server, t.tool,
+                     (t.definition IS DISTINCT FROM previous.last_approved) DESC, t.position DESC
                  ON CONFLICT (server, tool) DO UPDATE
                  SET id = DEFAULT, fingerprint = EXCLUDED.fingerprint,
                      definition = EXCLUDED.definition, state = 'pending'
-                 WHERE current.fingerprint <> EXCLUDED.fingerprint
-                    OR (current.state = 'approved' AND (current.server, current.tool) IN (
-                        SELECT server, tool FROM observed GROUP BY server, tool
-                        HAVING min(fingerprint) <> max(fingerprint)
-                    ))",
+                 WHERE current.fingerprint <> EXCLUDED.fingerprint",
                 &[&servers, &names, &fingerprints, &texts],
             )
             .await?;

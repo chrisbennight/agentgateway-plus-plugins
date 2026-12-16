@@ -1294,6 +1294,14 @@ async fn an_admin_decides_only_the_tool_version_they_reviewed() {
     let pending = cli(&["pending"]);
     records.observe(&conflicting).await.unwrap();
     assert_eq!(cli(&["pending"]), pending);
+    let conflicting_id = pending["items"][0]["id"].to_string();
+    let comparison = cli(&["compare", &conflicting_id]);
+    assert_eq!(comparison["definition"], different);
+    assert_eq!(comparison["last_approved"], old);
+    assert_eq!(cli(&["reject", &conflicting_id])["state"], "rejected");
+    records.observe(&conflicting).await.unwrap();
+    assert_eq!(cli(&["pending"])["items"], json!([]));
+    assert!(!approved().await);
 }
 
 /// Export and import hold to one limit, so every export can be imported again: with more
