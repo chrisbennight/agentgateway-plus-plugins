@@ -541,11 +541,8 @@ companion service, and the example Cedar policies: `companion::mcp`).
   Bedrock AgentCore do. The caller is the same `User` as for models, with team, organization,
   and roles. A tool the schema does not declare, or arguments that do not match its types, are
   refused. See the Cedar policy service's [MCP tools](../crates/cedar-pdp/README.md#mcp-tools).
-- **Every call is decided.** Hiding a tool does not stop a direct call. The companion queries Cedar for every `tools/call` and returns the same error for hidden, unknown, and refused tools.
-- **Tool lists.** A tool is shown when some arguments could be permitted: the policy service
-  decides that with its policies changed so nothing depends on the arguments (a `permit` drops
-  the terms of its conditions that read `context`; a `forbid` keeps only the terms that do not,
-  and is left out when a condition has none left).
+- **Definition review.** Ordinary discovery records the full definition of each tool on each server. Any change suspends approval until an admin reviews the new version. Each direct call requires both recorded approval and Cedar permission. See [Review MCP tool definitions](../crates/companion/README.md#review-mcp-tool-definitions).
+- **Tool lists.** For approved definitions, Cedar checks whether any set of arguments could be permitted. It removes conditions that depend on `context` from `permit` rules. In a `forbid` rule, it keeps only terms that do not depend on `context`, and omits the rule if none remain.
 - **Stateless clients only.** Each request uses MCP 2026-07-28 and carries its own token. The tested route uses `statefulMode: stateless` and the [HTTP transport rule](../examples/agentgateway/mcp-transport.cel). That rule checks the method and request ID before MCP dispatch because some methods bypass the hook or reach it only after the server acts. Supported requests are `server/discover`, `tools/list`, and `tools/call`.
 - **Upstream compatibility.** For a modern client, agentgateway 1.8.1 skips upstream initialization. In the mixed-server test, neither server receives an initialization request, and the legacy-only server refuses discovery and listing. Use only upstreams that handle 2026-07-28 without a handshake. The gateway blocks client fallback to a session.
 - **Failures.** If the companion, policy service, or audit log fails, the hook returns an error. The default `failClosed` setting converts that error into JSON-RPC error -32603.

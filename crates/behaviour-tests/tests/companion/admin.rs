@@ -176,7 +176,7 @@ fn every_operation() -> Vec<(&'static str, String, AdminRole)> {
     ROUTES
         .iter()
         .map(|(method, path, role)| {
-            let id = if path.contains("budgets") {
+            let id = if path.contains("budgets") || path.contains("tool-reviews") {
                 "987654"
             } else {
                 "nobody"
@@ -1173,6 +1173,127 @@ async fn mcp_history_keeps_each_requests_decisions_together() {
         assert_eq!(decision["policy_version"], version);
         assert!(decision.get("arguments").is_none() && decision.get("result").is_none());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_decides_only_the_tool_version_they_reviewed() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviews};
+
+    let admin = Admin::start().await;
+    let token = admin.token("ada", &["gateway-admin"]);
+    let records = Records {
+        pool: admin.database.pool.clone(),
+    };
+    let cli = |args: &[&str]| {
+        let mut child = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/clients/mcp-review.py"
+            ))
+            .args(["--url", &admin.base])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start CLI");
+        writeln!(child.stdin.take().unwrap(), "{token}").expect("send token");
+        let output = child.wait_with_output().expect("CLI");
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).expect("review")
+    };
+    let observe = async |mut value: Value| {
+        records
+            .observe(&[Definition::new("docs", "search", &mut value)])
+            .await
+            .expect("discovery");
+    };
+    let approved = async || records.approved("docs", "search").await.expect("approval");
+    let first =
+        json!({"name":"docs_search","description":"Search","inputSchema":{"type":"object"}});
+    assert!(!approved().await);
+    observe(first.clone()).await;
+    let pending = cli(&["pending"]);
+    let id = pending["items"][0]["id"].to_string();
+    observe(first.clone()).await;
+    assert_eq!(cli(&["pending"]), pending);
+    let comparison = cli(&["compare", &id]);
+    assert_eq!(comparison["definition"], first);
+    assert!(comparison["last_approved"].is_null());
+    assert_eq!(cli(&["approve", &id])["state"], "approved");
+    assert!(approved().await);
+    assert!(!records.approved("other", "search").await.unwrap());
+
+    let mut changed = first.clone();
+    changed["description"] = json!("Different wording");
+    observe(changed.clone()).await;
+    assert!(!approved().await);
+    let description_id = cli(&["pending"])["items"][0]["id"].to_string();
+    assert_ne!(description_id, id);
+    let comparison = cli(&["compare", &description_id]);
+    assert_eq!(comparison["last_approved"], first);
+    assert_eq!(comparison["definition"], changed);
+    changed["inputSchema"]["required"] = json!(["query"]);
+    observe(changed.clone()).await;
+    admin
+        .api(
+            &token,
+            "POST",
+            &format!("/tool-reviews/{description_id}/approve"),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(!approved().await);
+    let schema_id = cli(&["pending"])["items"][0]["id"].to_string();
+    assert_ne!(schema_id, description_id);
+    assert_eq!(cli(&["compare", &schema_id])["last_approved"], first);
+    assert_eq!(cli(&["reject", &schema_id])["state"], "rejected");
+    observe(changed).await;
+    assert_eq!(cli(&["pending"])["items"], json!([]));
+    assert!(!approved().await);
+    observe(first.clone()).await;
+    assert!(!approved().await);
+    let rollback_id = cli(&["pending"])["items"][0]["id"].to_string();
+    assert_ne!(rollback_id, id);
+    let changes = admin
+        .api(
+            &token,
+            "GET",
+            "/changes?target_kind=mcp_tool",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let items = changes["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["action"], "mcp_tool.reject");
+    assert_eq!(items[0]["target_id"], schema_id);
+    assert_eq!(items[1]["admin"], admin.admin_id("ada"));
+    assert!(items[1]["recorded_at"].is_string());
+    assert_eq!(items[1]["action"], "mcp_tool.approve");
+    assert_eq!(
+        items[1]["after"]["fingerprint"],
+        pending["items"][0]["fingerprint"]
+    );
+    assert!(!changes.to_string().contains("description"));
+
+    assert_eq!(cli(&["approve", &rollback_id])["state"], "approved");
+    let mut old = first.clone();
+    let mut different = first;
+    different["description"] = json!("Another description");
+    let conflicting = [
+        Definition::new("docs", "search", &mut different),
+        Definition::new("docs", "search", &mut old),
+    ];
+    records.observe(&conflicting).await.unwrap();
+    assert!(!approved().await);
+    let pending = cli(&["pending"]);
+    records.observe(&conflicting).await.unwrap();
+    assert_eq!(cli(&["pending"]), pending);
 }
 
 /// Export and import hold to one limit, so every export can be imported again: with more

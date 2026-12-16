@@ -1062,6 +1062,83 @@ pub async fn requests_of_caller(
         .collect()
 }
 
+fn review_summary(row: &tokio_postgres::Row) -> Result<Value> {
+    Ok(json!({
+        "id": row.try_get::<_, i64>(0)?,
+        "server": row.try_get::<_, &str>(1)?,
+        "tool": row.try_get::<_, &str>(2)?,
+        "fingerprint": row.try_get::<_, &str>(3)?,
+        "state": row.try_get::<_, &str>(4)?,
+    }))
+}
+
+pub async fn pending_tools(pool: &Pool, before: i64, limit: i64) -> Result<Vec<Value>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT id, server, tool, fingerprint, state FROM mcp_tool_reviews
+             WHERE state = 'pending' AND id < $1 ORDER BY id DESC LIMIT $2",
+            &[&before, &limit],
+        )
+        .await?;
+    rows.iter().map(review_summary).collect()
+}
+
+pub async fn tool_review(pool: &Pool, id: i64) -> Result<Value> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT id, server, tool, fingerprint, state, definition, last_approved
+             FROM mcp_tool_reviews WHERE id = $1",
+            &[&id],
+        )
+        .await?
+        .ok_or(StoreError::NotFound("no current tool review has this id"))?;
+    let mut review = review_summary(&row)?;
+    review["definition"] = json_column(&row, 5)?;
+    review["last_approved"] = json_column(&row, 6)?;
+    Ok(review)
+}
+
+pub async fn decide_tool(pool: &Pool, admin: &str, id: i64, approve: bool) -> Result<Value> {
+    let (action, state) = if approve {
+        ("mcp_tool.approve", "approved")
+    } else {
+        ("mcp_tool.reject", "rejected")
+    };
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    let row = transaction
+        .query_opt(
+            "UPDATE mcp_tool_reviews SET state = $2,
+                 last_approved = CASE WHEN $2 = 'approved' THEN definition ELSE last_approved END
+             WHERE id = $1 AND state = 'pending'
+             RETURNING id, server, tool, fingerprint, state",
+            &[&id, &state],
+        )
+        .await?
+        .ok_or(StoreError::Conflict(
+            "this review is no longer pending",
+            Value::Null,
+        ))?;
+    let after = review_summary(&row)?;
+    let mut before = after.clone();
+    before["state"] = json!("pending");
+    record_change(
+        &transaction,
+        admin,
+        action,
+        ("mcp_tool", &id.to_string()),
+        Some(&before),
+        Some(&after),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(after)
+}
+
 /// Which change records to show.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

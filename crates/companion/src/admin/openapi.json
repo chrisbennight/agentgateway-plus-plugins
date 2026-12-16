@@ -1370,6 +1370,90 @@
         ]
       }
     },
+    "/api/v1/tool-reviews": {
+      "get": {
+        "summary": "List pending tool reviews, newest first",
+        "x-required-role": "viewer",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "name": "before", "in": "query", "schema": { "type": "integer" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
+            "content": { "application/json": { "schema": {"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/ToolReview"}},"next_before":{"type":["integer","null"]}}} } }
+          },
+          "400": { "$ref": "#/components/responses/Invalid" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/tool-reviews/{id}": {
+      "get": {
+        "summary": "Compare the current tool definition with the last approved version",
+        "x-required-role": "viewer",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
+            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+          },
+          "400": { "$ref": "#/components/responses/Invalid" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/tool-reviews/{id}/approve": {
+      "post": {
+        "summary": "Approve this pending tool definition",
+        "x-required-role": "admin",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
+            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+          },
+          "400": { "$ref": "#/components/responses/Invalid" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/tool-reviews/{id}/reject": {
+      "post": {
+        "summary": "Reject this pending tool definition",
+        "x-required-role": "admin",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
+            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+          },
+          "400": { "$ref": "#/components/responses/Invalid" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
     "/api/v1/changes": {
       "get": {
         "summary": "The record of admin changes, newest first",
@@ -1438,7 +1522,8 @@
                 "default_budget",
                 "user",
                 "team",
-                "organization"
+                "organization",
+                "mcp_tool"
               ]
             }
           },
@@ -1921,7 +2006,8 @@
               "default_budget",
               "user",
               "team",
-              "organization"
+              "organization",
+              "mcp_tool"
             ]
           },
           "target_id": {
@@ -1933,6 +2019,19 @@
           "after": {
             "description": "The target after the change; null for a removal."
           }
+        }
+      },
+      "ToolReview": {
+        "type": "object",
+        "required": ["id", "server", "tool", "fingerprint", "state"],
+        "properties": {
+          "id": { "type": "integer" },
+          "server": { "type": "string" },
+          "tool": { "type": "string" },
+          "fingerprint": { "type": "string" },
+          "state": { "enum": ["pending", "approved", "rejected"] },
+          "definition": { "type": "object" },
+          "last_approved": { "type": ["object", "null"] }
         }
       },
       "Decision": {

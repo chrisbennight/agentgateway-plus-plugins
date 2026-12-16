@@ -102,6 +102,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "mcp_history",
         sql: include_str!("migrations/0014_mcp_history.sql"),
     },
+    Migration {
+        version: 15,
+        name: "mcp_tool_reviews",
+        sql: include_str!("migrations/0015_mcp_tool_reviews.sql"),
+    },
 ];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose

@@ -14,9 +14,8 @@
 //!    filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
-//! For a `tools/list` result (`CheckResponse`), the caller is identified again and each tool is
-//! kept only if Cedar says some arguments could be permitted. A tool hidden this way is still
-//! decided like any other when called, so a caller who knows its name is refused. Every refusal
+//! Tool calls require current approval and a Cedar decision for the caller, server, tool, and arguments. The hook records tool definitions before asking Cedar to filter a list, and returns only approved definitions that Cedar could permit.
+//! Every refusal
 //! of a call, whether the tool is hidden, unknown, or refused for its arguments, has the same
 //! text ([`REFUSED`]), so a caller cannot tell them apart.
 //!
@@ -27,6 +26,7 @@
 //! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
 //! (`failClosed`) turns into a refusal.
 
+pub mod reviews;
 pub mod wire;
 
 use std::future::Future;
@@ -105,7 +105,7 @@ pub const ANSWER_ONLY: [&str; 3] = [
 ];
 
 /// Whether a caller may make requests at all (a blocked user or team may not).
-pub trait Standing: Send + Sync + 'static {
+pub trait Standing: reviews::Reviews + 'static {
     /// The refusal for `caller` if their user or team is blocked; creates their records when
     /// first seen.
     fn blocked(
@@ -316,6 +316,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .map_err(failed(Stage::Policy))?;
         record.policy_version = decision.policy_version;
         record.policy_reason = decision.policy_reason;
+        let approved = self
+            .standing
+            .approved(server, &tool)
+            .await
+            .map_err(failed(Stage::Policy))?;
+        if !approved {
+            "the current tool definition is not approved".clone_into(&mut record.reason);
+            return Ok(Decided::Refuse {
+                told: REFUSED,
+                status: 403,
+            });
+        }
         match decision.verdict {
             Verdict::Allow => {
                 "allowed".clone_into(&mut record.reason);
@@ -381,6 +393,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             })
             .collect();
         let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
+        let definitions: Vec<_> = names
+            .iter()
+            .zip(tools.iter_mut())
+            .filter_map(|(name, value)| {
+                name.as_ref()
+                    .map(|(server, tool)| reviews::Definition::new(server, tool, value))
+            })
+            .collect();
+        self.standing
+            .observe(&definitions)
+            .await
+            .map_err(failed(Stage::Policy))?;
         let listing = self
             .policy
             .list_tools(&caller, &asked)
@@ -391,13 +415,22 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the policy answered for another number of tools".into(),
             ));
         }
-        let mut answers = listing.allowed.iter().zip(listing.reasons.iter());
+        let approved = self
+            .standing
+            .visible(&definitions)
+            .await
+            .map_err(failed(Stage::Policy))?;
+        let mut answers = listing
+            .allowed
+            .iter()
+            .zip(listing.reasons.iter())
+            .zip(approved);
         let mut records = Vec::with_capacity(names.len());
         let mut keep = Vec::with_capacity(names.len());
         for (name, raw) in names.iter().zip(raw_names.iter()) {
             let (shown, reason) = match name {
                 Some(_) => match answers.next() {
-                    Some((shown, reason)) => (*shown, reason.clone()),
+                    Some(((shown, reason), approved)) => (*shown && approved, reason.clone()),
                     None => (false, None),
                 },
                 // A name that names no server the list came from cannot be called.
@@ -701,6 +734,20 @@ mod tests {
     impl Standing for Fake {
         async fn blocked(&self, _caller: &Caller) -> Result<Option<String>, Error> {
             Ok(self.0.blocked.then(|| "the user is blocked".to_owned()))
+        }
+    }
+
+    impl reviews::Reviews for Fake {
+        async fn observe(&self, _: &[reviews::Definition<'_>]) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn visible(&self, tools: &[reviews::Definition<'_>]) -> Result<Vec<bool>, Error> {
+            Ok(vec![true; tools.len()])
+        }
+
+        async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
+            Ok(true)
         }
     }
 
