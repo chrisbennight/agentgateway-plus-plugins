@@ -163,7 +163,14 @@ async fn serve(
             .get("x-agw-plus-model")
             .is_some_and(|value| value == "general-embed")
     {
-        return image_with_usage();
+        let mut response = image_with_usage();
+        let sample = b"\x89PNG\x00\xff";
+        if body.windows(sample.len()).any(|part| part == sample) {
+            response
+                .headers_mut()
+                .insert("x-mock-binary-sample", HeaderValue::from_static("intact"));
+        }
+        return response;
     }
     reply(&method, uri.path(), &body, &settings.listed_models)
 }

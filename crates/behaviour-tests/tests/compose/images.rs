@@ -41,11 +41,13 @@ async fn image_rates_and_reported_usage_are_charged_once() {
             assert!(body.contains("b64_json"));
         }
     }
-    let upload = b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename=\"test.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\x00\xff\r\n--sample\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngeneral-chat\r\n--sample--\r\n";
+    let upload = |model: &str| {
+        [b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename=\"test.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\x00\xff\r\n--sample\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n".as_slice(),model.as_bytes(),b"\r\n--sample--\r\n"].concat()
+    };
     let anonymous = client()
         .post(format!("http://{gateway}/v1/images/edits"))
         .header("content-type", "multipart/form-data; boundary=sample")
-        .body(upload.to_vec())
+        .body(upload("general-chat"))
         .send()
         .await
         .expect("anonymous edit");
@@ -54,14 +56,14 @@ async fn image_rates_and_reported_usage_are_charged_once() {
         .post(format!("http://{gateway}/v1/images/edits"))
         .bearer_auth(&token)
         .header("content-type", "multipart/form-data; boundary=sample")
-        .body(upload.to_vec())
+        .body(upload("general-chat"))
         .send()
         .await
         .expect("edit");
     let status = response.status();
     let body = response.text().await.expect("body");
     assert_eq!(status, StatusCode::OK, "{body}");
-    let token_edit = String::from_utf8_lossy(upload).replace("general-chat", "general-embed");
+    let token_edit = upload("general-embed");
     let response = client()
         .post(format!("http://{gateway}/v1/images/edits"))
         .bearer_auth(&token)
@@ -71,6 +73,7 @@ async fn image_rates_and_reported_usage_are_charged_once() {
         .await
         .expect("token edit");
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-mock-binary-sample"], "intact");
     sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\nedit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
     assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"4");
 }
