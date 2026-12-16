@@ -670,7 +670,7 @@ noisy. Moving the check to the listener costs nothing measurable.
 
 **Limits.**
 
-- **One request body size limit.** The gateway holds the body before choosing a route only up to
+- **Request body limits.** Multipart uploads are capped at 16 MiB even when the body limit is larger. The gateway holds the body before choosing a route only up to
   `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB, and the
   configuration check requires it to be written out). A larger body is left out of
   `request.body` in CEL, which marks the body as too large. The gateway refuses oversized

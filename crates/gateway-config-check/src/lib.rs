@@ -995,7 +995,10 @@ fn check_gateways(
                     )
                 || !fallback["condition"].is_badvalue()
                 || !fallback["includeRequestBody"].is_badvalue()
-                || body["maxRequestBytes"] != root["frontendPolicies"]["http"]["maxBufferSize"]
+                || body["maxRequestBytes"].as_i64()
+                    != root["frontendPolicies"]["http"]["maxBufferSize"]
+                        .as_i64()
+                        .map(|n| n.min(16777216))
                 || body["maxRequestBytes"]
                     .as_i64()
                     .is_none_or(|n| !(1..=16777216).contains(&n))
@@ -1006,7 +1009,8 @@ fn check_gateways(
             {
                 problems.push(problem(&location, "use the complete multipart check and the same authorization protocol for all other requests".into()));
             }
-            for entry in entries {
+            for (index, entry) in entries.iter().enumerate() {
+                let location = format!("{location}.conditional[{index}]");
                 if entry.as_hash().is_none_or(|map| {
                     map.keys().any(|key| {
                         !matches!(
@@ -1041,7 +1045,7 @@ fn check_gateways(
                     ));
                 }
             }
-            check_identity_metadata(upload, &location, problems);
+            check_identity_metadata(upload, &format!("{location}.conditional[0]"), problems);
             upload
         } else {
             problems.push(problem(
@@ -1051,10 +1055,10 @@ fn check_gateways(
             policy
         };
         if matches!(check, Yaml::Hash(_)) {
-            require_timeout(check, &format!("{base}.extAuthz"), problems);
+            require_timeout(check, &format!("{base}.extAuthz.conditional[0]"), problems);
             require_context(
                 check,
-                &format!("{base}.extAuthz"),
+                &format!("{base}.extAuthz.conditional[0]"),
                 "check",
                 Some("gateway"),
                 problems,
@@ -1062,7 +1066,9 @@ fn check_gateways(
             let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
             if model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
                 problems.push(problem(
-                    &format!("{base}.extAuthz.protocol.grpc.metadata.{MODEL_METADATA}"),
+                    &format!(
+                        "{base}.extAuthz.conditional[0].protocol.grpc.metadata.{MODEL_METADATA}"
+                    ),
                     format!(
                         "must be exactly `{GATEWAY_MODEL_EXPRESSION}`, so a body over the size \
                          limit is refused with 413"
@@ -1333,6 +1339,22 @@ mod tests {
 
     #[test]
     fn multipart_requires_complete_bytes_and_an_unconditional_fallback() {
+        assert!(
+            settings(&edit(
+                "maxBufferSize: 16777216",
+                "maxBufferSize: 33554432",
+                0
+            ))
+            .is_empty()
+        );
+        assert!(
+            settings(&edit(
+                "      - host: companion:9000",
+                "      - host: elsewhere:9000",
+                0
+            ))
+            .contains(&"gateways.default.extAuthz.conditional[1].host".to_owned())
+        );
         for (from, to) in [
             ("allowPartialMessage: false", "allowPartialMessage: true"),
             ("maxRequestBytes: 16777216", "maxRequestBytes: 123"),
@@ -1366,7 +1388,7 @@ mod tests {
                     "            agw-plus-removed: \"has(request.body)",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus",
             ),
             // A server check whose model is the routed model header, not agentgateway's own.
             (
@@ -1384,7 +1406,7 @@ mod tests {
                     "{'model': json(request.body).model}",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus",
             ),
             // A gateway check that allows requests when the companion service fails.
             (
@@ -1403,7 +1425,7 @@ mod tests {
                     "        failureMode: deny\n        cache: {}\n        policies: &check-timeout",
                     0,
                 ),
-                "gateways.default.extAuthz.cache",
+                "gateways.default.extAuthz.conditional[0].cache",
             ),
             // No gateway check.
             (
@@ -1417,7 +1439,7 @@ mod tests {
             // No timeout on the gateway check.
             (
                 edit("requestTimeout: 300ms", "otherTimeout: 300ms", 0),
-                "gateways.default.extAuthz.policies.http.requestTimeout",
+                "gateways.default.extAuthz.conditional[0].policies.http.requestTimeout",
             ),
             // A model server without its server check.
             (
@@ -1465,7 +1487,7 @@ mod tests {
                     "agw-plus-token: &token-entry \"{'claims': {'sub': request.headers['x-user']}}\"",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus-token",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus-token",
             ),
             // A server check sending an entry the companion service does not read.
             (
@@ -1501,7 +1523,7 @@ mod tests {
                     "context: {server: general-primary}",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.context",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.context",
             ),
             // A gateway check sent somewhere other than the companion service.
             (
@@ -1510,7 +1532,7 @@ mod tests {
                     "        host: other:9000",
                     0,
                 ),
-                "gateways.default.extAuthz.host",
+                "gateways.default.extAuthz.conditional[0].host",
             ),
             // A gateway check sent to the companion service's host but not its check port.
             (
@@ -1519,7 +1541,7 @@ mod tests {
                     "        host: companion:9100",
                     0,
                 ),
-                "gateways.default.extAuthz.host",
+                "gateways.default.extAuthz.conditional[0].host",
             ),
             // A server check sent somewhere other than the companion service.
             (
@@ -2115,7 +2137,7 @@ mod tests {
         // The example's checks and plain backend do not call the companion service there.
         let found = settings_for(EXAMPLE, "authz.internal:9000");
         for setting in [
-            "gateways.default.extAuthz.host",
+            "gateways.default.extAuthz.conditional[0].host",
             "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.host",
             "routes[3].backends[0].ai.groups[1].providers[0].policies.extAuthz.host",
             "routes[0].backends[0].host",

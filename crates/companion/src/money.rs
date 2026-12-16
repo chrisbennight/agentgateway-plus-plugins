@@ -7,7 +7,7 @@
 /// Nano-dollars in one dollar.
 pub const NANOS_PER_DOLLAR: i64 = 1_000_000_000;
 
-/// The most one request may cost: $10,000. No single model call costs anywhere near this, so a
+/// The largest cost accepted from a provider: $10,000. No single model call costs anywhere near this, so a
 /// larger reported cost is a fault, and it is refused rather than charged. The ceiling also keeps
 /// running totals far from the limit of a 64-bit count: it takes over 900,000 requests at the
 /// ceiling to reach it.

@@ -365,7 +365,7 @@ or unreachable. The [listener configuration](../../examples/agentgateway/config.
 uses conditional authorization. Multipart transcription sends the complete upload as raw bytes
 to the companion. The fallback sends no raw body. Speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
-into the audit log. Keep the body and upload limits equal, up to 16 MiB. The authorization
+into the audit log. Set the upload limit to the smaller of the body limit and 16 MiB. The authorization
 message limit is 17 MiB including metadata.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
@@ -601,7 +601,8 @@ startup ([`src/prices.rs`](src/prices.rs)):
   restarted; until then the instances that had read it keep refusing it.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
-  A successful response charges the recorded input count at the rate recorded by the last allowed server
+  The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.
+  The provider cost ceiling does not apply to locally counted speech. A successful response charges the recorded input count at the rate recorded by the last allowed server
   check. Failed requests are free. Duplicate reports cannot add a second charge.
 - **Transcription** at `/v1/audio/transcriptions` requires a multipart upload and one
   `model` field. Configure `per_audio_minute` at the same rate in every token entry for that name and

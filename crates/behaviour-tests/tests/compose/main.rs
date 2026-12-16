@@ -101,7 +101,7 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
         "        failureMode: deny\n        policies: &check-timeout",
         "        failureMode: deny\n        cache: {}\n        policies: &check-timeout",
         0,
-        "gateways.default.extAuthz.cache",
+        "gateways.default.extAuthz.conditional[0].cache",
     ),
     (
         "no gateway check",
@@ -136,7 +136,7 @@ const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
         "        host: companion:9000\n",
         "        host: elsewhere:9000\n",
         0,
-        "gateways.default.extAuthz.host",
+        "gateways.default.extAuthz.conditional[0].host",
     ),
     (
         "an MCP backend",

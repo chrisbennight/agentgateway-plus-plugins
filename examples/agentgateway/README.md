@@ -47,7 +47,7 @@ server group"), and every setting the project relies on is explained by a commen
   `transformations` policy that turns a failed exchange into a JSON error saying whether the
   identity provider refused it or could not be reached. See [Configure token exchange with
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
-- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the one request body size
+- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the general request body size
   limit: the gateway check sees the model in every accepted body, and a larger body is refused
   with 413; access log export over OpenTelemetry, which carries the cost,
   token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by

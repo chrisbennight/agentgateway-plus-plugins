@@ -133,17 +133,15 @@ impl LogsService for Receiver {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
                     continue;
                 };
-                let cost = caller
-                    .audio_rate_nanos
-                    .and_then(|rate| match duration {
-                        Some(nanos) => i64::try_from(
-                            (i128::from(nanos) * i128::from(rate) + 30_000_000_000)
-                                / 60_000_000_000,
-                        )
-                        .ok(),
-                        None => rate.checked_mul(caller.input_characters?),
-                    })
-                    .filter(|cost| *cost <= crate::money::MAX_COST_PER_REQUEST_NANOS);
+                let cost = caller.audio_rate_nanos.and_then(|rate| match duration {
+                    Some(nanos) => i64::try_from(
+                        (i128::from(nanos) * i128::from(rate) + 30_000_000_000) / 60_000_000_000,
+                    )
+                    .ok()
+                    .filter(|cost| *cost <= crate::money::MAX_COST_PER_REQUEST_NANOS),
+                    // Both factors are local. The ceiling on provider reports does not apply.
+                    None => rate.checked_mul(caller.input_characters?),
+                });
                 if let Some(cost_nanos) = cost {
                     parsed.reports.push(Report {
                         request_id: id.to_owned(),

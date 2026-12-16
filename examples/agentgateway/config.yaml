@@ -237,7 +237,7 @@ routes:
     ai: &openai-paths
       # Which API each path is. Without this, an `ai` backend on a route reads every request as
       # a chat completion. Keys are path suffixes. These are the APIs the companion service's
-      # gateway check lets through (it refuses every other path, such as images or audio, before
+      # gateway check lets through (it refuses every other path, such as files or batches, before
       # a route is chosen); the Responses API and Anthropic messages are translated to chat
       # completions for these servers, and back.
       routes:

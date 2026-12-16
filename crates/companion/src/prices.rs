@@ -175,7 +175,10 @@ impl Prices {
     }
 
     fn character_nanos(&self, model: &str) -> Option<i64> {
-        i64::try_from(self.list.as_ref()?.per_character(model)?.nanos()).ok()
+        let rate = i64::try_from(self.list.as_ref()?.per_character(model)?.nanos()).ok()?;
+        // Every scalar value occupies at least a byte in the authorization message.
+        // Require a rate the ledger can represent for every accepted input.
+        (rate <= i64::MAX / crate::check::service::MAX_CHECK_BYTES as i64).then_some(rate)
     }
 
     /// The refusal of `model` for a request that needs a price of `kind`, if it may not be used:
@@ -206,7 +209,9 @@ impl Prices {
         };
         if !listed {
             let message = match kind {
-                PriceKind::Characters => "Speech requires a price per input character.",
+                PriceKind::Characters => {
+                    "Speech requires a character rate that fits the ledger for all accepted inputs."
+                }
                 PriceKind::Tokens => "The configured price list has no token rate for this model.",
                 PriceKind::PerRequest => {
                     "The configured price list has no price per request for this model."
