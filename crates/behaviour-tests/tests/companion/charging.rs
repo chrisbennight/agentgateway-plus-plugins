@@ -876,9 +876,9 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     for index in 1..=5 {
         client.execute("INSERT INTO audit_log
             (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos)
-            VALUES (now(), $1, 'gateway', NULL, 'alice', 'art', 'edit_image', true, 200, 'test', 2, $2),
-                   (now(), $1, 'server', 'primary', 'alice', 'art', 'edit_image', true, 200, 'test', NULL, NULL)",
-            &[&id(index), &(index<=2).then_some(100_i64)]).await.expect("allow");
+            VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2),
+                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL)",
+            &[&id(index), &(index<=2).then_some(100_i64),&if index==4 {"malformed"} else {"art"}]).await.expect("allow");
     }
     drop(client);
     let receiver = Receiver {
@@ -927,13 +927,15 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     );
     let rows = client
         .query(
-            "SELECT price_kind FROM unpriced_models WHERE model='art'",
+            "SELECT price_kind,model,request_id FROM unpriced_models",
             &[],
         )
         .await
         .expect("missing prices");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "images");
+    assert_eq!(rows[0].get::<_, String>(1), "art");
+    assert_eq!(rows[0].get::<_, String>(2), id(3));
     assert!(
         receiver
             .prices
