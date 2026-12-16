@@ -879,7 +879,7 @@ const DECISION_COLUMNS: &str = "a.id, a.decision_id::text,
     to_char(a.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
     a.request_id, a.point, a.server_label, a.caller_kind, a.user_id, a.team_id, a.org_id,
     a.model, a.model_group, a.action, a.allowed, a.status, a.reason, a.policy_version,
-    a.policy_reason, a.roles::text, a.budget_ids";
+    a.policy_reason, a.roles::text, a.budget_ids, a.tool";
 
 /// A JSON column read as text; null when empty.
 fn json_column(row: &tokio_postgres::Row, index: usize) -> Result<Value> {
@@ -912,6 +912,7 @@ fn decision_json(row: &tokio_postgres::Row) -> Result<Value> {
         "policy_reason": row.try_get::<_, Option<String>>(17)?,
         "roles": json_column(row, 18)?,
         "budget_ids": row.try_get::<_, Option<Vec<i64>>>(19)?,
+        "tool": row.try_get::<_, Option<String>>(20)?,
     }))
 }
 
@@ -929,26 +930,27 @@ pub async fn decisions_of_request(pool: &Pool, request_id: &str) -> Result<Vec<V
     rows.iter().map(decision_json).collect()
 }
 
-/// The gateway checks of a caller's latest requests, newest first, with their id below `before`:
-/// the statement for a user or a team.
-fn gateway_checks_of(caller: &Caller) -> (&'static str, &str) {
-    match caller {
-        Caller::User(id) => (
-            "SELECT a.id, a.request_id FROM audit_log a
-             WHERE a.point = 'gateway' AND a.user_id = $1 AND a.id < $2
-             ORDER BY a.id DESC LIMIT $3",
-            id,
-        ),
-        Caller::Team(id) => (
-            "SELECT a.id, a.request_id FROM audit_log a
-             WHERE a.point = 'gateway' AND a.team_id = $1 AND a.id < $2
-             ORDER BY a.id DESC LIMIT $3",
-            id,
-        ),
-    }
+/// Page by the first record of each request. A tool list has one record per tool and
+/// no gateway check, so only the first tool counts towards the page size.
+fn latest_requests_of(caller: &Caller) -> (String, &str) {
+    let (column, id) = match caller {
+        Caller::User(id) => ("user_id", id),
+        Caller::Team(id) => ("team_id", id),
+    };
+    let statement = format!(
+        "SELECT a.id, a.request_id FROM audit_log a
+         WHERE a.{column} = $1 AND a.id < $2
+           AND a.point IN ('gateway', 'mcp', 'mcp_list')
+           AND (a.point <> 'mcp_list' OR NOT EXISTS (
+               SELECT 1 FROM audit_log earlier
+               WHERE earlier.request_id = a.request_id AND earlier.id < a.id
+           ))
+         ORDER BY a.id DESC LIMIT $3"
+    );
+    (statement, id)
 }
 
-/// Every decision of a caller's latest `limit` requests whose gateway check has an id below
+/// Every decision of a caller's latest `limit` requests whose first record has an id below
 /// `before`, newest request first, each request's decisions oldest first.
 pub async fn decisions_of_caller(
     pool: &Pool,
@@ -956,7 +958,7 @@ pub async fn decisions_of_caller(
     before: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
-    let (statement, id) = gateway_checks_of(caller);
+    let (statement, id) = latest_requests_of(caller);
     let client = pool.get().await?;
     let rows = client
         .query(
@@ -973,22 +975,15 @@ pub async fn decisions_of_caller(
     rows.iter().map(decision_json).collect()
 }
 
-/// A caller's latest `limit` requests whose gateway check has an id below `before`, newest first:
-/// when each started, its model, the gateway check's decision, the last decision recorded after
-/// it under the same request id (a server check's, or the model list's; none when there is
-/// none), the outcome, and its cost once charged.
-///
-/// The outcome is what the service last answered: refused if the gateway check refused, otherwise
-/// the last later decision's status, 200 being allowed. The status is used rather than the
-/// record's `allowed`, because a model list served records one decision per model with status
-/// 200, and a model hidden from it is not a refused request.
+/// A caller's latest requests, newest first. Each model request starts with a gateway
+/// check. MCP decisions stand alone. Hiding a model or tool leaves the list status at 200.
 pub async fn requests_of_caller(
     pool: &Pool,
     caller: &Caller,
     before: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
-    let (statement, id) = gateway_checks_of(caller);
+    let (statement, id) = latest_requests_of(caller);
     let client = pool.get().await?;
     let rows = client
         .query(
@@ -999,17 +994,21 @@ pub async fn requests_of_caller(
                                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                         g.model, g.allowed, g.status, g.reason,
                         s.allowed, s.status, s.reason, s.server_label, c.cost_nanos,
-                        g.user_id, g.team_id, g.org_id, s.point
+                        g.user_id, g.team_id, g.org_id, s.point, g.point,
+                        s.tool, s.action, s.policy_version
                  FROM latest l
                  JOIN audit_log g ON g.id = l.id
                  LEFT JOIN LATERAL (
-                     SELECT allowed, status, reason, server_label, point FROM audit_log
-                     WHERE request_id = g.request_id AND point <> 'gateway' AND id > g.id
+                     SELECT allowed, status, reason, server_label, point, tool, action, policy_version
+                     FROM audit_log
+                     WHERE point <> 'gateway'
+                       AND (id = g.id OR (request_id = g.request_id AND id > g.id))
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
                  LEFT JOIN LATERAL (
                      SELECT LEAST(sum(cost_nanos),9223372036854775807)::bigint AS cost_nanos
-                     FROM charges WHERE split_part(request_id, ':', 1) = g.request_id
+                     FROM charges WHERE g.point = 'gateway'
+                       AND split_part(request_id, ':', 1) = g.request_id
                      HAVING count(*) > 0
                  ) c ON true
                  ORDER BY g.id DESC"
@@ -1028,12 +1027,16 @@ pub async fn requests_of_caller(
                     "status": last_status,
                     "reason": row.try_get::<_, String>(9)?,
                     "server": row.try_get::<_, Option<String>>(10)?,
+                    "tool": row.try_get::<_, Option<String>>(17)?,
+                    "action": row.try_get::<_, Option<String>>(18)?,
+                    "policy_version": row.try_get::<_, Option<String>>(19)?,
                 }),
             };
             let allowed: bool = row.try_get(4)?;
             let status: i16 = row.try_get(5)?;
-            // What the service last answered.
-            let outcome = if allowed && last_status.is_none_or(|status| status == 200) {
+            let gateway = row.try_get::<_, &str>(16)? == "gateway";
+            let outcome = if (!gateway || allowed) && last_status.is_none_or(|status| status == 200)
+            {
                 "allowed"
             } else {
                 "refused"
@@ -1047,11 +1050,11 @@ pub async fn requests_of_caller(
                 "team": row.try_get::<_, Option<String>>(13)?,
                 "organization": row.try_get::<_, Option<String>>(14)?,
                 "outcome": outcome,
-                "gateway": {
+                "gateway": gateway.then_some(json!({
                     "allowed": allowed,
                     "status": status,
                     "reason": row.try_get::<_, String>(6)?,
-                },
+                })),
                 "last_decision": last,
                 "cost": row.try_get::<_, Option<i64>>(11)?.map(dollars),
             }))
