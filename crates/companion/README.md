@@ -369,7 +369,7 @@ Authenticated multipart transcription sends the complete upload as raw bytes
 to the companion. Blocked callers are refused before parsing the upload, so their audit record can omit the model and group. The fallback sends no raw body. Authenticated speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
 into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
-message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It refuses excess uploads immediately. This bound excludes transport buffers and messages being decoded.
+message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
 `agw-plus: "{'model': llm.requestModel}"` (for KServe groups,
@@ -892,7 +892,7 @@ lost. To keep fewer series for long, add up with a recording rule instead, such 
 A report without a cost (a model without a price) is not charged and adds nothing to the dollar
 and charged-request counters, but the tokens it reports are counted, under the caller and model
 of its gateway allow. A successful KServe inference call is charged its price per request and
-counted in the dollar and charged-request counters, with no tokens. The receiver ignores incomplete records for already charged requests. For an uncharged request nothing records such a report as seen, so one the
+counted in the dollar and charged-request counters, with no tokens. The receiver ignores incomplete records for already charged requests. If an incomplete record arrives before the charge, its token counts can be included again when the complete record arrives. For an uncharged request nothing records such a report as seen, so one the
 collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,
