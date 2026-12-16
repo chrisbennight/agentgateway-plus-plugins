@@ -62,7 +62,7 @@ impl Settings {
 
 #[derive(Clone)]
 struct Relay {
-    audit_pool: deadpool_postgres::Pool,
+    audit: Arc<std::sync::OnceLock<crate::audit::AuditLog>>,
     charge_pool: deadpool_postgres::Pool,
     pool: deadpool_postgres::Pool,
     zone: Zone,
@@ -79,7 +79,10 @@ struct Relay {
 pub(crate) fn router(
     config: &Config,
     prices: &Prices,
-    pools: (deadpool_postgres::Pool, deadpool_postgres::Pool),
+    services: (
+        Arc<std::sync::OnceLock<crate::audit::AuditLog>>,
+        deadpool_postgres::Pool,
+    ),
     zone: Zone,
     metrics: Arc<Metrics>,
     stop: watch::Receiver<bool>,
@@ -95,8 +98,8 @@ pub(crate) fn router(
             config.database_connection()?,
             config.database.pool_size.min(4),
         )?,
-        audit_pool: pools.0,
-        charge_pool: pools.1,
+        audit: services.0,
+        charge_pool: services.1,
         zone,
         metrics,
         stop,
@@ -212,6 +215,7 @@ async fn upgrade(
 }
 
 struct Session {
+    approval: crate::check::pipeline::AuditRecord,
     id: String,
     owners: ledger::Owners,
     start: i64,
@@ -221,7 +225,7 @@ impl Relay {
     async fn claim(&self, id: &str) -> Result<Option<Session>, Error> {
         let client = self.pool.get().await?;
         let row=client.query_opt("WITH approved AS (
-            SELECT a.request_id,a.user_id,a.team_id,a.org_id,a.recorded_at,s.budget_ids
+            SELECT a.request_id,a.user_id,a.team_id,a.org_id,a.recorded_at,s.budget_ids,s.caller_kind,s.roles,s.model_group,s.policy_version,s.policy_reason
             FROM audit_log a JOIN audit_log s ON s.request_id=a.request_id
             WHERE a.point='gateway' AND a.allowed AND a.action='realtime' AND a.request_id=$1
               AND a.model=$2 AND a.recorded_at > now()-interval '15 seconds'
@@ -232,10 +236,28 @@ impl Relay {
             INSERT INTO realtime_sessions (request_id) SELECT request_id FROM approved
             ON CONFLICT DO NOTHING RETURNING request_id
         )
-        SELECT a.user_id,a.team_id,a.org_id,floor(extract(epoch FROM a.recorded_at))::bigint,a.budget_ids
+        SELECT a.user_id,a.team_id,a.org_id,floor(extract(epoch FROM a.recorded_at))::bigint,a.budget_ids,a.caller_kind,ARRAY(SELECT jsonb_array_elements_text(a.roles)),a.model_group,a.policy_version,a.policy_reason
         FROM approved a JOIN claimed USING (request_id)",&[&id,&self.model,&self.version]).await?;
         let Some(row) = row else { return Ok(None) };
+        let mut approval =
+            crate::check::pipeline::AuditRecord::new(SystemTime::now(), "server", "/v1/realtime");
+        approval.request_id = Some(id.into());
+        approval.server_label = Some("realtime".into());
+        approval.model = Some(self.model.clone());
+        approval.caller_kind = match row.try_get::<_, Option<&str>>(5)? {
+            Some("token") => Some("token"),
+            Some("api_key") => Some("api_key"),
+            _ => return Err("missing caller kind".into()),
+        };
+        approval.roles = Some(row.try_get(6)?);
+        approval.model_group = row.try_get(7)?;
+        approval.policy_version = row.try_get(8)?;
+        approval.policy_reason = row.try_get(9)?;
+        approval.user = row.try_get(0)?;
+        approval.team = row.try_get(1)?;
+        approval.org = row.try_get(2)?;
         Ok(Some(Session {
+            approval,
             id: id.into(),
             owners: ledger::Owners {
                 user: row.try_get(0)?,
@@ -257,25 +279,17 @@ impl Session {
         refusal: &crate::check::pipeline::Refusal,
         ids: Option<Vec<i64>>,
     ) -> Result<(), Error> {
-        let client = r.audit_pool.get().await?;
-        let status = i16::try_from(refusal.status)?;
-        let written = client
-            .execute(
-                "INSERT INTO audit_log (recorded_at,request_id,point,server_label,caller_kind,
-                 user_id,team_id,org_id,model,model_group,allowed,status,reason,
-                 policy_version,policy_reason,action,roles,price_version,budget_ids)
-             SELECT now(),request_id,point,server_label,caller_kind,user_id,team_id,org_id,
-                 model,model_group,false,$2,$3,policy_version,policy_reason,action,roles,
-                 price_version,$4 FROM audit_log
-             WHERE request_id=$1 AND point='server' AND action='realtime' AND allowed
-             ORDER BY id DESC LIMIT 1",
-                &[&self.id, &status, &refusal.reason, &ids],
-            )
-            .await?;
-        if written != 1 {
-            return Err("missing realtime approval".into());
-        }
-        Ok(())
+        use crate::check::pipeline::AuditStage;
+        let mut decision = self.approval.clone();
+        decision.recorded_at = SystemTime::now();
+        decision.budget_ids = ids;
+        decision.status = i16::try_from(refusal.status)?;
+        decision.reason = refusal.reason.clone();
+        r.audit
+            .get()
+            .ok_or("audit writer unavailable")?
+            .record(decision)
+            .await
     }
 
     async fn refusal(
@@ -353,9 +367,8 @@ impl Session {
                             pending = None;
                         }
                         // A failed balance read must close the session without withholding paid output.
-                        let available = if done {self.available(r).await} else {Ok(true)};
                         tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(event.to_string().into()))).await??;
-                        if !available? { break }
+                        if done && !self.available(r).await? { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,

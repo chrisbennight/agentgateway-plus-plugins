@@ -144,6 +144,7 @@ pub async fn start(
     // The last sender drops after the HTTP router, upgraded sessions and
     // any charges still committing have all exited.
     let (active, mut drained) = tokio::sync::mpsc::channel::<()>(1);
+    let realtime_audit = Arc::new(std::sync::OnceLock::new());
     let http_task = tokio::spawn(
         axum::serve(
             http_listener,
@@ -155,7 +156,7 @@ pub async fn start(
             .merge(crate::realtime::router(
                 &config,
                 &prices,
-                (pool.clone(), charge_pool.clone()),
+                (realtime_audit.clone(), charge_pool.clone()),
                 budgets.zone.clone(),
                 metrics.clone(),
                 stop.clone(),
@@ -280,6 +281,9 @@ pub async fn start(
         }
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &prices)?);
+        realtime_audit
+            .set(pipeline.audit.clone())
+            .map_err(|_| "audit writer already set")?;
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
