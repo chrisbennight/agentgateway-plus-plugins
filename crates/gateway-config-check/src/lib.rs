@@ -135,7 +135,7 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
     let gateways: Vec<_> = root["gateways"]
         .as_hash()
         .into_iter()
-        .flat_map(|g| g.values())
+        .flat_map(|g| g.iter())
         .collect();
     walk(
         root,
@@ -206,7 +206,7 @@ fn join(path: &[String]) -> String {
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
     /// A shared route can exchange only when every gateway uses the same issuer.
-    gateways: &'a [&'a Yaml],
+    gateways: &'a [(&'a Yaml, &'a Yaml)],
     /// A gateway-local route has just one source but shares its issuer's trust boundary.
     gateway: Option<&'a Yaml>,
     /// Inside an `extAuthz` mapping.
@@ -2239,20 +2239,22 @@ mod tests {
                 "{found:?}"
             );
         }
-        for targets in [
-            "audiences: [agw-plus-gateway]",
-            "audiences: [premium]\n                additionalParams: {resource: other}",
-            "audiences: [premium, other]",
-            "audiences: ['premium other']",
-            "audiences: [premium]\n                resources: [other]",
+        for (targets, field) in [
+            ("audiences: [agw-plus-gateway]", "audiences"),
+            (
+                "audiences: [premium]\n                additionalParams: {resource: other}",
+                "additionalParams",
+            ),
+            ("audiences: [premium, other]", "audiences"),
+            ("audiences: ['premium other']", "audiences"),
+            (
+                "audiences: [premium]\n                resources: [other]",
+                "resources",
+            ),
         ] {
             let found = settings(&edit("audiences: [premium]", targets, 0));
-            assert!(
-                found
-                    .iter()
-                    .any(|p| p.ends_with(".oauthTokenExchange.audiences")),
-                "{found:?}"
-            );
+            let suffix = format!(".oauthTokenExchange.{field}");
+            assert!(found.iter().any(|p| p.ends_with(&suffix)), "{found:?}");
         }
     }
 
@@ -2315,6 +2317,34 @@ mod tests {
             .iter()
             .any(|p| p.ends_with(".oauthTokenExchange"))
         );
+    }
+
+    #[test]
+    fn static_response_bodies_are_literals_but_dynamic_values_are_checked() {
+        let fixed = with_route_policy("directResponse: {body: 'missing jwt'}");
+        assert!(settings(&fixed).is_empty());
+        for field in ["bodyExpression: jwt", "headers: {example: jwt}"] {
+            for policy in [
+                format!("directResponse: {{{field}}}"),
+                format!("directResponse: {{conditional: [{{{field}}}]}}"),
+            ] {
+                assert!(
+                    settings(&with_route_policy(&policy))
+                        .iter()
+                        .any(|p| p.contains(".directResponse."))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_sign_in_audience_points_to_the_gateway_once() {
+        let text = edit(
+            "      audiences: [\"http://127.0.0.1:3000\", agw-plus-gateway]",
+            "",
+            0,
+        );
+        assert_eq!(settings(&text), ["gateways.default.jwtAuth.audiences"]);
     }
 
     #[test]

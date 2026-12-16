@@ -24,25 +24,67 @@ fn issuer(gateway: &Yaml) -> Option<&str> {
     provider["issuer"].as_str()
 }
 
-fn separate_audience(gateway: &Yaml, source: Option<&str>, target: &str) -> bool {
-    providers(gateway).is_some_and(|entries| {
-        entries.iter().all(|provider| {
-            provider["issuer"]
-                .as_str()
-                .is_some_and(|id| Some(id) != source || excludes_target(provider, target))
-        })
-    })
-}
-
-fn excludes_target(provider: &Yaml, target: &str) -> bool {
-    // With an empty audience list the gateway accepts tokens for any target.
-    provider["audiences"].as_vec().is_some_and(|accepted| {
-        !accepted.is_empty()
-            && accepted.iter().all(|v| {
-                v.as_str()
-                    .is_some_and(|aud| !aud.trim().is_empty() && aud != target)
-            })
-    })
+/// Walk all gateways that can accept the exchanged token, even for a local
+/// route. Report a missing sign-in setting once, regardless of exchange count.
+fn check_sign_in(
+    gateways: &[(&Yaml, &Yaml)],
+    issuer: &str,
+    target: &str,
+    base: &str,
+    problems: &mut Vec<Problem>,
+) {
+    for (name, gateway) in gateways {
+        let name = name.as_str().unwrap_or("(non-text)");
+        let Some(entries) = providers(gateway) else {
+            let issue = problem(
+                &format!("gateways.{name}.jwtAuth"),
+                "use one unambiguous sign-in provider declaration".to_owned(),
+            );
+            if !problems.contains(&issue) {
+                problems.push(issue);
+            }
+            continue;
+        };
+        for (i, provider) in entries.iter().enumerate() {
+            let listed = !gateway["jwtAuth"]["providers"].is_badvalue();
+            let path = if listed {
+                format!("gateways.{name}.jwtAuth.providers[{i}]")
+            } else {
+                format!("gateways.{name}.jwtAuth")
+            };
+            let issue = match provider["issuer"].as_str() {
+                None => problem(
+                    &format!("{path}.issuer"),
+                    "specify the sign-in issuer".to_owned(),
+                ),
+                Some(id) if id != issuer => continue,
+                _ => match provider["audiences"].as_vec() {
+                    Some(list)
+                        if !list.is_empty()
+                            && list
+                                .iter()
+                                .all(|v| v.as_str().is_some_and(|aud| !aud.trim().is_empty())) =>
+                    {
+                        if !list.iter().any(|v| v.as_str() == Some(target)) {
+                            continue;
+                        }
+                        problem(
+                            &format!("{base}.audiences"),
+                            format!("choose a target outside {path}.audiences"),
+                        )
+                    }
+                    _ => problem(
+                        &format!("{path}.audiences"),
+                        "list explicit sign-in audiences so the gateway rejects exchanged tokens"
+                            .to_owned(),
+                    ),
+                },
+            };
+            if !problems.contains(&issue) {
+                problems.push(issue);
+            }
+        }
+    }
 }
 
 /// Offline validation cannot discover arbitrary token endpoints. Accept a direct
@@ -91,7 +133,7 @@ fn targets_issuer(exchange: &Yaml, issuer: &str) -> bool {
 
 pub(super) fn check_exchange(
     auth: &Yaml,
-    gateways: &[&Yaml],
+    gateways: &[(&Yaml, &Yaml)],
     local: Option<&Yaml>,
     base: &str,
     problems: &mut Vec<Problem>,
@@ -105,8 +147,8 @@ pub(super) fn check_exchange(
         Some(gateway) => issuer(gateway),
         None => gateways
             .first()
-            .and_then(|g| issuer(g))
-            .filter(|id| gateways.iter().all(|g| issuer(g) == Some(*id))),
+            .and_then(|(_, g)| issuer(g))
+            .filter(|id| gateways.iter().all(|(_, g)| issuer(g) == Some(*id))),
     };
     if !common.is_some_and(|id| targets_issuer(exchange, id)) {
         problems.push(problem(
@@ -127,14 +169,26 @@ pub(super) fn check_exchange(
     }
     // RFC 8693 allows multiple targets through either audience or resource.
     // A second target would let one server use the token at another.
-    if !matches!(exchange["audiences"].as_vec().map(Vec::as_slice), Some([Yaml::String(value)])
-        if !value.is_empty() && !value.contains(char::is_whitespace)
-            && gateways.iter().all(|g| separate_audience(g,common,value)))
-        || !exchange["resources"].is_badvalue()
-        || !exchange["additionalParams"].is_badvalue()
-    {
-        problems.push(problem(&format!("{base}.audiences"),
-            "use one audience distinct from all gateway sign-in audiences and omit resources and additionalParams".to_owned()));
+    match exchange["audiences"].as_vec().map(Vec::as_slice) {
+        Some([Yaml::String(value)])
+            if !value.is_empty() && !value.contains(char::is_whitespace) =>
+        {
+            if let Some(id) = common {
+                check_sign_in(gateways, id, value, &base, problems);
+            }
+        }
+        _ => problems.push(problem(
+            &format!("{base}.audiences"),
+            "specify exactly one exchange audience".to_owned(),
+        )),
+    }
+    for field in ["resources", "additionalParams"] {
+        if !exchange[field].is_badvalue() {
+            problems.push(problem(
+                &format!("{base}.{field}"),
+                "omit extra exchange parameters that can add another target".to_owned(),
+            ));
+        }
     }
 }
 
@@ -172,7 +226,9 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
         };
         let hook_expression = matches!(
             settings,
-            [.., "protocol", "grpc", "metadata", _]
+            [.., "directResponse", "headers", _]
+                | [.., "directResponse", "conditional", _, "headers", _]
+                | [.., "protocol", "grpc", "metadata", _]
                 | [.., "protocol", "http", "body" | "path" | "redirect"]
                 | [.., "protocol", "http", "addRequestHeaders", _]
                 | [.., "mcpGuardrails", "processors", _, "metadata", _]
@@ -194,7 +250,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
                         | "networkAuthorization"
                         | "sessionAffinity"
                         | "extProc"
-                        | "directResponse"
+                        | "bodyExpression"
                         | "remoteRateLimit"
                         | "localRateLimit"
                         | "callout"
