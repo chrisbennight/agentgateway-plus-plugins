@@ -621,8 +621,9 @@ startup ([`src/prices.rs`](src/prices.rs)):
   by model name alone. When a price list is configured, a transcription
   (`/v1/audio/transcriptions`) for a model without one is refused from its first request at both
   checks, strict mode or not: agentgateway reports a cost of zero, not a missing cost, for audio
-  it has no minute rate for, so no report could show the rate is missing. Without a price list
-  nothing is refused for its price.
+  it has no minute rate for, so no report could show the rate is missing. Without a price list,
+  the companion skips the minute-rate check. Previously recorded price refusals for token
+  and KServe requests still apply after a restart.
 - **Strict mode** (`strict = true`) refuses, from its first request and at both checks, every
   request whose model the price list does not price the way the request needs: KServe paths need
   a price per request, the other model APIs a token price. A KServe model listed only with token
