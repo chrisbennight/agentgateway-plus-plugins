@@ -182,7 +182,11 @@ async fn parse_fields(
             }
             let text = std::str::from_utf8(&value).ok()?;
             let parsed = if name == "n" {
-                serde_json::Value::from(text.parse::<i32>().ok()?)
+                // Retain invalid text for option validation without losing the model.
+                match text.parse::<i32>() {
+                    Ok(n) => serde_json::Value::from(n),
+                    Err(_) => serde_json::Value::from(text),
+                }
             } else {
                 serde_json::Value::from(text)
             };
@@ -265,6 +269,17 @@ mod tests {
                     .len(),
                 1
             );
+            if valid {
+                let invalid = parse_fields(
+                    ty,
+                    form.replace("\r\n2\r\n", "\r\ntwo\r\n").into_bytes(),
+                    true,
+                )
+                .await
+                .expect("model retained");
+                assert_eq!(invalid["model"], "art");
+                assert!(crate::check::input::ImageOptions::read(&invalid).is_none());
+            }
             let fields = parse_fields(ty, form.into_bytes(), true).await;
             assert_eq!(fields.is_some(), valid);
             if let Some(fields) = fields {
