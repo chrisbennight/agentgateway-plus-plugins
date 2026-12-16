@@ -11,7 +11,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::provider::IdentityProvider;
-use crate::{Stack, post, repository, write_config, write_file};
+use crate::{Stack, post, write_config, write_file};
 
 /// A model agentgateway 1.8.1 has a built-in price for, under the provider `openai`.
 const BUILT_IN_MODEL: &str = "gpt-4o-mini";
@@ -85,8 +85,7 @@ fn catalog(with_embedding: bool) -> String {
 /// The example agentgateway configuration with the general group's primary server as an `openAI`
 /// provider, so a model with a built-in price can be served, and with `catalog` as its prices.
 fn gateway_config(with_embedding: bool) -> String {
-    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+    let example = crate::provider::gateway_config();
     let start = example
         .find("  modelCatalog:\n")
         .expect("the example's prices");
@@ -109,8 +108,7 @@ fn gateway_config(with_embedding: bool) -> String {
 /// The example companion settings with the built-in model in the general group, a quick
 /// reconciliation with a tolerance below the cost of one chat.
 fn companion_settings() -> String {
-    let example = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
-        .expect("the example settings");
+    let example = crate::provider::companion_config();
     let edits = [
         // This fixture moves general-chat to the openai catalog.
         ("provider = \"custom\"", "provider = \"openai\"".to_owned()),

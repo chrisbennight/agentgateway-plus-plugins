@@ -1,0 +1,20 @@
+{
+  "interactiveLogin": false,
+  "tokenCallbacks": [{
+    "issuerId": "test",
+    "requestMappings": [
+      {"requestParam":"grant_type","match":"urn:ietf:params:oauth:grant-type:token-exchange","typeHeader":"at+jwt","claims":{"aud":"${audience}","client_id":"${client_id}"}},
+      {"requestParam":"client_id","match":"model-alice","typeHeader":"at+jwt","claims":{"sub":"alice","aud":"agw-plus-gateway","team":"ml-platform","organization":"acme","roles":["researcher"]}},
+      {"requestParam":"client_id","match":"model-bob","typeHeader":"at+jwt","claims":{"sub":"bob","aud":"agw-plus-gateway","team":"ml-platform","organization":"acme"}},
+      {"requestParam":"client_id","match":"model-carol","typeHeader":"at+jwt","claims":{"sub":"carol","aud":"agw-plus-gateway","team":"support","organization":"globex","roles":["researcher"]}},
+      {"requestParam":"client_id","match":"model-dave","typeHeader":"at+jwt","claims":{"sub":"dave","aud":"agw-plus-gateway","team":"support","organization":"globex"}},
+      {"requestParam":"client_id","match":"model-erin","typeHeader":"at+jwt","claims":{"sub":"erin","aud":"agw-plus-gateway","roles":["gateway-admin"]}},
+      {"requestParam":"client_id","match":"admin-alice","typeHeader":"at+jwt","claims":{"sub":"alice","aud":"http://127.0.0.1:9200","team":"ml-platform","organization":"acme","roles":["researcher"]}},
+      {"requestParam":"client_id","match":"admin-dave","typeHeader":"at+jwt","claims":{"sub":"dave","aud":"http://127.0.0.1:9200","team":"support","organization":"globex"}},
+      {"requestParam":"client_id","match":"admin-erin","typeHeader":"at+jwt","claims":{"sub":"erin","aud":"http://127.0.0.1:9200","roles":["gateway-admin"]}},
+      {"requestParam":"client_id","match":"admin-frank","typeHeader":"at+jwt","claims":{"sub":"frank","aud":"http://127.0.0.1:9200","roles":["gateway-viewer"]}},
+      {"requestParam":"client_id","match":"dual-erin","typeHeader":"at+jwt","claims":{"sub":"erin","aud":["agw-plus-gateway","http://127.0.0.1:9200"],"roles":["gateway-admin"]}},
+      {"requestParam":"client_id","match":"untyped-alice","typeHeader":"JWT","claims":{"sub":"alice","aud":"agw-plus-gateway","team":"ml-platform","organization":"acme","roles":["researcher"]}}
+    ]
+  }]
+}

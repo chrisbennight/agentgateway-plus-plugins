@@ -208,8 +208,7 @@ jobs:
   compose:
     name: End-to-end tests against the Compose stack
     runs-on: ubuntu-24.04
-    # Building every image of the stack from scratch takes most of this.
-    timeout-minutes: 60
+    timeout-minutes: 100
     permissions:
       contents: read
     steps:
@@ -246,10 +245,19 @@ jobs:
       # web page in headless Chromium, from the image pinned in deploy/browser-test.image.
       # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
       # in key-rotation.yml instead.
-      - run: >-
+      # Run the same Compose scenarios with each provider, giving each run its own timeout and leaving time for cleanup.
+      - name: Keycloak
+        run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
           --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
         # Ends the tests well before the job's limit, so the step below still runs.
+        timeout-minutes: 45
+      - name: Navikt
+        env:
+          AGW_PLUS_TEST_PROVIDER: navikt
+        run: >-
+          cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
         timeout-minutes: 45
       # A test removes its stack itself, also when it fails, but not when the run is cancelled or
       # times out. Print the logs of any stack left behind and remove it.

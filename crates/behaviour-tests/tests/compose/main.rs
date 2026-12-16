@@ -15,11 +15,6 @@
 //! The key rotation test (`rotation.rs`) waits up to half an hour for the gateway to fetch
 //! Keycloak's keys again, so that job skips it and a weekly workflow runs it instead.
 //!
-//! These are the project's end-to-end tests: real sign-ins at the identity provider (Keycloak,
-//! from `examples/keycloak`; see `provider.rs` for how the tests reach it), real requests through
-//! agentgateway, and checks of what the callers receive, what reaches the model servers, and what
-//! the companion service writes to the audit log and the spend ledger.
-//!
 //! Each test uses its own Compose project name, publishes its ports on free ports of 127.0.0.1
 //! (so a stack a person is running is left alone), and removes its containers, networks, and
 //! volumes when it ends, also when it fails. A failing test prints the last lines of every
@@ -182,8 +177,7 @@ const GATEWAY_AUDIENCE: &str = "agw-plus-gateway";
 
 /// The example agentgateway configuration with one edit.
 fn edited_example(from: &str, to: &str, occurrence: usize) -> String {
-    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+    let example = provider::gateway_config();
     let (start, _) = example
         .match_indices(from)
         .nth(occurrence)
@@ -235,6 +229,7 @@ struct Stack {
     project: String,
     /// The agentgateway configuration to use instead of the example, if any.
     gateway_config: Option<PathBuf>,
+    provider_settings: Option<PathBuf>,
     /// A Compose file read after `compose.yaml`, changing or adding services for a test, if any.
     override_file: Option<PathBuf>,
     /// The price list to use instead of the example's, if any.
@@ -243,15 +238,35 @@ struct Stack {
 
 impl Stack {
     fn new(name: &str) -> Self {
-        let stack = Self {
+        let mut stack = Self {
             project: format!("agw-plus-test-{name}-{}", std::process::id()),
             gateway_config: None,
+            provider_settings: None,
             override_file: None,
             prices: None,
         };
+        if provider::use_navikt() {
+            stack.gateway_config = Some(write_config(
+                &stack.project,
+                "navikt",
+                &provider::gateway_config(),
+            ));
+            stack.provider_settings = Some(write_file(
+                &stack.project,
+                "navikt.toml",
+                &provider::companion_config(),
+            ));
+        }
         // Start from a clean state, whatever an earlier interrupted run left.
         stack.compose(&["down", "--volumes", "--remove-orphans"]);
         stack
+    }
+
+    fn gateway_text(&self) -> String {
+        match &self.gateway_config {
+            Some(path) => std::fs::read_to_string(path).expect("mounted gateway configuration"),
+            None => provider::gateway_config(),
+        }
     }
 
     /// Runs `docker compose` for this project with the example environment file, and returns
@@ -290,6 +305,14 @@ impl Stack {
             .args(["--file", "compose.yaml"]);
         if let Some(file) = std::env::var_os(TEST_COMPOSE_FILE) {
             command.arg("--file").arg(file);
+        }
+        if let Some(file) = &self.provider_settings {
+            command
+                .args([
+                    "--file",
+                    "crates/behaviour-tests/tests/compose/navikt/compose.yaml",
+                ])
+                .env("AGW_PLUS_TEST_COMPANION_CONFIG", file);
         }
         if let Some(file) = &self.override_file {
             command.arg("--file").arg(file);
@@ -547,8 +570,7 @@ fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
         "the example configuration passes: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+    let example = provider::gateway_config();
     assert_eq!(
         approved_copy(&stack).as_deref(),
         Some(example.as_str()),
@@ -1607,8 +1629,7 @@ fn summary(records: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Cedar decides who may use which model and which server, through the running stack, with the
-/// example agentgateway configuration unchanged throughout:
+/// Cedar decides who may use which model and which server through the running stack.
 ///
 /// - with the example policies, every decision they make: dave (support) may chat and embed but
 ///   is refused the KServe model with 403 at the gateway check, before any server; bob
@@ -1682,8 +1703,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
 
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
-    let gateway_config = std::fs::read(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+    let gateway_config = stack.gateway_text();
     let gateway_started = gateway_container_state(&stack);
     // alice and bob: team ml-platform; carol and dave: team support. alice and carol are
     // researchers.
@@ -2063,12 +2083,9 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
         assert!(failure.contains(UNCLEAR), "an unclear answer: {failure}");
     }
 
-    // agentgateway ran from start to end on the unchanged example configuration.
-    assert_eq!(
-        std::fs::read(repository().join("examples/agentgateway/config.yaml"))
-            .expect("the example configuration"),
-        gateway_config
-    );
+    // This test uses the mounted gateway file throughout, and the provider override updates it
+    // before startup.
+    assert_eq!(stack.gateway_text(), gateway_config);
     assert_eq!(
         gateway_container_state(&stack),
         gateway_started,

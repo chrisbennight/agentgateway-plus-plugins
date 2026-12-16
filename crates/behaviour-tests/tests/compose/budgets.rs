@@ -218,8 +218,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     // Two API keys, for the teams batch and burst; only their hashes are written.
     let (batch_key, batch_digest) = made_up_api_key();
     let (burst_key, burst_digest) = made_up_api_key();
-    let example = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+    let example = crate::provider::gateway_config();
     assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
     // Give both checks enough time to run the fifty concurrent requests on a small CI machine.
     let mut example = example;
@@ -247,8 +246,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     stack.gateway_config = Some(gateway_config);
 
     // The example companion settings with this test's budgets in place of the example's.
-    let settings = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
-        .expect("the example settings");
+    let settings = crate::provider::companion_config();
     let (before, _) = settings
         .split_once("[budgets]")
         .expect("the example settings have a budget section");

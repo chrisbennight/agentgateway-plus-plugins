@@ -3,9 +3,7 @@
 //! The tests take nothing about the provider from its product: they find it from the stack's own
 //! configuration and from the standards.
 //!
-//! - The issuer is the one the example gateway trusts (`jwtAuth.issuer` in
-//!   `examples/agentgateway/config.yaml`). Its host and port name the Compose service and the
-//!   container port the provider listens on.
+//! - The issuer comes from the mounted gateway file (`jwtAuth.issuer`).
 //! - The token endpoint and the signing-key set come from the provider's OpenID Connect discovery
 //!   document (`<issuer>/.well-known/openid-configuration`). The document gives addresses as the
 //!   containers see them; the tests send the same paths to the port Compose publishes.
@@ -16,8 +14,10 @@
 //! an access token. Keycloak's admin API is for Keycloak only: a test that needs it asks for it
 //! with [`IdentityProvider::keycloak_admin`], which names the reason.
 
-use reqwest::StatusCode;
+use base64ct::{Base64UrlUnpadded, Encoding};
+use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use yaml_rust2::YamlLoader;
 
 use crate::{GATEWAY_AUDIENCE, Stack, example_setting, repository};
@@ -31,6 +31,7 @@ pub(crate) struct IdentityProvider {
     /// The `127.0.0.1:port` address the tests reach the provider at.
     published: String,
     token_endpoint: String,
+    authorization_endpoint: String,
     jwks_uri: String,
     tokens: TokenSource,
 }
@@ -39,13 +40,10 @@ pub(crate) struct IdentityProvider {
 /// Compose service. A provider added to the tests adds a variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenSource {
-    /// The example Keycloak realm (`examples/keycloak`), service `keycloak`. Demo users sign in
-    /// with the password grant. That is a TEST SHORTCUT: OAuth 2.1 removes the grant and RFC 9700
-    /// says it must not be used, but Keycloak offers no other way for a program to sign in as a
-    /// user without driving its login page. Token exchange uses the gateway's demo client and
-    /// secret from `.env.example`, and asks for the target with `audience`, as the example
-    /// gateway does.
+    /// The default Keycloak clients disable authorization code sign-in and have no registered
+    /// redirects. The password grant is only a test shortcut for these isolated clients.
     KeycloakDemoRealm,
+    Navikt,
 }
 
 impl TokenSource {
@@ -53,6 +51,7 @@ impl TokenSource {
     fn for_service(service: &str) -> Self {
         match service {
             "keycloak" => Self::KeycloakDemoRealm,
+            "oauth" => Self::Navikt,
             other => panic!(
                 "the tests have no token source for the identity provider service {other:?}: add \
                  one to TokenSource in crates/behaviour-tests/tests/compose/provider.rs"
@@ -66,7 +65,7 @@ impl IdentityProvider {
     /// endpoints from its discovery document. The document must name the same issuer (OpenID
     /// Connect Discovery 1.0, section 4.3), and its endpoints must be served by the same host.
     pub(crate) async fn discover(stack: &Stack) -> Self {
-        let issuer = configured_issuer();
+        let issuer = configured_issuer(stack);
         let url = reqwest::Url::parse(&issuer)
             .unwrap_or_else(|error| panic!("the issuer {issuer:?} is a URL: {error}"));
         let service = url
@@ -83,6 +82,7 @@ impl IdentityProvider {
             origin,
             published,
             token_endpoint: String::new(),
+            authorization_endpoint: String::new(),
             jwks_uri: String::new(),
             tokens,
         };
@@ -90,8 +90,8 @@ impl IdentityProvider {
             "{}/.well-known/openid-configuration",
             issuer.trim_end_matches('/')
         );
-        let document: Value = provider_client()
-            .get(provider.reachable(&discovery))
+        let document: Value = provider
+            .request(reqwest::Method::GET, &discovery)
             .send()
             .await
             .expect("the identity provider answers")
@@ -111,6 +111,7 @@ impl IdentityProvider {
                 .to_owned()
         };
         provider.token_endpoint = endpoint("token_endpoint");
+        provider.authorization_endpoint = endpoint("authorization_endpoint");
         provider.jwks_uri = endpoint("jwks_uri");
         provider
     }
@@ -146,9 +147,94 @@ impl IdentityProvider {
         format!("http://{}{}{query}", self.published, parsed.path())
     }
 
+    pub(crate) fn authorization_url(&self) -> &str {
+        &self.authorization_endpoint
+    }
+
+    pub(crate) fn token_url(&self) -> &str {
+        &self.token_endpoint
+    }
+
+    pub(crate) fn is_keycloak(&self) -> bool {
+        self.tokens == TokenSource::KeycloakDemoRealm
+    }
+
+    /// The mock gets its public origin from the Host header. Connect only to the published
+    /// loopback port after checking the endpoint origin.
+    pub(crate) fn request(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = provider_client().request(method, self.reachable(endpoint));
+        match self.tokens {
+            TokenSource::Navikt => request.header(
+                reqwest::header::HOST,
+                self.origin.trim_start_matches("http://"),
+            ),
+            TokenSource::KeycloakDemoRealm => request,
+        }
+    }
+
+    /// The test client selects a scripted identity, and the server returns the authorization
+    /// code directly without showing a login form.
+    async fn navikt_sign_in(&self, client: &str, user: &str) -> String {
+        let client = format!("{client}-{user}");
+        let redirect = "http://127.0.0.1:3000/callback";
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).expect("PKCE randomness");
+        let verifier = Base64UrlUnpadded::encode_string(&random);
+        let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(verifier.as_bytes()));
+        let mut url = Url::parse(self.authorization_url()).expect("authorization URL");
+        url.query_pairs_mut().extend_pairs([
+            ("client_id", client.as_str()),
+            ("response_type", "code"),
+            ("redirect_uri", redirect),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        let result = self
+            .request(reqwest::Method::GET, url.as_str())
+            .send()
+            .await
+            .expect("authorization response");
+        assert!(
+            result.status().is_redirection(),
+            "authorization returned {}",
+            result.status()
+        );
+        let location = result.headers()[reqwest::header::LOCATION]
+            .to_str()
+            .expect("redirect");
+        let redirect_url = Url::parse(location).expect("redirect URL");
+        assert!(
+            location.starts_with(&format!("{redirect}?")),
+            "unexpected redirect"
+        );
+        let code = redirect_url
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .expect("authorization code")
+            .1;
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", client.as_str()),
+            ("redirect_uri", redirect),
+            ("code", code.as_ref()),
+            ("code_verifier", verifier.as_str()),
+        ];
+        token_request(
+            self.request(reqwest::Method::POST, self.token_url()),
+            &form,
+            "authorization code",
+        )
+        .await
+    }
+
     /// Signs in the demo user `user` and returns the access token.
     pub(crate) async fn user_token(&self, user: &str) -> String {
         match self.tokens {
+            TokenSource::Navikt => self.navikt_sign_in("model", user).await,
             TokenSource::KeycloakDemoRealm => {
                 self.keycloak_password_sign_in("agw-plus-demo-cli", user)
                     .await
@@ -158,6 +244,7 @@ impl IdentityProvider {
 
     pub(crate) async fn admin_token(&self, user: &str) -> String {
         match self.tokens {
+            TokenSource::Navikt => self.navikt_sign_in("admin", user).await,
             TokenSource::KeycloakDemoRealm => {
                 self.keycloak_password_sign_in("agw-plus-admin-cli", user)
                     .await
@@ -168,6 +255,7 @@ impl IdentityProvider {
     /// Only the isolated test realm gets a client that issues a token for both APIs.
     pub(crate) async fn dual_token(&self, user: &str) -> String {
         match self.tokens {
+            TokenSource::Navikt => self.navikt_sign_in("dual", user).await,
             TokenSource::KeycloakDemoRealm => {
                 let id = "agw-plus-test-both";
                 KeycloakAdmin { provider: self }
@@ -181,31 +269,27 @@ impl IdentityProvider {
     /// Exchanges `token`, as the gateway's client, for a token addressed to the server group
     /// `audience`, as the gateway does before a request reaches that group.
     pub(crate) async fn exchanged_token(&self, token: &str, audience: &str) -> String {
-        match self.tokens {
-            TokenSource::KeycloakDemoRealm => {
-                let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
-                let form = [
-                    (
-                        "grant_type",
-                        "urn:ietf:params:oauth:grant-type:token-exchange",
-                    ),
-                    ("client_id", GATEWAY_AUDIENCE),
-                    ("client_secret", secret.as_str()),
-                    ("subject_token", token),
-                    (
-                        "subject_token_type",
-                        "urn:ietf:params:oauth:token-type:access_token",
-                    ),
-                    ("audience", audience),
-                ];
-                token_request(
-                    &self.reachable(&self.token_endpoint),
-                    &form,
-                    "token exchange",
-                )
-                .await
-            }
-        }
+        let secret = example_setting("KEYCLOAK_GATEWAY_CLIENT_SECRET");
+        let form = [
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("client_id", GATEWAY_AUDIENCE),
+            ("client_secret", secret.as_str()),
+            ("subject_token", token),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("audience", audience),
+        ];
+        token_request(
+            self.request(reqwest::Method::POST, self.token_url()),
+            &form,
+            "token exchange",
+        )
+        .await
     }
 
     /// A token the provider signs for the gateway's audience, for the demo user `user`, whose
@@ -213,6 +297,7 @@ impl IdentityProvider {
     /// audience checks but is not an access token by RFC 9068. Call it once per stack.
     pub(crate) async fn untyped_user_token(&self, user: &str) -> String {
         match self.tokens {
+            TokenSource::Navikt => self.navikt_sign_in("untyped", user).await,
             TokenSource::KeycloakDemoRealm => {
                 // Keycloak sets the token type per client, so the test adds a client without the
                 // `at+jwt` setting through the admin API.
@@ -227,8 +312,8 @@ impl IdentityProvider {
 
     /// The public key the provider publishes under `kid` in its signing-key set.
     pub(crate) async fn public_key(&self, kid: &str) -> jsonwebtoken::jwk::Jwk {
-        let keys: jsonwebtoken::jwk::JwkSet = provider_client()
-            .get(self.reachable(&self.jwks_uri))
+        let keys: jsonwebtoken::jwk::JwkSet = self
+            .request(reqwest::Method::GET, &self.jwks_uri)
             .send()
             .await
             .expect("the identity provider answers")
@@ -243,8 +328,8 @@ impl IdentityProvider {
     /// The key ids in the provider's signing-key set, with every `Cache-Control` value of the
     /// answer and its `Expires` header, if any.
     pub(crate) async fn published_keys(&self) -> (Vec<String>, Vec<String>, Option<String>) {
-        let response = provider_client()
-            .get(self.reachable(&self.jwks_uri))
+        let response = self
+            .request(reqwest::Method::GET, &self.jwks_uri)
             .send()
             .await
             .expect("the identity provider answers");
@@ -272,9 +357,8 @@ impl IdentityProvider {
     /// ONLY: adding clients and rotating signing keys have no standard API, so a test that does
     /// them runs only against Keycloak.
     pub(crate) fn keycloak_admin(&self) -> Option<KeycloakAdmin<'_>> {
-        match self.tokens {
-            TokenSource::KeycloakDemoRealm => Some(KeycloakAdmin { provider: self }),
-        }
+        self.is_keycloak()
+            .then_some(KeycloakAdmin { provider: self })
     }
 
     /// Signs in the demo user `user` at Keycloak with the public client `client_id`, with the
@@ -288,7 +372,7 @@ impl IdentityProvider {
             ("password", password.as_str()),
         ];
         token_request(
-            &self.reachable(&self.token_endpoint),
+            self.request(reqwest::Method::POST, self.token_url()),
             &form,
             &format!("sign-in for {user}"),
         )
@@ -317,7 +401,12 @@ impl KeycloakAdmin<'_> {
             "http://{}/realms/master/protocol/openid-connect/token",
             self.provider.published
         );
-        token_request(&endpoint, &form, "administrator sign-in").await
+        token_request(
+            provider_client().post(endpoint),
+            &form,
+            "administrator sign-in",
+        )
+        .await
     }
 
     /// Sends a request to the example realm's admin API at `path`, and returns the status and the
@@ -387,12 +476,17 @@ fn provider_client() -> reqwest::Client {
 
 /// Sends `form` to the token endpoint `endpoint` and returns the access token. A failure shows
 /// the provider's error code, never a token.
-async fn token_request(endpoint: &str, form: &[(&str, &str)], what: &str) -> String {
+/// Send the form to the provider and return its access token. On failure, report only the
+/// provider's error code.
+async fn token_request(
+    request: reqwest::RequestBuilder,
+    form: &[(&str, &str)],
+    what: &str,
+) -> String {
     let body = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
         .finish();
-    let response = provider_client()
-        .post(endpoint)
+    let response = request
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -407,11 +501,41 @@ async fn token_request(endpoint: &str, form: &[(&str, &str)], what: &str) -> Str
         .to_owned()
 }
 
-/// The issuer the example gateway trusts: `gateways.default.jwtAuth.issuer` in
-/// `examples/agentgateway/config.yaml`.
-fn configured_issuer() -> String {
-    let text = std::fs::read_to_string(repository().join("examples/agentgateway/config.yaml"))
-        .expect("the example configuration");
+pub(crate) fn use_navikt() -> bool {
+    match std::env::var("AGW_PLUS_TEST_PROVIDER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("keycloak") => false,
+        Ok("navikt") => true,
+        _ => panic!("AGW_PLUS_TEST_PROVIDER must be keycloak or navikt"),
+    }
+}
+
+fn settings(path: &str) -> String {
+    let text = std::fs::read_to_string(repository().join(path)).expect("example configuration");
+    if !use_navikt() {
+        return text;
+    }
+    text.replace("keycloak:8080", "oauth:8080")
+        .replace(
+            "/realms/agw-plus/protocol/openid-connect/certs",
+            "/test/jwks",
+        )
+        .replace(
+            "/realms/agw-plus/protocol/openid-connect/token",
+            "/test/token",
+        )
+        .replace("/realms/agw-plus", "/test")
+}
+
+pub(crate) fn gateway_config() -> String {
+    settings("examples/agentgateway/config.yaml")
+}
+
+pub(crate) fn companion_config() -> String {
+    settings("examples/companion/companion.toml")
+}
+
+fn configured_issuer(stack: &Stack) -> String {
+    let text = stack.gateway_text();
     let documents = YamlLoader::load_from_str(&text).expect("the example configuration is YAML");
     documents[0]["gateways"]["default"]["jwtAuth"]["issuer"]
         .as_str()

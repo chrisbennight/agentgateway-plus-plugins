@@ -440,11 +440,7 @@ They live here because they need Docker. Run them alone with
 
 ## Compose stack tests
 
-[`tests/compose/`](tests/compose/) runs the stack in [`compose.yaml`](../../compose.yaml) with
-Docker Compose, from the repository root and with [`.env.example`](../../.env.example) as the only
-setting. These are the project's end-to-end tests. Each test uses its own Compose project and
-free ports on 127.0.0.1, prints the last lines of every service's log if it fails, and runs
-`docker compose down -v` when it ends.
+[The Compose suite](tests/compose/) runs the stack defined in [compose.yaml](../../compose.yaml) using [the example environment](../../.env.example). Each test runs in its own Compose project with free loopback ports. If a test fails, it prints the end of each service log. When it finishes, it removes the stack with `docker compose down -v`. The table describes the default Keycloak run. CI also runs the same scenarios against an independent OAuth server.
 
 | Behaviour | Test |
 |---|---|
@@ -480,6 +476,16 @@ started by hand):
 cargo test -p behaviour-tests --locked --test compose -- --ignored --exact \
     rotation::keycloak_key_rotation_is_picked_up_without_a_restart --nocapture
 ```
+
+### Testing another identity provider
+
+Run the same command with `AGW_PLUS_TEST_PROVIDER=navikt` to use [Navikt’s mock OAuth server](https://github.com/navikt/mock-oauth2-server/tree/8.1.0). The [test override](tests/compose/navikt/compose.yaml) replaces Keycloak and pins the image by digest. [The token source](tests/compose/provider.rs) builds the gateway and companion settings from the example files, updating the issuer, signing keys, and exchange destination for this test. The example deployment remains unchanged.
+
+The tests read the mounted gateway issuer and use OpenID Connect discovery. The mock server issues real signed test tokens through the authorization code flow with S256 PKCE, which binds each code to the client’s one-time verifier. The [test clients](tests/compose/navikt/claims.json) choose scripted identities, roles, and audiences without a login screen. The exchange mapping uses the requested audience and client identifier. This verifies how the stack handles discovery, keys, and claims from an independent implementation. It does not prove that a production provider will issue those same claims.
+
+The example Keycloak clients disable the authorization code flow and have no redirect address. Their password grant is a test-only shortcut. Creating test clients and rotating signing keys both require the Keycloak admin API. The mock uses fixed mappings for those token shapes and skips the rotation test. It also does not validate client secrets or exchange subject tokens. Keep refusal tests for those provider decisions separate from the shared gateway behavior tests. The [token exchange tests](tests/behaviour/token_exchange.rs) use a controlled issuer to simulate refusals.
+
+To add another provider, pin its image in a test override, supply the gateway and companion settings, and add a `TokenSource` variant for its Compose service. Provide identities for the model, admin, dual-audience, and token-type tests. Run the shared suite in CI and explain why any provider-specific test cannot run against the new provider.
 
 ## The fakes
 
