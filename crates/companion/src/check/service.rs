@@ -193,7 +193,7 @@ async fn parse_fields(
             fields.insert(name, parsed);
         }
     }
-    fields.contains_key("model").then_some(fields)
+    (image || fields.contains_key("model")).then_some(fields)
 }
 
 /// An allowing answer that sets `set` (replacing any value the caller sent) and removes `remove`.
