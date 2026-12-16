@@ -219,8 +219,8 @@ impl LogsService for Receiver {
         // Keep a successful audio or image report ahead of incomplete generic records with
         // the same id when the ledger takes the first report in a batch.
         parsed.reports.sort_by_key(|report| match report.source {
-            PriceSource::Image | PriceSource::Transcription => 0,
-            PriceSource::PriceList => 1,
+            PriceSource::Image => 0,
+            PriceSource::Transcription | PriceSource::PriceList => 1,
             PriceSource::CostReport => 2,
         });
         let inference = self.price_inference(&parsed.inference).await?;
