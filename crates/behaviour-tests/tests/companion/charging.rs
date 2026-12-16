@@ -768,14 +768,29 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
     }
 }
 
+fn from_provider(mut report: LogRecord, provider: &str) -> LogRecord {
+    report.attributes.push(KeyValue {
+        key: "gen_ai.provider.name".into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(provider.into())),
+        }),
+        ..Default::default()
+    });
+    report
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
+async fn queued_audio_reports_use_completion_rates_and_match_the_provider() {
     let database = Database::migrated().await;
     let client = database.pool.get().await.expect("connection");
     for (index, action, rate) in [
-        (1, "speech", 1_000_000_i64),
-        (2, "transcribe", 6000000),
+        (1, "speech", 1_i64),
+        (2, "transcribe", 1),
         (3, "chat", 0),
+        (4, "transcribe", 1),
+        (5, "transcribe", 1),
+        (6, "transcribe", 1),
+        (7, "transcribe", 1),
     ] {
         client.execute("INSERT INTO audit_log
             (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, input_characters, audio_rate_nanos)
@@ -788,7 +803,23 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         pool: database.pool.clone(),
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
-        prices: Arc::new(companion::prices::Prices::none()),
+        prices: Arc::new(companion::prices::Prices::new(
+            price_list::PriceList::parse(
+                br#"
+[speech.voice]
+per_character = "0.001"
+[tokens.custom.voice]
+input = "0"
+output = "0"
+per_audio_minute = "0.006"
+[tokens.openai.voice]
+input = "0"
+output = "0"
+per_audio_minute = "100"
+"#,
+            )
+            .expect("prices"),
+        )),
     };
     receiver
         .export(tonic::Request::new(export(vec![
@@ -816,17 +847,35 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         ])))
         .await
         .expect("match the approved action before deduplication");
-    let mut transcription = passthrough_record(&id(2), "/v1/audio/transcriptions", 200);
-    transcription
-        .attributes
-        .extend(record(None, Some("0")).attributes);
-    transcription.attributes.push(KeyValue {
-        key: "gen_ai.usage.audio_seconds".into(),
-        value: Some(AnyValue {
-            value: Some(any_value::Value::DoubleValue(12.5)),
-        }),
-        ..Default::default()
-    });
+    let transcription = |index, seconds| {
+        let mut transcription = passthrough_record(&id(index), "/v1/audio/transcriptions", 200);
+        transcription
+            .attributes
+            .extend(record(None, Some("0")).attributes);
+        transcription.attributes.push(KeyValue {
+            key: "gen_ai.usage.audio_seconds".into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::DoubleValue(seconds)),
+            }),
+            ..Default::default()
+        });
+        transcription
+    };
+    let positive = |index| {
+        let mut report = passthrough_record(&id(index), "/v1/audio/transcriptions", 200);
+        report
+            .attributes
+            .extend(record(None, Some("0.123")).attributes);
+        report
+    };
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            transcription(5, 12.5),
+            7,
+            11,
+        )])))
+        .await
+        .expect("count tokens without guessing a price");
     for _ in 0..2 {
         receiver
             .export(tonic::Request::new(export(vec![
@@ -839,7 +888,12 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
                     4,
                 ),
                 passthrough_record(&id(1), "/v1/audio/speech", 200),
-                with_tokens(transcription.clone(), 3, 5),
+                with_tokens(from_provider(transcription(2, 12.5), "custom"), 3, 5),
+                from_provider(transcription(4, 6060.0), "openai"),
+                from_provider(transcription(6, 60.0), "custom"),
+                positive(6),
+                positive(7),
+                from_provider(transcription(7, 60.0), "custom"),
             ])))
             .await
             .expect("charge audio");
@@ -852,11 +906,32 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(costs, [10_000_001_000_000, 1_250_000, 5_000_000]);
+    assert_eq!(
+        costs,
+        [
+            10_000_001_000_000,
+            1_250_000,
+            5_000_000,
+            10_100_000_000_000,
+            123_000_000,
+            123_000_000
+        ]
+    );
+    let local = client
+        .query(
+            "SELECT price_version FROM charges WHERE price_source='price_list'",
+            &[],
+        )
+        .await
+        .expect("versions");
+    assert_eq!(local.len(), 3);
+    for row in local {
+        assert_eq!(row.get::<_, Option<&str>>(0), receiver.prices.version());
+    }
     let metrics = receiver.metrics.encode().expect("metrics");
     for value in [
-        r#"model="voice",kind="input"} 3"#,
-        r#"model="voice",kind="output"} 5"#,
+        r#"model="voice",kind="input"} 10"#,
+        r#"model="voice",kind="output"} 16"#,
     ] {
         assert!(metrics.contains(value), "{value} missing from {metrics}");
     }
@@ -873,19 +948,31 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
 async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     let database = Database::migrated().await;
     let client = database.pool.get().await.expect("connection");
-    for index in 1..=6 {
+    let prices = Arc::new(companion::prices::Prices::new(
+        price_list::PriceList::parse(
+            br#"
+[tokens.custom.art]
+input = "1"
+output = "1"
+[images.local.large]
+high = "0.04"
+"#,
+        )
+        .expect("prices"),
+    ));
+    for index in 1..=8 {
         client.execute("INSERT INTO audit_log
-            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos,price_version)
-            VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2,'gateway-version'),
-                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL,CASE WHEN $2::bigint IS NULL THEN NULL ELSE 'server-version' END)",
-            &[&id(index), &(index<=2 || index==6).then_some(100_i64),&if index==4 {"malformed"} else {"art"}]).await.expect("allow");
+            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, image_count, image_rate_nanos,price_version,image_size,image_quality)
+            VALUES (now(), $1, 'gateway', NULL, 'alice', $3, 'edit_image', true, 200, 'test', 2, $2,'gateway-version',$5,$6),
+                   (now(), $1, 'server', 'primary', 'alice', $3, 'edit_image', true, 200, 'test', NULL, NULL,CASE WHEN $2::bigint IS NULL AND $5::text IS NULL THEN $4 ELSE 'server-version' END,NULL,NULL)",
+            &[&id(index), &(index<=2 || index==6).then_some(100_i64),&if index==7 {"local"} else {"art"}, &prices.version(), &(index==7).then_some("large"), &(index==7).then_some("high")]).await.expect("allow");
     }
     drop(client);
     let receiver = Receiver {
         pool: database.pool.clone(),
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
-        prices: Arc::new(companion::prices::Prices::none()),
+        prices,
     };
     let edit = |index, cost| {
         let mut result = passthrough_record(&id(index), "/v1/images/edits", 200);
@@ -900,6 +987,8 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
                 edit(2, None),
                 with_tokens(edit(2, Some("0.002")), 1, 2),
                 edit(3, None),
+                from_provider(with_tokens(edit(3, None), 1, 2), "custom"),
+                edit(7, None),
                 with_tokens(edit(4, Some("invalid")), 1, 2),
                 edit(5, Some("0.003")),
                 edit(6, None),
@@ -924,11 +1013,21 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
         [
             (id(2), 2_000_000, "cost_report".into()),
             (id(5), 3_000_000, "cost_report".into()),
-            (id(6), 200, "price_list".into())
+            (id(6), 200, "price_list".into()),
+            (id(7), 80_000_000, "price_list".into())
         ]
     );
     assert_eq!(rows[0].get::<_, String>(3), "server-version");
     assert_eq!(rows[2].get::<_, String>(3), "gateway-version");
+    assert_eq!(rows[3].get::<_, Option<&str>>(3), receiver.prices.version());
+    assert!(receiver.prices.refusal("art", PriceKind::Images).is_none());
+    receiver
+        .export(tonic::Request::new(export(vec![from_provider(
+            with_tokens(edit(8, None), 1, 2),
+            "openai",
+        )])))
+        .await
+        .expect("wrong provider");
     let rows = client
         .query(
             "SELECT price_kind,model,request_id FROM unpriced_models",
@@ -939,7 +1038,7 @@ async fn image_reports_match_the_action_and_do_not_poison_token_prices() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "images");
     assert_eq!(rows[0].get::<_, String>(1), "art");
-    assert_eq!(rows[0].get::<_, String>(2), id(3));
+    assert_eq!(rows[0].get::<_, String>(2), id(8));
     assert!(
         receiver
             .prices

@@ -10,7 +10,7 @@ use companion::migrations::{self, MIGRATIONS, Migration};
 use crate::support::{Database, config};
 
 /// The tables the migrations create.
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "budgets",
     "budget_usage",
     "audit_log",
@@ -19,7 +19,35 @@ const TABLES: [&str; 8] = [
     "teams",
     "organizations",
     "default_budgets",
+    "mcp_tool_reviews",
 ];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_tool_reviews_preserves_existing_admin_changes() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 16);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO admin_changes (admin, action, target_kind, target_id, after)
+         VALUES ('ada', 'user.block', 'user', 'alice', '{\"blocked\":true}')",
+        )
+        .await;
+    let applied = migrations::apply(&mut client, MIGRATIONS).await.unwrap();
+    assert!(applied.applied.contains(&16));
+    let row = client
+        .query_one(
+            "SELECT target_id, after->>'blocked' FROM admin_changes WHERE admin = 'ada'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "alice");
+    assert_eq!(row.get::<_, &str>(1), "true");
+}
 
 async fn table_count(database: &Database) -> i64 {
     let client = database.pool.get().await.expect("connection");

@@ -483,6 +483,7 @@ fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option
     let value = u128::from(input) * u128::from(incoming);
     let total = value.checked_add(u128::from(output) * u128::from(outgoing))?;
     Some(Report {
+        provider: None,
         request_id,
         cost_nanos: i64::try_from(total.checked_add(500)? / 1000).ok()?,
         input_tokens: Some(incoming.try_into().ok()?),

@@ -4,7 +4,7 @@
 //! The service reads it at startup and uses it as follows:
 //!
 //! - **Its version** is recorded with every decision in the audit log and on every charge.
-//!   Local per-image charges use the gateway version. Others use the last allowed server version.
+//!   Local audio and image charges use the list in effect when the report arrives.
 //! - **Prices per request.** KServe inference calls carry no token counts, so agentgateway
 //!   reports them without a cost. The service charges the model's price per request from the
 //!   list for every inference call a model server answered successfully (see
@@ -32,8 +32,8 @@
 //!   the price list does not price the way the request needs: a KServe path (under `/v2/`) needs
 //!   a price per request, transcription a minute rate and the remaining model APIs a token price.
 //!
-//! A model is matched by name alone, whatever its provider: the companion service sees the model
-//! a request names, not the provider agentgateway prices it under.
+//! At authorization time the service sees only the model. A completion report can also identify
+//! the provider agentgateway used to price the request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -175,11 +175,11 @@ impl Prices {
     }
 
     /// An explicit image table takes precedence for this model on image paths.
-    pub fn image_rate(
+    pub fn check_image(
         &self,
         model: &str,
         options: Option<&crate::check::input::ImageOptions>,
-    ) -> Result<Option<i64>, Box<Refusal>> {
+    ) -> Result<(), Box<Refusal>> {
         let missing = || {
             Box::new(Refusal::new(
                 403,
@@ -190,13 +190,11 @@ impl Prices {
         };
         let list = self.list.as_ref().ok_or_else(missing)?;
         if list.prices_images(model) {
-            let Some(options) = options else {
-                return Ok(None);
-            };
-            let price = list
-                .per_image(model, &options.size, &options.quality)
-                .ok_or_else(missing)?;
-            return Ok(Some(i64::try_from(price.nanos()).map_err(|_| missing())?));
+            if let Some(options) = options {
+                list.per_image(model, &options.size, &options.quality)
+                    .ok_or_else(missing)?;
+            }
+            return Ok(());
         }
         if self.is_unpriced(model, PriceKind::Images) {
             return Err(missing());
@@ -204,35 +202,52 @@ impl Prices {
         if let Some(refusal) = self.refusal(model, PriceKind::Tokens) {
             return Err(Box::new(refusal));
         }
-        Ok(None)
+        Ok(())
     }
 
-    /// Save a unit rate with each server decision so delayed reports survive price changes.
-    pub fn audio_rate_nanos(&self, model: &str, kind: PriceKind) -> Option<i64> {
-        match kind {
-            PriceKind::Characters => self.character_nanos(model),
-            PriceKind::AudioMinutes => {
-                let list = self.list.as_ref()?;
-                let mut rates = list
-                    .tokens()
-                    .iter()
-                    .filter(|(key, _)| key.model == model)
-                    .map(|(_, rates)| rates.get(&price_list::RateKind::AudioMinute));
-                let rate = rates.next()??;
-                if !rates.all(|other| other == Some(rate)) {
-                    return None;
-                }
-                i64::try_from(rate.micros()).ok()?.checked_mul(1000)
+    pub(crate) fn image_nanos(&self, model: &str, size: &str, quality: &str) -> Option<i64> {
+        let price = self.list.as_ref()?.per_image(model, size, quality)?;
+        i64::try_from(price.nanos()).ok()
+    }
+
+    pub(crate) fn image_provider_unpriced(&self, model: &str, provider: &str) -> bool {
+        self.list.as_ref().is_some_and(|list| {
+            !list.prices_images(model)
+                && !list.tokens().contains_key(&price_list::ModelKey {
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                })
+        })
+    }
+
+    /// Without a provider match, use a rate only when every entry agrees.
+    pub(crate) fn minute_nanos(&self, model: &str, provider: Option<&str>) -> Option<i64> {
+        let entries = self.list.as_ref()?.tokens();
+        let mut rates = entries
+            .iter()
+            .filter(|(key, _)| key.model == model)
+            .map(|(key, rates)| {
+                (
+                    key.provider.as_str(),
+                    rates.get(&price_list::RateKind::AudioMinute),
+                )
+            });
+        let rate = if let Some((_, rate)) = rates.clone().find(|(name, _)| Some(*name) == provider)
+        {
+            rate?
+        } else {
+            let (_, first) = rates.next()?;
+            if !rates.all(|(_, rate)| rate == first) {
+                return None;
             }
-            _ => None,
-        }
+            first?
+        };
+        i64::try_from(rate.micros()).ok()?.checked_mul(1000)
     }
 
-    fn character_nanos(&self, model: &str) -> Option<i64> {
-        let rate = i64::try_from(self.list.as_ref()?.per_character(model)?.nanos()).ok()?;
-        // Every scalar value occupies at least a byte in the authorization message.
-        // Require a rate the ledger can represent for every accepted input.
-        (rate <= i64::MAX / crate::check::service::MAX_CHECK_BYTES as i64).then_some(rate)
+    pub(crate) fn character_nanos(&self, model: &str) -> Option<i64> {
+        let price = self.list.as_ref()?.per_character(model)?;
+        i64::try_from(price.nanos()).ok()
     }
 
     /// The refusal of `model` for a request that needs a price of `kind`, if it may not be used:
@@ -257,26 +272,30 @@ impl Prices {
             ));
         }
         let listed = match kind {
-            PriceKind::Characters => self.character_nanos(model).is_some(),
+            PriceKind::Characters => self
+                .list
+                .as_ref()
+                .is_some_and(|list| list.per_character(model).is_some()),
             PriceKind::Images => {
                 self.list.as_ref()?.prices_images(model) || self.list.as_ref()?.prices_tokens(model)
             }
             PriceKind::Tokens => self.list.as_ref()?.prices_tokens(model),
             PriceKind::PerRequest => self.list.as_ref()?.per_request(model).is_some(),
-            PriceKind::AudioMinutes => self.audio_rate_nanos(model, kind).is_some(),
+            PriceKind::AudioMinutes => self
+                .list
+                .as_ref()
+                .is_some_and(|list| list.prices_audio_minutes(model)),
         };
         if !listed {
             let message = match kind {
-                PriceKind::Characters => {
-                    "Speech requires a character rate that fits the ledger for all accepted inputs."
-                }
+                PriceKind::Characters => "Speech requires a character rate.",
                 PriceKind::Images => "No applicable image rate is configured.",
                 PriceKind::Tokens => "The configured price list has no token rate for this model.",
                 PriceKind::PerRequest => {
                     "The configured price list has no price per request for this model."
                 }
                 PriceKind::AudioMinutes => {
-                    "Transcription requires the same usable per-audio-minute rate under every provider for this model."
+                    "Transcription requires a per-audio-minute rate under every provider for this model."
                 }
             };
             return Some(Refusal::new(403, "model_not_priced", message, message));
@@ -585,6 +604,11 @@ mod tests {
         .expect("valid");
         let prices = Prices::new(list);
         assert_eq!(prices.refusal("whisper-1", AudioMinutes), None);
+        assert_eq!(prices.minute_nanos("whisper-1", None), Some(6_000_000));
+        assert_eq!(
+            prices.minute_nanos("whisper-1", Some("other")),
+            Some(6_000_000)
+        );
         // Token prices, but no minute rate: refused, since no report would show it.
         let refusal = prices.refusal("chat", AudioMinutes).expect("refused");
         assert_eq!(refusal.status, 403);
@@ -599,17 +623,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_image_usage_stops_only_image_calls() {
+    fn an_unpriced_image_provider_stops_only_image_calls() {
         let prices = prices();
-        assert!(prices.image_rate("priced", None).is_ok());
+        assert!(prices.check_image("priced", None).is_ok());
         prices.add_unpriced(
             [("priced".to_owned(), PriceKind::Images)],
             &Metrics::default(),
         );
-        assert!(prices.image_rate("priced", None).is_err());
+        assert!(prices.check_image("priced", None).is_err());
         assert!(
             prices
-                .image_rate(
+                .check_image(
                     "priced",
                     Some(&crate::check::input::ImageOptions {
                         size: "auto".into(),

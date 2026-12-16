@@ -20,13 +20,16 @@ use behaviour_tests::media_server::{
     expected_responses_stream,
 };
 use behaviour_tests::model_server::{INPUT_TOKENS, ModelServer, OUTPUT_TOKENS, REPLY_TEXT};
+use behaviour_tests::otlp::{OtlpLogsReceiver, string_attribute};
 use behaviour_tests::wait::poll_until;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::report_support::{access_log, assert_cost, parse_cost, wait_for_access_log};
+use crate::report_support::{
+    access_log, assert_cost, parse_cost, wait_for_access_log, wait_for_otlp_records,
+};
 use crate::support::send;
 
 /// The metadata entry the server check's policy sends agentgateway's parsed model in.
@@ -91,6 +94,7 @@ struct Setup {
     realtime: RealtimeServer,
     server_checks: ExtAuthzServer,
     gateway: Gateway,
+    otlp: OtlpLogsReceiver,
 }
 
 impl Setup {
@@ -106,6 +110,7 @@ impl Setup {
             "host": server_checks.address_from_gateway(),
             "protocol": {"grpc": {"metadata": {MODEL_ENTRY: "{'model': llm.requestModel}"}}},
         }});
+        let otlp = OtlpLogsReceiver::start().await.expect("start log receiver");
         let gateway = Gateway::start(json!({
             "config": {
                 "logging": {"format": "json"},
@@ -119,6 +124,7 @@ impl Setup {
                     REALTIME_MODEL: {"rates": {"input": "1", "output": "2"}},
                 }}}}}],
             },
+            "frontendPolicies": {"accessLog": {"otlp": {"host": behaviour_tests::address_from_gateway(otlp.port()), "protocol": "grpc"}}},
             "gateways": {"default": {"port": LISTENER_PORT}},
             "routes": [
                 {
@@ -175,6 +181,7 @@ impl Setup {
             realtime,
             server_checks,
             gateway,
+            otlp,
         }
     }
 
@@ -406,7 +413,16 @@ async fn image_requests_pass_through_unchanged_and_are_priced_by_reported_tokens
     );
 
     let input = IMAGE_INPUT_TEXT_TOKENS + IMAGE_INPUT_IMAGE_TOKENS;
+    let records = wait_for_otlp_records(&setup.otlp, 2).await;
     for path in ["/v1/images/generations", "/v1/images/edits"] {
+        let exported = records
+            .iter()
+            .find(|r| string_attribute(r, "url.path") == Some(path))
+            .expect("image export");
+        assert_eq!(
+            string_attribute(exported, "gen_ai.provider.name"),
+            Some("custom")
+        );
         let entry = &log_entries(&setup.gateway, path, 1).await[0];
         assert_eq!(
             entry["gen_ai.operation.name"], "image_generation",
@@ -550,6 +566,17 @@ async fn speech_is_not_priced_and_transcription_is_priced_by_audio_length() {
         "{entry}"
     );
     assert_eq!(cost(entry), 0.0, "no minute rate, cost zero: {entry}");
+    let records = wait_for_otlp_records(&setup.otlp, 3).await;
+    for model in [TRANSCRIPTION_MODEL, TRANSCRIPTION_TOKEN_MODEL] {
+        let exported = records
+            .iter()
+            .find(|r| string_attribute(r, "gen_ai.request.model") == Some(model))
+            .expect("transcription export");
+        assert_eq!(
+            string_attribute(exported, "gen_ai.provider.name"),
+            Some("custom")
+        );
+    }
 }
 
 /// A realtime session: the WebSocket upgrade passes through to the server with the model in the
