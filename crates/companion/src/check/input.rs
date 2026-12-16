@@ -84,6 +84,7 @@ pub struct CheckInput {
     pub model: Option<String>,
     /// Whether the policy's expression marked the body as larger than the gateway holds.
     pub body_too_large: bool,
+    pub input_characters: Option<i64>,
     /// The routed model header as the gateway passed it on, if any. Only the server check trusts
     /// it, because the gateway check replaces any value the caller sent.
     pub routed_model: Option<String>,
@@ -120,6 +121,10 @@ impl std::fmt::Display for InputError {
 impl std::error::Error for InputError {}
 
 impl CheckInput {
+    pub(super) fn needs_upload(&self) -> bool {
+        self.point == Point::Gateway && self.path == crate::prices::TRANSCRIPTION_PATH
+    }
+
     pub fn read(request: &CheckRequest) -> Result<Self, InputError> {
         let attributes = request.attributes.as_ref();
         let context = |key: &str| {
@@ -162,7 +167,10 @@ impl CheckInput {
         let field =
             |entry: &str, name: &str| metadata(entry).and_then(|entry| entry.fields.get(name));
         let model = match field(MODEL_ENTRY, "model").and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StringValue(model)) => Some(model.clone()),
+            Some(Kind::StringValue(model)) if model.len() <= crate::config::MAX_NAME_BYTES => {
+                Some(model.clone())
+            }
+            Some(Kind::StringValue(_)) => Some(String::new()),
             _ => None,
         };
         let body_too_large = matches!(
@@ -185,12 +193,23 @@ impl CheckInput {
             Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
             _ => None,
         };
+        let path_is_speech = point == Point::Gateway && path == "/v1/audio/speech";
         Ok(Self {
             point,
             path,
             request_id,
             model,
             body_too_large,
+            input_characters: if path_is_speech {
+                field(MODEL_ENTRY, "input").and_then(|value| match &value.kind {
+                    Some(Kind::StringValue(text)) if !text.is_empty() => {
+                        i64::try_from(text.chars().count()).ok()
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            },
             routed_model,
             token,
             api_key,

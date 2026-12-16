@@ -195,8 +195,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   again. Prices are not managed there; they stay a reviewed file.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
-  does not depend on the request's content (the gateway check reads only the model name, to choose
-  a server group). Budgets are therefore approximate: a caller can go over by the cost of their requests
+  does not depend on the request's content (the gateway check reads the model and any billing units). Budgets are therefore approximate: a caller can go over by the cost of their requests
   not yet charged when the budget ran out, meaning requests still running or finished requests
   whose cost report is still in the collector's queue. agentgateway sends reports about once a
   second, so this is roughly the cost of the caller's concurrent requests plus about a second of
@@ -241,23 +240,22 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     model lacked (by tokens, or per request), and refuses only the requests that need that kind.
   - **A configured price list** refuses, from its first request, every request
     whose model the list does not price the way the request needs: a KServe path needs a price
-    per request, transcription a minute rate and the remaining APIs token prices, so a KServe model listed only with token
+    per request, transcription a minute rate, speech a character rate and the remaining APIs token prices, so a KServe model listed only with token
     prices is refused rather than run uncharged (tested end to end for token prices; both kinds
     in `companion::prices`).
   - **Audio-minute rates.** A `[tokens.<provider>.<model>]` entry may also give
     `per_audio_minute`, in dollars per minute of input audio, for transcription models that
     report the audio's length rather than tokens (such as `whisper-1`); the configuration check
     requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
-    applies (tested on 1.8.1, see "Request types beyond chat and embeddings"). Each path needs one
-    kind of rate: KServe paths a price per request, `/v1/audio/transcriptions` a per-audio-minute
-    rate, the other model APIs token rates. Until #91 enables transcription, the gateway returns
-    404 (`unsupported_path`) before checking prices. With a price list configured, the budget
-    stage at either check refuses a missing minute rate from the first transcription request
-    (403, `model_not_priced`),
-    because agentgateway reports a cost of zero rather than no cost for audio it has no minute rate
-    for, so no report could reveal the missing price (`companion::prices` test).
-    Per-image and per-character prices, which agentgateway cannot apply,
-    are part of #90 and #91.
+    applies to duration reports. Both checks require a consistent minute rate for a model.
+    If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
+  - **Speech** uses the `speech` action and a `[speech.<model>]` price in dollars per
+    input character. The companion records only the Unicode scalar count. On a 2xx speech
+    report it applies the rate saved at the last server check instead of the gateway's zero cost. This uses the same
+    one-charge-per-request ledger as inference. A failed response adds no charge.
+    A missing report can leave speech uncharged because the gateway's cost metric is zero.
+    Neither audio path accepts an unpriced model. Neither reserves funds.
+
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does
     not copy into agentgateway. A model is priced by tokens or per request, never both.
@@ -431,7 +429,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   agentgateway's parsed model (`llm.requestModel`) from the JSON body or, for multipart uploads,
   the `model` form field. Choosing the server group stays with the gateway check (see
   [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)),
-  which reads the model of a JSON body as for chat; a multipart field it cannot read yet. What
+  which reads JSON models and multipart transcription models. What
   agentgateway reports and prices differs by type:
   - **Responses API**, unary and streaming: passed through to `/v1/responses`; the token usage is
     read from the reply (from `response.completed` when streaming) and priced at the token rates.
@@ -608,9 +606,11 @@ All model requests use one address. agentgateway runs listener-level (gateway-ph
 before it chooses a route, in this order: `jwtAuth`, `apiKey`, `extAuthz`, then `authorization`, and route matching sees the
 headers an allowing `extAuthz` answer sets. The configuration uses that:
 
-- The route check is the listener's `extAuthz` (`gateways.<name>.extAuthz`), with
-  `protocol.grpc.metadata` set to `has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}` (the mark is described under Limits below), so the companion service
-  receives the requested model without receiving the body. Three more metadata entries carry the
+- The listener sends the JSON model and, for speech, input text in metadata. For
+  `/v1/audio/transcriptions` a conditional check sends the entire multipart body, up to the
+  configured limit (at most 16 MiB). The companion extracts one model even when the file comes
+  first. The authorization service permits 17 MiB for the body and message metadata.
+  Three more metadata entries carry the
   identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
   key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
   has no type. Each server's backend-level check sends the same three entries, so Cedar policies
@@ -654,7 +654,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, the Responses API, embeddings, Anthropic messages, and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
@@ -671,13 +671,11 @@ noisy. Moving the check to the listener costs nothing measurable.
 
 **Limits.**
 
-- **One request body size limit.** The gateway holds the body before choosing a route only up to
+- **Request body limits.** With multipart authorization enabled, `maxRequestBytes` must match the single gateway body limit, at most 16 MiB. The gateway holds the body before choosing a route only up to
   `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB, and the
   configuration check requires it to be written out). A larger body is left out of
-  `request.body` in CEL, so the route check's model entry,
-  `has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}`, sends the
-  mark instead of the model, and the companion service refuses the request with 413
-  (`body_too_large`) before any server is reached, on every path, KServe included
+  `request.body` in CEL, which marks the body as too large. The gateway refuses oversized
+  uploads without forwarding a partial body. The tests for oversized JSON requests check for 413 before dispatch
   (`model_groups::bodies_over_the_buffer_limit_are_refused_with_413`,
   `gateway::a_body_over_the_size_limit_is_refused_with_413`). Set the limit to the largest request
   body the deployment accepts, for example one with images.
@@ -716,6 +714,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
+  sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
+  server check. Successful speech is billed by input characters. Transcription uses the
+  reported cost or the reported duration at the saved minute rate (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions
@@ -751,7 +753,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 
 **Disabled:**
 
-- **APIs this deployment does not check and price.** Images, audio, files, uploads, batches,
+- **APIs this deployment does not check and price.** Images, audio translations, files, uploads, batches,
   fine-tuning, vector stores, moderations, legacy completions, realtime,
   rerank, token counting, and every other path that is not one of the model APIs above. The
   gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever

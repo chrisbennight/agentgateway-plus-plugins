@@ -115,6 +115,61 @@ impl LogsService for Receiver {
                  not charged and mark no model as unpriced"
             );
         }
+        if !parsed.audio.is_empty() {
+            let ids: Vec<_> = parsed
+                .audio
+                .iter()
+                .map(|(report, _)| report.request_id.as_str())
+                .collect();
+            let callers = ledger::callers_of(&self.pool, &ids)
+                .await
+                .map_err(|error| self.retry(ids.len(), "find audio callers for", &error))?;
+            for (report, duration) in parsed.audio {
+                let id = report.request_id.as_str();
+                let action = if duration.is_some() || report.source == PriceSource::Transcription {
+                    "transcribe"
+                } else {
+                    "speech"
+                };
+                let Some(caller) = callers
+                    .get(id)
+                    .filter(|c| c.action.as_deref() == Some(action))
+                else {
+                    self.metrics.count_reports(ReportOutcome::Unmatched, 1);
+                    continue;
+                };
+                if report.source == PriceSource::Transcription {
+                    parsed.reports.push(report);
+                    continue;
+                }
+                let cost = caller.audio_rate_nanos.and_then(|rate| match duration {
+                    Some(nanos) => i64::try_from(
+                        (i128::from(nanos) * i128::from(rate) + 30_000_000_000) / 60_000_000_000,
+                    )
+                    .ok()
+                    .filter(|cost| *cost <= crate::money::MAX_COST_PER_REQUEST_NANOS),
+                    // Both factors are local. The ceiling on provider reports does not apply.
+                    None => rate.checked_mul(caller.input_characters?),
+                });
+                if let Some(cost_nanos) = cost {
+                    parsed.reports.push(Report {
+                        cost_nanos,
+                        ..report
+                    });
+                } else {
+                    tracing::error!(
+                        request_id = id,
+                        "audio charge missing a rate or count, or above the cost limit"
+                    );
+                    self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                }
+            }
+        }
+        // Keep a successful audio report ahead of incomplete generic records with
+        // the same id when the ledger takes the first report in a batch.
+        parsed
+            .reports
+            .sort_by_key(|report| report.source == PriceSource::CostReport);
         let inference = self.price_inference(&parsed.inference).await?;
         parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
@@ -180,13 +235,30 @@ impl Receiver {
             .iter()
             .map(|report| report.request_id.as_str())
             .collect();
-        let callers = ledger::callers_of(&self.pool, &ids)
+        let mut callers = ledger::callers_of(&self.pool, &ids)
             .await
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
-        let unpriced: Vec<UnpricedReport> = reports
-            .iter()
-            .filter_map(|report| {
-                let caller = callers.get(report.request_id.as_str())?;
+        // A committed charge supersedes incomplete records, including on export retries.
+        callers.retain(|_, caller| !caller.charged);
+        let matched = reports.iter().filter_map(|report| {
+            let caller = callers.get(report.request_id.as_str())?;
+            if report.source == PriceSource::Transcription
+                && caller.action.as_deref() != Some("transcribe")
+            {
+                return None;
+            }
+            Some((report, caller))
+        });
+        let unpriced: Vec<UnpricedReport> = matched
+            .clone()
+            .filter_map(|(report, caller)| {
+                // Preserve token metrics for actions billed in other units.
+                if matches!(
+                    caller.action.as_deref(),
+                    Some("speech" | "transcribe" | "infer")
+                ) {
+                    return None;
+                }
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
                     kind: PriceKind::Tokens,
@@ -199,15 +271,13 @@ impl Receiver {
             .record_unpriced(&self.pool, &unpriced, &self.metrics)
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
-        for report in reports {
-            if let Some(caller) = callers.get(report.request_id.as_str()) {
-                self.metrics.count_tokens(
-                    &caller.owners,
-                    &caller.model,
-                    report.input_tokens,
-                    report.output_tokens,
-                );
-            }
+        for (report, caller) in matched {
+            self.metrics.count_tokens(
+                &caller.owners,
+                &caller.model,
+                report.input_tokens,
+                report.output_tokens,
+            );
         }
         Ok(())
     }
@@ -345,6 +415,8 @@ pub struct Parsed {
     /// counts for an inference path, answered with a 2xx status. They are charged a price per
     /// request from the price list.
     pub inference: Vec<String>,
+    /// Only transcription priced from duration carries nanoseconds of audio.
+    pub audio: Vec<(Report, Option<i64>)>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -365,9 +437,66 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.rejected += 1;
             continue;
         }
+        let audio = || Report {
+            request_id: request_id.to_owned(),
+            input_tokens: count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE),
+            output_tokens: count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE),
+            source: PriceSource::PriceList,
+            ..Report::default()
+        };
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE) == Some("/v1/audio/speech") {
+            if successful_status(&record.attributes) {
+                parsed.audio.push((audio(), None));
+            } else {
+                parsed.without_cost += 1;
+            }
+            continue;
+        }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
-        let cost = match cost_attribute(&record.attributes) {
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+            == Some(crate::prices::TRANSCRIPTION_PATH)
+            && !successful_status(&record.attributes)
+        {
+            parsed.without_cost += 1;
+            continue;
+        }
+        let reported = cost_attribute(&record.attributes);
+        // A provider outside the model's catalog entries may report duration with zero cost.
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+            == Some(crate::prices::TRANSCRIPTION_PATH)
+            && successful_status(&record.attributes)
+            && match &reported {
+                Cost::Missing => true,
+                Cost::Text(s) => parse_dollars(s) == Ok(0),
+                Cost::Number(s) => parse_dollars(s) == Ok(0),
+                Cost::Unreadable => false,
+            }
+        {
+            let duration = match numeric_attribute(&record.attributes, "gen_ai.usage.audio_seconds")
+            {
+                Cost::Text(s) => crate::money::parse_limit(s).ok(),
+                Cost::Number(s) => crate::money::parse_limit(&s).ok(),
+                _ => None,
+            };
+            if let Some(duration) = duration {
+                parsed.audio.push((audio(), Some(duration)));
+            } else {
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    parsed.tokens_only.push(Report {
+                        source: PriceSource::Transcription,
+                        ..audio()
+                    });
+                }
+                tracing::error!(
+                    request_id,
+                    "transcription report has neither a cost nor a usable duration"
+                );
+                parsed.rejected += 1;
+            }
+            continue;
+        }
+        let cost = match reported {
             Cost::Text(text) => parse_dollars(text),
             Cost::Number(text) => parse_dollars(&text),
             // A cost that is there but cannot be read is a malformed report, not a model
@@ -397,13 +526,26 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             }
         };
         match cost {
-            Ok(cost_nanos) => parsed.reports.push(Report {
-                request_id: request_id.to_owned(),
-                cost_nanos,
-                input_tokens,
-                output_tokens,
-                source: PriceSource::CostReport,
-            }),
+            Ok(cost_nanos) => {
+                let report = Report {
+                    request_id: request_id.to_owned(),
+                    cost_nanos,
+                    input_tokens,
+                    output_tokens,
+                    source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+                        == Some(crate::prices::TRANSCRIPTION_PATH)
+                    {
+                        PriceSource::Transcription
+                    } else {
+                        PriceSource::CostReport
+                    },
+                };
+                if report.source == PriceSource::Transcription {
+                    parsed.audio.push((report, None));
+                } else {
+                    parsed.reports.push(report);
+                }
+            }
             Err(_) => parsed.rejected += 1,
         }
     }
@@ -413,14 +555,17 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
 /// True if the record is for a KServe inference path and its answer to the caller had a 2xx
 /// status.
 fn is_successful_inference(attributes: &[KeyValue]) -> bool {
-    let path = string_attribute(attributes, PATH_ATTRIBUTE);
+    successful_status(attributes)
+        && string_attribute(attributes, PATH_ATTRIBUTE).and_then(action_for_path)
+            == Some(INFER_ACTION)
+}
+
+fn successful_status(attributes: &[KeyValue]) -> bool {
     let status = attributes
         .iter()
         .find(|attribute| attribute.key == STATUS_ATTRIBUTE)
         .and_then(|attribute| attribute.value.as_ref()?.value.as_ref());
-    let success =
-        matches!(status, Some(any_value::Value::IntValue(code)) if (200..300).contains(code));
-    success && path.and_then(action_for_path) == Some(INFER_ACTION)
+    matches!(status, Some(any_value::Value::IntValue(code)) if (200..300).contains(code))
 }
 
 /// A record's cost attribute, as agentgateway may write it.
@@ -435,10 +580,11 @@ enum Cost<'a> {
 }
 
 fn cost_attribute(attributes: &[KeyValue]) -> Cost<'_> {
-    let Some(attribute) = attributes
-        .iter()
-        .find(|attribute| attribute.key == COST_ATTRIBUTE)
-    else {
+    numeric_attribute(attributes, COST_ATTRIBUTE)
+}
+
+fn numeric_attribute<'a>(attributes: &'a [KeyValue], key: &str) -> Cost<'a> {
+    let Some(attribute) = attributes.iter().find(|attribute| attribute.key == key) else {
         return Cost::Missing;
     };
     match attribute
@@ -567,8 +713,43 @@ mod tests {
                 rejected: 1,
                 tokens_only: Vec::new(),
                 inference: Vec::new(),
+                audio: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn failed_transcriptions_never_charge_a_reported_cost() {
+        for cost in ["0", "0.1"] {
+            let mut failed = passthrough_record(A, crate::prices::TRANSCRIPTION_PATH, 503);
+            failed
+                .attributes
+                .extend(record(None, Some(cost)).attributes);
+            let parsed = parse_records([failed]);
+            assert_eq!(parsed.without_cost, 1);
+            assert!(parsed.reports.is_empty() && parsed.audio.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_successful_speech_is_charged_by_character() {
+        let parsed = parse_records([
+            passthrough_record(A, "/v1/audio/speech", 200),
+            passthrough_record(B, "/v1/audio/speech", 503),
+        ]);
+        assert_eq!(
+            parsed.audio,
+            [(
+                Report {
+                    request_id: A.to_owned(),
+                    source: PriceSource::PriceList,
+                    ..Report::default()
+                },
+                None
+            )]
+        );
+        assert_eq!(parsed.without_cost, 1);
+        assert!(parsed.reports.is_empty());
     }
 
     #[test]

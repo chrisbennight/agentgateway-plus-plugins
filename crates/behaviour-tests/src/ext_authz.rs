@@ -244,7 +244,10 @@ impl ExtAuthzServer {
             checks: Recorder::default(),
             issued_ids: Recorder::default(),
         };
-        let server = Server::builder().add_service(AuthorizationServer::new(service.clone()));
+        let server = Server::builder().add_service(
+            AuthorizationServer::new(service.clone())
+                .max_decoding_message_size(companion::check::service::MAX_CHECK_BYTES),
+        );
         let task = tokio::spawn(async move {
             // The server only stops when the test drops it, so a serve error means checks fail
             // and the test reports that.

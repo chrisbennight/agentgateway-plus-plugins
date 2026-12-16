@@ -82,6 +82,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "mcp_decisions",
         sql: include_str!("migrations/0009_mcp_decisions.sql"),
     },
+    Migration {
+        version: 10,
+        name: "speech_input",
+        sql: include_str!("migrations/0010_speech_input.sql"),
+    },
 ];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose

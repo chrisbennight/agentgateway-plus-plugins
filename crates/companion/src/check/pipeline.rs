@@ -152,6 +152,7 @@ pub trait PolicyStage: Send + Sync + 'static {
 /// What the budget stage decided, and which budgets it read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetDecision {
+    pub audio_rate_nanos: Option<i64>,
     pub verdict: Verdict,
     /// The ids of every budget that applied, when budgets were read. They are recorded with the
     /// decision, and a request's cost is charged to those of its last allowed server check.
@@ -186,6 +187,8 @@ pub struct AuditRecord {
     pub server_label: Option<String>,
     /// The MCP tool called or listed, as its server names it.
     pub tool: Option<String>,
+    pub input_characters: Option<i64>,
+    pub audio_rate_nanos: Option<i64>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -224,6 +227,8 @@ impl AuditRecord {
             point,
             server_label: None,
             tool: None,
+            input_characters: None,
+            audio_rate_nanos: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,
@@ -300,6 +305,15 @@ where
 {
     /// Runs one check made at `now`.
     pub async fn check(&self, input: &CheckInput, now: SystemTime) -> Outcome {
+        self.check_request(input, now, Ok(None)).await
+    }
+
+    pub(super) async fn check_request(
+        &self,
+        input: &CheckInput,
+        now: SystemTime,
+        request: Result<Option<super::service::Upload>, ()>,
+    ) -> Outcome {
         let mut record = AuditRecord::new(
             now,
             match input.point {
@@ -308,11 +322,12 @@ where
             },
             &input.path,
         );
+        record.input_characters = input.input_characters;
         record.server_label = match &input.point {
             Point::Gateway => None,
             Point::Server { label } => Some(label.clone()),
         };
-        let (answer, failed_stage) = match self.decide(input, now, &mut record).await {
+        let (answer, failed_stage) = match self.decide(input, now, &mut record, request).await {
             Ok(answer) => (answer, None),
             Err(StageFailure { stage, error }) => {
                 tracing::warn!(
@@ -370,6 +385,7 @@ where
         input: &CheckInput,
         now: SystemTime,
         record: &mut AuditRecord,
+        request: Result<Option<super::service::Upload>, ()>,
     ) -> Result<Answer, StageFailure> {
         match &input.point {
             Point::Gateway => {
@@ -401,6 +417,30 @@ where
             Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
         record.name_caller(&caller);
+
+        // Do not scan an upload for a caller who has not passed identity checks.
+        let mut upload;
+        let input = if input.needs_upload() {
+            if let Some(refusal) = blocked {
+                return Ok(Answer::Refuse(refusal));
+            }
+            upload = input.clone();
+            upload.model = match request {
+                Err(()) => {
+                    return Ok(Answer::Refuse(Refusal::new(
+                        503,
+                        "upload_capacity",
+                        "Upload capacity reached. Try later.",
+                        "upload capacity reached",
+                    )));
+                }
+                Ok(Some(raw)) if !input.body_too_large => super::service::upload_model(raw).await,
+                _ => None,
+            };
+            &upload
+        } else {
+            input
+        };
 
         // Routed before a blocked caller is refused, so that refusal also records the model and
         // group asked for.
@@ -442,6 +482,7 @@ where
             .check(&caller, &target, now)
             .await
             .map_err(failure(Stage::Budget))?;
+        record.audio_rate_nanos = budgets.audio_rate_nanos;
         record.budget_ids = budgets.budget_ids;
         if let Verdict::Refuse(refusal) = budgets.verdict {
             return Ok(Answer::Refuse(refusal));
@@ -598,6 +639,7 @@ mod tests {
             _now: SystemTime,
         ) -> Result<BudgetDecision, Error> {
             Ok(BudgetDecision {
+                audio_rate_nanos: None,
                 verdict: self.verdict()?,
                 budget_ids: Some(vec![3, 5]),
             })
@@ -641,6 +683,7 @@ mod tests {
             request_id: Some("chosen-by-the-caller".to_owned()),
             model: model.map(str::to_owned),
             body_too_large: false,
+            input_characters: None,
             routed_model: None,
             token: None,
             api_key: None,

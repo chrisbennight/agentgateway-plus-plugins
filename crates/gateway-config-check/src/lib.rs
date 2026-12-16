@@ -57,7 +57,7 @@
 //! agentgateway never loads a file the check has not seen (the Compose stack does this).
 //!
 //! Each problem names the setting by its path in the file, such as
-//! `gateways.default.extAuthz.failureMode`, and never repeats the value written there.
+//! `gateways.default.extAuthz.conditional[0].failureMode`, and never repeats the value written there.
 //!
 //! It deliberately does not run `agentgateway --validate-only`: that also refuses the usual
 //! `$schema` editor comment, and it reads secret files and fetches signing keys over the network,
@@ -76,7 +76,7 @@ pub use prices::check_prices;
 /// One broken rule: the setting's path in the file and what is wrong with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    /// Where in the file, such as `gateways.default.extAuthz.failureMode`.
+    /// Where in the file, such as `gateways.default.extAuthz.conditional[0].failureMode`.
     pub setting: String,
     /// The rule it breaks, in a sentence.
     pub rule: String,
@@ -157,7 +157,12 @@ pub fn check(text: &str, companion_check: &str) -> Vec<Problem> {
     check_body_limit(root, &mut problems);
     // The companion service's HTTP routes are on the same host as its check, on another port.
     let companion_host = host_name(Some(companion_check));
-    check_gateways(root, companion_host.as_deref(), &mut problems);
+    check_gateways(
+        root,
+        companion_check,
+        companion_host.as_deref(),
+        &mut problems,
+    );
     check_routes(
         &root["routes"],
         "routes",
@@ -311,7 +316,12 @@ fn walk(
                             .to_owned(),
                     ));
                 }
+                let gateway_policy = name == "extAuthz"
+                    && path.len() == 3
+                    && path[0] == "gateways"
+                    && !value["conditional"].is_badvalue();
                 if name == "extAuthz"
+                    && !gateway_policy
                     && matches!(value, Yaml::Hash(_))
                     && value["host"].as_str() != Some(companion_check)
                 {
@@ -322,7 +332,7 @@ fn walk(
                             .to_owned(),
                     ));
                 }
-                if name == "extAuthz" && matches!(value, Yaml::Hash(_)) {
+                if name == "extAuthz" && !gateway_policy && matches!(value, Yaml::Hash(_)) {
                     check_identity_metadata(value, &here, problems);
                 }
                 if name == "mcpGuardrails" {
@@ -846,8 +856,7 @@ fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>
 /// The gateway check's model entry: the model from the body, or, when the body is larger than the
 /// gateway holds before choosing a route (`request.body` is then left out), a mark that the
 /// companion service refuses with 413.
-const GATEWAY_MODEL_EXPRESSION: &str =
-    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}";
+const GATEWAY_MODEL_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}";
 
 /// The server check's model entry: agentgateway's own parsed model, or for KServe, which names
 /// the model in the path `/v2/models/{name}/...`, that path segment. Either way it is read from
@@ -901,7 +910,12 @@ fn check_admin_address(root: &Yaml, problems: &mut Vec<Problem>) {
 
 /// Checks each gateway's sign-in and gateway check, and each gateway's own routes.
 /// `companion_host` is the companion service's host name.
-fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<Problem>) {
+fn check_gateways(
+    root: &Yaml,
+    companion_check: &str,
+    companion_host: Option<&str>,
+    problems: &mut Vec<Problem>,
+) {
     let Yaml::Hash(gateways) = &root["gateways"] else {
         problems.push(problem(
             "gateways",
@@ -963,24 +977,103 @@ fn check_gateways(root: &Yaml, companion_host: Option<&str>, problems: &mut Vec<
             }
         }
         check_api_keys(&gateway["apiKey"], &format!("{base}.apiKey"), problems);
-        let check = &gateway["extAuthz"];
-        if matches!(check, Yaml::Hash(_)) {
-            require_timeout(check, &format!("{base}.extAuthz"), problems);
-            require_context(
-                check,
-                &format!("{base}.extAuthz"),
-                "check",
-                Some("gateway"),
-                problems,
-            );
-            let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
-            if model.as_str() != Some(GATEWAY_MODEL_EXPRESSION) {
+        let policy = &gateway["extAuthz"];
+        let check = if let Some(entries) = policy["conditional"].as_vec() {
+            let location = format!("{base}.extAuthz");
+            let [upload, fallback] = entries.as_slice() else {
                 problems.push(problem(
-                    &format!("{base}.extAuthz.protocol.grpc.metadata.{MODEL_METADATA}"),
-                    format!(
-                        "must be exactly `{GATEWAY_MODEL_EXPRESSION}`, so a body over the size \
-                         limit is refused with 413"
-                    ),
+                    &location,
+                    "expected an upload check and an unconditional fallback".into(),
+                ));
+                continue;
+            };
+            let body = &upload["includeRequestBody"];
+            if policy.as_hash().map(|map| map.len()) != Some(1)
+                || upload["condition"].as_str()
+                    != Some(
+                        "(jwt != null || apiKey != null) && request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
+                    )
+                || !fallback["condition"].is_badvalue()
+                || !fallback["includeRequestBody"].is_badvalue()
+                || body["maxRequestBytes"].as_i64()
+                    != root["frontendPolicies"]["http"]["maxBufferSize"].as_i64()
+                || body["maxRequestBytes"]
+                    .as_i64()
+                    .is_none_or(|n| !(1..=16777216).contains(&n))
+                || body["packAsBytes"].as_bool() != Some(true)
+                || body["allowPartialMessage"].as_bool() != Some(false)
+                || upload["protocol"] != fallback["protocol"]
+                || upload["policies"] != fallback["policies"]
+            {
+                problems.push(problem(&location, "use the complete multipart check with maxRequestBytes equal to maxBufferSize (at most 16 MiB) and the same authorization protocol for all other requests".into()));
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let location = format!("{location}.conditional[{index}]");
+                if entry.as_hash().is_none_or(|map| {
+                    map.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            Some(
+                                "condition"
+                                    | "host"
+                                    | "policies"
+                                    | "protocol"
+                                    | "failureMode"
+                                    | "includeRequestBody"
+                                    | "cache"
+                            )
+                        )
+                    })
+                }) {
+                    problems.push(problem(
+                        &location,
+                        "unsupported conditional authorization setting".into(),
+                    ));
+                }
+                if entry["host"].as_str() != Some(companion_check) {
+                    problems.push(problem(
+                        &format!("{location}.host"),
+                        "must call the companion service".into(),
+                    ));
+                }
+                if !entry["cache"].is_badvalue() {
+                    problems.push(problem(
+                        &format!("{location}.cache"),
+                        "cannot cache authorization decisions".into(),
+                    ));
+                }
+            }
+            check_identity_metadata(upload, &format!("{location}.conditional[0]"), problems);
+            upload
+        } else {
+            // Older deployments without audio may use the original metadata-only policy.
+            if !policy["conditional"].is_badvalue() || !policy["includeRequestBody"].is_badvalue() {
+                problems.push(problem(
+                    &format!("{base}.extAuthz"),
+                    "body forwarding requires conditional authorization".into(),
+                ));
+            }
+            policy
+        };
+        if matches!(check, Yaml::Hash(_)) {
+            let (location, expression) = if policy["conditional"].is_badvalue() {
+                (
+                    format!("{base}.extAuthz"),
+                    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+                )
+            } else {
+                (
+                    format!("{base}.extAuthz.conditional[0]"),
+                    GATEWAY_MODEL_EXPRESSION,
+                )
+            };
+            require_timeout(check, &location, problems);
+            require_context(check, &location, "check", Some("gateway"), problems);
+            let model = &check["protocol"]["grpc"]["metadata"][MODEL_METADATA];
+            if model.as_str() != Some(expression) {
+                problems.push(problem(
+                    &format!("{location}.protocol.grpc.metadata.{MODEL_METADATA}"),
+                    format!("must be exactly `{expression}` to preserve routing and size checks"),
                 ));
             }
         } else {
@@ -1246,8 +1339,82 @@ mod tests {
     }
 
     #[test]
+    fn legacy_metadata_only_policy_cannot_forward_bodies() {
+        let start = EXAMPLE.find("      conditional:").expect("conditional");
+        let host = EXAMPLE[start..]
+            .find("        host: companion:9000")
+            .expect("upload host")
+            + start;
+        let fallback = EXAMPLE[host..]
+            .find("      - host: companion:9000")
+            .expect("fallback")
+            + host;
+        let end = EXAMPLE[fallback..]
+            .find("      # No `cache`")
+            .expect("end of policy")
+            + fallback;
+        let direct = format!(
+            "{}{}{}",
+            &EXAMPLE[..start],
+            &EXAMPLE[host..fallback],
+            &EXAMPLE[end..]
+        )
+        .replace(
+            GATEWAY_MODEL_EXPRESSION,
+            "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+        );
+        assert!(settings(&direct).is_empty());
+        let unsafe_body = direct.replacen(
+            "        host: companion:9000",
+            "        includeRequestBody: {}\n        host: companion:9000",
+            1,
+        );
+        assert!(!settings(&unsafe_body).is_empty());
+    }
+
+    #[test]
+    fn multipart_requires_complete_bytes_and_an_unconditional_fallback() {
+        let larger = edit("maxBufferSize: 16777216", "maxBufferSize: 33554432", 0);
+        assert!(!settings(&larger).is_empty());
+        assert!(
+            !settings(&larger.replace("maxRequestBytes: 16777216", "maxRequestBytes: 33554432"))
+                .is_empty()
+        );
+        assert!(
+            settings(
+                &edit("maxBufferSize: 16777216", "maxBufferSize: 8388608", 0)
+                    .replace("maxRequestBytes: 16777216", "maxRequestBytes: 8388608")
+            )
+            .is_empty()
+        );
+        assert!(
+            settings(&edit(
+                "      - host: companion:9000",
+                "      - host: elsewhere:9000",
+                0
+            ))
+            .contains(&"gateways.default.extAuthz.conditional[1].host".to_owned())
+        );
+        for (from, to) in [
+            ("allowPartialMessage: false", "allowPartialMessage: true"),
+            ("maxRequestBytes: 16777216", "maxRequestBytes: 123"),
+            ("packAsBytes: true", "packAsBytes: false"),
+            (
+                "      - host: companion:9000",
+                "      - condition: 'false'\n        host: companion:9000",
+            ),
+            (
+                "      - host: companion:9000",
+                "      - host: elsewhere:9000",
+            ),
+        ] {
+            assert!(!settings(&edit(from, to, 0)).is_empty(), "{from}");
+        }
+    }
+
+    #[test]
     fn each_forbidden_setting_is_refused_by_name() {
-        let gateway_check = "    extAuthz:\n      host: companion:9000\n      # Refuse";
+        let gateway_check = "    extAuthz:\n      conditional:\n      - condition:";
         let cases = [
             // No explicit body size limit.
             (
@@ -1261,7 +1428,7 @@ mod tests {
                     "            agw-plus-removed: \"has(request.body)",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus",
             ),
             // A server check whose model is the routed model header, not agentgateway's own.
             (
@@ -1275,16 +1442,16 @@ mod tests {
             // A gateway check model entry that does not mark a body over the limit.
             (
                 edit(
-                    "has(request.body) ? {'model': json(request.body).model} : {'bodyTooLarge': true}",
+                    "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}",
                     "{'model': json(request.body).model}",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus",
             ),
             // A gateway check that allows requests when the companion service fails.
             (
                 edit("failureMode: deny", "failureMode: allow", 0),
-                "gateways.default.extAuthz.failureMode",
+                "gateways.default.extAuthz.conditional[0].failureMode",
             ),
             // A server check that allows requests on failure.
             (
@@ -1294,17 +1461,17 @@ mod tests {
             // A decision cache on the gateway check.
             (
                 edit(
-                    "      failureMode: deny\n      policies: &check-timeout",
-                    "      failureMode: deny\n      cache: {}\n      policies: &check-timeout",
+                    "        failureMode: deny\n        policies: &check-timeout",
+                    "        failureMode: deny\n        cache: {}\n        policies: &check-timeout",
                     0,
                 ),
-                "gateways.default.extAuthz.cache",
+                "gateways.default.extAuthz.conditional[0].cache",
             ),
             // No gateway check.
             (
                 edit(
                     gateway_check,
-                    "    extAuthzRemoved:\n      host: companion:9000\n      # Refuse",
+                    "    extAuthzRemoved:\n      conditional:\n      - condition:",
                     0,
                 ),
                 "gateways.default.extAuthz",
@@ -1312,7 +1479,7 @@ mod tests {
             // No timeout on the gateway check.
             (
                 edit("requestTimeout: 300ms", "otherTimeout: 300ms", 0),
-                "gateways.default.extAuthz.policies.http.requestTimeout",
+                "gateways.default.extAuthz.conditional[0].policies.http.requestTimeout",
             ),
             // A model server without its server check.
             (
@@ -1360,7 +1527,7 @@ mod tests {
                     "agw-plus-token: &token-entry \"{'claims': {'sub': request.headers['x-user']}}\"",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.metadata.agw-plus-token",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.metadata.agw-plus-token",
             ),
             // A server check sending an entry the companion service does not read.
             (
@@ -1396,25 +1563,25 @@ mod tests {
                     "context: {server: general-primary}",
                     0,
                 ),
-                "gateways.default.extAuthz.protocol.grpc.context",
+                "gateways.default.extAuthz.conditional[0].protocol.grpc.context",
             ),
             // A gateway check sent somewhere other than the companion service.
             (
                 edit(
-                    gateway_check,
-                    &gateway_check.replace("companion:9000", "other:9000"),
+                    "        host: companion:9000",
+                    "        host: other:9000",
                     0,
                 ),
-                "gateways.default.extAuthz.host",
+                "gateways.default.extAuthz.conditional[0].host",
             ),
             // A gateway check sent to the companion service's host but not its check port.
             (
                 edit(
-                    gateway_check,
-                    &gateway_check.replace("companion:9000", "companion:9100"),
+                    "        host: companion:9000",
+                    "        host: companion:9100",
                     0,
                 ),
-                "gateways.default.extAuthz.host",
+                "gateways.default.extAuthz.conditional[0].host",
             ),
             // A server check sent somewhere other than the companion service.
             (
@@ -2010,7 +2177,7 @@ mod tests {
         // The example's checks and plain backend do not call the companion service there.
         let found = settings_for(EXAMPLE, "authz.internal:9000");
         for setting in [
-            "gateways.default.extAuthz.host",
+            "gateways.default.extAuthz.conditional[0].host",
             "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz.host",
             "routes[3].backends[0].ai.groups[1].providers[0].policies.extAuthz.host",
             "routes[0].backends[0].host",

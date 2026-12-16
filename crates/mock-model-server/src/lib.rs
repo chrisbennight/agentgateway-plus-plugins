@@ -58,6 +58,14 @@ pub fn reply(method: &Method, path: &str, body: &[u8], listed_models: &[String])
             return chat_completion_stream(model);
         }
         Json(chat_completion(model)).into_response()
+    } else if path.ends_with("/audio/speech") {
+        (
+            [(axum::http::header::CONTENT_TYPE, "audio/mpeg")],
+            b"ID3mock".as_slice(),
+        )
+            .into_response()
+    } else if path.ends_with("/audio/transcriptions") {
+        Json(json!({"text":"Hello", "usage":{"type":"duration", "seconds": 12}})).into_response()
     } else if path.ends_with("/embeddings") {
         Json(embeddings(model)).into_response()
     } else if path.ends_with("/responses") {

@@ -16,6 +16,8 @@ fn record(index: usize) -> AuditRecord {
         point: "server",
         server_label: Some("a-primary".to_owned()),
         tool: None,
+        input_characters: None,
+        audio_rate_nanos: None,
         action: Some("chat"),
         caller_kind: Some("token"),
         user: Some("https://issuer#alice".to_owned()),

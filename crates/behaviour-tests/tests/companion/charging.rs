@@ -767,3 +767,104 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
         assert!(metrics.contains(line), "{line} missing from\n{metrics}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
+    let database = Database::migrated().await;
+    let client = database.pool.get().await.expect("connection");
+    for (index, action, rate) in [
+        (1, "speech", 1_000_000_i64),
+        (2, "transcribe", 6000000),
+        (3, "chat", 0),
+    ] {
+        client.execute("INSERT INTO audit_log
+            (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, input_characters, audio_rate_nanos)
+            VALUES (now(), $1, 'gateway', NULL, 'alice', 'voice', $2, true, 200, 'test', CASE WHEN $2 = 'speech' THEN 10000001 END, NULL),
+                   (now(), $1, 'server', 'primary', 'alice', 'voice', $2, true, 200, 'test', NULL, NULLIF($3::bigint,0))",
+            &[&id(index), &action, &rate]).await.expect("record approvals");
+    }
+    drop(client);
+    let receiver = Receiver {
+        pool: database.pool.clone(),
+        metrics: Arc::new(Metrics::default()),
+        zone: Zone::utc(),
+        prices: Arc::new(companion::prices::Prices::none()),
+    };
+    receiver
+        .export(tonic::Request::new(export(vec![
+            record(Some(&id(1)), Some("0")),
+            record(Some(&id(2)), Some("0.01")),
+        ])))
+        .await
+        .expect("ignore incomplete audio reports");
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            passthrough_record(&id(3), "/v1/audio/transcriptions", 200),
+            99,
+            99,
+        )])))
+        .await
+        .expect("ignore unrelated audio tokens");
+    let mut wrong_path = passthrough_record(&id(3), "/v1/audio/transcriptions", 200);
+    wrong_path
+        .attributes
+        .extend(record(None, Some("0.1")).attributes);
+    receiver
+        .export(tonic::Request::new(export(vec![
+            record(Some(&id(3)), Some("0.005")),
+            wrong_path,
+        ])))
+        .await
+        .expect("match the approved action before deduplication");
+    let mut transcription = passthrough_record(&id(2), "/v1/audio/transcriptions", 200);
+    transcription
+        .attributes
+        .extend(record(None, Some("0")).attributes);
+    transcription.attributes.push(KeyValue {
+        key: "gen_ai.usage.audio_seconds".into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::DoubleValue(12.5)),
+        }),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        receiver
+            .export(tonic::Request::new(export(vec![
+                record(Some(&id(1)), Some("0")),
+                record(Some(&id(2)), Some("0")),
+                with_tokens(record(Some(&id(2)), None), 1, 2),
+                with_tokens(
+                    passthrough_record(&id(2), "/v1/audio/transcriptions", 200),
+                    3,
+                    4,
+                ),
+                passthrough_record(&id(1), "/v1/audio/speech", 200),
+                with_tokens(transcription.clone(), 3, 5),
+            ])))
+            .await
+            .expect("charge audio");
+    }
+    let client = database.pool.get().await.expect("connection");
+    let costs: Vec<i64> = client
+        .query("SELECT cost_nanos FROM charges ORDER BY request_id", &[])
+        .await
+        .expect("charges")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(costs, [10_000_001_000_000, 1_250_000, 5_000_000]);
+    let metrics = receiver.metrics.encode().expect("metrics");
+    for value in [
+        r#"model="voice",kind="input"} 3"#,
+        r#"model="voice",kind="output"} 5"#,
+    ] {
+        assert!(metrics.contains(value), "{value} missing from {metrics}");
+    }
+    assert!(
+        client
+            .query("SELECT model FROM unpriced_models", &[])
+            .await
+            .expect("missing prices")
+            .is_empty()
+    );
+}

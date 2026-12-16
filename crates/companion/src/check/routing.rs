@@ -12,10 +12,10 @@
 //!   is refused.
 //! - A request to any other path is refused unless the path is one of the model APIs the
 //!   policies have an action for ([`action_for_path`]): chat completions, the Responses API,
-//!   embeddings, Anthropic messages, and KServe's inference, model metadata, and readiness paths. The group routes match
+//!   embeddings, Anthropic messages, speech, transcription and KServe's inference, model metadata, and readiness paths. The group routes match
 //!   every path under `/v1/` and `/v2/`, and agentgateway reads a path it has no API type for as a
 //!   chat completion, so without this rule a request to an API this deployment does not support
-//!   (images, audio, files, and so on) could reach a server group. This holds
+//!   (images, audio translations, files, and so on) could reach a server group. This holds
 //!   whichever policy the settings choose.
 //! - A request whose body is larger than agentgateway holds before choosing a route
 //!   (`frontendPolicies.http.maxBufferSize`, the deployment's one body size limit) is refused with
@@ -94,6 +94,14 @@ impl ModelRouting {
         // never reach a server group, so whatever the body says, the routing headers go.
         if PATHS_WITHOUT_A_MODEL.contains(&path) {
             return Route::WithoutModel;
+        }
+        if path == "/v1/audio/speech" && check.input_characters.is_none() {
+            return Route::Refuse(Refusal::new(
+                400,
+                "invalid_input",
+                "Speech needs a nonempty input string.",
+                "missing speech input",
+            ));
         }
         if action_for_path(path).is_none() {
             return Route::Refuse(Refusal::new(
@@ -204,6 +212,7 @@ mod tests {
             request_id: None,
             model: model.map(str::to_owned),
             body_too_large: false,
+            input_characters: None,
             // The gateway check routed on the same model, unless a test says otherwise.
             routed_model: model.map(str::to_owned),
             token: None,
@@ -288,8 +297,6 @@ mod tests {
         for path in [
             "/v1/images/generations",
             "/v1/images/edits",
-            "/v1/audio/speech",
-            "/v1/audio/transcriptions",
             "/v1/responses/compact",
             "/v1/completions",
             "/v1/moderations",

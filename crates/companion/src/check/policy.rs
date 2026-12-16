@@ -21,7 +21,7 @@
 //!   (possibly empty).
 //! - **Action**, from the request path (see [`action_for_path`]): `/v1/chat/completions` is
 //!   `chat`, `/v1/responses` (the Responses API) is `responses`, `/v1/embeddings` is
-//!   `embeddings`, `/v1/messages` is `messages`, a KServe inference
+//!   `embeddings`, audio uses `speech` or `transcribe`, `/v1/messages` is `messages`, a KServe inference
 //!   call (`/v2/models/{name}/infer`, optionally with `/versions/{version}` before `infer`) is
 //!   `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}` and
 //!   `/v2/models/{name}/ready`, with the same optional version) are `list`, because they only
@@ -422,6 +422,8 @@ pub fn action_for_path(path: &str) -> Option<&'static str> {
     match path {
         "/v1/chat/completions" => Some("chat"),
         "/v1/responses" => Some("responses"),
+        "/v1/audio/speech" => Some("speech"),
+        "/v1/audio/transcriptions" => Some("transcribe"),
         "/v1/embeddings" => Some("embeddings"),
         "/v1/messages" => Some("messages"),
         _ => kserve_action(path),

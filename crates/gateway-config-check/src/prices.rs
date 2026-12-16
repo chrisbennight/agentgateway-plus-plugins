@@ -372,25 +372,25 @@ mod tests {
             ),
             (
                 EXAMPLE.replace(
-                    "{input: \"0.02\", output: \"0\"}",
-                    "{input: \"0.02\", output: \"0\", cacheRead: \"0.01\"}",
+                    "{input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\"}",
+                    "{input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\", cacheRead: \"0.01\"}",
                 ),
                 format!("{MODELS}.general-embed.rates.cacheRead"),
             ),
             (
                 EXAMPLE.replace(
-                    "{input: \"0.02\", output: \"0\"}",
-                    "{input: \"0.02\", output: \"0\", perPage: \"0.01\"}",
+                    "{input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\"}",
+                    "{input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\", perPage: \"0.01\"}",
                 ),
                 format!("{MODELS}.general-embed.rates.perPage"),
             ),
             (
-                EXAMPLE.replace("{input: \"0.02\", output: \"0\"}", "{input: \"0.02\"}"),
+                EXAMPLE.replace("{input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\"}", "{input: \"0.02\"}"),
                 format!("{MODELS}.general-embed.rates.output"),
             ),
             (
                 EXAMPLE.replace(
-                    "            general-embed:\n              rates: {input: \"0.02\", output: \"0\"}\n              tiers: *no-built-in-tiers\n",
+                    "            general-embed:\n              rates: {input: \"0.02\", output: \"0\", perAudioMinute: \"0.006\"}\n              tiers: *no-built-in-tiers\n",
                     "",
                 ),
                 format!("{MODELS}.general-embed"),
@@ -502,7 +502,7 @@ mod tests {
         assert_ne!(config, EXAMPLE);
         assert_eq!(settings(&config, &list), Vec::<String>::new());
         // A different minute rate, and one the price list does not have.
-        let other = config.replace("perAudioMinute: \"0.006\"", "perAudioMinute: \"0.007\"");
+        let other = config.replacen("perAudioMinute: \"0.006\"", "perAudioMinute: \"0.007\"", 1);
         assert_eq!(
             settings(&other, &list),
             vec![format!("{MODELS}.general-chat.rates.perAudioMinute")]

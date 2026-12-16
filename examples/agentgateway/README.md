@@ -17,7 +17,8 @@ server group"), and every setting the project relies on is explained by a commen
   when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
   as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 300 ms
-  timeout, the default failure mode (refuse), and no decision cache. Its metadata carries the
+  timeout. Multipart transcription sends the full upload up to 16 MiB. Speech sends the input
+  text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
@@ -36,7 +37,7 @@ server group"), and every setting the project relies on is explained by a commen
   Each route retries 500, 502, 503, and 504 with `attempts: 2`. Where a route has a fallback
   priority group (`general`, `kserve-fraud`), a failing server fails over within the request; the
   single-server `premium` route only retries the same server. The OpenAI-style routes map each API path to its type in `policies.ai.routes`
-  (chat completions, the Responses API, embeddings, and Anthropic messages; agentgateway
+  (chat completions, the Responses API, speech, transcription, embeddings, and Anthropic messages; agentgateway
   translates the Responses API and Anthropic messages to chat completions for these servers; the
   gateway check refuses every other path before a route is chosen); the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
@@ -46,7 +47,7 @@ server group"), and every setting the project relies on is explained by a commen
   `transformations` policy that turns a failed exchange into a JSON error saying whether the
   identity provider refused it or could not be reached. See [Configure token exchange with
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
-- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the one request body size
+- **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the general request body size
   limit: the gateway check sees the model in every accepted body, and a larger body is refused
   with 413; access log export over OpenTelemetry, which carries the cost,
   token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by

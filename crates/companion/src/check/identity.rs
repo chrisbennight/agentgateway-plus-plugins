@@ -403,6 +403,7 @@ mod tests {
             request_id: None,
             model: None,
             body_too_large: false,
+            input_characters: None,
             routed_model: None,
             token: token.map(|(claims, token_type)| Token {
                 claims: object(claims),

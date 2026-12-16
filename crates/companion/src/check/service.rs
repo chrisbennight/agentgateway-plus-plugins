@@ -19,6 +19,9 @@ use crate::check::pipeline::{
 };
 use crate::metrics::{Metrics, Stage};
 
+/// Allow a 16 MiB upload plus space for headers and the authorization message.
+pub const MAX_CHECK_BYTES: usize = 17 * 1024 * 1024;
+
 /// Checks slower than this are logged, to explain slow answers.
 const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -26,11 +29,16 @@ const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct CheckService<I, P, B, A> {
     pipeline: Arc<Pipeline<I, P, B, A>>,
     metrics: Arc<Metrics>,
+    upload_bytes: tokio::sync::Semaphore,
 }
 
 impl<I, P, B, A> CheckService<I, P, B, A> {
     pub fn new(pipeline: Arc<Pipeline<I, P, B, A>>, metrics: Arc<Metrics>) -> Self {
-        Self { pipeline, metrics }
+        Self {
+            pipeline,
+            metrics,
+            upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
+        }
     }
 
     /// The service, ready to add to a tonic server.
@@ -38,7 +46,7 @@ impl<I, P, B, A> CheckService<I, P, B, A> {
     where
         Self: Authorization,
     {
-        AuthorizationServer::new(self)
+        AuthorizationServer::new(self).max_decoding_message_size(MAX_CHECK_BYTES)
     }
 }
 
@@ -67,7 +75,29 @@ where
                 ))));
             }
         };
-        let outcome = self.pipeline.check(&input, SystemTime::now()).await;
+        let mut upload = input
+            .needs_upload()
+            .then_some(request.into_inner())
+            .and_then(Upload::read);
+        // Never wait for capacity with an upload in memory. Drop excess bytes before
+        // identity lookup and pass the refusal through the usual audit path.
+        let permit = upload
+            .as_ref()
+            .map(|body| {
+                self.upload_bytes
+                    .try_acquire_many(u32::try_from(body.bytes.len()).unwrap_or(u32::MAX))
+            })
+            .transpose();
+        let upload = if permit.is_err() {
+            drop(upload.take());
+            Err(())
+        } else {
+            Ok(upload)
+        };
+        let outcome = self
+            .pipeline
+            .check_request(&input, SystemTime::now(), upload)
+            .await;
         let elapsed = started.elapsed();
         if let Some(stage) = outcome.failed_stage {
             self.metrics.count_stage_error(stage);
@@ -86,6 +116,55 @@ where
             Answer::Refuse(refusal) => denied(refusal),
         }))
     }
+}
+
+pub(super) struct Upload {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Upload {
+    fn read(request: CheckRequest) -> Option<Self> {
+        let mut http = request.attributes?.request?.http?;
+        if http.raw_body.is_empty() {
+            return None;
+        }
+        Some(Self {
+            content_type: http.headers.remove("content-type")?,
+            bytes: http.raw_body,
+        })
+    }
+}
+
+/// Read only the model from the entire upload, including fields after the file.
+/// Invalid or ambiguous forms leave the request without a routable model.
+pub(super) async fn upload_model(request: Upload) -> Option<String> {
+    parse_model(&request.content_type, request.bytes).await
+}
+
+async fn parse_model(content_type: &str, body: Vec<u8>) -> Option<String> {
+    let boundary = multer::parse_boundary(content_type).ok()?;
+    let stream = axum::body::Body::from(body).into_data_stream();
+    let limits = multer::SizeLimit::new().for_field("model", crate::config::MAX_NAME_BYTES as u64);
+    let mut form = multer::Multipart::with_constraints(
+        stream,
+        boundary,
+        multer::Constraints::new().size_limit(limits),
+    );
+    let mut model = None;
+    while let Some(field) = form.next_field().await.ok()? {
+        if field.name() == Some("model") {
+            if model.is_some() || field.file_name().is_some() {
+                return None;
+            }
+            let value = field.bytes().await.ok()?;
+            if value.len() > crate::config::MAX_NAME_BYTES {
+                return None;
+            }
+            model = Some(std::str::from_utf8(&value).ok()?.to_owned());
+        }
+    }
+    model
 }
 
 /// An allowing answer that sets `set` (replacing any value the caller sent) and removes `remove`.
@@ -135,4 +214,32 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
             option
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_model;
+
+    #[tokio::test]
+    async fn multipart_needs_one_unambiguous_model() {
+        let content = "multipart/form-data; boundary=example";
+        let field = "--example\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nvoice\r\n";
+        let end = "--example--\r\n";
+        let body = format!("{field}{end}").into_bytes();
+        assert_eq!(
+            parse_model(content, body.clone()).await.as_deref(),
+            Some("voice")
+        );
+        assert!(parse_model("application/json", body).await.is_none());
+        assert!(
+            parse_model(content, format!("{field}{field}{end}").into_bytes())
+                .await
+                .is_none()
+        );
+        assert!(
+            parse_model(content, field.as_bytes().to_vec())
+                .await
+                .is_none()
+        );
+    }
 }

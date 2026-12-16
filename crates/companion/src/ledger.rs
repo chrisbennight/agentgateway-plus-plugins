@@ -310,12 +310,14 @@ impl BudgetStage for LedgerBudgets {
             .and_then(|model| self.prices.refusal(model, kind))
         {
             return Ok(BudgetDecision {
+                audio_rate_nanos: None,
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
             });
         }
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
+                audio_rate_nanos: None,
                 verdict: Verdict::Allow,
                 budget_ids: None,
             });
@@ -328,6 +330,9 @@ impl BudgetStage for LedgerBudgets {
             .filter(|budget| budget.used_up())
             .max_by_key(|budget| budget.period_end);
         Ok(BudgetDecision {
+            audio_rate_nanos: target
+                .model
+                .and_then(|model| self.prices.audio_rate_nanos(model, kind)),
             verdict: match blocking {
                 None => Verdict::Allow,
                 Some(budget) => Verdict::Refuse(used_up(budget, now, &self.zone)),
@@ -384,6 +389,8 @@ pub enum PriceSource {
     /// The cost agentgateway reported, which its cost metric also counts.
     #[default]
     CostReport,
+    /// A positive cost reported for a successful transcription.
+    Transcription,
     /// A price per request from our price list, for a call agentgateway reports no cost for
     /// (KServe inference). agentgateway's cost metric does not count it, so the comparison with
     /// that metric leaves it out.
@@ -394,7 +401,7 @@ impl PriceSource {
     /// The name stored in `charges.price_source`.
     pub fn stored(self) -> &'static str {
         match self {
-            Self::CostReport => "cost_report",
+            Self::Transcription | Self::CostReport => "cost_report",
             Self::PriceList => "price_list",
         }
     }
@@ -444,11 +451,15 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
                      AS t(request_id, cost_nanos, price_source)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos, i.price_source, a.recorded_at, a.user_id,
+                 SELECT i.request_id, i.cost_nanos,
+                        CASE WHEN i.price_source = 'transcription' THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
                         a.team_id, a.org_id, a.model, s.budget_ids, s.price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+                  AND CASE WHEN a.action = 'speech' THEN i.price_source = 'price_list'
+                           WHEN a.action = 'transcribe' THEN i.price_source IN ('price_list','transcription')
+                           ELSE i.price_source <> 'transcription' END
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
@@ -493,7 +504,10 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
     let sources: Vec<&str> = distinct
         .values()
-        .map(|report| report.source.stored())
+        .map(|report| match report.source {
+            PriceSource::Transcription => "transcription",
+            source => source.stored(),
+        })
         .collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
@@ -658,10 +672,11 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action
+            s.price_version, a.action, a.input_characters, s.audio_rate_nanos,
+            EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
      FROM audit_log a
      JOIN LATERAL (
-         SELECT price_version FROM audit_log
+         SELECT price_version, audio_rate_nanos FROM audit_log
          WHERE request_id = a.request_id AND point = 'server' AND allowed
          ORDER BY id DESC LIMIT 1
      ) s ON true
@@ -672,6 +687,9 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
+    pub charged: bool,
+    pub audio_rate_nanos: Option<i64>,
+    pub input_characters: Option<i64>,
     pub owners: Owners,
     pub model: Option<String>,
     pub action: Option<String>,
@@ -690,6 +708,7 @@ pub async fn callers_of(
     let mut callers = HashMap::with_capacity(rows.len());
     for row in &rows {
         let caller = RequestCaller {
+            charged: row.try_get("charged")?,
             owners: Owners {
                 user: row.try_get(1)?,
                 team: row.try_get(2)?,
@@ -698,6 +717,8 @@ pub async fn callers_of(
             model: row.try_get(4)?,
             price_version: row.try_get(5)?,
             action: row.try_get(6)?,
+            input_characters: row.try_get(7)?,
+            audio_rate_nanos: row.try_get(8)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }

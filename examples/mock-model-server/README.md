@@ -15,6 +15,7 @@ behaviour tests use the same replies.
 |---|---|
 | `POST /v1/chat/completions` | A chat completion naming the requested model. With `"stream": true`, a server-sent event stream: the text, the finish reason, a usage chunk (always sent), and `[DONE]`. |
 | `POST /v1/embeddings` | One three-number embedding. |
+| `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` | Mock audio and a transcript reporting twelve seconds of input. |
 | `POST /v1/responses`, `POST /v1/messages` | A Responses API reply and an Anthropic messages reply. |
 | `GET /v1/models` | The models named in `MOCK_MODEL_SERVER_MODELS`. Any model name is answered, listed or not. |
 | `GET /healthz` | `{"status":"ok"}` |

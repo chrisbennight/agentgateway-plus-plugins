@@ -125,7 +125,8 @@ fn a_refused_file_leaves_no_approved_copy() {
     let run = check(&config, &output);
     assert_eq!(run.status.code(), Some(1), "{run:?}");
     assert!(
-        String::from_utf8_lossy(&run.stderr).contains("gateways.default.extAuthz.failureMode"),
+        String::from_utf8_lossy(&run.stderr)
+            .contains("gateways.default.extAuthz.conditional[0].failureMode"),
         "{run:?}"
     );
     assert!(!output.exists(), "the earlier approved copy is removed");
