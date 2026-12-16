@@ -56,6 +56,11 @@ fn check(config: &Path, output: &Path) -> Output {
 fn check_command(config: &Path, output: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-config-check"));
     command
+        .args([
+            "--token-endpoint",
+            "http://keycloak:8080/realms/agw-plus",
+            "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token",
+        ])
         .arg("--prices")
         .arg(repository_file("examples/companion/prices.toml"))
         .arg("--output")
@@ -110,6 +115,37 @@ fn an_approved_file_is_copied_byte_for_byte_and_readable_by_all() {
         [LOCK, "config.yaml"],
         "no temporary file is left"
     );
+}
+
+#[test]
+fn invalid_endpoint_mappings_leave_no_approved_copy() {
+    let directory = directory("bad-endpoint");
+    let config = directory.join("config.yaml");
+    fs::write(&config, example()).expect("configuration");
+    let output = directory.join("approved.yaml");
+    for urls in [
+        vec!["/relative"],
+        vec!["https://login.example/token", "https://other.example/token"],
+    ] {
+        fs::write(&output, b"an earlier copy").expect("earlier copy");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-config-check"));
+        for url in urls {
+            command.args([
+                "--token-endpoint",
+                "http://keycloak:8080/realms/agw-plus",
+                url,
+            ]);
+        }
+        let run = command
+            .arg("--output")
+            .arg(&output)
+            .arg(&config)
+            .output()
+            .expect("check runs");
+        assert_eq!(run.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("--token-endpoint"));
+        assert!(!output.exists());
+    }
 }
 
 #[test]

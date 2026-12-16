@@ -143,7 +143,10 @@ Run each command from the repository root. `NEW` is the release tag being consid
    The configuration check must still accept the example:
 
    ```sh
-   cargo run --locked -p gateway-config-check -- examples/agentgateway/config.yaml
+   cargo run --locked -p gateway-config-check -- \
+     --token-endpoint http://keycloak:8080/realms/agw-plus \
+       http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token \
+     examples/agentgateway/config.yaml
    ```
 
 8. **Merge** only when every CI job passes on the pull request, including the release age, the

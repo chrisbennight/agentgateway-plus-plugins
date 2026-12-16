@@ -105,7 +105,9 @@ Choose an issuer for each API based on the [audience rules](#token-audiences). C
 
 Only servers that use token exchange need [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693). Impersonation keeps the user as the subject, while delegation also identifies an actor in `act`. The gateway requests a token for one downstream audience and sends no separate actor token. Check how the issuer behaves if a server requires delegation.
 
-Check whether each issuer's token endpoint accepts `audience` or requires `resource`. Set the endpoint and a single downstream `audiences` value in `backendAuth.oauthTokenExchange`. The example configuration sends only `audience`, and there is no per-issuer setting to switch exchange requests to `resource`. Sign-in support for resource indicators does not confirm exchange support. A [stored key](#credentials-for-mcp-servers) needs no exchange.
+Check each issuer's exchange parameters first. If the issuer requires `resource` during exchange, this checked exchange configuration does not work with it. The checker rejects `resources` because it cannot determine the resulting audience. A provider's support for resource indicators at sign-in does not determine its exchange parameters. A [stored key](#credentials-for-mcp-servers) needs no exchange.
+
+For an issuer that accepts `audience`, set the matching endpoint and one downstream `audiences` value in `backendAuth.oauthTokenExchange`. Use an audience outside the gateway's sign-in audiences. Pass `--token-endpoint ISSUER URL` to `gateway-config-check` for each trusted pairing. See [Token exchange destinations](../examples/agentgateway/README.md#token-exchange-destinations).
 
 An authorization rule can read the token's `typ` header and return true or false. That decision does not forward the full caller token. Send the full token only to the trusted exchange endpoint as the subject of the exchange. Keep the full token out of upstream request headers, transformations, and logs.
 
@@ -572,10 +574,7 @@ end in `companion::mcp`, which runs one server of each kind):
   approved copy any local user can read) or computed from the request, and refuses a target
   sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
   skipping certificate checks.
-- **Never the caller's token.** agentgateway removes the caller's token before forwarding, and
-  the configuration check refuses `backendAuth.passthrough` on every backend. Keeping other
-  settings (header changes, transformations, log fields) from copying the token, and tying token
-  exchange to the sign-in issuer, is tracked in #118.
+- **Never forward the caller's token.** agentgateway removes the token before forwarding. The configuration checker rejects `backendAuth.passthrough`, token retention, and expressions that copy the entire `jwt` object or its raw token. The exceptions are the fixed companion identity metadata and the verified exchange subject. The credential check allows the companion's fixed `claims` and `tokenType` expressions and requires a remote processor at the companion address. A separate rule still rejects MCP configuration. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations) explains the issuer, endpoint, and audience checks.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any
 server (refusing any call no policy permits), and the audit log records the caller of each call.

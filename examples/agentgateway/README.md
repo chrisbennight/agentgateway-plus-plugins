@@ -140,7 +140,13 @@ supported on Unix only. The stack writes that copy into a volume and agentgatewa
 instead of this file: an edit to this file made while the stack runs reaches agentgateway only
 once the check has run again and passed it, as described in the main
 [README](../../README.md#operating-it). Run it by hand with
-`cargo run -p gateway-config-check -- --prices examples/companion/prices.toml examples/agentgateway/config.yaml`.
+
+```sh
+cargo run -p gateway-config-check -- \
+  --token-endpoint http://keycloak:8080/realms/agw-plus \
+    http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token \
+  --prices examples/companion/prices.toml examples/agentgateway/config.yaml
+```
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) starts the pinned image with
@@ -155,3 +161,17 @@ It was also run by hand on 2026-12-09 next to the example Keycloak image on one 
 the gateway became ready with no warnings; a real token for alice passed sign-in and was refused
 with 403 on the chat and KServe paths because the companion service was not running; an unknown
 key got 401.
+
+## Token exchange destinations
+
+For each issuer that uses token exchange, pass `--token-endpoint ISSUER URL` to the checker. Copy the exact issuer and token endpoint from the provider's discovery document. Store this public pair in your deployment settings, separate from the gateway file, because the gateway and companion settings alone do not establish which endpoint an issuer trusts. The checker runs offline, so startup does not depend on discovery. Compose supplies the example pair. If you change providers, update the checker command in Compose and the corresponding gateway settings together. Omit this option when no route exchanges tokens.
+
+Each exchange must match the approved endpoint for every issuer that can serve the route. Shared routes check all gateways, while local routes check their own gateway. Issuer paths may contain percent escapes. Use the approved host, port, and exact path. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network. The checker only verifies direct destinations and cannot resolve service or backend references.
+
+Use only `backendTLS`, `http`, and `tcp` connection policies on an exchange. The checker cannot verify a direct exchange if a policy rewrites the request, adds another authentication step, or routes through a tunnel. If you set `backendTLS.hostname` or `subjectAltNames`, each name must match the approved endpoint host. The checker does not support `spiffe` because it has no mapping from an approved host to a workload identity.
+
+Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides out of `additionalParams`. Other provider parameters can stay. The checker validates the request, while the provider controls the issued token.
+
+Route-level `jwtAuth` can stay if it preserves the verified identity for exchange. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. The checker inspects known expression fields for the pinned gateway version and reserves full token access for the verified exchange subject and fixed companion identity metadata. This text check does not evaluate expressions or prove what arbitrary code will do.
+
+For optional sign-in, use `jwt != null` or `null != jwt`. For a fixed claim, use a name like `jwt['team-id']` or `jwt['https://example.org/team']`. The checker rejects computed and escaped keys because it cannot verify their names without evaluating them.

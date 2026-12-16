@@ -61,11 +61,11 @@ timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shorte
 model_resource = "https://models.example"  # required with admin or MCP
 # mcp_resource = "https://mcp.example.test/mcp"
 
-[sign_in.claims]              # optional; the defaults match examples/keycloak
+[sign_in.claims]              # Optional top-level names shared across issuers
 user = "sub"                  # the caller is issuer#<this claim>
 team = "team"                 # also read from an API key's metadata; of several values, the first
 organization = "organization" # also read from an API key's metadata
-roles = "roles"               # a list; also read from an API key's metadata
+roles = "roles"               # Only a flat list of strings grants roles, including in API key metadata
 
 [[sign_in.admin_claims]]      # optional; none by default: claim values that grant admin rights
 issuer = "https://issuer.example"

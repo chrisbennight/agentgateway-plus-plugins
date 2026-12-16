@@ -142,6 +142,7 @@ companion prices those requests locally.
 
 The [configuration checker](crates/gateway-config-check/src/lib.rs) checks access settings and
 the [price list](examples/companion/prices.toml). The gateway loads only the copy it approves.
+When you change providers, update the [trusted token endpoints](examples/agentgateway/README.md#token-exchange-destinations) in the Compose checker command before restarting.
 To apply a gateway edit, run both commands together so a failed check prevents the restart.
 
 ```sh

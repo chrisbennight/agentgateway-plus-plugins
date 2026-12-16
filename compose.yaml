@@ -86,6 +86,9 @@ services:
       dockerfile: crates/gateway-config-check/Dockerfile
     network_mode: none
     command:
+      - --token-endpoint
+      - http://keycloak:8080/realms/agw-plus
+      - http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token
       - --prices
       - /etc/agw-plus/prices.toml
       - --output
