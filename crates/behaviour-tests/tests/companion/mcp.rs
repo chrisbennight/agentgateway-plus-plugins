@@ -223,8 +223,10 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     let mut slice = Slice::start().await;
     let support = slice.token("dave", "support");
     let platform = slice.token("alice", "ml-platform");
-    let mut dave = McpClient::connect(&slice.gateway, Some(&support)).await;
-    let mut alice = McpClient::connect(&slice.gateway, Some(&platform)).await;
+    let (mut dave, dave_start) =
+        McpClient::connect_with_answers(&slice.gateway, Some(&support)).await;
+    let (mut alice, alice_start) =
+        McpClient::connect_with_answers(&slice.gateway, Some(&platform)).await;
 
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never the undeclared `delete`. The close tool is shown to
@@ -555,16 +557,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
-    // Include a fresh connection's initialization in the disclosure checks.
-    let mut fresh = McpClient::new(&slice.gateway, Some(&support));
-    let initialized = fresh.initialize().await;
-    assert_eq!(
-        initialized.status,
-        reqwest::StatusCode::OK,
-        "{}",
-        initialized.body
-    );
-    initialized.result();
     // With the companion service stopped, calls and lists are refused and reach no server.
     if let Some(stop) = slice.stop_companion.take() {
         let _ = stop.send(());
@@ -582,7 +574,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     for answer in [
         &failed_call,
         &failed_list,
-        &initialized,
         &dave_list,
         &alice_list,
         &read,
@@ -593,6 +584,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         &dave_search,
     ]
     .into_iter()
+    .chain(&dave_start)
+    .chain(&alice_start)
     .chain(refused.iter())
     {
         let headers = format!("{:?}", answer.headers);

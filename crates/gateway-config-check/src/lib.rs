@@ -249,15 +249,17 @@ fn walk(
                 };
                 // An unrecognized credential field may itself contain the key. Keep
                 // checking its contents without copying that name into diagnostics.
-                let credential_field = matches!(path.as_slice(),
-                    [.., policies, auth, credentials, index] if policies == "policies"
-                        && auth == "backendAuth" && credentials == "credentials"
-                        && index.starts_with('['));
-                let label = if credential_field && !known_credential_field(name) {
-                    "(unknown credential field)"
-                } else {
-                    name
-                };
+                let in_credential = path.windows(3).any(|parts| {
+                    parts[0] == "policies"
+                        && parts[1] == "backendAuth"
+                        && matches!(parts[2].as_str(), "key" | "credentials")
+                });
+                let label =
+                    if in_credential && !known_credential_field(name) && !known_key_field(name) {
+                        "(unknown credential field)"
+                    } else {
+                        name
+                    };
                 path.push(label.to_owned());
                 let here = join(path);
                 if name == "<<" {
@@ -400,6 +402,10 @@ fn known_credential_field(name: &str) -> bool {
     matches!(name, "location" | "key" | "expression" | "gcp")
 }
 
+fn known_key_field(name: &str) -> bool {
+    matches!(name, "location" | "value" | "expression")
+}
+
 /// What a server is sent: never the caller's own token (`passthrough`), and a stored key only
 /// from a file, never written in this file or computed from the request (an `expression`, which
 /// could copy a credential the caller sent). Token exchange and the cloud providers' own sign-in
@@ -429,7 +435,17 @@ fn check_backend_auth(auth: &Yaml, base: &str, problems: &mut Vec<Problem>) {
     match key {
         Yaml::BadValue => {}
         Yaml::Hash(_) if is_file_reference(key) => {}
-        Yaml::Hash(_) => {
+        Yaml::Hash(fields) => {
+            if fields
+                .keys()
+                .any(|field| !field.as_str().is_some_and(known_key_field))
+            {
+                problems.push(problem(
+                    &format!("{base}.key"),
+                    "use a file reference or a file-backed value with an optional location"
+                        .to_owned(),
+                ));
+            }
             if !key["expression"].is_badvalue() {
                 problems.push(problem(
                     &format!("{base}.key.expression"),
@@ -1763,6 +1779,10 @@ mod tests {
             ),
             ("backendAuth: passthrough", "routes[0].policies.backendAuth"),
             (
+                "backendAuth: {key: {value: {file: /run/secrets/k}, key: inline}}",
+                "routes[0].policies.backendAuth.key",
+            ),
+            (
                 "backendAuth: {key: inline-secret}",
                 "routes[0].policies.backendAuth.key",
             ),
@@ -1814,10 +1834,7 @@ mod tests {
              subjectToken: {source: {expression: jwt.rawToken.unredacted()}}, audiences: [server]}}",
         ] {
             let found = settings(&with_route_policy(policy));
-            assert!(
-                !found.iter().any(|found| found.contains("backendAuth")),
-                "{policy}: {found:?}"
-            );
+            assert!(found.is_empty(), "{policy}: {found:?}");
         }
     }
 
@@ -1827,6 +1844,11 @@ mod tests {
             "backendAuth: {credentials: [{mcpExample: {a2a: true}, a2aExample: true}]}",
         ));
         assert!(found.iter().any(|path| path.ends_with("credentials[0]")));
+        assert!(found.iter().all(|path| !path.contains("Example")));
+        let found = settings(&with_route_policy(
+            "backendAuth: {credentials: {mcpExample: true}, key: {a2aExample: true}}",
+        ));
+        assert!(found.iter().any(|path| path.ends_with(".credentials")));
         assert!(found.iter().all(|path| !path.contains("Example")));
     }
 
@@ -1889,6 +1911,7 @@ mod tests {
                 .to_owned(),
         ] {
             let found = backend(&target);
+            assert!(found.iter().any(|path| path == "routes[0].backends[0].mcp"));
             assert!(
                 // Only the refusal of every MCP setting, until MCP is served.
                 !found.iter().any(|found| {
