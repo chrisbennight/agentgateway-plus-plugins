@@ -1986,13 +1986,13 @@
             "type": ["string", "null"]
           },
           "user": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "team": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "organization": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "outcome": {
             "enum": [
