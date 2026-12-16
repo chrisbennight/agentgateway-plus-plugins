@@ -269,11 +269,13 @@ id, one record per model it asked about, or one record saying why the list was r
 | `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (whether one tool was shown in a tool list). |
 | `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call or a tool in a tool list. |
 | `tool` | The MCP tool called or listed, as its server names it. |
-| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
+| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
+| `input_characters` | Unicode scalar count for speech at the gateway. |
+| `audio_rate_nanos` | Server rate in billionths of a dollar per character for speech or per minute for transcription. |
 | `price_version` | The version of the price list in force when the decision was made: `sha256:` and the SHA-256 digest of the price list file. Empty only when the settings name no price list. A charge records the version of its request's last allowed server check. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument

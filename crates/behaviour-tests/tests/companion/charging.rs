@@ -786,6 +786,13 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         zone: Zone::utc(),
         prices: Arc::new(companion::prices::Prices::none()),
     };
+    receiver
+        .export(tonic::Request::new(export(vec![
+            record(Some(&id(1)), Some("0")),
+            record(Some(&id(2)), Some("0")),
+        ])))
+        .await
+        .expect("ignore incomplete audio reports");
     let mut transcription = passthrough_record(&id(2), "/v1/audio/transcriptions", 200);
     transcription
         .attributes
