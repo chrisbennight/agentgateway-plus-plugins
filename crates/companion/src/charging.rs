@@ -116,18 +116,23 @@ impl LogsService for Receiver {
             );
         }
         if !parsed.audio.is_empty() {
-            let ids: Vec<_> = parsed.audio.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: Vec<_> = parsed
+                .audio
+                .iter()
+                .map(|(report, _)| report.request_id.as_str())
+                .collect();
             let callers = ledger::callers_of(&self.pool, &ids)
                 .await
                 .map_err(|error| self.retry(ids.len(), "find audio callers for", &error))?;
-            for (id, duration) in parsed.audio {
+            for (report, duration) in parsed.audio {
+                let id = report.request_id.as_str();
                 let action = if duration.is_some() {
                     "transcribe"
                 } else {
                     "speech"
                 };
                 let Some(caller) = callers
-                    .get(&id)
+                    .get(id)
                     .filter(|c| c.action.as_deref() == Some(action))
                 else {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
@@ -144,10 +149,8 @@ impl LogsService for Receiver {
                 });
                 if let Some(cost_nanos) = cost {
                     parsed.reports.push(Report {
-                        request_id: id.to_owned(),
                         cost_nanos,
-                        source: PriceSource::PriceList,
-                        ..Report::default()
+                        ..report
                     });
                 } else {
                     tracing::error!(
@@ -401,7 +404,7 @@ pub struct Parsed {
     /// request from the price list.
     pub inference: Vec<String>,
     /// Speech has no duration. Transcription carries the reported nanoseconds of audio.
-    pub audio: Vec<(String, Option<i64>)>,
+    pub audio: Vec<(Report, Option<i64>)>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -422,9 +425,16 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             parsed.rejected += 1;
             continue;
         }
+        let audio = || Report {
+            request_id: request_id.to_owned(),
+            input_tokens: count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE),
+            output_tokens: count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE),
+            source: PriceSource::PriceList,
+            ..Report::default()
+        };
         if string_attribute(&record.attributes, PATH_ATTRIBUTE) == Some("/v1/audio/speech") {
             if successful_status(&record.attributes) {
-                parsed.audio.push((request_id.to_owned(), None));
+                parsed.audio.push((audio(), None));
             } else {
                 parsed.without_cost += 1;
             }
@@ -458,7 +468,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 _ => None,
             };
             if let Some(duration) = duration {
-                parsed.audio.push((request_id.to_owned(), Some(duration)));
+                parsed.audio.push((audio(), Some(duration)));
             } else {
                 tracing::error!(
                     request_id,
@@ -702,7 +712,17 @@ mod tests {
             passthrough_record(A, "/v1/audio/speech", 200),
             passthrough_record(B, "/v1/audio/speech", 503),
         ]);
-        assert_eq!(parsed.audio, [(A.to_owned(), None)]);
+        assert_eq!(
+            parsed.audio,
+            [(
+                Report {
+                    request_id: A.to_owned(),
+                    source: PriceSource::PriceList,
+                    ..Report::default()
+                },
+                None
+            )]
+        );
         assert_eq!(parsed.without_cost, 1);
         assert!(parsed.reports.is_empty());
     }
