@@ -225,7 +225,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     records it in every audit record (`price_version`) and with every charge (the version its
     request's last allowed server check recorded), so every charged cost links to its request,
     its audit records, and the prices in force (tested end to end).
-  - **A model listed under the wrong provider** is reported with its token counts and no cost. If the
+  - **Reports with token counts and no cost.** Both checks match rates by model name.
+    If the list names the wrong provider, agentgateway can still apply a built-in rate for
+    the serving provider. If it finds no rate, it reports token counts without a cost. If the
     request was checked under the price list now in force, the companion service records the
     model as unpriced in Postgres, logs an error, counts it in
     `companion_unpriced_model_reports_total`, and refuses it with 403 (`model_not_priced`) from
