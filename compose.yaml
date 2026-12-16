@@ -299,8 +299,8 @@ services:
         read_only: true
       - probe:/probe:ro
     secrets:
-      - source: keycloak-client-secret
-        target: /etc/agentgateway/secrets/keycloak-client-secret
+      - source: token-exchange-client-secret
+        target: /etc/agentgateway/secrets/token-exchange-client-secret
     ports:
       - 127.0.0.1:${AGW_PLUS_GATEWAY_PORT:-3000}:3000
     networks: [edge, gateway-private, model-private]
@@ -334,8 +334,8 @@ services:
 secrets:
   # The client secret agentgateway uses for token exchange at Keycloak, from the environment
   # file, mounted as the file the agentgateway example reads.
-  keycloak-client-secret:
-    environment: KEYCLOAK_GATEWAY_CLIENT_SECRET
+  token-exchange-client-secret:
+    environment: TOKEN_EXCHANGE_CLIENT_SECRET
 
 networks:
   edge: {}

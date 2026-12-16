@@ -70,6 +70,10 @@ targets Linux on x86-64. You can build from source with the quick start below.
 
 ## Run the stack
 
+For deployed clients, use [authorization code with PKCE for people and client credentials for programs](examples/clients/README.md#registered-mcp-clients). The local scripts use the password grant only as a demo shortcut.
+
+If you already have a Compose `.env` file, rename `KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value. Before restarting the stack, update any custom mounts and gateway file references from `keycloak-client-secret` to `token-exchange-client-secret`.
+
 Use a fresh checkout, Git, Docker with Compose and Python 3.9 or later. Leave ports 3000,
 8080 and 9200 free on the loopback interface. The first build needs internet access and
 can take several minutes. No model account or GPU is needed.

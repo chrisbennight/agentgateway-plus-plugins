@@ -86,6 +86,45 @@ the other items, such as token exchange and custom prices.
 | Cedar decisions for MCP tools | The companion service checks each stateless request through `mcpGuardrails`. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each decision. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
+## Identity provider requirements
+
+Choose an issuer for each API based on the [audience rules](#token-audiences). Check the tokens it actually issues before turning on a route. Sign-in and downstream server access have separate requirements.
+
+### Sign-in and discovery
+
+- Use signed JWT access tokens, preferably following [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068). For each `sign_in.issuers` entry, set `issuer` to the exact `iss` value. By default, `token_types` accepts `at+jwt` and `application/at+jwt`. Set `token_types = ["JWT"]` only when an issuer's access tokens use that type, and use `accept_untyped = true` only when the `typ` header is missing. Neither exception separates an access token from an ID token, so use API audiences that differ from the client IDs used for sign-in.
+- For [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), the provider must publish [OAuth server metadata](https://www.rfc-editor.org/rfc/rfc8414) or [OpenID Connect discovery](https://openid.net/specs/openid-connect-discovery-1_0.html). Verify that the published issuer matches the one you trust. Configure its `jwks_uri` explicitly for the signing keys in the gateway configuration and in `admin.issuers[].jwks_url` where applicable. MCP clients use [resource indicators](https://www.rfc-editor.org/rfc/rfc8707) to request the public MCP URL in both authorization and token requests, and the issuer must include that URL in `aud` for every tool behind the gateway.
+- For [MCP client registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration), use an existing registration when you have one. Otherwise, use a client ID metadata document if the issuer advertises `client_id_metadata_document_supported`, or [dynamic registration](https://www.rfc-editor.org/rfc/rfc7591) if it publishes a `registration_endpoint`. The issuer only needs to support the method you choose.
+- For people, use authorization code with [PKCE](https://www.rfc-editor.org/rfc/rfc7636) and S256. For programs that can keep a secret and act on their own behalf, enable [client credentials](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and issue a stable service subject. See the [worked requests](../examples/clients/README.md#registered-mcp-clients).
+
+### Identity claims
+
+`sign_in.claims` sets top-level claim names shared across issuers. The defaults are `sub` for the user, `team`, `organization`, and `roles`. Provide a stable user identifier along with any team or organization your policies require. Only strings in a flat list, such as `"roles": ["researcher"]`, grant roles. A nested path or an object keyed by role grants no roles. Configure an issuer mapper to output role names as a top-level array in the access token. For example, [ZITADEL shows how to flatten project roles](https://zitadel.com/docs/apis/openidoauth/claims).
+
+### Downstream access
+
+Only servers that use token exchange need [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693). Impersonation keeps the user as the subject, while delegation also identifies an actor in `act`. The gateway requests a token for one downstream audience and sends no separate actor token. Check how the issuer behaves if a server requires delegation.
+
+Check each issuer's exchange parameters first. If the issuer requires `resource` during exchange, this checked exchange configuration does not work with it. The checker rejects `resources` because it cannot determine the resulting audience. A provider's support for resource indicators at sign-in does not determine its exchange parameters. A [stored key](#credentials-for-mcp-servers) needs no exchange.
+
+For an issuer that accepts `audience`, set the matching endpoint and one downstream `audiences` value in `backendAuth.oauthTokenExchange`. Use an audience outside the gateway's sign-in audiences. Pass `--token-endpoint ISSUER URL` to `gateway-config-check` for each trusted pairing. See [Token exchange destinations](../examples/agentgateway/README.md#token-exchange-destinations).
+
+An authorization rule can read the token's `typ` header and return true or false. That decision does not forward the full caller token. Send the full token only to the trusted exchange endpoint as the subject of the exchange. Keep the full token out of upstream request headers, transformations, and logs.
+
+### Provider support
+
+The Compose tests run model sign-in, admin sign-in, and downstream exchange using the Keycloak demo. The table summarizes provider documentation and makes no claim that the tests cover every listed capability. Unconfirmed means the sources do not establish support.
+
+| Provider | Downstream exchange | Sign-in or setup constraint |
+|---|---|---|
+| Keycloak | [Standard exchange](https://www.keycloak.org/securing-apps/token-exchange) filters available audiences. [Delegation](https://www.keycloak.org/server/features) is in preview. | [Resource indicators and client ID metadata documents](https://www.keycloak.org/securing-apps/mcp-authz-server) are experimental. |
+| Microsoft Entra ID | [On-behalf-of](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow) uses the JWT bearer grant. RFC 8693 is unconfirmed. | [Access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference) use `typ: JWT`. The v2 audience is the API's client ID, so a token with only that value cannot identify the MCP URL. |
+| Okta | [On-behalf-of exchange](https://developer.okta.com/docs/guides/set-up-token-exchange/main/) identifies the requesting service in `act`. | [Use the authorization server's audience](https://developer.okta.com/docs/guides/set-up-token-exchange/main/) for exchange. MCP resource indicators are unconfirmed. |
+| Auth0 | [On-behalf-of exchange](https://auth0.com/docs/secure/call-apis-on-users-behalf/on-behalf-of-token-exchange) identifies the current actor in `act.sub`. | [Exchange requires the downstream API identifier](https://auth0.com/docs/secure/call-apis-on-users-behalf/on-behalf-of-token-exchange) as `audience`. MCP resource indicators are unconfirmed. |
+| authentik | [Exchange](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/token_exchange/) accepts `audience` and rejects `resource`. | [Delegation from 2026.8](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/token_exchange/) requires an actor token. |
+| ZITADEL | [Exchange](https://zitadel.com/docs/guides/integrate/token-exchange) rejects `resource` and can only narrow existing audiences. | [Audience restrictions](https://zitadel.com/docs/guides/integrate/token-exchange) prevent a gateway-only subject token from acquiring a new downstream audience by itself. |
+| Ory Hydra | RFC 8693 support is unconfirmed in the [token endpoint reference](https://www.ory.com/docs/reference/openapi/oauth-2-token-exchange). | [Authorization requests](https://www.ory.com/docs/hydra/guides/audiences) can specify `audience`. MCP resource indicators are unconfirmed. |
+
 ## Token audiences
 
 An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
