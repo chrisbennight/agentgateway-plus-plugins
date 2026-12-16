@@ -139,7 +139,7 @@ it for the whole run), so an approval cannot land after a later refusal. Writing
 supported on Unix only. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
 instead of this file: an edit to this file made while the stack runs reaches agentgateway only
 once the check has run again and passed it, as described in the main
-[README](../../README.md#run-the-stack). Run it by hand with
+[README](../../README.md#operating-it). Run it by hand with
 `cargo run -p gateway-config-check -- --prices examples/companion/prices.toml examples/agentgateway/config.yaml`.
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
