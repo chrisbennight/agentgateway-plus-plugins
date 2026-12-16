@@ -197,6 +197,11 @@ impl LogsService for Receiver {
                 }
             }
         }
+        // Keep a successful audio or image report ahead of incomplete generic records with
+        // the same id when the ledger takes the first report in a batch.
+        parsed
+            .reports
+            .sort_by_key(|report| report.source == PriceSource::CostReport);
         let inference = self.price_inference(&parsed.inference).await?;
         parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
@@ -460,6 +465,13 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
+        if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+            == Some(crate::prices::TRANSCRIPTION_PATH)
+            && !successful_status(&record.attributes)
+        {
+            parsed.without_cost += 1;
+            continue;
+        }
         let reported = cost_attribute(&record.attributes);
         if matches!(
             string_attribute(&record.attributes, PATH_ATTRIBUTE),
@@ -477,7 +489,7 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                     cost_nanos,
                     input_tokens,
                     output_tokens,
-                    source: PriceSource::CostReport,
+                    source: PriceSource::Image,
                 });
                 parsed.images.push((request_id.to_owned(), report));
             } else {
@@ -548,7 +560,13 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 cost_nanos,
                 input_tokens,
                 output_tokens,
-                source: PriceSource::CostReport,
+                source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+                    == Some(crate::prices::TRANSCRIPTION_PATH)
+                {
+                    PriceSource::Transcription
+                } else {
+                    PriceSource::CostReport
+                },
             }),
             Err(_) => parsed.rejected += 1,
         }
@@ -721,6 +739,19 @@ mod tests {
                 images: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn failed_transcriptions_never_charge_a_reported_cost() {
+        for cost in ["0", "0.1"] {
+            let mut failed = passthrough_record(A, crate::prices::TRANSCRIPTION_PATH, 503);
+            failed
+                .attributes
+                .extend(record(None, Some(cost)).attributes);
+            let parsed = parse_records([failed]);
+            assert_eq!(parsed.without_cost, 1);
+            assert!(parsed.reports.is_empty() && parsed.audio.is_empty());
+        }
     }
 
     #[test]
