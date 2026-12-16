@@ -3,8 +3,8 @@
 //! The price list (`crates/price-list`) is the file agentgateway's prices are checked against.
 //! The service reads it at startup and uses it as follows:
 //!
-//! - **Its version** is recorded with every decision in the audit log and, through the request's
-//!   last allowed server check, with every charge.
+//! - **Its version** is recorded with every decision in the audit log and on every charge.
+//!   Local per-image charges use the gateway version. Others use the last allowed server version.
 //! - **Prices per request.** KServe inference calls carry no token counts, so agentgateway
 //!   reports them without a cost. The service charges the model's price per request from the
 //!   list for every inference call a model server answered successfully (see

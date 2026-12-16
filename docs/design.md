@@ -221,8 +221,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
   - **Its version** is the SHA-256 digest of the file (`sha256:<hex>`). The companion service
-    records it in every audit record (`price_version`) and with every charge (the version its
-    request's last allowed server check recorded), so every charged cost links to its request,
+    records it in every audit record (`price_version`) and with every charge (the gateway
+    version for local per-image charges, the last allowed server version otherwise), so every charged cost links to its request,
     its audit records, and the prices in force (tested end to end).
   - **Reports with token counts and no cost.** Both checks match rates by model name.
     If the list names the wrong provider, agentgateway can still apply a built-in rate for

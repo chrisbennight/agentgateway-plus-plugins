@@ -459,7 +459,7 @@ struct NewCharge {
 
 /// The charge's first statement: for request ids `$1` with costs `$2` from the price sources
 /// `$3`, find each request's gateway allow and its last server allow, insert a `charges` row for
-/// those not yet charged, with the price list version that server check recorded, and return
+/// those not yet charged, using the gateway version for local images and the server version otherwise, and return
 /// every matched request with whom it is charged to, its model, the budgets its server check
 /// recorded, and whether it was charged now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
@@ -507,7 +507,7 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
 /// at least one server check allowed it. Its cost is added to exactly the budgets its last
 /// allowed server check read, recorded with that check's decision, in the period (in `zone`) in
 /// which the request started (the time of its gateway allow), and records the price list version
-/// that check recorded. A budget added after the check is not charged, and a budget removed since
+/// of the gateway check for local images or the last allowed server check otherwise. A budget added after the check is not charged, and a budget removed since
 /// is skipped. If the transaction fails, nothing is
 /// charged and the whole batch can be sent again.
 ///
