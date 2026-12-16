@@ -13,7 +13,7 @@ async fn realtime_charges_each_response_and_closes_at_the_budget_or_deadline() {
     let mut stack = Stack::new("realtime");
     let settings = std::fs::read_to_string(repository().join("examples/companion/companion.toml"))
         .expect("example")
-        .replace("max_seconds = 60", "max_seconds = 5")
+        .replace("max_seconds = 60", "max_seconds = 12")
         .replace(
             "[[budgets.initial]]",
             r#"[[budgets.initial]]
@@ -72,6 +72,7 @@ limit = "0.000005"
             Err(_) => panic!("upgrade failed"),
         }
     };
+    let idle_start = tokio::time::Instant::now();
     let mut idle = open().await;
     let mut socket = open().await;
     socket
@@ -113,14 +114,18 @@ limit = "0.000005"
             .expect("other session"),
         Some(Ok(Message::Close(_))) | None
     ));
+    assert!(
+        idle_start.elapsed() < Duration::from_secs(11),
+        "budget must close idle session before deadline"
+    );
     stack.sql("UPDATE budgets SET limit_nanos=1000000 WHERE owner_id='globex'");
     let mut idle = open().await;
     let start = tokio::time::Instant::now();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(8), idle.next())
+        tokio::time::timeout(Duration::from_secs(15), idle.next())
             .await
             .expect("duration"),
         Some(Ok(Message::Close(_))) | None
     ));
-    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() >= Duration::from_secs(11));
 }

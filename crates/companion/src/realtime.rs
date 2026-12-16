@@ -180,7 +180,7 @@ async fn upgrade(
                 None
             };
             if let Ok(Some(report)) = tokio::time::timeout(Duration::from_millis(500), drain).await
-                && record(relay, report).await.is_err()
+                && record(relay, report, session.owners.clone()).await.is_err()
             {
                 tracing::error!("failed to record final realtime response");
             }
@@ -251,7 +251,6 @@ impl Session {
         // A repeated frame differs from a retry of the same database transaction.
         loop {
             tokio::select! {
-                biased;
                 _ = &mut tick, if !self.budget_ids.is_empty() => {
                     if !self.available(r).await? {break}
                     // Schedule from completion so a slow read cannot keep winning.
@@ -272,12 +271,13 @@ impl Session {
                                 .ok_or("invalid realtime usage")?;
                             // Finish recording received usage even if the socket times out.
                             if !delivered.insert(report.request_id.clone()) {continue;}
-                            tokio::spawn(record(r.clone(), report)).await??;
+                            tokio::spawn(record(r.clone(), report,self.owners.clone())).await??;
                             pending = None;
                         }
-                        let exhausted = done && !self.available(r).await?;
+                        // A failed balance read must close the session without withholding paid output.
+                        let available = if done {self.available(r).await} else {Ok(true)};
                         tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(event.to_string().into()))).await??;
-                        if exhausted { break }
+                        if !available? { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,
@@ -310,7 +310,7 @@ impl Session {
     }
 }
 
-async fn record(relay: Relay, report: Report) -> Result<(), Error> {
+async fn record(relay: Relay, report: Report, owners: ledger::Owners) -> Result<(), Error> {
     // A retry uses the same response key, including after an uncertain commit.
     let attempt = async {
         let mut delay = Duration::from_millis(100);
@@ -338,6 +338,17 @@ async fn record(relay: Relay, report: Report) -> Result<(), Error> {
         })?;
     if outcome.unmatched > 0 {
         return Err("unmatched realtime charge".into());
+    }
+    // One claimed socket submits each response id once. A duplicate here is a
+    // retry of that submission whose commit succeeded without an acknowledgement.
+    if outcome.duplicates == 1 {
+        relay.metrics.count_spending(&ledger::ChargedRequest {
+            owners,
+            model: Some(relay.model.clone()),
+            cost_nanos: report.cost_nanos,
+            input_tokens: report.input_tokens,
+            output_tokens: report.output_tokens,
+        });
     }
     for request in outcome.requests {
         relay.metrics.count_spending(&request);
