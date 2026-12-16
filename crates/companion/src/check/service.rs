@@ -94,36 +94,52 @@ where
     }
 }
 
-/// Read only the model from the entire upload, including fields after the file.
+/// Read routing and billing fields even when the file comes first.
 /// Invalid or ambiguous forms leave the request without a routable model.
-pub(super) async fn upload_model(request: CheckRequest) -> Option<String> {
+pub(super) async fn upload_fields(
+    request: CheckRequest,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let http = request.attributes?.request?.http?;
-    parse_model(http.headers.get("content-type")?, http.raw_body).await
+    parse_fields(http.headers.get("content-type")?, http.raw_body).await
 }
 
-async fn parse_model(content_type: &str, body: Vec<u8>) -> Option<String> {
+async fn parse_fields(
+    content_type: &str,
+    body: Vec<u8>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let boundary = multer::parse_boundary(content_type).ok()?;
     let stream = axum::body::Body::from(body).into_data_stream();
-    let limits = multer::SizeLimit::new().for_field("model", crate::config::MAX_NAME_BYTES as u64);
+    let limits = multer::SizeLimit::new()
+        .for_field("model", crate::config::MAX_NAME_BYTES as u64)
+        .for_field("size", 128)
+        .for_field("quality", 128)
+        .for_field("n", 16);
     let mut form = multer::Multipart::with_constraints(
         stream,
         boundary,
         multer::Constraints::new().size_limit(limits),
     );
-    let mut model = None;
+    let mut fields = serde_json::Map::new();
     while let Some(field) = form.next_field().await.ok()? {
-        if field.name() == Some("model") {
-            if model.is_some() || field.file_name().is_some() {
+        if let Some(name @ ("model" | "size" | "quality" | "n")) = field.name() {
+            if fields.contains_key(name) || field.file_name().is_some() {
                 return None;
             }
+            let name = name.to_owned();
             let value = field.bytes().await.ok()?;
             if value.len() > crate::config::MAX_NAME_BYTES {
                 return None;
             }
-            model = Some(std::str::from_utf8(&value).ok()?.to_owned());
+            let text = std::str::from_utf8(&value).ok()?;
+            let parsed = if name == "n" {
+                serde_json::Value::from(text.parse::<i32>().ok()?)
+            } else {
+                serde_json::Value::from(text)
+            };
+            fields.insert(name, parsed);
         }
     }
-    model
+    fields.contains_key("model").then_some(fields)
 }
 
 /// An allowing answer that sets `set` (replacing any value the caller sent) and removes `remove`.
@@ -177,7 +193,7 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_model;
+    use super::parse_fields;
 
     #[tokio::test]
     async fn multipart_needs_one_unambiguous_model() {
@@ -186,17 +202,17 @@ mod tests {
         let end = "--example--\r\n";
         let body = format!("{field}{end}").into_bytes();
         assert_eq!(
-            parse_model(content, body.clone()).await.as_deref(),
+            parse_fields(content, body.clone()).await.expect("fields")["model"].as_str(),
             Some("voice")
         );
-        assert!(parse_model("application/json", body).await.is_none());
+        assert!(parse_fields("application/json", body).await.is_none());
         assert!(
-            parse_model(content, format!("{field}{field}{end}").into_bytes())
+            parse_fields(content, format!("{field}{field}{end}").into_bytes())
                 .await
                 .is_none()
         );
         assert!(
-            parse_model(content, field.as_bytes().to_vec())
+            parse_fields(content, field.as_bytes().to_vec())
                 .await
                 .is_none()
         );

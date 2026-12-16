@@ -70,6 +70,7 @@ async fn decide_on(
         prices: prices.clone(),
     };
     let target = Target {
+        image: None,
         point,
         path,
         model: Some(model),

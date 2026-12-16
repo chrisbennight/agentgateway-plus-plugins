@@ -856,7 +856,7 @@ fn check_identity_metadata(check: &Yaml, base: &str, problems: &mut Vec<Problem>
 /// The gateway check's model entry: the model from the body, or, when the body is larger than the
 /// gateway holds before choosing a route (`request.body` is then left out), a mark that the
 /// companion service refuses with 413.
-const GATEWAY_MODEL_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}";
+const GATEWAY_MODEL_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}";
 
 /// The server check's model entry: agentgateway's own parsed model, or for KServe, which names
 /// the model in the path `/v2/models/{name}/...`, that path segment. Either way it is read from
@@ -991,7 +991,7 @@ fn check_gateways(
             if policy.as_hash().map(|map| map.len()) != Some(1)
                 || upload["condition"].as_str()
                     != Some(
-                        "(jwt != null || apiKey != null) && request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
+                        "(jwt != null || apiKey != null) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')",
                     )
                 || !fallback["condition"].is_badvalue()
                 || !fallback["includeRequestBody"].is_badvalue()
@@ -1439,7 +1439,7 @@ mod tests {
             // A gateway check model entry that does not mark a body over the limit.
             (
                 edit(
-                    "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}",
+                    "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}",
                     "{'model': json(request.body).model}",
                     0,
                 ),

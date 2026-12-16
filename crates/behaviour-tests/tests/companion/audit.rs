@@ -18,6 +18,8 @@ fn record(index: usize) -> AuditRecord {
         tool: None,
         input_characters: None,
         audio_rate_nanos: None,
+        image_rate_nanos: None,
+        image_count: None,
         action: Some("chat"),
         caller_kind: Some("token"),
         user: Some("https://issuer#alice".to_owned()),

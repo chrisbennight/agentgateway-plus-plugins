@@ -115,6 +115,45 @@ impl LogsService for Receiver {
                  not charged and mark no model as unpriced"
             );
         }
+        if !parsed.images.is_empty() {
+            let ids: Vec<_> = parsed.images.iter().map(|(id, _)| id.as_str()).collect();
+            let callers = ledger::callers_of(&self.pool, &ids)
+                .await
+                .map_err(|error| self.retry(ids.len(), "find image callers for", &error))?;
+            for (id, reported) in parsed.images {
+                let Some(caller) = callers.get(&id).filter(|c| {
+                    matches!(c.action.as_deref(), Some("generate_image" | "edit_image"))
+                }) else {
+                    self.metrics.count_reports(ReportOutcome::Unmatched, 1);
+                    continue;
+                };
+                if let Some(rate) = caller.image_rate_nanos {
+                    let cost = caller.image_count.and_then(|count| rate.checked_mul(count));
+                    if let Some(cost_nanos) = cost {
+                        parsed.reports.push(Report {
+                            request_id: id,
+                            cost_nanos,
+                            source: PriceSource::PriceList,
+                            ..Report::default()
+                        });
+                    } else {
+                        self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                        tracing::error!(
+                            request_id = id,
+                            "missing image count or charge exceeds the accounting limit"
+                        );
+                    }
+                } else if let Some(report) = reported {
+                    parsed.reports.push(report);
+                } else {
+                    self.metrics.count_reports(ReportOutcome::WithoutCost, 1);
+                    parsed.tokens_only.push(Report {
+                        request_id: id,
+                        ..Report::default()
+                    });
+                }
+            }
+        }
         if !parsed.audio.is_empty() {
             let ids: Vec<_> = parsed.audio.iter().map(|(id, _)| id.as_str()).collect();
             let callers = ledger::callers_of(&self.pool, &ids)
@@ -390,6 +429,7 @@ pub struct Parsed {
     pub inference: Vec<String>,
     /// Speech has no duration. Transcription carries the reported nanoseconds of audio.
     pub audio: Vec<(String, Option<i64>)>,
+    pub images: Vec<(String, Option<Report>)>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -421,6 +461,30 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
         let reported = cost_attribute(&record.attributes);
+        if matches!(
+            string_attribute(&record.attributes, PATH_ATTRIBUTE),
+            Some("/v1/images/generations" | "/v1/images/edits")
+        ) {
+            if successful_status(&record.attributes) {
+                let report = match reported {
+                    Cost::Text(s) => parse_dollars(s).ok(),
+                    Cost::Number(s) => parse_dollars(&s).ok(),
+                    _ => None,
+                }
+                .filter(|_| input_tokens.is_some() || output_tokens.is_some())
+                .map(|cost_nanos| Report {
+                    request_id: request_id.to_owned(),
+                    cost_nanos,
+                    input_tokens,
+                    output_tokens,
+                    source: PriceSource::CostReport,
+                });
+                parsed.images.push((request_id.to_owned(), report));
+            } else {
+                parsed.without_cost += 1;
+            }
+            continue;
+        }
         // A provider outside the model's catalog entries may report duration with zero cost.
         if string_attribute(&record.attributes, PATH_ATTRIBUTE)
             == Some(crate::prices::TRANSCRIPTION_PATH)
@@ -654,6 +718,7 @@ mod tests {
                 tokens_only: Vec::new(),
                 inference: Vec::new(),
                 audio: Vec::new(),
+                images: Vec::new(),
             }
         );
     }

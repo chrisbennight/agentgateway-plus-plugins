@@ -352,6 +352,8 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut teams = Vec::with_capacity(batch.len());
     let mut orgs = Vec::with_capacity(batch.len());
     let mut models = Vec::with_capacity(batch.len());
+    let mut image_rates = Vec::with_capacity(batch.len());
+    let mut image_counts = Vec::with_capacity(batch.len());
     let mut audio_rates = Vec::with_capacity(batch.len());
     let mut characters = Vec::with_capacity(batch.len());
     let mut groups = Vec::with_capacity(batch.len());
@@ -378,6 +380,8 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         models.push(record.model.as_deref());
         characters.push(record.input_characters);
         audio_rates.push(record.audio_rate_nanos);
+        image_rates.push(record.image_rate_nanos);
+        image_counts.push(record.image_count);
         groups.push(record.model_group.as_deref());
         allowed.push(record.allowed);
         statuses.push(record.status);
@@ -408,20 +412,20 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason, action, roles, price_version, budget_ids, tool, input_characters, audio_rate_nanos)
+                  policy_reason, action, roles, price_version, budget_ids, tool, input_characters, audio_rate_nanos, image_rate_nanos, image_count)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
                     policy_reason, action, roles::jsonb, price_version, budget_ids::bigint[],
-                    tool, input_characters, audio_rate_nanos
+                    tool, input_characters, audio_rate_nanos, image_rate_nanos, image_count
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
                          $14::text[], $15::text[], $16::text[], $17::text[], $18::text[],
-                         $19::text[], $20::text[], $21::bigint[], $22::bigint[])
+                         $19::text[], $20::text[], $21::bigint[], $22::bigint[], $23::bigint[], $24::bigint[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
                             policy_version, policy_reason, action, roles, price_version,
-                            budget_ids, tool, input_characters, audio_rate_nanos)",
+                            budget_ids, tool, input_characters, audio_rate_nanos, image_rate_nanos, image_count)",
         )
         .await?;
     client
@@ -450,6 +454,8 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &tools,
                 &characters,
                 &audio_rates,
+                &image_rates,
+                &image_counts,
             ],
         )
         .await?;

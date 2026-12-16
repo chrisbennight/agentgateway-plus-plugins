@@ -153,6 +153,36 @@ impl Prices {
         i64::try_from(price.nanos()).ok()
     }
 
+    /// An explicit image table takes precedence for this model on image paths.
+    pub fn image_rate(
+        &self,
+        model: &str,
+        options: Option<&crate::check::input::ImageOptions>,
+    ) -> Result<Option<i64>, Box<Refusal>> {
+        let missing = || {
+            Box::new(Refusal::new(
+                403,
+                "model_not_priced",
+                "No applicable image rate is configured.",
+                "missing image rate",
+            ))
+        };
+        let list = self.list.as_ref().ok_or_else(missing)?;
+        if list.prices_images(model) {
+            let Some(options) = options else {
+                return Ok(None);
+            };
+            let price = list
+                .per_image(model, &options.size, &options.quality)
+                .ok_or_else(missing)?;
+            return Ok(Some(i64::try_from(price.nanos()).map_err(|_| missing())?));
+        }
+        if let Some(refusal) = self.refusal(model, PriceKind::Tokens) {
+            return Err(Box::new(refusal));
+        }
+        Ok(None)
+    }
+
     /// Save a unit rate with each server decision so delayed reports survive price changes.
     pub fn audio_rate_nanos(&self, model: &str, kind: PriceKind) -> Option<i64> {
         match kind {

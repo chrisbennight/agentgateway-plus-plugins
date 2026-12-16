@@ -56,8 +56,6 @@ fn unsupported_requests() -> Vec<Refused> {
         get("/.well-known/agent.json"),
         get("/.well-known/agent-card.json"),
         // APIs agentgateway would pass on, or read as a chat completion, unchecked by price.
-        post("/v1/images/generations", &chat),
-        post("/v1/images/edits", &chat),
         post("/v1/images/variations", &chat),
         post("/v1/audio/translations", &chat),
         post("/v1/responses/compact", &chat),

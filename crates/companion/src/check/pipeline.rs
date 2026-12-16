@@ -104,6 +104,7 @@ pub enum Identified {
 /// What a request is for: which check, the model, and its server group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target<'a> {
+    pub image: Option<&'a super::input::ImageOptions>,
     pub point: &'a Point,
     pub path: &'a str,
     /// The requested model; `None` only on the gateway check of a path that needs no model.
@@ -153,6 +154,7 @@ pub trait PolicyStage: Send + Sync + 'static {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetDecision {
     pub audio_rate_nanos: Option<i64>,
+    pub image_rate_nanos: Option<i64>,
     pub verdict: Verdict,
     /// The ids of every budget that applied, when budgets were read. They are recorded with the
     /// decision, and a request's cost is charged to those of its last allowed server check.
@@ -188,7 +190,9 @@ pub struct AuditRecord {
     /// The MCP tool called or listed, as its server names it.
     pub tool: Option<String>,
     pub input_characters: Option<i64>,
+    pub image_count: Option<i64>,
     pub audio_rate_nanos: Option<i64>,
+    pub image_rate_nanos: Option<i64>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -228,7 +232,9 @@ impl AuditRecord {
             server_label: None,
             tool: None,
             input_characters: None,
+            image_count: None,
             audio_rate_nanos: None,
+            image_rate_nanos: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,
@@ -420,20 +426,29 @@ where
 
         // Do not scan an upload for a caller who has not passed identity checks.
         let mut upload;
-        let input =
-            if input.point == Point::Gateway && input.path == crate::prices::TRANSCRIPTION_PATH {
-                if let Some(refusal) = blocked {
-                    return Ok(Answer::Refuse(refusal));
-                }
-                upload = input.clone();
-                upload.model = match request {
-                    Some(raw) if !input.body_too_large => super::service::upload_model(raw).await,
-                    _ => None,
-                };
-                &upload
-            } else {
-                input
+        let input = if input.point == Point::Gateway
+            && matches!(
+                input.path.as_str(),
+                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
+            ) {
+            if let Some(refusal) = blocked {
+                return Ok(Answer::Refuse(refusal));
+            }
+            upload = input.clone();
+            let fields = match request {
+                Some(raw) if !input.body_too_large => super::service::upload_fields(raw).await,
+                _ => None,
             };
+            upload.model = fields
+                .as_ref()
+                .and_then(|f| f.get("model")?.as_str().map(str::to_owned));
+            if input.path == "/v1/images/edits" {
+                upload.image = fields.as_ref().and_then(super::input::ImageOptions::read);
+            }
+            &upload
+        } else {
+            input
+        };
 
         // Routed before a blocked caller is refused, so that refusal also records the model and
         // group asked for.
@@ -454,6 +469,7 @@ where
             Route::Refuse(refusal) => return Ok(Answer::Refuse(refusal)),
         };
         let target = Target {
+            image: input.image.as_ref(),
             point: &input.point,
             path: &input.path,
             model: model.as_deref(),
@@ -476,6 +492,8 @@ where
             .await
             .map_err(failure(Stage::Budget))?;
         record.audio_rate_nanos = budgets.audio_rate_nanos;
+        record.image_rate_nanos = budgets.image_rate_nanos;
+        record.image_count = input.image.as_ref().map(|options| options.count);
         record.budget_ids = budgets.budget_ids;
         if let Verdict::Refuse(refusal) = budgets.verdict {
             return Ok(Answer::Refuse(refusal));
@@ -633,6 +651,7 @@ mod tests {
         ) -> Result<BudgetDecision, Error> {
             Ok(BudgetDecision {
                 audio_rate_nanos: None,
+                image_rate_nanos: None,
                 verdict: self.verdict()?,
                 budget_ids: Some(vec![3, 5]),
             })
@@ -676,6 +695,7 @@ mod tests {
             request_id: Some("chosen-by-the-caller".to_owned()),
             model: model.map(str::to_owned),
             body_too_large: false,
+            image: None,
             input_characters: None,
             routed_model: None,
             token: None,

@@ -65,11 +65,13 @@ pub const TOOL_SEPARATOR: char = '/';
 /// The AuthZEN context member holding a tool call's arguments.
 pub const INPUT: &str = "input";
 /// The action names the companion service sends. Every one must be declared in the schema.
-pub const ACTIONS: [&str; 8] = [
+pub const ACTIONS: [&str; 10] = [
     "chat",
     "responses",
     "speech",
     "transcribe",
+    "generate_image",
+    "edit_image",
     "embeddings",
     "messages",
     "infer",
@@ -151,7 +153,7 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
     let action_name = request.action.name.as_str();
     if !ACTIONS.contains(&action_name) {
         return Err(
-            "action is not supported; expected chat, responses, speech, transcribe, embeddings, messages, infer, or list".into(),
+            "action is not supported; expected chat, responses, speech, transcribe, generate_image, edit_image, embeddings, messages, infer, or list".into(),
         );
     }
 

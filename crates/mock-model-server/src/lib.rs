@@ -58,6 +58,10 @@ pub fn reply(method: &Method, path: &str, body: &[u8], listed_models: &[String])
             return chat_completion_stream(model);
         }
         Json(chat_completion(model)).into_response()
+    } else if path.ends_with("/images/generations") && model == "general-embed" {
+        Json(json!({"created": 1, "data":[{"b64_json":"aW1hZ2U="}], "usage":{"input_tokens":100, "output_tokens":200,"total_tokens":300}})).into_response()
+    } else if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
+        Json(json!({"created": 1, "data":[{"b64_json":"aW1hZ2U="}]})).into_response()
     } else if path.ends_with("/audio/speech") {
         (
             [(axum::http::header::CONTENT_TYPE, "audio/mpeg")],

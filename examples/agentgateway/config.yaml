@@ -172,7 +172,7 @@ gateways:
     # routed to the companion service below.
     extAuthz:
       conditional:
-      - condition: "(jwt != null || apiKey != null) && request.path == '/v1/audio/transcriptions' && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
+      - condition: "(jwt != null || apiKey != null) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
         includeRequestBody:
           maxRequestBytes: 16777216
           packAsBytes: true
@@ -196,7 +196,7 @@ gateways:
             # out when the token has none; `jwtAuth` has already verified the token), and the API
             # key's metadata (null without a key; the key itself is redacted).
             metadata:
-              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
               agw-plus-token: &token-entry "{'claims': jwt}"
               agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
               agw-plus-key: &key-entry "{'apiKey': apiKey}"
@@ -243,6 +243,8 @@ routes:
       routes:
         /v1/chat/completions: completions
         /v1/responses: responses
+        /v1/images/generations: detect
+        /v1/images/edits: detect
         /v1/audio/speech: detect
         /v1/audio/transcriptions: detect
         /v1/embeddings: embeddings

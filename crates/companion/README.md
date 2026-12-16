@@ -146,7 +146,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (images, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -362,8 +362,8 @@ hiding a model does not replace checking it.
 Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
 and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
-uses conditional authorization. Legacy metadata-only configurations cannot serve audio.
-Speech bodies are limited to 16 MiB even with a larger general buffer. Authenticated multipart transcription sends the complete upload as raw bytes
+uses conditional authorization. Legacy metadata-only configurations cannot serve audio or images.
+Speech bodies are limited to 16 MiB even with a larger general buffer. Authenticated multipart transcription and image editing send the complete upload as raw bytes
 to the companion. The fallback sends no raw body. Speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
 into the audit log. Set the upload limit to the smaller of the body limit and 16 MiB. The authorization
@@ -555,7 +555,7 @@ frontendPolicies:
   per request from the price list, in the same transaction as the export's other charges and
   with the same rules (once per request, to the budgets of the last allowed server check), if the
   request's gateway check recorded the action `infer` and a server check allowed an attempt. The
-  charge is recorded with `charges.price_source = 'price_list'` (also used for speech and locally priced transcription) and counted in the spending metrics under the model's name. Failed calls (any other
+  charge is recorded with `charges.price_source = 'price_list'` (also used for per-image charges, speech and locally priced transcription) and counted in the spending metrics under the model's name. Failed calls (any other
   status) and the metadata, readiness, and health paths are not charged. A successful call of a
   model the price list has no price per request for is not charged, and the model is refused
   from then on, as above. The price is the one in the list the service runs with when the
@@ -600,6 +600,13 @@ startup ([`src/prices.rs`](src/prices.rs)):
   the list names it under another provider than agentgateway looks it up under). Deleting a model's
   rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
   restarted; until then the instances that had read it keep refusing it.
+- **Images** use the actions `generate_image` for `/v1/images/generations` and `edit_image` for
+  multipart `/v1/images/edits`. Add both to the Cedar schema on upgrade. In the price list,
+  `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image.
+  An image table requires an exact size and quality match. Omitted values use the literal key
+  `auto`. The gateway check saves the rate and requested count (default one) and the companion
+  charges their product once on success. This assumes the provider bills all requested images
+  on success. Without an image table the model needs token prices and usage in the reply.
 - **Speech** at `/v1/audio/speech` requires a `[speech.<model>]` entry with
   `per_character = "0.000015"` in dollars. Use this only for character-billed models.
   The rate must fit a signed 64-bit count of nanodollars even for a full 17 MiB authorization message.

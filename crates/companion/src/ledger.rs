@@ -305,12 +305,24 @@ impl BudgetStage for LedgerBudgets {
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
         let kind = PriceKind::for_path(target.path);
-        if let Some(refusal) = target
-            .model
-            .and_then(|model| self.prices.refusal(model, kind))
-        {
+        let mut image_rate_nanos = None;
+        let refusal = target.model.and_then(|model| {
+            if matches!(target.path, "/v1/images/generations" | "/v1/images/edits") {
+                match self.prices.image_rate(model, target.image) {
+                    Ok(price) => {
+                        image_rate_nanos = price;
+                        None
+                    }
+                    Err(reason) => Some(*reason),
+                }
+            } else {
+                self.prices.refusal(model, kind)
+            }
+        });
+        if let Some(refusal) = refusal {
             return Ok(BudgetDecision {
                 audio_rate_nanos: None,
+                image_rate_nanos,
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
             });
@@ -318,6 +330,7 @@ impl BudgetStage for LedgerBudgets {
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
                 audio_rate_nanos: None,
+                image_rate_nanos,
                 verdict: Verdict::Allow,
                 budget_ids: None,
             });
@@ -330,6 +343,7 @@ impl BudgetStage for LedgerBudgets {
             .filter(|budget| budget.used_up())
             .max_by_key(|budget| budget.period_end);
         Ok(BudgetDecision {
+            image_rate_nanos,
             audio_rate_nanos: target
                 .model
                 .and_then(|model| self.prices.audio_rate_nanos(model, kind)),
@@ -450,7 +464,8 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
              ),
              matched AS (
                  SELECT i.request_id, i.cost_nanos, i.price_source, a.recorded_at, a.user_id,
-                        a.team_id, a.org_id, a.model, s.budget_ids, s.price_version
+                        a.team_id, a.org_id, a.model, s.budget_ids,
+                        CASE WHEN a.image_rate_nanos IS NOT NULL THEN a.price_version ELSE s.price_version END AS price_version
                  FROM input i
                  JOIN audit_log a
                    ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
@@ -663,7 +678,7 @@ fn usage_additions(
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
 /// check allowed, and the price list version its last allowed server check recorded.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action, a.input_characters, s.audio_rate_nanos
+            s.price_version, a.action, a.input_characters, s.audio_rate_nanos, a.image_rate_nanos, a.image_count
      FROM audit_log a
      JOIN LATERAL (
          SELECT price_version, audio_rate_nanos FROM audit_log
@@ -677,6 +692,8 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
 /// recorded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
+    pub image_rate_nanos: Option<i64>,
+    pub image_count: Option<i64>,
     pub audio_rate_nanos: Option<i64>,
     pub input_characters: Option<i64>,
     pub owners: Owners,
@@ -707,6 +724,8 @@ pub async fn callers_of(
             action: row.try_get(6)?,
             input_characters: row.try_get(7)?,
             audio_rate_nanos: row.try_get(8)?,
+            image_rate_nanos: row.try_get(9)?,
+            image_count: row.try_get(10)?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }
