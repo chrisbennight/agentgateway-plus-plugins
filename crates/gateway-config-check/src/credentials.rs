@@ -159,7 +159,7 @@ pub(super) fn check_exchange(
         .flat_map(|(_, gateway)| providers(gateway).unwrap_or_default())
         .filter_map(|provider| provider["issuer"].as_str())
         .collect();
-    let mut untrusted = within.gateways.is_empty()
+    let untrusted = within.gateways.is_empty()
         || sources
             .iter()
             .any(|id| !id.is_empty() && !endpoint_matches(exchange, id, within.endpoints));
@@ -184,9 +184,13 @@ pub(super) fn check_exchange(
     for (name, gateway) in within.gateways {
         let path = format!("gateways.{}.jwtAuth", name.as_str().unwrap_or("(non-text)"));
         let Some(entries) = providers(gateway) else {
-            untrusted |= within
-                .gateway
-                .is_none_or(|local| std::ptr::eq(local, *gateway));
+            let issue = problem(
+                &format!("{path}.providers"),
+                "use a nonempty provider list or a single inline issuer".to_owned(),
+            );
+            if !problems.contains(&issue) {
+                problems.push(issue);
+            }
             continue;
         };
         for (i, provider) in entries.iter().enumerate() {
@@ -332,7 +336,7 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
         }
     }
     let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let code = super::without_string_literals(text);
+    let code = super::without_string_literals(text, true);
     code.match_indices("jwt").any(|(at, _)| {
         let rest = &code[at + 3..];
         if code[..at].ends_with(identifier) || rest.starts_with(identifier) {
@@ -354,6 +358,25 @@ pub(super) fn unsafe_token_read(path: &[String], text: &str, telemetry: bool) ->
             }
         }
         let rest = rest.trim_start();
+        let before = code[..at].trim_end();
+        if let Some(lhs) = before
+            .strip_suffix("!=")
+            .or_else(|| before.strip_suffix("=="))
+            && lhs
+                .trim_end()
+                .strip_suffix("null")
+                .is_some_and(|prior| !prior.ends_with(identifier))
+            && (rest.is_empty() || rest.starts_with(['?', ')', '&', '|']))
+        {
+            return false;
+        }
+        if let Some(key) = rest.strip_prefix('[') {
+            let key = key.trim_start();
+            return !key
+                .strip_prefix("'#'")
+                .or_else(|| key.strip_prefix("\"#\""))
+                .is_some_and(|tail| tail.trim_start().starts_with(']'));
+        }
         if let Some(rhs) = rest.strip_prefix("!=").or_else(|| rest.strip_prefix("=="))
             && rhs
                 .trim_start()

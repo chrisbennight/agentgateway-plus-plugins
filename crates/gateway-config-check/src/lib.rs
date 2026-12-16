@@ -672,7 +672,7 @@ fn after_number(bytes: &[u8], mut index: usize) -> usize {
 ///
 /// This reads expression text rather than parsed CEL, so it refuses whatever it cannot place.
 fn reads_tool_payload(text: &str) -> bool {
-    let code = without_string_literals(text);
+    let code = without_string_literals(text, false);
     let bytes = code.as_bytes();
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let mut index = 0;
@@ -748,11 +748,11 @@ fn reads_tool_payload(text: &str) -> bool {
     false
 }
 
-/// `text` with the contents of every CEL string literal and every `//` comment replaced by
-/// nothing, keeping the quotes and line ends. Strings are quoted with `'`, `"`, `'''`, or
+/// Remove CEL comments and quoted contents while keeping line endings and quote boundaries. The token check can request a marker for simple claim names.
+/// Strings are quoted with `'`, `"`, `'''`, or
 /// `"""`; a backslash escapes the next character except in a raw string (`r'...'`). An unclosed
 /// string runs to the end.
-fn without_string_literals(text: &str) -> String {
+fn without_string_literals(text: &str, mark_claims: bool) -> String {
     let characters: Vec<char> = text.chars().collect();
     let mut code = String::with_capacity(text.len());
     let mut index = 0;
@@ -775,6 +775,7 @@ fn without_string_literals(text: &str) -> String {
         let width = if triple { 3 } else { 1 };
         code.push(character);
         index += width;
+        let start = index;
         while index < characters.len() {
             if !raw && characters[index] == '\\' {
                 index += 2;
@@ -785,6 +786,17 @@ fn without_string_literals(text: &str) -> String {
                     || (characters.get(index + 1) == Some(&character)
                         && characters.get(index + 2) == Some(&character)))
             {
+                // Mark simple claim names with a constant so the token check can identify them without keeping the literal or decoding escapes.
+                let literal = &characters[start..index];
+                if mark_claims
+                    && !literal.is_empty()
+                    && literal
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && !literal.iter().copied().eq("rawToken".chars())
+                {
+                    code.push('#');
+                }
                 index += width;
                 code.push(character);
                 break;
@@ -1383,6 +1395,7 @@ mod tests {
     fn check(text: &str, companion_check: &str) -> Vec<Problem> {
         let endpoints = [
             "http://keycloak:8080/realms/agw-plus",
+            "http://keycloak:8080/realms/other",
             "https://keycloak:8080/realms/agw-plus",
             "https://keycloak:8080/realms/team%20west",
             "https://keycloak:8080/realms/team@west",
@@ -2108,6 +2121,10 @@ mod tests {
             "jwt.rawToken.unredacted()",
             "jwt. rawToken",
             "jwt['raw' + 'Token']",
+            "jwt['rawToken']",
+            "jwt[claim]",
+            "null != jwt.rawToken",
+            "null != jwt['rawToken']",
             "json(jwt)",
             ".jwt.rawToken",
             "x in .jwt.rawToken",
@@ -2169,6 +2186,8 @@ mod tests {
         for condition in [
             "jwt != null ? jwt.sub : 'anonymous'",
             "jwt == null ? 'anonymous' : jwt.sub",
+            "null != jwt ? jwt['team-id'] : 'anonymous'",
+            "null == jwt ? 'anonymous' : jwt['team-id']",
         ] {
             let log = edit(
                 "agw_plus.api_key.team: 'apiKey.team'",
@@ -2176,7 +2195,10 @@ mod tests {
                 0,
             );
             assert!(settings(&log).is_empty());
-            assert!(!settings(&log.replace("jwt.sub", "jwt.rawToken")).is_empty());
+            let raw = log
+                .replace("jwt.sub", "jwt.rawToken")
+                .replace("jwt['team-id']", "jwt['rawToken']");
+            assert!(!settings(&raw).is_empty());
         }
     }
 
@@ -2284,7 +2306,6 @@ mod tests {
                 "issuer: http://keycloak:8080/realms/agw-plus",
                 "issuer: https://keycloak:8080/realms/agw-plus",
             ),
-            ("    jwtAuth:\n", "    jwtAuth:\n      providers: []\n"),
             (
                 "host: keycloak:8080",
                 "host: keycloak:8080\n                backend: other",
@@ -2443,7 +2464,7 @@ mod tests {
         assert!(
             settings(&ambiguous)
                 .iter()
-                .any(|p| p.ends_with(".oauthTokenExchange"))
+                .any(|p| p == "gateways.default.jwtAuth.providers")
         );
         let independent = local.replacen(
             "issuer: http://keycloak:8080/realms/agw-plus",
@@ -2496,6 +2517,8 @@ mod tests {
 
     #[test]
     fn missing_sign_in_settings_point_to_the_gateway_once() {
+        let mixed = edit("    jwtAuth:\n", "    jwtAuth:\n      providers: []\n", 0);
+        assert_eq!(settings(&mixed), ["gateways.default.jwtAuth.providers"]);
         let missing = edit("      issuer: http://keycloak:8080/realms/agw-plus", "", 0);
         assert_eq!(settings(&missing), ["gateways.default.jwtAuth.issuer"]);
         let text = edit(
