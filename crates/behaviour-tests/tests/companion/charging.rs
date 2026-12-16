@@ -772,11 +772,15 @@ async fn kserve_inference_is_charged_its_price_per_request_once() {
 async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
     let database = Database::migrated().await;
     let client = database.pool.get().await.expect("connection");
-    for (index, action, rate) in [(1, "speech", 1_000_000_i64), (2, "transcribe", 6000000)] {
+    for (index, action, rate) in [
+        (1, "speech", 1_000_000_i64),
+        (2, "transcribe", 6000000),
+        (3, "chat", 0),
+    ] {
         client.execute("INSERT INTO audit_log
             (recorded_at, request_id, point, server_label, user_id, model, action, allowed, status, reason, input_characters, audio_rate_nanos)
             VALUES (now(), $1, 'gateway', NULL, 'alice', 'voice', $2, true, 200, 'test', CASE WHEN $2 = 'speech' THEN 10000001 END, NULL),
-                   (now(), $1, 'server', 'primary', 'alice', 'voice', $2, true, 200, 'test', NULL, $3)",
+                   (now(), $1, 'server', 'primary', 'alice', 'voice', $2, true, 200, 'test', NULL, NULLIF($3::bigint,0))",
             &[&id(index), &action, &rate]).await.expect("record approvals");
     }
     drop(client);
@@ -793,6 +797,25 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         ])))
         .await
         .expect("ignore incomplete audio reports");
+    receiver
+        .export(tonic::Request::new(export(vec![with_tokens(
+            passthrough_record(&id(3), "/v1/audio/transcriptions", 200),
+            99,
+            99,
+        )])))
+        .await
+        .expect("ignore unrelated audio tokens");
+    let mut wrong_path = passthrough_record(&id(3), "/v1/audio/transcriptions", 200);
+    wrong_path
+        .attributes
+        .extend(record(None, Some("0.1")).attributes);
+    receiver
+        .export(tonic::Request::new(export(vec![
+            record(Some(&id(3)), Some("0.005")),
+            wrong_path,
+        ])))
+        .await
+        .expect("match the approved action before deduplication");
     let mut transcription = passthrough_record(&id(2), "/v1/audio/transcriptions", 200);
     transcription
         .attributes
@@ -829,7 +852,7 @@ async fn queued_audio_reports_use_the_saved_rates_after_the_list_is_removed() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(costs, [10_000_001_000_000, 1_250_000]);
+    assert_eq!(costs, [10_000_001_000_000, 1_250_000, 5_000_000]);
     let metrics = receiver.metrics.encode().expect("metrics");
     for value in [
         r#"model="voice",kind="input"} 3"#,

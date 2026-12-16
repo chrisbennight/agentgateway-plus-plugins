@@ -75,24 +75,24 @@ where
                 ))));
             }
         };
-        // Drop text and other metadata before waiting on identity and policy services.
-        let upload = input.needs_upload().then_some(request.into_inner());
-        // Bound decoded uploads retained during slow authorizations. Never queue with
-        // the body in memory waiting for another upload to finish.
-        let _permit = if let Some(raw) = &upload {
-            let bytes = raw
-                .attributes
-                .as_ref()
-                .and_then(|a| a.request.as_ref())
-                .and_then(|r| r.http.as_ref())
-                .map_or(0, |h| h.raw_body.len());
-            Some(
+        let mut upload = input
+            .needs_upload()
+            .then_some(request.into_inner())
+            .and_then(Upload::read);
+        // Never wait for capacity with an upload in memory. Drop excess bytes before
+        // identity lookup and pass the refusal through the usual audit path.
+        let permit = upload
+            .as_ref()
+            .map(|body| {
                 self.upload_bytes
-                    .try_acquire_many(u32::try_from(bytes).unwrap_or(u32::MAX))
-                    .map_err(|_| Status::resource_exhausted("upload capacity reached"))?,
-            )
+                    .try_acquire_many(u32::try_from(body.bytes.len()).unwrap_or(u32::MAX))
+            })
+            .transpose();
+        let upload = if permit.is_err() {
+            drop(upload.take());
+            Err(())
         } else {
-            None
+            Ok(upload)
         };
         let mut outcome = self
             .pipeline
@@ -146,13 +146,30 @@ where
     }
 }
 
-/// Read routing and billing fields even when the file comes first.
+pub(super) struct Upload {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Upload {
+    fn read(request: CheckRequest) -> Option<Self> {
+        let mut http = request.attributes?.request?.http?;
+        if http.raw_body.is_empty() {
+            return None;
+        }
+        Some(Self {
+            content_type: http.headers.remove("content-type")?,
+            bytes: http.raw_body,
+        })
+    }
+}
+
+/// Read routing and billing fields from the entire upload, including fields after the file.
 /// Invalid or ambiguous forms leave the request without a routable model.
 pub(super) async fn upload_fields(
-    request: CheckRequest,
+    request: Upload,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let http = request.attributes?.request?.http?;
-    parse_fields(http.headers.get("content-type")?, http.raw_body).await
+    parse_fields(&request.content_type, request.bytes).await
 }
 
 async fn parse_fields(

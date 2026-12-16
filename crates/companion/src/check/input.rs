@@ -208,7 +208,10 @@ impl CheckInput {
         let field =
             |entry: &str, name: &str| metadata(entry).and_then(|entry| entry.fields.get(name));
         let model = match field(MODEL_ENTRY, "model").and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StringValue(model)) => Some(model.clone()),
+            Some(Kind::StringValue(model)) if model.len() <= crate::config::MAX_NAME_BYTES => {
+                Some(model.clone())
+            }
+            Some(Kind::StringValue(_)) => Some(String::new()),
             _ => None,
         };
         let model = if path == "/v1/realtime" {

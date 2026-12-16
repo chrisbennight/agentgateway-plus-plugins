@@ -370,7 +370,7 @@ Authenticated multipart transcription and image editing send the complete upload
 to the companion. Blocked callers are refused before parsing the upload, so their audit record can omit the model and group. The fallback sends no raw body. Authenticated speech metadata contains the input string
 so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
 into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
-message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It refuses excess uploads immediately. This bound excludes transport buffers and messages being decoded.
+message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
 `agw-plus: "{'model': llm.requestModel}"` (for KServe groups,
@@ -540,14 +540,14 @@ frontendPolicies:
 - Charging uses a connection pool of its own (`database.charge_pool_size`), so a burst of checks
   cannot keep cost reports from being charged, nor a burst of reports keep checks waiting.
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
-  a cost that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
+  a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
   is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and per-image billing ignore the provider cost field entirely, including malformed values. The saved unit rate and count determine the charge.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
   price list version its request's last allowed server check recorded (`charges.price_version`).
-- A record with token counts but no cost, for a request a server check allowed, is for a model
+- A record with token counts but no cost, for a token-billed request a server check allowed, is for a model
   agentgateway has no price for: the model is refused from then on (see [Prices](#prices)). If
   that cannot be recorded, the export is answered `UNAVAILABLE` and sent again.
 - **KServe inference calls** are passed through unchanged, so agentgateway reads no token counts
@@ -879,7 +879,7 @@ was recorded under:
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs are excluded. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs used for billing are excluded. |
 | `companion_unpriced_model_reports_total` | `model` | Reports for token-billed actions with token counts but no cost: agentgateway had no price for the model, which is refused from then on if the request was checked under the price list in force. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
@@ -900,7 +900,7 @@ lost. To keep fewer series for long, add up with a recording rule instead, such 
 A report without a cost (a model without a price) is not charged and adds nothing to the dollar
 and charged-request counters, but the tokens it reports are counted, under the caller and model
 of its gateway allow. A successful KServe inference call is charged its price per request and
-counted in the dollar and charged-request counters, with no tokens. The receiver ignores incomplete records for already charged requests. For an uncharged request nothing records such a report as seen, so one the
+counted in the dollar and charged-request counters, with no tokens. The receiver ignores incomplete records for already charged requests. If an incomplete record arrives before the charge, its token counts can be included again when the complete record arrives. For an uncharged request nothing records such a report as seen, so one the
 collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,

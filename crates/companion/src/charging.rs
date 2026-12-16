@@ -169,7 +169,7 @@ impl LogsService for Receiver {
                 .map_err(|error| self.retry(ids.len(), "find audio callers for", &error))?;
             for (report, duration) in parsed.audio {
                 let id = report.request_id.as_str();
-                let action = if duration.is_some() {
+                let action = if duration.is_some() || report.source == PriceSource::Transcription {
                     "transcribe"
                 } else {
                     "speech"
@@ -181,6 +181,10 @@ impl LogsService for Receiver {
                     self.metrics.count_reports(ReportOutcome::Unmatched, 1);
                     continue;
                 };
+                if report.source == PriceSource::Transcription {
+                    parsed.reports.push(report);
+                    continue;
+                }
                 let cost = caller.audio_rate_nanos.and_then(|rate| match duration {
                     Some(nanos) => i64::try_from(
                         (i128::from(nanos) * i128::from(rate) + 30_000_000_000) / 60_000_000_000,
@@ -279,10 +283,18 @@ impl Receiver {
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
         // A committed charge supersedes incomplete records, including on export retries.
         callers.retain(|_, caller| !caller.charged);
-        let unpriced: Vec<UnpricedReport> = reports
-            .iter()
-            .filter_map(|report| {
-                let caller = callers.get(report.request_id.as_str())?;
+        let matched = reports.iter().filter_map(|report| {
+            let caller = callers.get(report.request_id.as_str())?;
+            if report.source == PriceSource::Transcription
+                && caller.action.as_deref() != Some("transcribe")
+            {
+                return None;
+            }
+            Some((report, caller))
+        });
+        let unpriced: Vec<UnpricedReport> = matched
+            .clone()
+            .filter_map(|(report, caller)| {
                 // Preserve token metrics for actions billed in other units.
                 if caller.image_rate_nanos.is_some()
                     || matches!(
@@ -304,15 +316,13 @@ impl Receiver {
             .record_unpriced(&self.pool, &unpriced, &self.metrics)
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
-        for report in reports {
-            if let Some(caller) = callers.get(report.request_id.as_str()) {
-                self.metrics.count_tokens(
-                    &caller.owners,
-                    &caller.model,
-                    report.input_tokens,
-                    report.output_tokens,
-                );
-            }
+        for (report, caller) in matched {
+            self.metrics.count_tokens(
+                &caller.owners,
+                &caller.model,
+                report.input_tokens,
+                report.output_tokens,
+            );
         }
         Ok(())
     }
@@ -450,7 +460,7 @@ pub struct Parsed {
     /// counts for an inference path, answered with a 2xx status. They are charged a price per
     /// request from the price list.
     pub inference: Vec<String>,
-    /// Speech has no duration. Transcription carries the reported nanoseconds of audio.
+    /// Only transcription priced from duration carries nanoseconds of audio.
     pub audio: Vec<(Report, Option<i64>)>,
     /// Successful images and the reported token cost, when available.
     pub images: Vec<(Report, Option<i64>)>,
@@ -546,7 +556,10 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 parsed.audio.push((audio(), Some(duration)));
             } else {
                 if input_tokens.is_some() || output_tokens.is_some() {
-                    parsed.tokens_only.push(audio());
+                    parsed.tokens_only.push(Report {
+                        source: PriceSource::Transcription,
+                        ..audio()
+                    });
                 }
                 tracing::error!(
                     request_id,
@@ -586,19 +599,26 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             }
         };
         match cost {
-            Ok(cost_nanos) => parsed.reports.push(Report {
-                request_id: request_id.to_owned(),
-                cost_nanos,
-                input_tokens,
-                output_tokens,
-                source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
-                    == Some(crate::prices::TRANSCRIPTION_PATH)
-                {
-                    PriceSource::Transcription
+            Ok(cost_nanos) => {
+                let report = Report {
+                    request_id: request_id.to_owned(),
+                    cost_nanos,
+                    input_tokens,
+                    output_tokens,
+                    source: if string_attribute(&record.attributes, PATH_ATTRIBUTE)
+                        == Some(crate::prices::TRANSCRIPTION_PATH)
+                    {
+                        PriceSource::Transcription
+                    } else {
+                        PriceSource::CostReport
+                    },
+                };
+                if report.source == PriceSource::Transcription {
+                    parsed.audio.push((report, None));
                 } else {
-                    PriceSource::CostReport
-                },
-            }),
+                    parsed.reports.push(report);
+                }
+            }
             Err(_) => parsed.rejected += 1,
         }
     }

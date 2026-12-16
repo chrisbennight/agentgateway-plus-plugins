@@ -311,14 +311,14 @@ where
 {
     /// Runs one check made at `now`.
     pub async fn check(&self, input: &CheckInput, now: SystemTime) -> Outcome {
-        self.check_request(input, now, None).await
+        self.check_request(input, now, Ok(None)).await
     }
 
     pub(super) async fn check_request(
         &self,
         input: &CheckInput,
         now: SystemTime,
-        request: Option<envoy_types::ext_authz::v3::pb::CheckRequest>,
+        request: Result<Option<super::service::Upload>, ()>,
     ) -> Outcome {
         let mut record = AuditRecord::new(
             now,
@@ -391,7 +391,7 @@ where
         input: &CheckInput,
         now: SystemTime,
         record: &mut AuditRecord,
-        request: Option<envoy_types::ext_authz::v3::pb::CheckRequest>,
+        request: Result<Option<super::service::Upload>, ()>,
     ) -> Result<Answer, StageFailure> {
         match &input.point {
             Point::Gateway => {
@@ -432,7 +432,15 @@ where
             }
             upload = input.clone();
             let fields = match request {
-                Some(raw) if !input.body_too_large => super::service::upload_fields(raw).await,
+                Err(()) => {
+                    return Ok(Answer::Refuse(Refusal::new(
+                        503,
+                        "upload_capacity",
+                        "Upload capacity reached. Try later.",
+                        "upload capacity reached",
+                    )));
+                }
+                Ok(Some(raw)) if !input.body_too_large => super::service::upload_fields(raw).await,
                 _ => None,
             };
             upload.model = fields
