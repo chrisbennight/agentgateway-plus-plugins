@@ -75,6 +75,15 @@ limit = "0.000005"
     let idle_start = tokio::time::Instant::now();
     let mut idle = open().await;
     let mut socket = open().await;
+    // A 768 KiB audio chunk expands to 1 MiB in base64 before adding the JSON wrapper.
+    let append = serde_json::json!({
+        "type": "input_audio_buffer.append",
+        "audio": "A".repeat(1024 * 1024),
+    });
+    socket
+        .send(Message::text(append.to_string()))
+        .await
+        .expect("audio append");
     socket
         .send(Message::text(
             r#"{"type":"response.create","event_id":"bad","response":"invalid"}"#,

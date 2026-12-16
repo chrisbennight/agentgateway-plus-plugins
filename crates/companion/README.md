@@ -1117,7 +1117,7 @@ services may share a network with the companion's authorization and cost ports.
 Add the `realtime` Cedar action to the schema. The companion checks the signed-in caller
 at the gateway and again for server `realtime`, including recorded spending. The relay
 claims those approvals once and opens a fresh upstream socket without caller credentials.
-The relay closes the session if a client sends a WebSocket frame or complete message larger than 1 MiB. Keep each JSON audio append within this limit, even if you split the message across frames.
+For incoming client traffic, the relay uses the WebSocket library defaults of 16 MiB per frame and 64 MiB per complete message. Include the base64 data and JSON wrapper when sizing an audio append.
 It accepts text JSON messages to create conversation items, append, commit or clear
 input audio, and create or cancel a response. Session changes and concurrent response
 requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and

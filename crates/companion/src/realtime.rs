@@ -121,7 +121,6 @@ pub(crate) fn router(
 }
 
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
-const LIMIT: usize = 1024 * 1024;
 async fn upgrade(
     State(relay): State<Relay>,
     headers: HeaderMap,
@@ -151,51 +150,48 @@ async fn upgrade(
             .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let deadline = tokio::time::Instant::now() + relay.duration;
-    Ok(ws
-        .max_message_size(LIMIT)
-        .max_frame_size(LIMIT)
-        .on_upgrade(move |mut client| async move {
-            let mut stop = relay.stop.clone();
-            let mut delivered = std::collections::HashSet::new();
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|value| *value) => {},
-                _ = tokio::time::sleep_until(deadline) => {},
-                result = session.run(&relay, &mut client, &mut backend,&mut delivered) => {
-                    if result.is_err() {
-                        tracing::warn!("closing realtime session after relay or accounting error");
-                    }
-                },
-            }
-            // Close upstream first. A completion may already be queued when the
-            // client disconnects, a deadline expires or the service stops.
-            let _ = tokio::time::timeout(Duration::from_millis(100), backend.close(None)).await;
-            // Drop the socket even if the peer stops reading the close frame.
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                client.send(Message::Close(None)),
-            )
-            .await;
-            drop(client);
-            let drain = async {
-                while let Some(Ok(frame)) = backend.next().await {
-                    if let Upstream::Text(text) = frame
-                        && let Ok(event) = serde_json::from_str::<Value>(&text)
-                        && event["type"] == "response.done"
-                        && let Some(report) = usage(&session.id, &event["response"], relay.rates)
-                        && !delivered.contains(&report.request_id)
-                    {
-                        return Some(report);
-                    }
+    Ok(ws.on_upgrade(move |mut client| async move {
+        let mut stop = relay.stop.clone();
+        let mut delivered = std::collections::HashSet::new();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|value| *value) => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+            result = session.run(&relay, &mut client, &mut backend,&mut delivered) => {
+                if result.is_err() {
+                    tracing::warn!("closing realtime session after relay or accounting error");
                 }
-                None
-            };
-            if let Ok(Some(report)) = tokio::time::timeout(Duration::from_millis(500), drain).await
-                && record(relay, report, session.owners.clone()).await.is_err()
-            {
-                tracing::error!("failed to record final realtime response");
+            },
+        }
+        // Close upstream first. A completion may already be queued when the
+        // client disconnects, a deadline expires or the service stops.
+        let _ = tokio::time::timeout(Duration::from_millis(100), backend.close(None)).await;
+        // Drop the socket even if the peer stops reading the close frame.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.send(Message::Close(None)),
+        )
+        .await;
+        drop(client);
+        let drain = async {
+            while let Some(Ok(frame)) = backend.next().await {
+                if let Upstream::Text(text) = frame
+                    && let Ok(event) = serde_json::from_str::<Value>(&text)
+                    && event["type"] == "response.done"
+                    && let Some(report) = usage(&session.id, &event["response"], relay.rates)
+                    && !delivered.contains(&report.request_id)
+                {
+                    return Some(report);
+                }
             }
-        }))
+            None
+        };
+        if let Ok(Some(report)) = tokio::time::timeout(Duration::from_millis(500), drain).await
+            && record(relay, report, session.owners.clone()).await.is_err()
+        {
+            tracing::error!("failed to record final realtime response");
+        }
+    }))
 }
 
 struct Session {
