@@ -98,14 +98,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0012_realtime.sql"),
     },
     Migration {
-        version: 13,
-        name: "image_options",
-        sql: include_str!("migrations/0013_image_options.sql"),
-    },
-    Migration {
         version: 14,
         name: "mcp_history",
         sql: include_str!("migrations/0014_mcp_history.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "image_options",
+        sql: include_str!("migrations/0015_image_options.sql"),
     },
 ];
 
