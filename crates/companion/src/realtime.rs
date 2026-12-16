@@ -92,7 +92,7 @@ pub(crate) fn router(
 
 const LIMIT: usize = 1024 * 1024;
 async fn upgrade(
-    State(mut relay): State<Relay>,
+    State(relay): State<Relay>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -119,16 +119,28 @@ async fn upgrade(
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let deadline = tokio::time::Instant::now() + relay.duration;
-    Ok(ws.max_message_size(LIMIT).max_frame_size(LIMIT).on_upgrade(move |mut client|async move {
- let mut stop=relay.stop.clone();
- tokio::select! {
- biased;
- _=stop.changed()=>{},
- _=tokio::time::sleep_until(deadline)=>{},
- result=session.run(&relay,&mut client,backend)=>if result.is_err(){tracing::warn!("closing realtime session after relay or accounting error");},
- }
- let _=tokio::time::timeout(Duration::from_millis(200),client.send(Message::Close(None))).await;
- }))
+    Ok(ws
+        .max_message_size(LIMIT)
+        .max_frame_size(LIMIT)
+        .on_upgrade(move |mut client| async move {
+            let mut stop = relay.stop.clone();
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {},
+                _ = tokio::time::sleep_until(deadline) => {},
+                result = session.run(&relay, &mut client, backend) => {
+                    if result.is_err() {
+                        tracing::warn!("closing realtime session after relay or accounting error");
+                    }
+                },
+            }
+            // Drop the socket even if the peer stops reading the close frame.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                client.send(Message::Close(None)),
+            )
+            .await;
+        }))
 }
 
 struct Session {
@@ -137,7 +149,7 @@ struct Session {
     start: i64,
 }
 impl Relay {
-    async fn claim(&mut self, id: &str) -> Result<Option<Session>, Error> {
+    async fn claim(&self, id: &str) -> Result<Option<Session>, Error> {
         let client = self.pool.get().await?;
         let row=client.query_opt("WITH approved AS (SELECT a.* FROM audit_log a
  WHERE a.point='gateway' AND a.allowed AND a.action='realtime' AND a.request_id=$1
@@ -181,46 +193,58 @@ impl Session {
         let mut pending = false;
         loop {
             tokio::select! {
-            _=tick.tick()=>if !self.available(r).await? {break},
-            message=client.recv()=>match message.transpose()? {
-            Some(Message::Text(text))=>{
-            let event:Value=serde_json::from_str(&text)?;
-            match event["type"].as_str(){
-            Some("response.create") if !pending && self.available(r).await? => pending=true,
-            Some("conversation.item.create"|"input_audio_buffer.append"|"input_audio_buffer.commit"|"input_audio_buffer.clear"|"response.cancel")=>{},
-            _=>break,
-            }
-            // Only forward the parsed object, so duplicated keys cannot change its meaning.
-            backend.send(Upstream::Text(event.to_string().into())).await?;
-            }
-            Some(Message::Ping(_)|Message::Pong(_))=>{},
-            _=>break,
-            },
-            message=backend.next()=>match message.transpose()? {
-            Some(Upstream::Text(text))=>{
-            let event:Value=serde_json::from_str(&text)?;
-            if event["type"]=="response.done" {
-            let report=usage(&self.id,&event["response"],r.rates).ok_or("invalid realtime usage")?;
-            // Once received, finish recording even if the socket times out.
-            let relay=r.clone();
-            tokio::spawn(async move{
-            let outcome=ledger::charge(&relay.pool,&[report],&relay.zone).await?;
-            if outcome.unmatched>0{return Err::<(),Error>("unmatched realtime charge".into())}
-            for request in outcome.requests {relay.metrics.count_spending(&request);}
-            Ok(())
-            }).await??;
-            pending=false;
-            client.send(Message::Text(text.to_string().into())).await?;
-            if !self.available(r).await? {break}
-            } else {client.send(Message::Text(text.to_string().into())).await?;}
-            },
-            Some(Upstream::Ping(_)|Upstream::Pong(_))=>{},
-            _=>break,
-            }
+                _ = tick.tick() => if !self.available(r).await? { break },
+                message = client.recv() => match message.transpose()? {
+                    Some(Message::Text(text)) => {
+                        let event: Value = serde_json::from_str(&text)?;
+                        match event["type"].as_str() {
+                            Some("response.create") if !pending && self.available(r).await? => pending = true,
+                            Some("conversation.item.create" | "input_audio_buffer.append" |
+                                "input_audio_buffer.commit" | "input_audio_buffer.clear" | "response.cancel") => {},
+                            _ => break,
+                        }
+                        // Forward the parsed object so duplicate keys cannot change its meaning.
+                        backend.send(Upstream::Text(event.to_string().into())).await?;
+                    }
+                    Some(Message::Ping(_) | Message::Pong(_)) => {},
+                    _ => break,
+                },
+                message = backend.next() => match message.transpose()? {
+                    Some(Upstream::Text(text)) => {
+                        let event: Value = serde_json::from_str(&text)?;
+                        let done = event["type"] == "response.done";
+                        if done {
+                            let report = usage(&self.id, &event["response"], r.rates)
+                                .ok_or("invalid realtime usage")?;
+                            // Finish recording received usage even if the socket times out.
+                            if tokio::spawn(record(r.clone(), report)).await?? {
+                                pending = false;
+                            } else {
+                                // A duplicate must not unlock another response.
+                                continue;
+                            }
+                        }
+                        client.send(Message::Text(text.to_string().into())).await?;
+                        if done && !self.available(r).await? { break }
+                    }
+                    Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
+                    _ => break,
+                }
             }
         }
         Ok(())
     }
+}
+
+async fn record(relay: Relay, report: Report) -> Result<bool, Error> {
+    let outcome = ledger::charge(&relay.pool, &[report], &relay.zone).await?;
+    if outcome.unmatched > 0 {
+        return Err("unmatched realtime charge".into());
+    }
+    for request in outcome.requests {
+        relay.metrics.count_spending(&request);
+    }
+    Ok(outcome.charged == 1)
 }
 
 fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option<Report> {
@@ -241,4 +265,25 @@ fn usage(session: &str, response: &Value, (input, output): (u64, u64)) -> Option
         output_tokens: Some(outgoing.try_into().ok()?),
         source: PriceSource::PriceList,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completed_usage_requires_an_id_and_both_counts_and_rounds_once() {
+        let mut event = json!({"id":"r","usage":{"input_tokens":1,"output_tokens":1}});
+        let charge = usage("session", &event, (250, 250)).expect("complete");
+        assert_eq!(charge.cost_nanos, 1);
+        assert_eq!(charge.request_id, "session:r");
+        for invalid in [json!(-1), json!(null), json!(1.2), json!("1")] {
+            event["usage"]["input_tokens"] = invalid;
+            assert!(usage("session", &event, (250, 250)).is_none());
+        }
+        event["usage"]["input_tokens"] = json!(1);
+        event["id"] = json!("");
+        assert!(usage("session", &event, (250, 250)).is_none());
+    }
 }

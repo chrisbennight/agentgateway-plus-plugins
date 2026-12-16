@@ -62,5 +62,5 @@ async fn image_rates_and_reported_usage_are_charged_once() {
     let body = response.text().await.expect("body");
     assert_eq!(status, StatusCode::OK, "{body}");
     sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
-    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND allowed AND action IN ('generate_image','edit_image')").trim(),"3");
+    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"3");
 }

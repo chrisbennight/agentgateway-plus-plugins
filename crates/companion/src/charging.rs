@@ -267,9 +267,17 @@ impl Receiver {
             .iter()
             .map(|report| report.request_id.as_str())
             .collect();
-        let callers = ledger::callers_of(&self.pool, &ids)
+        let mut callers = ledger::callers_of(&self.pool, &ids)
             .await
             .map_err(|error| self.retry(reports.len(), "find the callers of", &error))?;
+        // Missing token cost is immaterial when this action uses another billing unit.
+        callers.retain(|_, caller| {
+            caller.image_rate_nanos.is_none()
+                && !matches!(
+                    caller.action.as_deref(),
+                    Some("speech" | "transcribe" | "infer")
+                )
+        });
         let unpriced: Vec<UnpricedReport> = reports
             .iter()
             .filter_map(|report| {
