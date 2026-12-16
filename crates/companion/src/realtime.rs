@@ -62,6 +62,7 @@ impl Settings {
 
 #[derive(Clone)]
 struct Relay {
+    slots: Arc<tokio::sync::Semaphore>,
     claims: deadpool_postgres::Pool,
     audit: Arc<std::sync::OnceLock<crate::audit::AuditLog>>,
     charge_pool: deadpool_postgres::Pool,
@@ -94,6 +95,7 @@ pub(crate) fn router(
     };
     let (url, rates) = settings.checked(config, prices)?;
     let relay = Relay {
+        slots: Arc::new(tokio::sync::Semaphore::new(32)),
         _active: active,
         claims: crate::db::pool_with_settings(
             config.database_connection()?,
@@ -146,6 +148,11 @@ async fn upgrade(
     {
         return Ok(crate::http::refused(&refusal));
     }
+    let slot = relay
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (mut backend, _) =
         tokio::time::timeout(Duration::from_secs(5), connect_async(&relay.endpoint))
             .await
@@ -156,6 +163,7 @@ async fn upgrade(
         .max_message_size(LIMIT)
         .max_frame_size(LIMIT)
         .on_upgrade(move |mut client| async move {
+            let _slot = slot;
             let mut stop = relay.stop.clone();
             let mut delivered = std::collections::HashSet::new();
             tokio::select! {
@@ -349,10 +357,6 @@ impl Session {
         Ok(None)
     }
 
-    async fn available(&self, r: &Relay) -> Result<bool, Error> {
-        Ok(self.refusal(r).await?.0.is_none())
-    }
-
     async fn run(
         &self,
         r: &Relay,
@@ -369,7 +373,7 @@ impl Session {
         loop {
             tokio::select! {
                 _ = &mut tick, if !self.budget_ids.is_empty() => {
-                    if !self.available(r).await? {break}
+                    if self.checked_refusal(r).await?.is_some() {break}
                     // Schedule from completion so a slow read cannot keep winning.
                     tick.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(1));
                 },
@@ -393,7 +397,7 @@ impl Session {
                         }
                         // A failed balance read must close the session without withholding paid output.
                         tokio::time::timeout(WRITE_LIMIT,client.send(Message::Text(event.to_string().into()))).await??;
-                        if done && !self.available(r).await? { break }
+                        if done && self.checked_refusal(r).await?.is_some() { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,

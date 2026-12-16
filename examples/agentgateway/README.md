@@ -17,7 +17,7 @@ server group"), and every setting the project relies on is explained by a commen
   when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
   as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 600 ms
-  timeout. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
+  timeout. Individual server checks use 300 ms. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
   text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and

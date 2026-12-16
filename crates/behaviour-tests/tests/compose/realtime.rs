@@ -118,6 +118,7 @@ limit = "0.000005"
         idle_start.elapsed() < Duration::from_secs(11),
         "budget must close idle session before deadline"
     );
+    assert_eq!(stack.sql("SELECT count(DISTINCT s.request_id) FROM audit_log s JOIN realtime_sessions r USING(request_id) WHERE s.action='realtime' AND s.point='server' AND NOT s.allowed AND s.status=429").trim(),"2");
     stack.sql("UPDATE budgets SET limit_nanos=1000000 WHERE owner_id='globex'");
     let mut idle = open().await;
     let start = tokio::time::Instant::now();

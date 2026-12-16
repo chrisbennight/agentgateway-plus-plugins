@@ -53,7 +53,7 @@ group-k = ["fraud-detector"]
 [policy]
 kind = "cedar"
 url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
-timeout_ms = 150              # optional; 1 to 250, inside agentgateway's 600 ms example check timeout
+timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shortest example check timeout of 300 ms
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
@@ -1117,6 +1117,7 @@ services may share a network with the companion's authorization and cost ports.
 Add the `realtime` Cedar action to the schema. The companion checks the signed-in caller
 at the gateway and again for server `realtime`, including recorded spending. The relay
 claims those approvals once and opens a fresh upstream socket without caller credentials.
+Each process admits up to 32 simultaneous backend connections, including connection attempts. Further upgrades receive HTTP 503 until a slot opens.
 It accepts text JSON messages to create conversation items, append, commit or clear
 input audio, and create or cancel a response. Session changes and concurrent response
 requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and
@@ -1125,7 +1126,7 @@ output integer token counts that fit signed 64-bit counters and charges in `resp
 Incomplete usage or a socket write blocked for 500 milliseconds closes the session. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
 leave work unbilled.
 
-The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. Two separate connections handle upgrade claims. Both pools limit statements to one second. Refusals before a new response are audited under the session ID. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
+The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. Two separate connections handle upgrade claims. Both pools limit statements to one second. Budget refusals including idle and post-charge closures are audited under the session ID. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
 in the example). **Maximum overspend per session is the cost of one in-flight response**
 with a manual backend that emits one response per request. There is no fixed dollar
 ceiling without a backend limit on response cost. Concurrent sessions can each overshoot.

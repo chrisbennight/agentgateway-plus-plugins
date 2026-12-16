@@ -23,7 +23,7 @@
 # around the checks") lists every way into the deployment and what stops it.
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries
-# exactly the same identity entries and timeout.
+# the same identity entries and the timeout for its check type.
 
 config:
   # The admin interface has no sign-in, so it listens on the container's loopback address only.
@@ -270,7 +270,9 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: &server-timeout
+                http:
+                  requestTimeout: 300ms
               protocol:
                 grpc:
                   context: {server: general-primary}
@@ -289,7 +291,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: general-fallback}
@@ -367,7 +369,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: premium}
@@ -422,7 +424,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: kserve-fraud-primary}
@@ -450,7 +452,7 @@ routes:
             extAuthz:
               host: companion:9000
               failureMode: deny
-              policies: *check-timeout
+              policies: *server-timeout
               protocol:
                 grpc:
                   context: {server: kserve-fraud-fallback}
