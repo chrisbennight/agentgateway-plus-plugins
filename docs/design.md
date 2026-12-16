@@ -248,11 +248,13 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
     applies (tested on 1.8.1, see "Request types beyond chat and embeddings"). Each path needs one
     kind of rate: KServe paths a price per request, `/v1/audio/transcriptions` a per-audio-minute
-    rate, the other model APIs token rates. A transcription for a model without a minute rate is
-    refused (403, `model_not_priced`) from its first request at both checks, strict mode or not,
+    rate, the other model APIs token rates. Until #91 enables transcription, the gateway returns
+    404 (`unsupported_path`) before checking prices. With a price list configured, the budget
+    stage at either check refuses a missing minute rate from the first transcription request
+    (403, `model_not_priced`), even outside strict mode,
     because agentgateway reports a cost of zero rather than no cost for audio it has no minute rate
-    for, so no report could reveal the missing price (`companion::prices` test). Transcription
-    itself is served from #91; per-image and per-character prices, which agentgateway cannot apply,
+    for, so no report could reveal the missing price (`companion::prices` test).
+    Per-image and per-character prices, which agentgateway cannot apply,
     are part of #90 and #91.
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
     per_request = "0.000001"`, in dollars per inference call, which the configuration check does

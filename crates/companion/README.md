@@ -618,9 +618,10 @@ startup ([`src/prices.rs`](src/prices.rs)):
   restarted; until then the instances that had read it keep refusing it.
 - **Transcriptions need a per-audio-minute rate** (`per_audio_minute`) in every
   `[tokens.<provider>.<model>]` entry that names the model, since requests are matched to prices
-  by model name alone. When a price list is configured, a transcription
-  (`/v1/audio/transcriptions`) for a model without one is refused from its first request at both
-  checks, strict mode or not: agentgateway reports a cost of zero, not a missing cost, for audio
+  by model name alone. The gateway currently returns 404 (`unsupported_path`) for
+  `/v1/audio/transcriptions` before checking prices. Once routing is enabled, a configured
+  price list will cause both checks to refuse a model without a minute rate from its first
+  transcription request, even outside strict mode. agentgateway reports a cost of zero for audio
   it has no minute rate for, so no report could show the rate is missing. Without a price list,
   the companion skips the minute-rate check. Previously recorded price refusals for token
   and KServe requests still apply after a restart.
