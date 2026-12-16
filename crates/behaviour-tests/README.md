@@ -494,7 +494,7 @@ The tests read the mounted gateway issuer and use OpenID Connect discovery. The 
 
 The example Keycloak clients disable the authorization code flow and have no redirect address. Their password grant is a test-only shortcut. Creating test clients and rotating signing keys both require the Keycloak admin API. The mock uses fixed mappings for those token shapes and skips the rotation test. It also does not validate client secrets or exchange subject tokens. Keep refusal tests for those provider decisions separate from the shared gateway behavior tests. The [token exchange tests](tests/behaviour/token_exchange.rs) use a controlled issuer to simulate refusals.
 
-To add another provider, pin its image in a test override, supply the gateway and companion settings, and add a `TokenSource` variant for its Compose service. Provide identities for the model, admin, dual-audience, and token-type tests. Run the shared suite in CI and explain why any provider-specific test cannot run against the new provider.
+To add a provider, pin its image in a file under `deploy/` such as [navikt.image](../../deploy/navikt.image). In [provider.rs](tests/compose/provider.rs), update the `AGW_PLUS_TEST_PROVIDER` selector in `use_navikt` to recognize the new provider, add its gateway and companion settings, and implement a `TokenSource` variant for its Compose service. In [main.rs](tests/compose/main.rs), update `Stack::new` to prepare those settings and `Stack::command` to pass the image and settings to the provider's Compose override. Provide identities for the model, admin, dual-audience, and token-type tests, run the shared suite in CI, and explain any provider-specific exclusions.
 
 ## The fakes
 
