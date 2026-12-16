@@ -423,6 +423,8 @@ pub fn action_for_path(path: &str) -> Option<&'static str> {
         "/v1/chat/completions" => Some("chat"),
         "/v1/responses" => Some("responses"),
         "/v1/audio/speech" => Some("speech"),
+        "/v1/images/generations" => Some("generate_image"),
+        "/v1/images/edits" => Some("edit_image"),
         "/v1/audio/transcriptions" => Some("transcribe"),
         "/v1/embeddings" => Some("embeddings"),
         "/v1/messages" => Some("messages"),
@@ -1210,6 +1212,7 @@ mod tests {
             .authorize(
                 &alice(),
                 &Target {
+                    image: None,
                     point: &server(),
                     path,
                     model: Some("fraud-detector"),
@@ -1300,6 +1303,7 @@ mod tests {
             .authorize(
                 &alice(),
                 &Target {
+                    image: None,
                     point: &Point::Gateway,
                     path: "/v1/models",
                     model: None,

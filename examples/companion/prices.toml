@@ -38,3 +38,9 @@ per_character = "0.000015"
 # answered successfully. It is not copied into agentgateway's configuration.
 [inference.fraud-detector]
 per_request = "0.000001"
+
+[images.general-chat."1024x1024"]
+standard = "0.04"
+
+[images.general-chat.auto]
+auto = "0.05"

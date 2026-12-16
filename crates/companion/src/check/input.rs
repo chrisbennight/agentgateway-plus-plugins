@@ -85,6 +85,7 @@ pub struct CheckInput {
     /// Whether the policy's expression marked the body as larger than the gateway holds.
     pub body_too_large: bool,
     pub input_characters: Option<i64>,
+    pub image: Option<ImageOptions>,
     /// The routed model header as the gateway passed it on, if any. Only the server check trusts
     /// it, because the gateway check replaces any value the caller sent.
     pub routed_model: Option<String>,
@@ -120,9 +121,49 @@ impl std::fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
+/// Only the fields needed to match an image rate and count successful output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageOptions {
+    pub size: String,
+    pub quality: String,
+    pub count: i64,
+}
+
+impl ImageOptions {
+    pub fn read(fields: &Map<String, Value>) -> Option<Self> {
+        let option = |key: &str| match fields.get(key) {
+            None | Some(Value::Null) => Some("auto".to_owned()),
+            Some(Value::String(value))
+                if !value.is_empty() && value.len() <= 128 && !value.contains(char::is_control) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        };
+        let count = match fields.get("n") {
+            None | Some(Value::Null) => 1,
+            Some(value) => value.as_i64().or_else(|| {
+                let n = value.as_f64()?;
+                (n.fract() == 0.0 && (1.0..=i32::MAX as f64).contains(&n)).then_some(n as i64)
+            })?,
+        };
+        // Bound the count so any supported unit rate fits the ledger after completion.
+        let max_count = i64::MAX / crate::money::MAX_COST_PER_REQUEST_NANOS;
+        (1..=max_count).contains(&count).then_some(Self {
+            size: option("size")?,
+            quality: option("quality")?,
+            count,
+        })
+    }
+}
+
 impl CheckInput {
     pub(super) fn needs_upload(&self) -> bool {
-        self.point == Point::Gateway && self.path == crate::prices::TRANSCRIPTION_PATH
+        self.point == Point::Gateway
+            && matches!(
+                self.path.as_str(),
+                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
+            )
     }
 
     pub fn read(request: &CheckRequest) -> Result<Self, InputError> {
@@ -193,6 +234,23 @@ impl CheckInput {
             Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
             _ => None,
         };
+        let image = if point == Point::Gateway && path == "/v1/images/generations" {
+            metadata(MODEL_ENTRY).and_then(|data| {
+                let mut options = Map::new();
+                for name in ["n", "size", "quality"] {
+                    let value = data.fields.get(name)?;
+                    match value.kind.as_ref()? {
+                        Kind::NullValue(_) | Kind::NumberValue(_) => {}
+                        Kind::StringValue(s) if s.len() <= 128 => {}
+                        _ => return None,
+                    }
+                    options.insert(name.to_owned(), value_to_json(value));
+                }
+                ImageOptions::read(&options)
+            })
+        } else {
+            None
+        };
         let path_is_speech = point == Point::Gateway && path == "/v1/audio/speech";
         Ok(Self {
             point,
@@ -200,6 +258,7 @@ impl CheckInput {
             request_id,
             model,
             body_too_large,
+            image,
             input_characters: if path_is_speech {
                 field(MODEL_ENTRY, "input").and_then(|value| match &value.kind {
                     Some(Kind::StringValue(text)) if !text.is_empty() => {

@@ -32,6 +32,7 @@
 mod admin;
 mod audio;
 mod budgets;
+mod images;
 mod kserve;
 mod prices;
 mod provider;

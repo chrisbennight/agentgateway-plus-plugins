@@ -136,35 +136,64 @@ impl Upload {
     }
 }
 
-/// Read only the model from the entire upload, including fields after the file.
+/// Read routing and billing fields from the entire upload, including fields after the file.
 /// Invalid or ambiguous forms leave the request without a routable model.
-pub(super) async fn upload_model(request: Upload) -> Option<String> {
-    parse_model(&request.content_type, request.bytes).await
+pub(super) async fn upload_fields(
+    request: Upload,
+    image: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    parse_fields(&request.content_type, request.bytes, image).await
 }
 
-async fn parse_model(content_type: &str, body: Vec<u8>) -> Option<String> {
+async fn parse_fields(
+    content_type: &str,
+    body: Vec<u8>,
+    image: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let boundary = multer::parse_boundary(content_type).ok()?;
     let stream = axum::body::Body::from(body).into_data_stream();
     let limits = multer::SizeLimit::new().for_field("model", crate::config::MAX_NAME_BYTES as u64);
+    let limits = if image {
+        limits
+            .for_field("size", 128)
+            .for_field("quality", 128)
+            .for_field("n", 16)
+    } else {
+        limits
+    };
     let mut form = multer::Multipart::with_constraints(
         stream,
         boundary,
         multer::Constraints::new().size_limit(limits),
     );
-    let mut model = None;
+    let mut fields = serde_json::Map::new();
     while let Some(field) = form.next_field().await.ok()? {
-        if field.name() == Some("model") {
-            if model.is_some() || field.file_name().is_some() {
+        if let Some(name @ ("model" | "size" | "quality" | "n")) = field.name() {
+            if !image && name != "model" {
+                continue;
+            }
+            if fields.contains_key(name) || field.file_name().is_some() {
                 return None;
             }
+            let name = name.to_owned();
             let value = field.bytes().await.ok()?;
             if value.len() > crate::config::MAX_NAME_BYTES {
                 return None;
             }
-            model = Some(std::str::from_utf8(&value).ok()?.to_owned());
+            let text = std::str::from_utf8(&value).ok()?;
+            let parsed = if name == "n" {
+                // Retain invalid text for option validation without losing the model.
+                match text.parse::<i32>() {
+                    Ok(n) => serde_json::Value::from(n),
+                    Err(_) => serde_json::Value::from(text),
+                }
+            } else {
+                serde_json::Value::from(text)
+            };
+            fields.insert(name, parsed);
         }
     }
-    model
+    (image || fields.contains_key("model")).then_some(fields)
 }
 
 /// An allowing answer that sets `set` (replacing any value the caller sent) and removes `remove`.
@@ -218,7 +247,50 @@ fn header_options(headers: &[(String, String)]) -> Vec<HeaderValueOption> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_model;
+    use super::parse_fields;
+
+    #[tokio::test]
+    async fn image_options_after_the_file_are_checked() {
+        let ty = "multipart/form-data; boundary=part";
+        for (extra, valid) in [
+            ("", true),
+            (
+                "--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n3\r\n",
+                false,
+            ),
+        ] {
+            let form = format!(
+                "--part\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x\"\r\n\r\nxyz\r\n--part\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nart\r\n--part\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n2\r\n{extra}--part--\r\n"
+            );
+            assert_eq!(
+                parse_fields(ty, form.as_bytes().to_vec(), false)
+                    .await
+                    .expect("audio ignores image fields")
+                    .len(),
+                1
+            );
+            if valid {
+                let invalid = parse_fields(
+                    ty,
+                    form.replace("\r\n2\r\n", "\r\ntwo\r\n").into_bytes(),
+                    true,
+                )
+                .await
+                .expect("model retained");
+                assert_eq!(invalid["model"], "art");
+                assert!(crate::check::input::ImageOptions::read(&invalid).is_none());
+            }
+            let fields = parse_fields(ty, form.into_bytes(), true).await;
+            assert_eq!(fields.is_some(), valid);
+            if let Some(fields) = fields {
+                let options =
+                    crate::check::input::ImageOptions::read(&fields).expect("valid options");
+                assert_eq!(options.count, 2);
+                assert_eq!(options.size, "auto");
+                assert_eq!(options.quality, "auto");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn multipart_needs_one_unambiguous_model() {
@@ -227,17 +299,24 @@ mod tests {
         let end = "--example--\r\n";
         let body = format!("{field}{end}").into_bytes();
         assert_eq!(
-            parse_model(content, body.clone()).await.as_deref(),
+            parse_fields(content, body.clone(), false)
+                .await
+                .expect("fields")["model"]
+                .as_str(),
             Some("voice")
         );
-        assert!(parse_model("application/json", body).await.is_none());
         assert!(
-            parse_model(content, format!("{field}{field}{end}").into_bytes())
+            parse_fields("application/json", body, false)
                 .await
                 .is_none()
         );
         assert!(
-            parse_model(content, field.as_bytes().to_vec())
+            parse_fields(content, format!("{field}{field}{end}").into_bytes(), false)
+                .await
+                .is_none()
+        );
+        assert!(
+            parse_fields(content, field.as_bytes().to_vec(), false)
                 .await
                 .is_none()
         );

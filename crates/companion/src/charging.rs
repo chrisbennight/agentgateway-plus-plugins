@@ -115,6 +115,57 @@ impl LogsService for Receiver {
                  not charged and mark no model as unpriced"
             );
         }
+        if !parsed.images.is_empty() {
+            let ids: Vec<_> = parsed
+                .images
+                .iter()
+                .map(|(report, _, _)| report.request_id.as_str())
+                .collect();
+            let callers = ledger::callers_of(&self.pool, &ids)
+                .await
+                .map_err(|error| self.retry(ids.len(), "find image callers for", &error))?;
+            for (report, action, reported) in parsed.images {
+                let id = report.request_id.as_str();
+                let Some(caller) = callers
+                    .get(id)
+                    .filter(|c| c.action.as_deref() == Some(action))
+                else {
+                    self.metrics.count_reports(ReportOutcome::Unmatched, 1);
+                    continue;
+                };
+                let token_usage =
+                    report.input_tokens.unwrap_or(0) > 0 || report.output_tokens.unwrap_or(0) > 0;
+                if let Ok(Some(cost_nanos)) = reported
+                    && (token_usage || caller.image_rate_nanos.is_none() && cost_nanos > 0)
+                {
+                    parsed.reports.push(Report {
+                        cost_nanos,
+                        ..report
+                    });
+                } else if let Some(rate) = caller.image_rate_nanos {
+                    let cost = caller.image_count.and_then(|count| rate.checked_mul(count));
+                    if let Some(cost_nanos) = cost {
+                        parsed.reports.push(Report {
+                            cost_nanos,
+                            source: PriceSource::PriceList,
+                            ..report
+                        });
+                    } else {
+                        self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                        tracing::error!(
+                            request_id = id,
+                            "missing image count or charge exceeds the accounting limit"
+                        );
+                    }
+                } else if reported.is_err() {
+                    self.metrics.count_reports(ReportOutcome::Rejected, 1);
+                    tracing::warn!(request_id = id, "invalid image cost");
+                } else {
+                    self.metrics.count_reports(ReportOutcome::WithoutCost, 1);
+                    parsed.tokens_only.push(report);
+                }
+            }
+        }
         if !parsed.audio.is_empty() {
             let ids: Vec<_> = parsed
                 .audio
@@ -165,11 +216,13 @@ impl LogsService for Receiver {
                 }
             }
         }
-        // Keep a successful audio report ahead of incomplete generic records with
+        // Keep a successful audio or image report ahead of incomplete generic records with
         // the same id when the ledger takes the first report in a batch.
-        parsed
-            .reports
-            .sort_by_key(|report| report.source == PriceSource::CostReport);
+        parsed.reports.sort_by_key(|report| match report.source {
+            PriceSource::Image => 0,
+            PriceSource::Transcription | PriceSource::PriceList => 1,
+            PriceSource::CostReport => 2,
+        });
         let inference = self.price_inference(&parsed.inference).await?;
         parsed.reports.extend(inference.reports);
         if parsed.reports.is_empty() {
@@ -253,15 +306,27 @@ impl Receiver {
             .clone()
             .filter_map(|(report, caller)| {
                 // Preserve token metrics for actions billed in other units.
-                if matches!(
-                    caller.action.as_deref(),
-                    Some("speech" | "transcribe" | "infer")
-                ) {
+                if caller.image_rate_nanos.is_some()
+                    || matches!(
+                        caller.action.as_deref(),
+                        Some("speech" | "transcribe" | "infer")
+                    )
+                {
                     return None;
                 }
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
-                    kind: PriceKind::Tokens,
+                    kind: if matches!(
+                        caller.action.as_deref(),
+                        Some("edit_image" | "generate_image")
+                    ) {
+                        if report.source != PriceSource::Image {
+                            return None;
+                        }
+                        PriceKind::Images
+                    } else {
+                        PriceKind::Tokens
+                    },
                     request_id: report.request_id.clone(),
                     price_version: caller.price_version.clone(),
                 })
@@ -398,6 +463,8 @@ fn price_call(caller: Option<&RequestCaller>, prices: &Prices) -> CallPrice {
     }
 }
 
+pub type ImageReport = (Report, &'static str, Result<Option<i64>, ()>);
+
 /// The reports of one export, and counts of the records that cannot be charged.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -417,6 +484,8 @@ pub struct Parsed {
     pub inference: Vec<String>,
     /// Only transcription priced from duration carries nanoseconds of audio.
     pub audio: Vec<(Report, Option<i64>)>,
+    /// Successful images and the reported token cost, when available.
+    pub images: Vec<ImageReport>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -462,6 +531,36 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             continue;
         }
         let reported = cost_attribute(&record.attributes);
+        if let Some(path @ ("/v1/images/generations" | "/v1/images/edits")) =
+            string_attribute(&record.attributes, PATH_ATTRIBUTE)
+        {
+            if successful_status(&record.attributes) {
+                let report = match reported {
+                    Cost::Text(s) => parse_dollars(s).map(Some).map_err(|_| ()),
+                    Cost::Number(s) => parse_dollars(&s).map(Some).map_err(|_| ()),
+                    Cost::Missing => Ok(None),
+                    Cost::Unreadable => Err(()),
+                };
+                parsed.images.push((
+                    Report {
+                        request_id: request_id.to_owned(),
+                        input_tokens,
+                        output_tokens,
+                        source: PriceSource::Image,
+                        ..Report::default()
+                    },
+                    if path == "/v1/images/edits" {
+                        "edit_image"
+                    } else {
+                        "generate_image"
+                    },
+                    report,
+                ));
+            } else {
+                parsed.without_cost += 1;
+            }
+            continue;
+        }
         // A provider outside the model's catalog entries may report duration with zero cost.
         if string_attribute(&record.attributes, PATH_ATTRIBUTE)
             == Some(crate::prices::TRANSCRIPTION_PATH)
@@ -714,6 +813,7 @@ mod tests {
                 tokens_only: Vec::new(),
                 inference: Vec::new(),
                 audio: Vec::new(),
+                images: Vec::new(),
             }
         );
     }

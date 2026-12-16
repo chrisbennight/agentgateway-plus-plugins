@@ -3,8 +3,8 @@
 //! The price list (`crates/price-list`) is the file agentgateway's prices are checked against.
 //! The service reads it at startup and uses it as follows:
 //!
-//! - **Its version** is recorded with every decision in the audit log and, through the request's
-//!   last allowed server check, with every charge.
+//! - **Its version** is recorded with every decision in the audit log and on every charge.
+//!   Local per-image charges use the gateway version. Others use the last allowed server version.
 //! - **Prices per request.** KServe inference calls carry no token counts, so agentgateway
 //!   reports them without a cost. The service charges the model's price per request from the
 //!   list for every inference call a model server answered successfully (see
@@ -70,6 +70,7 @@ pub enum PriceKind {
     /// missing: a model without one is refused from its first request.
     AudioMinutes,
     Characters,
+    Images,
 }
 
 /// The path of transcription requests, which are priced per minute of input audio.
@@ -96,12 +97,14 @@ impl PriceKind {
             Self::PerRequest => "per_request",
             Self::AudioMinutes => "audio_minutes",
             Self::Characters => "characters",
+            Self::Images => "images",
         }
     }
 
     fn from_stored(text: &str) -> Option<Self> {
         match text {
             "tokens" => Some(Self::Tokens),
+            "images" => Some(Self::Images),
             "per_request" => Some(Self::PerRequest),
             _ => None,
         }
@@ -153,6 +156,39 @@ impl Prices {
         i64::try_from(price.nanos()).ok()
     }
 
+    /// An explicit image table takes precedence for this model on image paths.
+    pub fn image_rate(
+        &self,
+        model: &str,
+        options: Option<&crate::check::input::ImageOptions>,
+    ) -> Result<Option<i64>, Box<Refusal>> {
+        let missing = || {
+            Box::new(Refusal::new(
+                403,
+                "model_not_priced",
+                "No applicable image rate is configured.",
+                "missing image rate",
+            ))
+        };
+        let list = self.list.as_ref().ok_or_else(missing)?;
+        if list.prices_images(model) {
+            let Some(options) = options else {
+                return Ok(None);
+            };
+            let price = list
+                .per_image(model, &options.size, &options.quality)
+                .ok_or_else(missing)?;
+            return Ok(Some(i64::try_from(price.nanos()).map_err(|_| missing())?));
+        }
+        if self.is_unpriced(model, PriceKind::Images) {
+            return Err(missing());
+        }
+        if let Some(refusal) = self.refusal(model, PriceKind::Tokens) {
+            return Err(Box::new(refusal));
+        }
+        Ok(None)
+    }
+
     /// Save a unit rate with each server decision so delayed reports survive price changes.
     pub fn audio_rate_nanos(&self, model: &str, kind: PriceKind) -> Option<i64> {
         match kind {
@@ -192,9 +228,10 @@ impl Prices {
                 "This model has no price, so its use cannot be charged to a budget. It is \
                  refused until an administrator adds its price.",
                 match kind {
-                    PriceKind::Tokens | PriceKind::Characters | PriceKind::AudioMinutes => {
-                        "a cost report showed the model has no price"
-                    }
+                    PriceKind::Images
+                    | PriceKind::Tokens
+                    | PriceKind::Characters
+                    | PriceKind::AudioMinutes => "a cost report showed the model has no price",
                     PriceKind::PerRequest => {
                         "a successful inference call showed the model has no price per request"
                     }
@@ -203,6 +240,9 @@ impl Prices {
         }
         let listed = match kind {
             PriceKind::Characters => self.character_nanos(model).is_some(),
+            PriceKind::Images => {
+                self.list.as_ref()?.prices_images(model) || self.list.as_ref()?.prices_tokens(model)
+            }
             PriceKind::Tokens => self.list.as_ref()?.prices_tokens(model),
             PriceKind::PerRequest => self.list.as_ref()?.per_request(model).is_some(),
             PriceKind::AudioMinutes => self.audio_rate_nanos(model, kind).is_some(),
@@ -212,6 +252,7 @@ impl Prices {
                 PriceKind::Characters => {
                     "Speech requires a character rate that fits the ledger for all accepted inputs."
                 }
+                PriceKind::Images => "No applicable image rate is configured.",
                 PriceKind::Tokens => "The configured price list has no token rate for this model.",
                 PriceKind::PerRequest => {
                     "The configured price list has no price per request for this model."
@@ -258,16 +299,26 @@ impl Prices {
             return Ok(Vec::new());
         };
         let token_models: Vec<&str> = list.tokens().keys().map(|key| key.model.as_str()).collect();
+        let image_models: Vec<&str> = list
+            .models()
+            .filter(|model| list.prices_images(model) || list.prices_tokens(model))
+            .collect();
         let request_models: Vec<&str> = list.inference().keys().map(String::as_str).collect();
         let client = pool.get().await?;
         let rows = client
             .query(
                 "DELETE FROM unpriced_models
                  WHERE ((price_kind = 'tokens' AND model = ANY($1::text[]))
-                        OR (price_kind = 'per_request' AND model = ANY($3::text[])))
+                        OR (price_kind = 'images' AND model = ANY($4::text[]))
+ OR (price_kind = 'per_request' AND model = ANY($3::text[])))
                    AND price_version IS DISTINCT FROM $2
                  RETURNING model",
-                &[&token_models, &list.version(), &request_models],
+                &[
+                    &token_models,
+                    &list.version(),
+                    &request_models,
+                    &image_models,
+                ],
             )
             .await?;
         let mut lifted = rows
@@ -527,6 +578,30 @@ mod tests {
         );
         assert!(prices.refusal("unknown", AudioMinutes).is_some());
         assert!(Prices::none().refusal("whisper-1", AudioMinutes).is_some());
+    }
+
+    #[test]
+    fn missing_image_usage_stops_only_image_calls() {
+        let prices = prices();
+        assert!(prices.image_rate("priced", None).is_ok());
+        prices.add_unpriced(
+            [("priced".to_owned(), PriceKind::Images)],
+            &Metrics::default(),
+        );
+        assert!(prices.image_rate("priced", None).is_err());
+        assert!(
+            prices
+                .image_rate(
+                    "priced",
+                    Some(&crate::check::input::ImageOptions {
+                        size: "auto".into(),
+                        quality: "auto".into(),
+                        count: 1
+                    })
+                )
+                .is_err()
+        );
+        assert!(prices.refusal("priced", Tokens).is_none());
     }
 
     #[test]

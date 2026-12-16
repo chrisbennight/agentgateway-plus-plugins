@@ -208,6 +208,7 @@ fn token_check(point: Point, claims: Value) -> CheckInput {
         request_id: None,
         model: Some("model-a".to_owned()),
         body_too_large: false,
+        image: None,
         input_characters: None,
         routed_model: Some("model-a".to_owned()),
         token: Some(Token {

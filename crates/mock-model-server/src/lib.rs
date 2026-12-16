@@ -58,6 +58,10 @@ pub fn reply(method: &Method, path: &str, body: &[u8], listed_models: &[String])
             return chat_completion_stream(model);
         }
         Json(chat_completion(model)).into_response()
+    } else if path.ends_with("/images/generations") && model == "general-embed" {
+        image_with_usage()
+    } else if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
+        Json(json!({"created": 1, "data":[{"b64_json":"aW1hZ2U="}]})).into_response()
     } else if path.ends_with("/audio/speech") {
         (
             [(axum::http::header::CONTENT_TYPE, "audio/mpeg")],
@@ -108,6 +112,10 @@ struct Settings {
 /// The largest request body the mock server accepts, matching the example gateway's buffer.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+fn image_with_usage() -> Response {
+    Json(json!({"created": 1, "data":[{"b64_json":"aW1hZ2U="}], "usage":{"input_tokens":100, "output_tokens":200,"total_tokens":300}})).into_response()
+}
+
 async fn serve(
     State(settings): State<Arc<Settings>>,
     method: Method,
@@ -149,6 +157,20 @@ async fn serve(
             Json(json!({"error": {"type": "unavailable", "message": "told to fail"}})),
         )
             .into_response();
+    }
+    if uri.path().ends_with("/images/edits")
+        && headers
+            .get("x-agw-plus-model")
+            .is_some_and(|value| value == "general-embed")
+    {
+        let mut response = image_with_usage();
+        let sample = b"\x89PNG\x00\xff";
+        if body.windows(sample.len()).any(|part| part == sample) {
+            response
+                .headers_mut()
+                .insert("x-mock-binary-sample", HeaderValue::from_static("intact"));
+        }
+        return response;
     }
     reply(&method, uri.path(), &body, &settings.listed_models)
 }

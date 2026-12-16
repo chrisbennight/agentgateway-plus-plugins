@@ -47,6 +47,10 @@
 //! check requires them. The price list itself has no tiers: a model is charged its list rates
 //! whatever the context length or service tier.
 //!
+//! **Images** use dollars per image. For example, in a table named
+//! [images.art."1024x1024"], standard = "0.04" sets the price for standard quality.
+//! Both omitted fields use the key auto. Models without an image table need token rates and a reported cost.
+//!
 //! **Speech** uses a separate table in dollars per Unicode scalar value. The companion
 //! charges the input count after a successful response.
 //!
@@ -293,6 +297,7 @@ pub struct PriceList {
     tokens: BTreeMap<ModelKey, BTreeMap<RateKind, Rate>>,
     inference: BTreeMap<String, RequestPrice>,
     speech: BTreeMap<String, RequestPrice>,
+    images: BTreeMap<String, BTreeMap<String, BTreeMap<String, RequestPrice>>>,
 }
 
 /// The file as written.
@@ -305,6 +310,8 @@ struct File {
     inference: BTreeMap<String, InferenceEntry>,
     #[serde(default)]
     speech: BTreeMap<String, SpeechEntry>,
+    #[serde(default)]
+    images: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 #[derive(Deserialize)]
@@ -452,12 +459,48 @@ impl PriceList {
             })?;
             speech.insert(model, rate);
         }
+        let mut images = BTreeMap::new();
+        for (model, sizes) in file.images {
+            if !is_name(&model) || sizes.is_empty() {
+                return Err(PriceListError(
+                    "image prices need a model and at least one size".into(),
+                ));
+            }
+            let mut by_size = BTreeMap::new();
+            for (size, qualities) in sizes {
+                if !is_name(&size) || size.len() > 128 || qualities.is_empty() {
+                    return Err(PriceListError(
+                        "image prices need a size and at least one quality".into(),
+                    ));
+                }
+                let mut by_quality = BTreeMap::new();
+                for (quality, text) in qualities {
+                    if !is_name(&quality) || quality.len() > 128 {
+                        return Err(PriceListError("invalid image quality".into()));
+                    }
+                    let price = RequestPrice::parse(&text)
+                        .ok_or_else(|| PriceListError("invalid per-image price".into()))?;
+                    by_quality.insert(quality, price);
+                }
+                by_size.insert(size, by_quality);
+            }
+            images.insert(model, by_size);
+        }
         Ok(Self {
+            images,
             speech,
             version: version_of(bytes),
             tokens,
             inference,
         })
+    }
+
+    pub fn prices_images(&self, model: &str) -> bool {
+        self.images.contains_key(model)
+    }
+
+    pub fn per_image(&self, model: &str, size: &str, quality: &str) -> Option<RequestPrice> {
+        self.images.get(model)?.get(size)?.get(quality).copied()
     }
 
     /// Dollars per Unicode scalar value of speech input.
@@ -506,7 +549,8 @@ impl PriceList {
 
     /// True if the list prices `model`: by tokens for any provider, or per request.
     pub fn prices_model(&self, model: &str) -> bool {
-        self.speech.contains_key(model)
+        self.prices_images(model)
+            || self.speech.contains_key(model)
             || self.inference.contains_key(model)
             || self.tokens.keys().any(|key| key.model == model)
     }
@@ -517,6 +561,7 @@ impl PriceList {
         self.tokens
             .keys()
             .map(|key| key.model.as_str())
+            .chain(self.images.keys().map(String::as_str))
             .chain(self.speech.keys().map(String::as_str))
             .chain(self.inference.keys().map(String::as_str))
             .collect::<std::collections::BTreeSet<_>>()

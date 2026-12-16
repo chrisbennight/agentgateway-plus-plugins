@@ -221,9 +221,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
   - **Its version** is the SHA-256 digest of the file (`sha256:<hex>`). The companion service
-    records it in every audit record (`price_version`) and with every charge (the version its
-    request's last allowed server check recorded), so every charged cost links to its request,
-    its audit records, and the prices in force (tested end to end).
+    records it in every audit record (`price_version`) and with every charge (the gateway
+    version for local per-image charges, the last allowed server version otherwise), so every charged cost links to its request,
+    its audit records, and the prices in force. The companion charging test checks the two image billing modes with different versions at each check.
   - **Reports with token counts and no cost.** Both checks match rates by model name.
     If the list names the wrong provider, agentgateway can still apply a built-in rate for
     the serving provider. If it finds no rate, it reports token counts without a cost. If the
@@ -249,6 +249,10 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     requires it in agentgateway's `modelCatalog` as `rates.perAudioMinute`, which agentgateway
     applies to duration reports. Both checks require a consistent minute rate for a model.
     If the reported cost is absent or zero, the companion applies the saved rate to the reported duration.
+  - **Image generation and editing** use the requested size, quality and count when a model
+    has an image table. The gateway check saves the matched unit rate and count. Success
+    charges those units once under that price version unless the provider reports a cost with positive token counts. The fallback for
+    a model without an image table is reported token usage. Neither path reserves funds.
   - **Speech** uses the `speech` action and a `[speech.<model>]` price in dollars per
     input character. The companion records only the Unicode scalar count. On a 2xx speech
     report it applies the rate saved at the last server check instead of the gateway's zero cost. This uses the same
@@ -429,7 +433,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   agentgateway's parsed model (`llm.requestModel`) from the JSON body or, for multipart uploads,
   the `model` form field. Choosing the server group stays with the gateway check (see
   [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)),
-  which reads JSON models and multipart transcription models. What
+  which reads JSON models and multipart transcription and image edit models. What
   agentgateway reports and prices differs by type:
   - **Responses API**, unary and streaming: passed through to `/v1/responses`; the token usage is
     read from the reply (from `response.completed` when streaming) and priced at the token rates.
@@ -607,7 +611,7 @@ before it chooses a route, in this order: `jwtAuth`, `apiKey`, `extAuthz`, then 
 headers an allowing `extAuthz` answer sets. The configuration uses that:
 
 - The listener sends the JSON model and, for speech, input text in metadata. For
-  `/v1/audio/transcriptions` a conditional check sends the entire multipart body, up to the
+  `/v1/audio/transcriptions` and `/v1/images/edits` a conditional check sends the entire multipart body, up to the
   configured limit (at most 16 MiB). The companion extracts one model even when the file comes
   first. The authorization service permits 17 MiB for the body and message metadata.
   Three more metadata entries carry the
@@ -654,7 +658,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, image generation and editing, and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
@@ -714,6 +718,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
   embedding calls are charged their reported cost, and successful KServe inference calls their
   price per request (see [Budgets](#budgets)).
+- **Images.** JSON generation at /v1/images/generations and multipart editing at
+  /v1/images/edits require sign-in, Cedar approval at both checks and remaining budget.
+  Successful responses use the configured per-image rate or reported token cost
+  (compose::images).
 - **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
   sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
   server check. Successful speech is billed by input characters. Transcription uses the
@@ -753,7 +761,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 
 **Disabled:**
 
-- **APIs this deployment does not check and price.** Images, audio translations, files, uploads, batches,
+- **APIs this deployment does not check and price.** Image variations, audio translations, files, uploads, batches,
   fine-tuning, vector stores, moderations, legacy completions, realtime,
   rerank, token counting, and every other path that is not one of the model APIs above. The
   gateway check refuses them with 404 (`unsupported_path`) before a route is chosen, whatever
