@@ -139,8 +139,19 @@ In every case the version tags, once set, point only to the digests the checks p
 
 Prefer a fix: update the base image digest in the Dockerfiles (Renovate proposes these), or update
 the crate. If the finding cannot affect the service and no fix can ship yet, add an exception in a
-reviewed pull request. Each exception is one line with the finding's ID and an expiry date, directly
-below a comment giving the reason:
+reviewed pull request.
+
+If Debian has fixed a base image finding but Renovate proposes no new digest, check whether
+distroless still updates that Debian version. Its
+[security policy](https://github.com/GoogleContainerTools/distroless/blob/main/SECURITY.md) names
+the version it supports. Renovate only proposes new builds of the same image, such as
+`cc-debian13`, never the image for the next Debian version, so moving to it is a change by hand:
+the runtime image and the `rust:*-slim-*` builder image in every Dockerfile, together, so the
+binaries are built against the same C library they run with. An exception cannot cover this case,
+because no fix will ever arrive for the old version.
+
+Each exception is one line with the finding's ID and an expiry date, directly below a comment
+giving the reason:
 
 ```text
 # Reason: the service never sends DTLS; waiting for the base image to include the fix.

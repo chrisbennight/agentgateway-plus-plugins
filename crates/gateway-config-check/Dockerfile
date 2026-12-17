@@ -1,10 +1,10 @@
 # Container image for the agentgateway configuration check. Build from the repository root:
 #   docker build -f crates/gateway-config-check/Dockerfile -t gateway-config-check .
 
-# The builder uses Debian bookworm so the binary links against the same C library as the runtime
-# image. rust-toolchain.toml is not copied: the image already provides the pinned Rust version, and
-# the file would make rustup download development-only components.
-FROM docker.io/library/rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa AS build
+# The builder uses Debian 13 (trixie) so the binary links against the same C library as the
+# runtime image. rust-toolchain.toml is not copied: the image already provides the pinned Rust
+# version, and the file would make rustup download development-only components.
+FROM docker.io/library/rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cp target/release/gateway-config-check /gateway-config-check
 
 # Minimal runtime: C runtime libraries only, no shell, running as an unprivileged user.
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /gateway-config-check /usr/local/bin/gateway-config-check
 USER nonroot:nonroot
 # Mount the configuration to check here, or pass another path. `--output` writes the copy

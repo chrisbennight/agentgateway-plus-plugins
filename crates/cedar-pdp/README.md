@@ -246,7 +246,7 @@ docker run --rm -p 127.0.0.1:8180:8180 \
   cedar-pdp
 ```
 
-The build runs from the repository root. The final image is `gcr.io/distroless/cc-debian12`
+The build runs from the repository root. The final image is `gcr.io/distroless/cc-debian13`
 (pinned by digest), runs as the `nonroot` user, and contains only the binary. It reads the schema
 from `/etc/cedar-pdp/schema.cedarschema` and policies from `/etc/cedar-pdp/policies` unless
 `CEDAR_PDP_SCHEMA` and `CEDAR_PDP_POLICIES` say otherwise. The image has no shell; its health
