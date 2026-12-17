@@ -116,12 +116,17 @@ fn mcp_log_labels_do_not_change_which_expressions_are_safe() {
 fn the_checked_endpoint_serves_both_paths_and_requires_the_companion() {
     let internal = ["docs".to_owned()];
     assert_eq!(check(EXAMPLE, &internal), []);
+    let omitted = EXAMPLE
+        .replace("  session: {key: disabled}\n", "")
+        .replace("        mcp_protocol_version: \"2026-07-28\"\n", "");
+    assert_eq!(check(&omitted, &internal), []);
     let keys = EXAMPLE.replace(
         "identity.example.test/jwks",
         "identity.example.test/@tenant/jwks?v=1",
     );
     assert_eq!(check(&keys, &internal), []);
     for (from, to, expected) in [
+        ("key: disabled", "key: inline", "config.session.key"),
         (
             "https://identity.example.test/jwks",
             "https://user@identity.example.test/jwks",
@@ -142,7 +147,7 @@ fn the_checked_endpoint_serves_both_paths_and_requires_the_companion() {
             "statefulMode: stateful",
             "backends",
         ),
-        ("2026-07-28", "2025-11-25", "policies"),
+        ("== '2026-07-28'", "== '2025-11-25'", "policies"),
         ("mcpGuardrails:", "missing:", "processors"),
         ("host: companion:9000", "host: other:9000", "processors"),
         (

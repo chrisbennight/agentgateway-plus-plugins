@@ -345,6 +345,11 @@ fn walk(
     match node {
         Yaml::Hash(entries) => {
             let mut within = within;
+            let mcp = within.mcp_auth.is_some();
+            let labels = within.telemetry_fields
+                || (mcp
+                    && (matches!(path.as_slice(), [section] if section == "gateways")
+                        || matches!(path.as_slice(), [.., auth, metadata] if auth == "mcpAuthentication" && metadata == "resourceMetadata")));
             if path.last().is_some_and(|p| p.starts_with('['))
                 && path.iter().rev().nth(1).is_some_and(|p| p == "routes")
             {
@@ -386,7 +391,12 @@ fn walk(
                             .to_owned(),
                     ));
                 }
-                let mcp = within.mcp_auth.is_some();
+                if labels {
+                    // The label is free text. Its value still needs the usual checks.
+                    walk(value, path, within, companion_check, problems);
+                    path.pop();
+                    continue;
+                }
                 if name == "failureMode"
                     && value.as_str() != Some(if mcp { "failClosed" } else { "deny" })
                 {
@@ -404,12 +414,7 @@ fn walk(
                     ));
                 }
                 let lower = name.to_ascii_lowercase();
-                if mcp && matches!(path.as_slice(), [section, _] if section == "gateways") {
-                    // This is a listener name. Its port and protocol are checked in mcp::check.
-                    path.pop();
-                    continue;
-                }
-                if name == "mcpAuthorization" && !within.telemetry_fields {
+                if name == "mcpAuthorization" {
                     problems.push(problem(
                         &here,
                         "must not be set: Cedar, asked by the companion service, is the only \
@@ -419,7 +424,6 @@ fn walk(
                     ));
                 } else if lower.starts_with("a2a")
                     || (lower.starts_with("mcp")
-                        && !within.telemetry_fields
                         && !(mcp && matches!(name, "mcp" | "mcpAuthentication" | "mcpGuardrails")))
                 {
                     problems.push(problem(

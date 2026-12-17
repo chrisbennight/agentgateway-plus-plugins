@@ -118,6 +118,13 @@ pub(super) fn check(
     internal: &[String],
     problems: &mut Vec<Problem>,
 ) {
+    let key = &root["config"]["session"]["key"];
+    if !key.is_badvalue() && key.as_str() != Some("disabled") {
+        problems.push(problem(
+            "config.session.key",
+            "omit the session key or set it to disabled on the stateless MCP listener".into(),
+        ));
+    }
     if root["gateways"].as_hash().is_none_or(|g| {
         g.len() != 1
             || !g.values().all(|gateway| {

@@ -20,6 +20,7 @@ routes:
       jwks: {url: https://identity.example.test/jwks}
       resourceMetadata:
         resource: &resource https://mcp.example.test/mcp
+        mcp_protocol_version: "2026-07-28"
       audiences: [*resource]
     authorization:
       rules:

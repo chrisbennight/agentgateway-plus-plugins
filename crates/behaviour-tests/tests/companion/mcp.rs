@@ -286,6 +286,7 @@ async fn only_stateless_requests_reach_servers() {
     assert_eq!(metadata.status(), StatusCode::OK);
     let metadata: Value = metadata.json().await.expect("JSON metadata");
     assert_eq!(metadata["resource"], RESOURCE);
+    assert_eq!(metadata["mcp_protocol_version"], STATELESS_VERSION);
     assert_eq!(
         metadata["authorization_servers"],
         json!([slice.issuer.issuer()])
