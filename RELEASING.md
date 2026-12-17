@@ -185,10 +185,12 @@ the latest release", "Run workflow".
 
 ## Verify a release
 
-[`deploy/verify-release-image.sh`](deploy/verify-release-image.sh) checks one image. It needs
-[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or later, the
-[GitHub CLI](https://cli.github.com/) (signed in), git, and jq. Take the image references from the
-release's `images.json` (or its notes), which name each image by digest, and pass the release tag:
+[`deploy/verify-release-image.sh`](deploy/verify-release-image.sh) checks one image. Run it from a
+checkout of this repository, which also holds the [`deploy/is-commit-id.sh`](deploy/is-commit-id.sh)
+helper it calls. It needs [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3
+or later, the [GitHub CLI](https://cli.github.com/) (signed in), git, and jq. Take the image
+references from the release's `images.json` (or its notes), which name each image by digest, and
+pass the release tag:
 
 ```sh
 tag=v0.2.0

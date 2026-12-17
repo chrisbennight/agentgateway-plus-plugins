@@ -28,6 +28,9 @@ jobs:
       # The behaviour tests, including the companion service's tests against Postgres and
       # agentgateway, need Docker, so they run in their own job below.
       - run: cargo test --workspace --locked --exclude behaviour-tests
+      # The release workflow is the only other place the commit check of
+      # deploy/verify-release-image.sh runs, and only for a pushed tag, so test the check here.
+      - run: deploy/is-commit-id.test.sh
 
   behaviour:
     name: Behaviour and companion service tests against the pinned agentgateway image

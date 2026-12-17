@@ -45,8 +45,9 @@ commit="$(gh attestation verify "oci://${image}" \
   | jq --raw-output '
       [.[].verificationResult.signature.certificate.sourceRepositoryDigest] | unique
       | if length == 1 then .[0] else error("the attestations name different commits") end')"
-if ! printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
-  echo "the provenance of ${image} names no source commit" >&2
+# deploy/is-commit-id.sh accepts SHA-1 and SHA-256 commit IDs; this repository uses SHA-256.
+if ! "$(dirname "$0")/is-commit-id.sh" "$commit"; then
+  echo "the provenance of ${image} names no valid source commit (found: ${commit:-nothing})" >&2
   exit 1
 fi
 
