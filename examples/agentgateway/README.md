@@ -112,6 +112,27 @@ fetches Keycloak's signing keys, so run it where both are available.
 Readiness is `GET /healthz/ready` on port 15021. While the companion service is down, every
 request that passes sign-in is refused with 403, because the gateway check fails closed.
 
+## MCP listener
+
+Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` without rewriting either path. Keep the admin interface private.
+
+To check the example, copy [companion.toml](../companion/companion.toml) to `companion-mcp.toml` in the repository root. Uncomment the three lines from `# mcp_resource` through `# issuer` under `[sign_in]`. This enables the MCP URL and its example issuer without changing the model or admin audiences.
+
+```sh
+cargo run --locked -p gateway-config-check -- \
+  --companion-config companion-mcp.toml --internal-mcp-target docs \
+  --token-endpoint https://identity.example.test https://identity.example.test/token \
+  --output approved-mcp.yaml examples/agentgateway/mcp.yaml
+```
+
+Run the companion with that same TOML file. Pass the same `--companion-config` flag when checking the model gateway so exchanges on either listener exclude all three APIs and their issuer-specific aliases. Start the MCP gateway only with the approved copy after a successful check.
+
+Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
+
+Targets default to external. Pass `--internal-mcp-target NAME` once for each trusted internal server allowed to use HTTP for exchanged tokens. External servers and any server receiving a stored key require verified HTTPS. Give each target a unique name using lowercase letters, digits, dots, or hyphens. Keep the default tool prefixes. The checker supports one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
+
+Clients must use protocol `2026-07-28` without sessions. The listener needs no session key. The pinned gateway does not initialize older upstream servers that require sessions on this route. Use Streamable HTTP servers that accept stateless discovery and calls. The `cedar_decides_every_mcp_tool_call_through_the_companion` integration test runs the checked example against a local test issuer and two local servers. It verifies exchange and stored-key delivery, approvals, Cedar decisions, refusal when the companion stops, and matching admin history.
+
 ## How it is checked
 
 The configuration check in [`crates/gateway-config-check`](../../crates/gateway-config-check/src/lib.rs)
@@ -122,7 +143,7 @@ other than `deny`, a decision cache, no `jwtAuth` or one not in `optional` mode 
 `Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, no
 written-out `frontendPolicies.http.maxBufferSize` or a gateway check model entry other than the one
 that marks a body over it, an admin address
-that is not loopback, MCP or A2A settings, and (for good, also once MCP is served)
+that is not loopback, MCP or A2A settings on model listeners,
 agentgateway's own MCP access rules and any logging, tracing, or metrics expression that reads an
 MCP tool call's arguments or result (or the request or response body), environment
 references such as `${NAME}`, which agentgateway would replace before reading the file, and

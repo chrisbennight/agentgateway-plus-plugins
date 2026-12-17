@@ -1,0 +1,61 @@
+config:
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  session: {key: disabled}
+frontendPolicies:
+  http:
+    maxBufferSize: 1048576
+gateways:
+  default:
+    port: 3000
+routes:
+- name: tools
+  matches:
+  - path: {exact: /mcp}
+  - path: {exact: /.well-known/oauth-protected-resource/mcp}
+  policies:
+    mcpAuthentication:
+      mode: strict
+      issuer: https://identity.example.test
+      jwks: {url: https://identity.example.test/jwks}
+      resourceMetadata:
+        resource: &resource https://mcp.example.test/mcp
+      audiences: [*resource]
+    authorization:
+      rules:
+      - allow: |-
+          (request.method == 'GET' && request.path == '/.well-known/oauth-protected-resource/mcp') ||
+          (request.method == 'POST' && request.path == '/mcp' &&
+           request.headers['mcp-protocol-version'] == '2026-07-28' &&
+           !('mcp-session-id' in request.headers) &&
+           json(request.body).method in ['server/discover', 'tools/list', 'tools/call'] &&
+           has(json(request.body).id))
+    mcpGuardrails:
+      processors:
+      - kind: remote
+        host: companion:9000
+        methods: {server/discover: request, tools/list: full, tools/call: request}
+        metadata:
+          claims: jwt
+          tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
+        policies:
+          http: {requestTimeout: 300ms}
+  backends:
+  - mcp:
+      statefulMode: stateless
+      targets:
+      - name: docs
+        mcp: {host: http://docs:8080/mcp}
+        policies:
+          backendAuth:
+            oauthTokenExchange:
+              host: identity.example.test:443
+              path: /token
+              policies: {backendTLS: {}}
+              subjectToken: {source: {expression: jwt.rawToken.unredacted()}}
+              audiences: [docs-audience]
+      - name: tickets
+        mcp: {host: https://tickets.example.test/mcp}
+        policies:
+          backendTLS: {root: /etc/agentgateway/tickets.crt}
+          backendAuth: {key: {file: /etc/agentgateway/tickets.key}}

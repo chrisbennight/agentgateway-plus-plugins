@@ -2,7 +2,7 @@
 use super::{IDENTITY_METADATA, Problem, Yaml, join, problem};
 
 const VERIFIED_SUBJECT: &str = "jwt.rawToken.unredacted()";
-const PROCESSOR_TOKEN_TYPE: &str =
+pub(super) const PROCESSOR_TOKEN_TYPE: &str =
     r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
 /// The two supported ways of declaring sign-in providers. Never ignore
@@ -147,6 +147,7 @@ pub(super) fn check_exchange(
                 .is_none_or(|local| std::ptr::eq(local, *gateway))
         })
         .flat_map(|(_, gateway)| providers(gateway).unwrap_or_default())
+        .chain(within.mcp_auth)
         .filter_map(|provider| provider["issuer"].as_str())
         .collect();
     if let Some((route, depth)) = within.route_auth
@@ -219,6 +220,15 @@ pub(super) fn check_exchange(
         }
     }
     for issuer in sources.iter().filter(|id| !id.is_empty()) {
+        if let (Some(audiences), Some(target)) = (within.audiences, target)
+            && audiences.reserved(issuer, target)
+        {
+            problems.push(problem(
+                &format!("{base}.audiences"),
+                "choose an upstream audience separate from the model, admin and MCP APIs".into(),
+            ));
+            break;
+        }
         let Some((_, approved)) = within.endpoints.iter().find(|(id, _)| id == issuer) else {
             problems.push(problem(
                 &base,

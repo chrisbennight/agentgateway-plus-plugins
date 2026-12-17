@@ -465,11 +465,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
 
 ## agentgateway's MCP features
 
-The plan for MCP tool calls (sign-in, a Cedar decision for every call, and a credential for each
-MCP server) builds on these agentgateway 1.8.1 features. The behaviour tests in `mcp_servers`,
-`mcp_sign_in`, and `mcp_guardrails` check each point marked "tested" against fake MCP servers and
-a fake policy service; the configuration check still refuses every MCP setting until the
-deployment supports them.
+The [checked MCP listener](../examples/agentgateway/README.md#mcp-listener) uses agentgateway 1.8.1 for sign-in, runs a Cedar decision through the companion on every call, and sends separate credentials to each upstream. The `mcp_servers`, `mcp_sign_in`, and `mcp_guardrails` tests also cover gateway features outside this supported configuration.
 
 - **Several MCP servers behind one endpoint** (tested). With more than one target, the default
   `prefixMode` puts the target name and `_` before every tool name, so two servers can offer a
@@ -487,7 +483,7 @@ deployment supports them.
   resource and the metadata URL are built from the request's `Host` header, so a deployment must
   always set the resource. The metadata also carries a fixed `mcp_protocol_version: 2025-06-18`,
   which is not part of RFC 9728. The caller's token does not reach the MCP servers.
-- **Direct sign-in.** Setting `mcpAuthentication.clientId` causes the pinned image to advertise the gateway as the authorization server, whether or not `provider` is set. Omit both fields and register clients directly with the identity provider. Any metadata overrides must still specify the configured issuer and resource. The tested stateless route uses `/mcp` and serves metadata at `/.well-known/oauth-protected-resource/mcp`. Match the public resource path to this route because the gateway constructs its challenge URL from the configured authority and the request path. The configuration check continues to reject MCP routes until integration finishes.
+- **Direct sign-in.** Setting `mcpAuthentication.clientId` causes the pinned image to advertise the gateway as the authorization server, whether or not `provider` is set. Omit both fields and register clients directly with the identity provider. Any metadata overrides must still specify the configured issuer and resource. The tested stateless route uses `/mcp` and serves metadata at `/.well-known/oauth-protected-resource/mcp`. Match the public resource path to this route because the gateway constructs its challenge URL from the configured authority and the request path.
 - **The policy hook sees every tool call** (tested). An `mcpGuardrails` processor of kind
   `remote` calls the `ExtMcp` gRPC service (`ext_mcp.proto`) before each `tools/call`, with the
   tool name as the server knows it (without the prefix), the one target in `service_names`, the
@@ -747,16 +743,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   check (same tests). Serving it would take a prefix route to the companion service and a
   single-model variant of the model list; the list already tells a client which models it may
   use, so this is left until a client needs it.
-- **MCP and agent-to-agent (A2A).** The configuration check refuses every MCP or A2A setting and
-  the `mcp` section (`gateway-config-check` unit tests), and their usual paths (`/mcp`, `/sse`,
-  `/`, `/.well-known/agent.json`, `/.well-known/agent-card.json`) are refused at the gateway
-  check and reach no backend (`compose::` stack test). Two MCP rules stay when MCP is served:
-  agentgateway's own MCP access rules (`mcpAuthorization`, and `mcpGuardrails` processors of
-  kind `expression`) are refused, because Cedar, asked by the companion service, is the only
-  place MCP access is decided; and no logging, tracing, or metrics expression may read a tool
-  call's arguments or result, nor the request or response body that carries them, only which
-  method, session, server, tool, prompt, resource, or task it was (same unit tests).
-- **Backends other than checked model servers.** The configuration check allows only `ai`
+- **MCP and agent-to-agent (A2A).** The model listener refuses both protocols. The dedicated MCP listener accepts only the checked route. Cedar controls tool access through the companion service. The checker rejects agentgateway's own MCP authorization rules and expression processors. Logging, tracing, and metrics expressions must never read tool arguments, results, or request and response bodies.
+- **Backends other than checked model servers.** On the model listener the configuration check allows only `ai`
   backends whose every server has a server check, and a plain `host` backend only to the
   companion service. It refuses dynamic backends (whose target comes from the request; advisory
   GHSA-8qfj-9cv9-8898 let such a route reach loopback addresses in 1.7.0), the `internal` backend
