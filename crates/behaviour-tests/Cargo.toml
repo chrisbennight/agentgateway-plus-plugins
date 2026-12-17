@@ -46,7 +46,7 @@ tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-
 tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "gzip"] }
 
 [dev-dependencies]
-gateway-config-check = { path = "../gateway-config-check", version = "0.1.0" }
+gateway-config-check = { path = "../gateway-config-check" }
 # The test server presents a fresh certificate. Only its public certificate goes to the gateway.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
