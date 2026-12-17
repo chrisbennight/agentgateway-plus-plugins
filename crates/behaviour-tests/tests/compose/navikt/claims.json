@@ -3,6 +3,8 @@
   "tokenCallbacks": [{
     "issuerId": "test",
     "requestMappings": [
+      {"requestParam":"client_id","match":"agw-plus-mcp-user","typeHeader":"at+jwt","claims":{"sub":"mcp-user","aud":"${resource}","team":"support"}},
+      {"requestParam":"client_id","match":"agw-plus-mcp-service","typeHeader":"at+jwt","claims":{"sub":"mcp-service","aud":"${resource}","team":"support"}},
       {"requestParam":"grant_type","match":"urn:ietf:params:oauth:grant-type:token-exchange","typeHeader":"at+jwt","claims":{"aud":"${audience}","client_id":"${client_id}"}},
       {"requestParam":"client_id","match":"model-alice","typeHeader":"at+jwt","claims":{"sub":"alice","aud":"agw-plus-gateway","team":"ml-platform","organization":"acme","roles":["researcher"]}},
       {"requestParam":"client_id","match":"model-bob","typeHeader":"at+jwt","claims":{"sub":"bob","aud":"agw-plus-gateway","team":"ml-platform","organization":"acme"}},

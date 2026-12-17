@@ -113,6 +113,8 @@ An authorization rule can read the token's `typ` header and return true or false
 
 ### Provider support
 
+The [MCP sign-in test](../crates/behaviour-tests/tests/compose/mcp.rs) uses separate pre-registered clients for authorization code with S256 PKCE and client credentials. Both request the public MCP URL, receive that audience, and call the same approved tool. Keycloak uses a browser for the human grant and a fixed audience mapper for both clients. The Navikt mock scripts the audience from the requested resource. This checks gateway token handling. It does not verify native resource indicator support in Keycloak or client authentication in the mock.
+
 The Compose tests run model sign-in, admin sign-in, and downstream exchange using the Keycloak demo. The table summarizes provider documentation and makes no claim that the tests cover every listed capability. Unconfirmed means the sources do not establish support.
 
 | Provider | Downstream exchange | Sign-in or setup constraint |
