@@ -1,6 +1,6 @@
 //! Checks an agentgateway configuration file for settings that would weaken the project's checks.
 //!
-//! Sign-in at the gateway cannot be strict, because it applies to every request and a caller signs
+//! Model sign-in cannot be strict, because it applies to every request and a caller signs
 //! in with either an access token or an API key: a strict `jwtAuth` would refuse every API key,
 //! and a strict `apiKey` every token. So both run in optional mode, each reading its own header,
 //! and refuse a credential they cannot verify; the companion service's gateway check is what
@@ -9,9 +9,9 @@
 //! the companion service cannot answer, and never answer from a cache. This crate refuses a file
 //! that breaks any of these rules:
 //!
-//! - every gateway has `jwtAuth` in `optional` mode reading the default `Authorization: Bearer`
+//! - every model gateway has `jwtAuth` in `optional` mode reading the default `Authorization: Bearer`
 //!   header, any `apiKey` is in `optional` mode reading only its own header (not
-//!   `Authorization`), and every gateway has an `extAuthz` gateway check with a request timeout
+//!   `Authorization`), and every model gateway has an `extAuthz` gateway check with a request timeout
 //!   whose context is exactly `{check: gateway}`;
 //! - every server of every `ai` backend has its own `extAuthz` server check with a request timeout
 //!   whose context is exactly `{server: <label>}`, so the companion service applies budgets to it;
@@ -24,15 +24,16 @@
 //!   body is refused with 413;
 //! - every server check's model entry is agentgateway's own reading of the model
 //!   (`llm.requestModel`, or the KServe path), never the routed model header;
-//! - every `failureMode`, anywhere in the file, is `deny` (left out, agentgateway refuses too);
+//! - checks refuse requests on failure (`deny` for models, `failClosed` for MCP);
 //! - no `extAuthz` has a `cache`, which would skip both the decision and the audit record;
 //! - the admin interface, which has no sign-in, listens on a loopback address only;
-//! - no MCP or A2A settings, and no backend other than `ai` servers and the companion service's
+//! - model listeners have no MCP or A2A settings, and no backend other than `ai` servers and the companion service's
 //!   own HTTP routes (a plain `host` backend on the host name of the companion service's check
 //!   address): so no dynamic backend (whose target is read from the request), no backend that
 //!   serves agentgateway's admin interface (`internal`), and no `requestMirror`, which sends a copy
 //!   of each request to a backend with no server check;
-//! - whatever MCP settings later become allowed, never agentgateway's own MCP access rules
+//! - the dedicated MCP listener requires strict sign-in and a remote companion hook.
+//!   Never use agentgateway's own MCP access rules
 //!   (`mcpAuthorization`, or an `mcpGuardrails` processor of any kind but `remote`): Cedar, asked
 //!   by the companion service, is the only place MCP access is decided;
 //! - no logging, tracing, or metrics expression reads MCP tool arguments or results (see
@@ -70,6 +71,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 pub mod approved;
 mod credentials;
+mod mcp;
 pub mod prices;
 
 pub use prices::check_prices;
@@ -110,6 +112,21 @@ pub fn check_with_endpoints(
     companion_check: &str,
     endpoints: &[(String, String)],
 ) -> Vec<Problem> {
+    check_deployment(text, companion_check, endpoints, None, &[])
+}
+
+/// Check either listener against the same companion settings. Only targets
+/// explicitly listed in `internal` may receive exchanged tokens over HTTP.
+pub fn check_deployment(
+    text: &str,
+    companion_check: &str,
+    endpoints: &[(String, String)],
+    companion: Option<&str>,
+    internal: &[String],
+) -> Vec<Problem> {
+    let Ok(audiences) = companion.map(toml::from_str::<mcp::Audiences>).transpose() else {
+        return vec![problem("--companion-config", "provide the companion TOML with model_resource, mcp_resource and the configured issuer audiences".into())];
+    };
     let mut approved = Vec::new();
     for (issuer, endpoint) in endpoints {
         let Ok(url) = endpoint.parse::<http::Uri>() else {
@@ -158,6 +175,14 @@ pub fn check_with_endpoints(
 
     let mut problems = Vec::new();
     check_environment_references(text, &mut problems);
+    let mcp_route = mcp::route(root);
+    if mcp_route.is_some() && audiences.is_none() {
+        problems.push(problem(
+            "--companion-config",
+            "MCP requires the shared companion settings".into(),
+        ));
+    }
+    let dedicated = mcp_route.zip(audiences.as_ref());
     let gateways: Vec<_> = root["gateways"]
         .as_hash()
         .into_iter()
@@ -168,7 +193,9 @@ pub fn check_with_endpoints(
         &mut Vec::new(),
         Within {
             endpoints: &approved,
-            gateways: &gateways,
+            gateways: if dedicated.is_some() { &[] } else { &gateways },
+            mcp_auth: dedicated.map(|(route, _)| &route["policies"]["mcpAuthentication"]),
+            audiences: audiences.as_ref(),
             ..Within::default()
         },
         companion_check,
@@ -191,6 +218,28 @@ pub fn check_with_endpoints(
     }
     check_admin_address(root, &mut problems);
     check_body_limit(root, &mut problems);
+    if let Some((route, audiences)) = dedicated {
+        mcp::check(
+            root,
+            route,
+            companion_check,
+            audiences,
+            internal,
+            &mut problems,
+        );
+        return problems;
+    }
+    if let Some(settings) = &audiences {
+        for (name, gateway) in &gateways {
+            settings.check_model(name, gateway, &mut problems);
+        }
+    }
+    if !internal.is_empty() {
+        problems.push(problem(
+            "--internal-mcp-target",
+            "configure a dedicated MCP listener for these targets".into(),
+        ));
+    }
     // The companion service's HTTP routes are on the same host as its check, on another port.
     let companion_host = host_name(Some(companion_check));
     check_gateways(
@@ -232,6 +281,8 @@ fn join(path: &[String]) -> String {
 /// Where in the file [`walk`] is.
 #[derive(Clone, Copy, Default)]
 struct Within<'a> {
+    mcp_auth: Option<&'a Yaml>,
+    audiences: Option<&'a mcp::Audiences>,
     endpoints: &'a [(&'a str, http::Uri)],
     route_auth: Option<(&'a Yaml, usize)>,
     gateways: &'a [(&'a Yaml, &'a Yaml)],
@@ -294,6 +345,11 @@ fn walk(
     match node {
         Yaml::Hash(entries) => {
             let mut within = within;
+            let mcp = within.mcp_auth.is_some();
+            let labels = within.telemetry_fields
+                || (mcp
+                    && (matches!(path.as_slice(), [section] if section == "gateways")
+                        || matches!(path.as_slice(), [.., auth, metadata] if auth == "mcpAuthentication" && metadata == "resourceMetadata")));
             if path.last().is_some_and(|p| p.starts_with('['))
                 && path.iter().rev().nth(1).is_some_and(|p| p == "routes")
             {
@@ -335,12 +391,18 @@ fn walk(
                             .to_owned(),
                     ));
                 }
-                if name == "failureMode" && value.as_str() != Some("deny") {
+                if labels {
+                    // The label is free text. Its value still needs the usual checks.
+                    walk(value, path, within, companion_check, problems);
+                    path.pop();
+                    continue;
+                }
+                if name == "failureMode"
+                    && value.as_str() != Some(if mcp { "failClosed" } else { "deny" })
+                {
                     problems.push(problem(
                         &here,
-                        "must be deny (or left out, which also refuses): a check that allows \
-                         requests when it fails lets unchecked requests through"
-                            .to_owned(),
+                        "omit failureMode to refuse requests when the check fails".to_owned(),
                     ));
                 }
                 if within.ext_authz && name == "cache" {
@@ -360,11 +422,13 @@ fn walk(
                          decide some calls without it or its audit record"
                             .to_owned(),
                     ));
-                } else if lower.starts_with("mcp") || lower.starts_with("a2a") {
+                } else if lower.starts_with("a2a")
+                    || (lower.starts_with("mcp")
+                        && !(mcp && matches!(name, "mcp" | "mcpAuthentication" | "mcpGuardrails")))
+                {
                     problems.push(problem(
                         &here,
-                        "MCP and A2A are not supported: this project only checks model traffic"
-                            .to_owned(),
+                        "MCP requires a dedicated checked route. A2A is unsupported".to_owned(),
                     ));
                 }
                 if name == "requestMirror" {
@@ -622,28 +686,31 @@ fn check_mcp_target_transport(mcp: &Yaml, base: &str, problems: &mut Vec<Problem
         if !sends_stored_key(&policies["backendAuth"]) {
             continue;
         }
-        let here = format!("{base}.targets[{index}]");
-        let tls = &policies["backendTLS"];
-        let https = ["mcp", "sse"].iter().any(|kind| {
-            target[*kind]["host"]
-                .as_str()
-                .is_some_and(|host| host.to_ascii_lowercase().starts_with("https://"))
-        });
-        if !https && !matches!(tls, Yaml::Hash(_)) {
-            problems.push(problem(
-                &here,
-                "sends a stored key, so it must be reached over HTTPS: write its host as \
+        require_target_tls(target, &format!("{base}.targets[{index}]"), problems);
+    }
+}
+
+fn require_target_tls(target: &Yaml, here: &str, problems: &mut Vec<Problem>) {
+    let tls = &target["policies"]["backendTLS"];
+    let https = ["mcp", "sse"].iter().any(|kind| {
+        target[*kind]["host"]
+            .as_str()
+            .is_some_and(|host| host.to_ascii_lowercase().starts_with("https://"))
+    });
+    if !https && !matches!(tls, Yaml::Hash(_)) {
+        problems.push(problem(
+            here,
+            "external servers and servers receiving stored keys require HTTPS: write the host as \
                  `https://...` or set `policies.backendTLS`"
-                    .to_owned(),
+                .to_owned(),
+        ));
+    }
+    for insecure in ["insecure", "insecureHost"] {
+        if tls[insecure].as_bool() == Some(true) {
+            problems.push(problem(
+                &format!("{here}.policies.backendTLS.{insecure}"),
+                "must not be set: the server must prove who it is".to_owned(),
             ));
-        }
-        for insecure in ["insecure", "insecureHost"] {
-            if tls[insecure].as_bool() == Some(true) {
-                problems.push(problem(
-                    &format!("{here}.policies.backendTLS.{insecure}"),
-                    "must not be set: a server sent a stored key must prove who it is".to_owned(),
-                ));
-            }
         }
     }
 }
@@ -2913,7 +2980,7 @@ resourceMetadata:
             let found = backend(&target);
             assert!(found.iter().any(|path| path == "routes[0].backends[0].mcp"));
             assert!(
-                // Only the refusal of every MCP setting, until MCP is served.
+                // The model listener still rejects MCP settings.
                 !found.iter().any(|found| {
                     found.starts_with("routes[0].backends[0].mcp.targets")
                         && !found.ends_with("].mcp")

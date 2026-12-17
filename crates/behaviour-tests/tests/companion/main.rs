@@ -17,5 +17,6 @@ mod mcp;
 mod mcp_client;
 mod migrations;
 mod model_list;
+mod policy;
 mod prices;
 mod support;

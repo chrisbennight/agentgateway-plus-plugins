@@ -113,6 +113,11 @@ impl McpServer {
         format!("http://{}{MCP_PATH}", address_from_gateway(self.port))
     }
 
+    /// The local port where a test TLS listener can reach this server.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Every request received, in order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.all()

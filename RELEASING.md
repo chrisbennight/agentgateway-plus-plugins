@@ -95,6 +95,7 @@ Nothing becomes the release until every check has passed:
    `compose.yaml`, so the stack pulls the images being released instead of building its own.
    The workflow first checks that the stack resolves to those digests and to the verified
    agentgateway image.
+   The [MCP sign-in test](crates/behaviour-tests/tests/compose/mcp.rs) uses Compose for the identity provider and the browser when needed. It runs the companion and Cedar from the test build. It checks the grants through the pinned gateway and does not test the release images for those two services.
 6. **Sign and attest.** Only after steps 4 and 5 pass: each image is signed with keyless cosign,
    and gets a signed SLSA build provenance attestation and a signed SBOM attestation (GitHub
    artifact attestations, also stored next to the image in GHCR). The workflow then runs

@@ -3,7 +3,7 @@
 //! the viewer role (`gateway-admin` and `gateway-viewer` in examples/keycloak); alice and dave
 //! hold neither.
 
-mod browser;
+pub(crate) mod browser;
 
 use std::time::Duration;
 

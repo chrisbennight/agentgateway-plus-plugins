@@ -19,7 +19,7 @@
 # that group header sends the request to the group's servers, and the server check runs before
 # every attempt on a server.
 #
-# MCP and A2A are not configured: this project only routes model traffic. docs/design.md ("Paths
+# This listener serves model traffic. See mcp.yaml for the MCP listener. docs/design.md ("Paths
 # around the checks") lists every way into the deployment and what stops it.
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries

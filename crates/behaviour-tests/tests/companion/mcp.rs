@@ -3,33 +3,27 @@
 //! answering the `mcpGuardrails` processor, and the Cedar policy service loaded with the example
 //! policies (`examples/cedar`), whose `docs` and `tickets` servers these fakes stand in for.
 
-use std::time::Duration;
+mod tls;
 
 use behaviour_tests::address_from_gateway;
-use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
+use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
-use behaviour_tests::wait::poll_until;
 use companion::admin::store::{decide_tool, pending_tools};
-use companion::config::{CedarSettings, Policy};
-use companion::mcp::{CLAIMS_ENTRY, REFUSED, TOKEN_TYPE_ENTRY};
+use companion::mcp::REFUSED;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::first_slice::PolicyService;
-use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, mcp_route, mcp_sign_in};
-use crate::support::{Database, config_with};
+use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
+use crate::policy::PolicyService;
+use crate::support::{Database, config_with_policy, wait_until_ready};
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";
 const METADATA_URL: &str = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
 const MODEL_RESOURCE: &str = "https://models.example.test";
 const ADMIN_RESOURCE: &str = "https://admin.example.test";
-
-/// The token type header, read from the raw token, as a deployment's processor sends it.
-const TOKEN_TYPE_EXPRESSION: &str =
-    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
 /// An argument value that must never reach a log or the audit log.
 const SECRET_ARGUMENT: &str = "argument-that-must-not-be-logged";
@@ -43,6 +37,7 @@ struct Slice {
     issuer: TokenIssuer,
     docs: McpServer,
     tickets: McpServer,
+    _tls: tls::Listener,
     /// The stored key the tickets server is sent.
     tickets_key: String,
     gateway: Gateway,
@@ -82,13 +77,17 @@ impl Slice {
         let database = Database::empty().await;
         let policy = PolicyService::start().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
-        let mut settings = config_with(
-            &database.url,
-            &format!(
-                r#"
+        let sign_in = format!(
+            r#"
+            [policy]
+            kind = "cedar"
+            url = "http://{}"
+            timeout_ms = 150
             [sign_in]
             model_resource = "{MODEL_RESOURCE}"
             mcp_resource = "{RESOURCE}"
+            [[sign_in.issuers]]
+            issuer = "{}"
             [admin]
             resource = "{ADMIN_RESOURCE}"
             listen = "127.0.0.1:0"
@@ -97,31 +96,19 @@ impl Slice {
             jwks_url = "http://127.0.0.1:{}/.well-known/jwks.json"
             allow_insecure_http_for_demo = true
             "#,
-                issuer.issuer(),
-                issuer.port()
-            ),
+            policy.address,
+            issuer.issuer(),
+            issuer.issuer(),
+            issuer.port()
         );
-        settings.policy = Policy::Cedar(CedarSettings {
-            url: format!("http://{}", policy.address),
-            timeout_ms: 150,
-        });
+        let settings = config_with_policy(&database.url, &sign_in);
         let (stop_companion, stopped) = oneshot::channel::<()>();
         let started = companion::server::start(settings, async {
             let _ = stopped.await;
         })
         .await
         .expect("the companion service starts");
-        let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());
-        let client = http_client();
-        let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
-            let request = client.get(&readyz);
-            async move {
-                let response = request.send().await.ok()?;
-                response.status().is_success().then_some(())
-            }
-        })
-        .await;
-        assert!(ready.is_some(), "the companion service never became ready");
+        wait_until_ready(&started).await;
 
         let docs = McpServer::with_transport("docs", &["search"], docs_transport)
             .await
@@ -133,49 +120,37 @@ impl Slice {
         )
         .await
         .expect("tickets");
-        let policies = json!({
-            "mcpAuthentication": mcp_sign_in(&issuer, RESOURCE, json!({"resource": RESOURCE})),
-            // The HTTP route checks transport before MCP dispatch, even for methods that
-            // bypass the hook. The gateway checks the method header against the JSON body.
-            "authorization": {"rules": [{"allow": include_str!("../../../../examples/agentgateway/mcp-transport.cel")}]},
-            "mcpGuardrails": {"processors": [{
-                "kind": "remote",
-                "host": address_from_gateway(started.checks.port()),
-                "methods": {"server/discover": "request", "tools/call": "request", "tools/list": "full"},
-                "metadata": {
-                    CLAIMS_ENTRY: "jwt",
-                    TOKEN_TYPE_ENTRY: TOKEN_TYPE_EXPRESSION,
-                },
-                "policies": {"http": {"requestTimeout": "300ms"}},
-            }]},
-        });
-        // Each server gets a credential of its own: docs trusts the same identity provider and
-        // gets a token exchanged for its audience; tickets gets a stored key, read from a file
-        // as a deployment mounts it from its secret store (a fresh random one here).
-        let mut route = mcp_route(
-            &[&docs, &tickets],
-            json!({"statefulMode":"stateless"}),
-            policies,
-        );
-        route["backends"][0]["mcp"]["targets"][0]["policies"] = json!({"backendAuth": {
-            "oauthTokenExchange": {
-                "host": issuer.address_from_gateway(),
-                "path": TOKEN_PATH,
-                "subjectToken": {"source": {"expression": "jwt.rawToken.unredacted()"}},
-                "audiences": [DOCS_AUDIENCE],
-            },
-        }});
-        route["backends"][0]["mcp"]["targets"][1]["policies"] = json!({"backendAuth": {
-            "key": {"file": format!("/etc/agentgateway/{TICKETS_KEY_FILE}")},
-        }});
+        let tls = tls::Listener::start(tickets.port()).await;
+        let check = address_from_gateway(started.checks.port());
+        let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
+        // Only the local issuer uses cleartext. The external target keeps HTTPS.
+        let config = include_str!("../../../../examples/agentgateway/mcp.yaml")
+            .replace(
+                "url: https://identity.example.test/jwks",
+                "file: /etc/agentgateway/jwks.json",
+            )
+            .replace("https://identity.example.test", &issuer.issuer())
+            .replace("identity.example.test:443", &issuer.address_from_gateway())
+            .replace("policies: {backendTLS: {}}", "")
+            .replace("companion:9000", &check)
+            .replace("http://docs:8080/mcp", &docs.url_from_gateway())
+            .replace("https://tickets.example.test/mcp", &tls.url);
         let tickets_key = random_hex();
-        let gateway = Gateway::start_with_files(
-            json!({
-                "config": {"session": {"key":"disabled"}},
-                "gateways": {"default": {"port": LISTENER_PORT}},
-                "routes": [route],
-            }),
-            &[(TICKETS_KEY_FILE, tickets_key.as_bytes())],
+        let problems = gateway_config_check::check_deployment(
+            &config,
+            &check,
+            &[(issuer.issuer(), format!("{}{TOKEN_PATH}", issuer.issuer()))],
+            Some(&sign_in),
+            &["docs".to_owned()],
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let gateway = Gateway::start_with_text(
+            &config,
+            &[
+                (TICKETS_KEY_FILE, tickets_key.as_bytes()),
+                ("jwks.json", jwks.as_bytes()),
+                ("tickets.crt", tls.certificate.as_bytes()),
+            ],
         )
         .await
         .expect("gateway");
@@ -187,6 +162,7 @@ impl Slice {
             issuer,
             docs,
             tickets,
+            _tls: tls,
             tickets_key,
             gateway,
         }
@@ -297,6 +273,7 @@ async fn only_stateless_requests_reach_servers() {
     assert_eq!(metadata.status(), StatusCode::OK);
     let metadata: Value = metadata.json().await.expect("JSON metadata");
     assert_eq!(metadata["resource"], RESOURCE);
+    assert_eq!(metadata["mcp_protocol_version"], STATELESS_VERSION);
     assert_eq!(
         metadata["authorization_servers"],
         json!([slice.issuer.issuer()])
@@ -305,6 +282,18 @@ async fn only_stateless_requests_reach_servers() {
     let init = legacy.initialize().await;
     assert!(init.status.is_client_error());
     assert!(legacy.session.is_none());
+    let old_version = gateway
+        .client()
+        .post(gateway.url(GATEWAY_MCP_PATH))
+        .bearer_auth(&token)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", PROTOCOL_VERSION)
+        .header("mcp-method", "tools/list")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .send()
+        .await
+        .expect("old protocol");
+    assert_eq!(old_version.status(), StatusCode::FORBIDDEN);
     legacy.session = Some("old-session".into());
     assert!(legacy.list_tools().await.status.is_client_error());
     // The route must refuse DELETE before MCP can decode a session or contact a target.
@@ -771,6 +760,36 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(rejected.content_text(), REFUSED);
     assert_eq!(slice.docs.tool_calls().len(), count);
 
+    // The admin history and lookup must agree with the decisions for the live calls.
+    use companion::admin::store::{Caller, decisions_of_request, requests_of_caller};
+    let pool = &slice.database.pool;
+    let history = requests_of_caller(pool, &Caller::User(dave_user), i64::MAX, 50)
+        .await
+        .expect("MCP history");
+    for allowed in [true, false] {
+        let call = history
+            .iter()
+            .find(|item| {
+                let last = &item["last_decision"];
+                last["action"] == "tools/call"
+                    && last["server"] == "tickets"
+                    && last["tool"] == "close"
+                    && last["allowed"] == allowed
+            })
+            .expect("a decision for closing a ticket");
+        let decisions =
+            decisions_of_request(pool, call["request_id"].as_str().expect("request ID"))
+                .await
+                .expect("MCP request lookup");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["allowed"], allowed);
+        assert_eq!(decisions[0]["tool"], "close");
+        let views = json!([call, decisions]).to_string();
+        assert!(
+            !views.contains(SECRET_ARGUMENT)
+                && !views.contains(&slice.tickets.result_text("close"))
+        );
+    }
     // With the companion service stopped, calls and lists are refused and reach no server.
     if let Some(stop) = slice.stop_companion.take() {
         let _ = stop.send(());

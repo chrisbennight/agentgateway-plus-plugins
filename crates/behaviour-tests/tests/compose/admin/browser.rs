@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use behaviour_tests::wait::poll_until;
 use companion::admin::API;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -42,6 +43,15 @@ impl Browser {
     /// no host name but `companion`, so a request elsewhere fails without leaving the machine,
     /// and still shows up in the network log this test checks.
     async fn open(driver: &str) -> Self {
+        Self::start(
+            driver,
+            "companion",
+            json!({"performance": "ALL", "browser": "ALL"}),
+        )
+        .await
+    }
+
+    async fn start(driver: &str, host: &str, logging: Value) -> Self {
         let mut ready = false;
         for _ in 0..120 {
             if let Ok(response) = client().get(format!("http://{driver}/status")).send().await
@@ -56,10 +66,10 @@ impl Browser {
         assert!(ready, "the browser's driver became ready");
         let capabilities = json!({"capabilities": {"alwaysMatch": {
             "browserName": "chrome",
-            "goog:loggingPrefs": {"performance": "ALL", "browser": "ALL"},
+            "goog:loggingPrefs": logging,
             "goog:chromeOptions": {"args": [
                 "--headless=new",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE companion",
+                format!("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {host}"),
             ]},
         }}});
         let response = client()
@@ -80,8 +90,7 @@ impl Browser {
         }
     }
 
-    /// Sends one WebDriver command and returns its value. A failure shows the driver's answer,
-    /// never the command's body, which may hold a token being typed.
+    /// Keep sensitive form fields and redirect URLs out of failure messages.
     async fn command(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
         let url = format!("http://{}/session/{}{path}", self.driver, self.session);
         let mut request = client().request(method.clone(), url);
@@ -91,11 +100,7 @@ impl Browser {
         let response = request.send().await.expect("the driver answers");
         let status = response.status();
         let answer: Value = response.json().await.expect("a JSON answer");
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "WebDriver {method} {path}: {answer}"
-        );
+        assert_eq!(status, StatusCode::OK, "WebDriver {method} {path}");
         answer["value"].clone()
     }
 
@@ -348,6 +353,53 @@ impl Browser {
     }
 }
 
+pub(crate) fn attach_browser(stack: &mut Stack, network: &str) {
+    let override_text = format!(
+        "services:\n\
+         \x20 browser:\n\
+         \x20   image: {image}\n\
+         \x20   shm_size: 2gb\n\
+         \x20   environment:\n\
+         \x20     SE_START_VNC: \"false\"\n\
+         \x20     SE_OFFLINE: \"true\"\n\
+         \x20   ports:\n\
+         \x20     - 127.0.0.1:0:4444\n\
+         \x20   networks: [{network}]\n",
+        image = BROWSER_IMAGE.trim(),
+    );
+    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+}
+
+/// Use a fresh browser profile for the human grant. Neither the grant
+/// redirect nor the login form belongs in a performance log.
+pub(crate) async fn login(
+    driver: &str,
+    url: &str,
+    redirect: &str,
+    user: &str,
+    password: &str,
+) -> String {
+    let browser = Browser::start(driver, "keycloak", json!({})).await;
+    browser.go(url).await;
+    browser.type_into("//input[@id='username']", user).await;
+    browser.type_into("//input[@id='password']", password).await;
+    browser.click("//*[@id='kc-login']").await;
+    let callback = format!("{redirect}#");
+    let location = poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(200),
+        || async {
+            let url = browser.command(reqwest::Method::GET, "/url", None).await;
+            url.as_str()
+                .filter(|value| value.starts_with(&callback))
+                .map(str::to_owned)
+        },
+    )
+    .await;
+    browser.close().await;
+    location.expect("the browser reached the registered callback")
+}
+
 /// The whole stack from a clean state, with a headless browser beside it. In the browser, erin
 /// (admin) pastes her access token into the page and signs in, adds an hourly and a
 /// weekly budget for alice, and alice's next request through the gateway is checked against
@@ -361,20 +413,7 @@ impl Browser {
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let mut stack = Stack::new("admin-page");
-    let override_text = format!(
-        "services:\n\
-         \x20 browser:\n\
-         \x20   image: {image}\n\
-         \x20   shm_size: 2gb\n\
-         \x20   environment:\n\
-         \x20     SE_START_VNC: \"false\"\n\
-         \x20     SE_OFFLINE: \"true\"\n\
-         \x20   ports:\n\
-         \x20     - 127.0.0.1:0:4444\n\
-         \x20   networks: [admin-edge]\n",
-        image = BROWSER_IMAGE.trim(),
-    );
-    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+    attach_browser(&mut stack, "admin-edge");
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");

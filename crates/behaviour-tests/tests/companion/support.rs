@@ -1,7 +1,23 @@
 //! Helpers shared by the companion service tests.
 
-use behaviour_tests::postgres::Postgres;
+use std::time::Duration;
+
+use behaviour_tests::{gateway::http_client, postgres::Postgres, wait::poll_until};
 use deadpool_postgres::Pool;
+
+pub async fn wait_until_ready(started: &companion::server::Started) {
+    let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());
+    let client = http_client();
+    let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
+        let request = client.get(&readyz);
+        async move {
+            let response = request.send().await.ok()?;
+            response.status().is_success().then_some(())
+        }
+    })
+    .await;
+    assert!(ready.is_some(), "the companion service never became ready");
+}
 
 /// A fresh Postgres reachable from the test process, and a pool connected to it.
 pub struct Database {
@@ -111,6 +127,13 @@ pub fn config(database_url: &str) -> companion::config::Config {
 
 /// Like [`config`], with `extra` settings appended.
 pub fn config_with(database_url: &str, extra: &str) -> companion::config::Config {
+    config_with_policy(
+        database_url,
+        &format!("[policy]\nkind = \"allow-signed-in\"\n{extra}"),
+    )
+}
+
+pub fn config_with_policy(database_url: &str, extra: &str) -> companion::config::Config {
     companion::config::Config::parse(&format!(
         r#"
         [listen]
@@ -127,9 +150,6 @@ pub fn config_with(database_url: &str, extra: &str) -> companion::config::Config
         [model_groups]
         group-a = ["model-a"]
         group-k = ["fraud-detector"]
-
-        [policy]
-        kind = "allow-signed-in"
 
         {extra}
         "#
