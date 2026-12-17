@@ -124,6 +124,7 @@ pub(super) fn check_exchange(
     let overrides = [
         "client_secret",
         "client_assertion",
+        "actor_token",
         "subject_token",
         "subject_token_type",
         "requested_subject",
@@ -143,7 +144,7 @@ pub(super) fn check_exchange(
     {
         problems.push(problem(
             &format!("{base}.additionalParams"),
-            "remove client credentials and overrides of the exchange subject or target".to_owned(),
+            "remove credentials and overrides of the exchange subject or target".to_owned(),
         ));
     }
 

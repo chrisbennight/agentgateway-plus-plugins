@@ -409,7 +409,7 @@ fn walk(
                     path.pop();
                     continue;
                 }
-                if name == "mcpAuthorization" {
+                if name == "mcpAuthorization" && !within.telemetry_fields {
                     problems.push(problem(
                         &here,
                         "must not be set: Cedar, asked by the companion service, is the only \

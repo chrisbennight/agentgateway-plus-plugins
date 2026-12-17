@@ -77,7 +77,7 @@ fn an_optional_exchange_secret_must_come_from_a_file() {
         )
     };
     assert_eq!(with_secret("{file: /run/secrets/exchange}"), []);
-    for parameter in ["client_secret", "client_assertion"] {
+    for parameter in ["client_secret", "client_assertion", "actor_token"] {
         let text = name.replace(
             "host: identity.example.test:443",
             &format!("host: identity.example.test:443\n              additionalParams: {{{parameter}: inline}}"),
@@ -99,25 +99,34 @@ fn an_optional_exchange_secret_must_come_from_a_file() {
 fn mcp_log_labels_do_not_change_which_expressions_are_safe() {
     let config = EXAMPLE.replace(
         "frontendPolicies:",
-        "frontendPolicies:\n  accessLog:\n    add:\n      mcp_tool_name: mcp.tool.name",
+        "frontendPolicies:\n  accessLog:\n    add:\n      mcp_tool_name: mcp.tool.name\n      mcpAuthorization: mcp.tool.name",
     );
     let internal = ["docs".to_owned()];
     assert_eq!(check(&config, &internal), []);
-    assert!(
-        check(
-            &config.replace("mcp.tool.name", "mcp.tool.arguments"),
-            &internal
-        )
-        .iter()
-        .any(|p| p.setting.ends_with(".mcp_tool_name"))
+    let problems = check(
+        &config.replace("mcp.tool.name", "mcp.tool.arguments"),
+        &internal,
     );
+    for key in [".mcp_tool_name", ".mcpAuthorization"] {
+        assert!(problems.iter().any(|p| p.setting.ends_with(key)));
+    }
 }
 
 #[test]
 fn the_checked_endpoint_serves_both_paths_and_requires_the_companion() {
     let internal = ["docs".to_owned()];
     assert_eq!(check(EXAMPLE, &internal), []);
+    let keys = EXAMPLE.replace(
+        "identity.example.test/jwks",
+        "identity.example.test/@tenant/jwks?v=1",
+    );
+    assert_eq!(check(&keys, &internal), []);
     for (from, to, expected) in [
+        (
+            "https://identity.example.test/jwks",
+            "https://user@identity.example.test/jwks",
+            "mcpAuthentication.jwks",
+        ),
         (
             "https://identity.example.test/jwks",
             "http://identity.example.test/jwks",

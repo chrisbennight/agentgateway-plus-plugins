@@ -129,7 +129,7 @@ Run the companion with that same TOML file. Pass the same `--companion-config` f
 
 When checking both listeners, list each model audience other than the model resource under the matching issuer in `sign_in.issuers`. Set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
 
-For MCP sign-in, fetch public signing keys over HTTPS or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep client secrets and client assertions out of `additionalParams` because the approved configuration is readable by other local users.
+For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Other local users can read the approved configuration. The checker refuses `client_secret`, `client_assertion` and `actor_token` in `additionalParams` before publishing the file. This exchange profile uses no separate actor token. The pinned gateway accepts expressions in `additionalParams` and has no file source for an actor token there.
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 

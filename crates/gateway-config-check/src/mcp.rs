@@ -146,7 +146,12 @@ pub(super) fn check(
     let secure_url = keys["url"]
         .as_str()
         .and_then(|url| url.parse::<http::Uri>().ok())
-        .is_some_and(|url| url.scheme_str() == Some("https") && url.host().is_some());
+        .is_some_and(|url| {
+            url.scheme_str() == Some("https")
+                && url
+                    .authority()
+                    .is_some_and(|host| !host.host().is_empty() && !host.as_str().contains('@'))
+        });
     if !secure_url && !super::is_file_reference(keys) {
         problems.push(problem(
             "routes[0].policies.mcpAuthentication.jwks",
