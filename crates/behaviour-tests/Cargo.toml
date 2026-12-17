@@ -46,6 +46,10 @@ tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-
 tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "gzip"] }
 
 [dev-dependencies]
+gateway-config-check = { path = "../gateway-config-check", version = "0.1.0" }
+# The test server presents a fresh certificate. Only its public certificate goes to the gateway.
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 # An HTTP/2 client without TLS, for the test that speaks HTTP/2 to the gateway from the first
 # byte, and an HTTP/1 client that relays the gateway's requests to the MCP conformance suite's
 # reference server. All three are already in the lockfile through the HTTP and gRPC crates;

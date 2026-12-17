@@ -15,6 +15,9 @@ workspace = true
 # Match the gateway's metadata key conversion and HTTP challenge URL parser.
 heck = "0.5.0"
 http = "1.6.0"
+# Read only the audience settings from the companion service's configuration.
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
 # Our price list, which the configuration's prices must equal.
 price-list = { path = "../price-list", version = "0.1.0" }
 # A maintained YAML 1.2 parser that resolves anchors and aliases as agentgateway does. Without the

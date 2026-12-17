@@ -8,6 +8,7 @@ FROM docker.io/library/rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY examples/agentgateway/mcp-transport.cel ./examples/agentgateway/mcp-transport.cel
 # The caches are shared by every Rust image in this repository; `locked` makes builds that
 # run at the same time (as `docker compose build` does) take turns instead of unpacking the
 # same crate at once. Cargo decides what to rebuild by file times, and the build cache may hold

@@ -29,6 +29,60 @@ fn repository_file(path: &str) -> PathBuf {
         .join(path)
 }
 
+#[test]
+fn approve_the_mcp_example_with_the_shared_companion_settings() {
+    let dir = directory("mcp");
+    let shared = dir.join("companion.toml");
+    let companion = fs::read_to_string(repository_file("examples/companion/companion.toml"))
+        .expect("companion settings")
+        .replace("# mcp_resource =", "mcp_resource =")
+        .replace("# [[sign_in.issuers]]", "[[sign_in.issuers]]")
+        .replace(
+            "# issuer = \"https://identity.example.test\"",
+            "issuer = \"https://identity.example.test\"",
+        );
+    fs::write(&shared, &companion).expect("enable MCP");
+    let gateway = repository_file("examples/agentgateway/mcp.yaml");
+    let approved = dir.join("approved.yaml");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-config-check"));
+    command
+        .arg("--companion-config")
+        .arg(&shared)
+        .args([
+            "--internal-mcp-target",
+            "docs",
+            "--token-endpoint",
+            "https://identity.example.test",
+            "https://identity.example.test/token",
+        ])
+        .arg("--output")
+        .arg(&approved)
+        .arg(&gateway);
+    let output = command.output().expect("checker");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&approved).unwrap(), fs::read(&gateway).unwrap());
+    fs::write(
+        &shared,
+        companion.replace(
+            "https://mcp.example.test/mcp",
+            "https://other.example.test/mcp",
+        ),
+    )
+    .unwrap();
+    assert!(
+        !command
+            .output()
+            .expect("mismatched resource")
+            .status
+            .success()
+    );
+    assert!(!approved.exists());
+}
+
 /// The names of the files in `directory`, sorted.
 fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(directory)

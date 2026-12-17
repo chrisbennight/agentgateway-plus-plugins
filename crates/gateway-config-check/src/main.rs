@@ -1,6 +1,6 @@
 //! Checks an agentgateway configuration file and exits 0 only if it keeps every rule.
 //!
-//!   gateway-config-check [--companion-check HOST:PORT] [--token-endpoint ISSUER URL]... [--prices PRICE_LIST] [--output COPY] FILE
+//!   gateway-config-check [--companion-check HOST:PORT] [--companion-config TOML] [--internal-mcp-target NAME]... [--token-endpoint ISSUER URL]... [--prices PRICE_LIST] [--output COPY] FILE
 //!
 //! `--companion-check` is the companion service's check address, which every `extAuthz` in the
 //! file must call; left out, it is `companion:9000`, the address in the example configuration.
@@ -24,9 +24,12 @@ use std::process::ExitCode;
 use gateway_config_check::approved;
 
 const USAGE: &str = "usage: gateway-config-check [--companion-check HOST:PORT] \
+                     [--companion-config TOML] [--internal-mcp-target NAME]... \
                      [--token-endpoint ISSUER URL]... [--prices PRICE_LIST] [--output COPY] FILE";
 
-const OPTIONS: [&str; 4] = [
+const OPTIONS: [&str; 6] = [
+    "--companion-config",
+    "--internal-mcp-target",
     "--companion-check",
     "--token-endpoint",
     "--prices",
@@ -35,6 +38,8 @@ const OPTIONS: [&str; 4] = [
 
 /// The arguments, read.
 struct Arguments {
+    companion_config: Option<OsString>,
+    internal: Vec<String>,
     companion_check: String,
     endpoints: Vec<(String, String)>,
     prices: Option<OsString>,
@@ -48,6 +53,8 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
         return None;
     }
     let mut companion_check = None;
+    let mut companion_config = None;
+    let mut internal = Vec::new();
     let mut endpoints = Vec::new();
     let mut prices = None;
     let mut output = None;
@@ -59,6 +66,11 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
                 Some(address) if !address.is_empty() => companion_check = Some(address.to_owned()),
                 _ => return None,
             }
+        } else if option == "--companion-config" && companion_config.is_none() && !value.is_empty()
+        {
+            companion_config = Some(value);
+        } else if option == "--internal-mcp-target" && !value.is_empty() {
+            internal.push(value.into_string().ok()?);
         } else if option == "--token-endpoint" {
             let issuer = value.into_string().ok()?;
             let url = options.next()?.into_string().ok()?;
@@ -72,6 +84,8 @@ fn arguments(mut args: Vec<OsString>) -> Option<Arguments> {
         }
     }
     Some(Arguments {
+        companion_config,
+        internal,
         endpoints,
         companion_check: companion_check
             .unwrap_or_else(|| gateway_config_check::DEFAULT_COMPANION_CHECK.to_owned()),
@@ -107,7 +121,9 @@ fn main() -> ExitCode {
     let mut output = None;
     if let Some(path) = &arguments.output {
         let path = Path::new(path);
-        let mut inputs = std::iter::once(&arguments.path).chain(&arguments.prices);
+        let mut inputs = std::iter::once(&arguments.path)
+            .chain(&arguments.prices)
+            .chain(&arguments.companion_config);
         if inputs.any(|input| same_file(path, Path::new(input))) {
             eprintln!(
                 "refusing to write the approved copy over a file the check reads: {}",
@@ -148,10 +164,21 @@ fn main() -> ExitCode {
         eprintln!("cannot read the agentgateway configuration {shown}: it is not UTF-8 text");
         return ExitCode::from(2);
     };
-    let mut problems = gateway_config_check::check_with_endpoints(
+    let Ok(companion) = arguments
+        .companion_config
+        .as_ref()
+        .map(std::fs::read_to_string)
+        .transpose()
+    else {
+        eprintln!("cannot read the companion settings as UTF-8");
+        return ExitCode::from(2);
+    };
+    let mut problems = gateway_config_check::check_deployment(
         text,
         &arguments.companion_check,
         &arguments.endpoints,
+        companion.as_deref(),
+        &arguments.internal,
     );
     if let Some(path) = &arguments.prices {
         match price_list::PriceList::load(Path::new(path)) {

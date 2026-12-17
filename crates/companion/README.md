@@ -412,8 +412,8 @@ mcpGuardrails:
 ```
 
 The tested configuration is in
-[`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs). The
-configuration check does not accept MCP settings yet.
+[`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
+The configuration checker accepts the [dedicated MCP listener](../../examples/agentgateway/mcp.yaml) when it uses the companion's Cedar policy.
 
 ### Review MCP tool definitions
 
