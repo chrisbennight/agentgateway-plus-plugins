@@ -10,9 +10,9 @@ publish.workspace = true
 
 [dependencies]
 # The Cedar policy service, run inside the test process with the example policies.
-cedar-pdp = { path = "../cedar-pdp", version = "0.1.0" }
+cedar-pdp = { path = "../cedar-pdp" }
 # The companion service, run inside the test process against Postgres and agentgateway.
-companion = { path = "../companion", version = "0.1.0" }
+companion = { path = "../companion" }
 deadpool-postgres = "0.15.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 envoy-types = "0.8.0"
@@ -21,9 +21,9 @@ envoy-types = "0.8.0"
 base64ct = { version = "1.8.3", features = ["alloc"] }
 # Parses the form-encoded body of OAuth token exchange requests sent to the fake token issuer.
 form_urlencoded = "1.2.3"
-mock-model-server = { path = "../mock-model-server", version = "0.1.0" }
+mock-model-server = { path = "../mock-model-server" }
 # Our price list, for the companion service's price tests.
-price-list = { path = "../price-list", version = "0.1.0" }
+price-list = { path = "../price-list" }
 # The operating system's random number generator, used to create RSA signing keys, the ids the
 # authorization fake hands out, and throwaway API keys.
 getrandom = { version = "0.4.4", features = ["sys_rng"] }

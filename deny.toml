@@ -26,6 +26,11 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# This workspace's own crates depend on each other by path alone, without a version, so a new
+# version (including a pre-release such as 0.2.0-rc.1) needs no change to those dependencies. That
+# is allowed only because no crate here is published (`publish = false` in Cargo.toml); a
+# dependency from a registry still needs a version.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
