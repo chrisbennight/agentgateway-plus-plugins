@@ -111,6 +111,13 @@ pub fn config(database_url: &str) -> companion::config::Config {
 
 /// Like [`config`], with `extra` settings appended.
 pub fn config_with(database_url: &str, extra: &str) -> companion::config::Config {
+    config_with_policy(
+        database_url,
+        &format!("[policy]\nkind = \"allow-signed-in\"\n{extra}"),
+    )
+}
+
+pub fn config_with_policy(database_url: &str, extra: &str) -> companion::config::Config {
     companion::config::Config::parse(&format!(
         r#"
         [listen]
@@ -127,9 +134,6 @@ pub fn config_with(database_url: &str, extra: &str) -> companion::config::Config
         [model_groups]
         group-a = ["model-a"]
         group-k = ["fraud-detector"]
-
-        [policy]
-        kind = "allow-signed-in"
 
         {extra}
         "#

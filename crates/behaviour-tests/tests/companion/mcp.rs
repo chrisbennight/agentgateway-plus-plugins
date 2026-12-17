@@ -13,7 +13,6 @@ use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::wait::poll_until;
 use companion::admin::store::{decide_tool, pending_tools};
-use companion::config::{CedarSettings, Policy};
 use companion::mcp::REFUSED;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -22,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::first_slice::PolicyService;
 use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
-use crate::support::{Database, config_with};
+use crate::support::{Database, config_with_policy};
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";
 const METADATA_URL: &str = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
@@ -83,9 +82,15 @@ impl Slice {
         let issuer = TokenIssuer::start().await.expect("issuer");
         let sign_in = format!(
             r#"
+            [policy]
+            kind = "cedar"
+            url = "http://{}"
+            timeout_ms = 150
             [sign_in]
             model_resource = "{MODEL_RESOURCE}"
             mcp_resource = "{RESOURCE}"
+            [[sign_in.issuers]]
+            issuer = "{}"
             [admin]
             resource = "{ADMIN_RESOURCE}"
             listen = "127.0.0.1:0"
@@ -94,14 +99,12 @@ impl Slice {
             jwks_url = "http://127.0.0.1:{}/.well-known/jwks.json"
             allow_insecure_http_for_demo = true
             "#,
+            policy.address,
+            issuer.issuer(),
             issuer.issuer(),
             issuer.port()
         );
-        let mut settings = config_with(&database.url, &sign_in);
-        settings.policy = Policy::Cedar(CedarSettings {
-            url: format!("http://{}", policy.address),
-            timeout_ms: 150,
-        });
+        let settings = config_with_policy(&database.url, &sign_in);
         let (stop_companion, stopped) = oneshot::channel::<()>();
         let started = companion::server::start(settings, async {
             let _ = stopped.await;

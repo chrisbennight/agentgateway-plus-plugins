@@ -7,7 +7,7 @@ pub(super) const PROCESSOR_TOKEN_TYPE: &str =
 
 /// The two supported ways of declaring sign-in providers. Never ignore
 /// one declaration if the configuration mixes both forms.
-fn providers(gateway: &Yaml) -> Option<&[Yaml]> {
+pub(super) fn providers(gateway: &Yaml) -> Option<&[Yaml]> {
     providers_from_auth(&gateway["jwtAuth"])
 }
 
@@ -85,6 +85,13 @@ pub(super) fn check_exchange(
         return;
     }
     let base = format!("{}.oauthTokenExchange", join(path));
+    let secret = &exchange["clientAuth"]["clientSecret"];
+    if !secret.is_badvalue() && !super::is_file_reference(secret) {
+        problems.push(problem(
+            &format!("{base}.clientAuth.clientSecret"),
+            "read the exchange client secret from a file".into(),
+        ));
+    }
     let source = &exchange["subjectToken"]["source"];
     if source.as_hash().is_none_or(|fields| fields.len() != 1)
         || source["expression"].as_str().map(str::trim) != Some(VERIFIED_SUBJECT)

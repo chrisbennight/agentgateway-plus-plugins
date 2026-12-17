@@ -17,6 +17,12 @@ const BACKEND: &str = "routes[0].backends[0].mcp";
 pub(super) struct Audiences {
     sign_in: SignIn,
     admin: Option<Admin>,
+    policy: Policy,
+}
+
+#[derive(Deserialize)]
+struct Policy {
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -40,20 +46,49 @@ struct Issuer {
     audiences: Vec<String>,
 }
 
+fn alias(entries: &[Issuer], issuer: &str, audience: &str) -> bool {
+    entries
+        .iter()
+        .any(|i| i.issuer == issuer && i.audiences.iter().any(|a| a == audience))
+}
+
 impl Audiences {
-    pub(super) fn reserved(&self, issuer: &str, audience: &str) -> bool {
-        let alias = |entries: &[Issuer]| {
-            entries
-                .iter()
-                .any(|i| i.issuer == issuer && i.audiences.iter().any(|a| a == audience))
+    pub(super) fn check_model(&self, name: &Yaml, gateway: &Yaml, problems: &mut Vec<Problem>) {
+        let covered = |provider: &Yaml| {
+            let (Some(issuer), Some(list)) =
+                (provider["issuer"].as_str(), provider["audiences"].as_vec())
+            else {
+                return false;
+            };
+            !list.is_empty()
+                && list.iter().all(|aud| {
+                    aud.as_str().is_some_and(|value| {
+                        value == self.sign_in.model_resource
+                            || alias(&self.sign_in.issuers, issuer, value)
+                    })
+                })
         };
+        if !super::credentials::providers(gateway)
+            .is_some_and(|entries| entries.iter().all(covered))
+        {
+            problems.push(problem(
+                &format!(
+                    "gateways.{}.jwtAuth.audiences",
+                    name.as_str().unwrap_or("(non-text)")
+                ),
+                "use the companion's model resource or its model aliases for this issuer".into(),
+            ));
+        }
+    }
+
+    pub(super) fn reserved(&self, issuer: &str, audience: &str) -> bool {
         audience == self.sign_in.mcp_resource
             || audience == self.sign_in.model_resource
-            || alias(&self.sign_in.issuers)
+            || alias(&self.sign_in.issuers, issuer, audience)
             || self
                 .admin
                 .as_ref()
-                .is_some_and(|a| a.resource == audience || alias(&a.issuers))
+                .is_some_and(|a| a.resource == audience || alias(&a.issuers, issuer, audience))
     }
 }
 
@@ -108,6 +143,25 @@ pub(super) fn check(
         problems,
     );
     let resource = &audiences.sign_in.mcp_resource;
+    let overlaps = |entries: &[Issuer]| entries.iter().any(|i| i.audiences.contains(resource));
+    if resource == &audiences.sign_in.model_resource
+        || overlaps(&audiences.sign_in.issuers)
+        || audiences
+            .admin
+            .as_ref()
+            .is_some_and(|admin| resource == &admin.resource || overlaps(&admin.issuers))
+    {
+        problems.push(problem(
+            "sign_in.mcp_resource",
+            "keep the MCP resource separate from model and admin audiences".into(),
+        ));
+    }
+    if audiences.policy.kind != "cedar" {
+        problems.push(problem(
+            "policy.kind",
+            "use Cedar to decide which tools callers may see and use".into(),
+        ));
+    }
     if auth["resourceMetadata"]["resource"].as_str() != Some(resource.as_str())
         || super::http_resource(resource).is_none_or(|uri| uri.path() != "/mcp")
     {

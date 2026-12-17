@@ -5,6 +5,8 @@ use gateway_config_check::{DEFAULT_COMPANION_CHECK, Problem, check_deployment};
 const EXAMPLE: &str = include_str!("../../../examples/agentgateway/mcp.yaml");
 const ISSUER: &str = "https://identity.example.test";
 const COMPANION: &str = r#"
+[policy]
+kind = "cedar"
 [sign_in]
 model_resource = "https://models.example.test"
 mcp_resource = "https://mcp.example.test/mcp"
@@ -26,6 +28,60 @@ fn check(text: &str, internal: &[String]) -> Vec<Problem> {
         Some(COMPANION),
         internal,
     )
+}
+
+#[test]
+fn require_cedar_and_a_distinct_resource_for_the_mcp_listener() {
+    let check = |shared: &str| {
+        check_deployment(
+            EXAMPLE,
+            DEFAULT_COMPANION_CHECK,
+            &[(ISSUER.to_owned(), format!("{ISSUER}/token"))],
+            Some(shared),
+            &["docs".to_owned()],
+        )
+    };
+    for value in [
+        "https://models.example.test",
+        "https://admin.example.test",
+        "model-client",
+        "admin-client",
+    ] {
+        let shared = COMPANION.replace(value, "https://mcp.example.test/mcp");
+        assert!(
+            check(&shared)
+                .iter()
+                .any(|p| p.setting == "sign_in.mcp_resource")
+        );
+    }
+    assert!(
+        check(&COMPANION.replace("cedar", "allow-signed-in"))
+            .iter()
+            .any(|p| p.setting == "policy.kind")
+    );
+}
+
+#[test]
+fn an_optional_exchange_secret_must_come_from_a_file() {
+    let name = EXAMPLE.replace("default:", "mcp-public:");
+    let with_secret = |source: &str| {
+        let auth = format!(
+            "host: identity.example.test:443
+              clientAuth:
+                clientId: docs
+                clientSecret: {source}"
+        );
+        check(
+            &name.replace("host: identity.example.test:443", &auth),
+            &["docs".to_owned()],
+        )
+    };
+    assert_eq!(with_secret("{file: /run/secrets/exchange}"), []);
+    assert!(
+        with_secret("inline")
+            .iter()
+            .any(|p| p.setting.ends_with(".clientAuth.clientSecret"))
+    );
 }
 
 #[test]
@@ -137,8 +193,22 @@ fn model_exchanges_also_respect_the_shared_audiences() {
     let check = |text: &str, shared: &str| {
         check_deployment(text, DEFAULT_COMPANION_CHECK, &endpoints, Some(shared), &[])
     };
-    let same = COMPANION.replace(ISSUER, issuer);
+    let shared = COMPANION
+        .replace("https://models.example.test", "http://127.0.0.1:3000")
+        .replace("model-client", "agw-plus-gateway")
+        .replacen(ISSUER, issuer, 1);
+    let same = shared.replace(ISSUER, issuer);
     assert_eq!(check(model, &same), []);
+    for missing in [
+        same.replace("agw-plus-gateway", "other"),
+        same.replacen(issuer, ISSUER, 1),
+    ] {
+        assert!(
+            check(model, &missing)
+                .iter()
+                .any(|p| p.setting.ends_with(".jwtAuth.audiences"))
+        );
+    }
     for audience in ["https://mcp.example.test/mcp", "admin-client"] {
         let modified = model.replace("audiences: [premium]", &format!("audiences: [{audience}]"));
         assert!(
@@ -148,7 +218,7 @@ fn model_exchanges_also_respect_the_shared_audiences() {
         );
         if audience == "admin-client" {
             // The same alias at an unrelated issuer cannot make this a gateway token.
-            assert_eq!(check(&modified, COMPANION), []);
+            assert_eq!(check(&modified, &shared), []);
         }
     }
 }

@@ -229,6 +229,11 @@ pub fn check_deployment(
         );
         return problems;
     }
+    if let Some(settings) = &audiences {
+        for (name, gateway) in &gateways {
+            settings.check_model(name, gateway, &mut problems);
+        }
+    }
     if !internal.is_empty() {
         problems.push(problem(
             "--internal-mcp-target",
@@ -399,6 +404,11 @@ fn walk(
                     ));
                 }
                 let lower = name.to_ascii_lowercase();
+                if mcp && matches!(path.as_slice(), [section, _] if section == "gateways") {
+                    // This is a listener name. Its port and protocol are checked in mcp::check.
+                    path.pop();
+                    continue;
+                }
                 if name == "mcpAuthorization" {
                     problems.push(problem(
                         &here,

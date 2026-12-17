@@ -127,6 +127,8 @@ cargo run --locked -p gateway-config-check -- \
 
 Run the companion with that same TOML file. Pass the same `--companion-config` flag when checking the model gateway so exchanges on either listener exclude all three APIs and their issuer-specific aliases. Start the MCP gateway only with the approved copy after a successful check.
 
+When checking both listeners, list each model audience other than the model resource under the matching issuer in `sign_in.issuers`. Set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
+
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
 Targets default to external. Pass `--internal-mcp-target NAME` once for each trusted internal server allowed to use HTTP for exchanged tokens. External servers and any server receiving a stored key require verified HTTPS. Give each target a unique name using lowercase letters, digits, dots, or hyphens. Keep the default tool prefixes. The checker supports one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
