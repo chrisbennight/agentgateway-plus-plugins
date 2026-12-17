@@ -18,7 +18,7 @@ use crate::{
     mcp_client::McpClient,
     policy::PolicyService,
     provider::{IdentityProvider, token_request, use_navikt},
-    support::{Database, config_with_policy},
+    support::{Database, config_with_policy, wait_until_ready},
     tls,
 };
 
@@ -233,6 +233,7 @@ async fn human_and_service_grants_reach_the_same_approved_tool() {
     })
     .await
     .expect("companion");
+    wait_until_ready(&started).await;
     let check = address_from_gateway(started.checks.port());
     let tickets = McpServer::with_transport("tickets", &["read"], Transport::Stateless)
         .await

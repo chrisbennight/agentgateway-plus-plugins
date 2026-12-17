@@ -5,13 +5,10 @@
 
 mod tls;
 
-use std::time::Duration;
-
 use behaviour_tests::address_from_gateway;
-use behaviour_tests::gateway::{Gateway, http_client};
+use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
-use behaviour_tests::wait::poll_until;
 use companion::admin::store::{decide_tool, pending_tools};
 use companion::mcp::REFUSED;
 use reqwest::StatusCode;
@@ -21,7 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
 use crate::policy::PolicyService;
-use crate::support::{Database, config_with_policy};
+use crate::support::{Database, config_with_policy, wait_until_ready};
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";
 const METADATA_URL: &str = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
@@ -111,17 +108,7 @@ impl Slice {
         })
         .await
         .expect("the companion service starts");
-        let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());
-        let client = http_client();
-        let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
-            let request = client.get(&readyz);
-            async move {
-                let response = request.send().await.ok()?;
-                response.status().is_success().then_some(())
-            }
-        })
-        .await;
-        assert!(ready.is_some(), "the companion service never became ready");
+        wait_until_ready(&started).await;
 
         let docs = McpServer::with_transport("docs", &["search"], docs_transport)
             .await

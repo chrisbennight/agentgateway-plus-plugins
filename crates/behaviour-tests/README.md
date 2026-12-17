@@ -498,6 +498,8 @@ The example Keycloak clients disable the authorization code flow and have no red
 
 For MCP, configure a public client for authorization code with S256 PKCE and a service client for client credentials. Both need the gateway resource in the token audience and a subject and team that can use the approved tickets tool. The Keycloak test creates these clients in its isolated realm. The mock uses the two MCP mappings in [claims.json](tests/compose/navikt/claims.json).
 
+The [MCP sign-in test](tests/compose/mcp.rs) runs the companion and Cedar from the test build. Compose starts the provider and, for Keycloak, a browser. When adding a provider, update the service startup in this test and adapt `grants` to its registered callback and login flow. Keycloak requires browser sign-in. The Navikt mock redirects immediately.
+
 To add a provider, pin its image in a file under `deploy/` such as [navikt.image](../../deploy/navikt.image). In [provider.rs](tests/compose/provider.rs), update the `AGW_PLUS_TEST_PROVIDER` selector in `use_navikt` to recognize the new provider, add its gateway and companion settings, and implement a `TokenSource` variant for its Compose service. In [main.rs](tests/compose/main.rs), update `Stack::new` to prepare those settings and `Stack::command` to pass the image and settings to the provider's Compose override. Provide identities for the model, admin, dual-audience, and token-type tests, run the shared suite in CI, and explain any provider-specific exclusions.
 
 ## The fakes
