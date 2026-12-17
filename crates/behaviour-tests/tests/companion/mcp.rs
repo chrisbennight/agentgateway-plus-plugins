@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::first_slice::PolicyService;
 use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
+use crate::policy::PolicyService;
 use crate::support::{Database, config_with_policy};
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";

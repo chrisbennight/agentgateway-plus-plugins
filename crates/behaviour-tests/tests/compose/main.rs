@@ -29,10 +29,22 @@ mod audio;
 mod budgets;
 mod images;
 mod kserve;
+mod mcp;
+#[allow(dead_code)]
+#[path = "../behaviour/mcp_client.rs"]
+mod mcp_client;
+#[allow(dead_code)]
+#[path = "../companion/policy.rs"]
+mod policy;
 mod prices;
 mod provider;
 mod realtime;
 mod rotation;
+#[allow(dead_code)]
+#[path = "../companion/support.rs"]
+mod support;
+#[path = "../companion/mcp/tls.rs"]
+mod tls;
 
 use std::path::PathBuf;
 use std::process::Output;

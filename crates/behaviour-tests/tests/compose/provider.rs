@@ -485,7 +485,7 @@ fn provider_client() -> reqwest::Client {
 
 /// Send the form to the provider and return its access token. On failure, report only the
 /// provider's error code.
-async fn token_request(
+pub(crate) async fn token_request(
     request: reqwest::RequestBuilder,
     form: &[(&str, &str)],
     what: &str,
