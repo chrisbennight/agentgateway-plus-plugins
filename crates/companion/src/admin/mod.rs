@@ -75,6 +75,10 @@ pub const ROUTES: &[(&str, &str, AdminRole)] = &[
     ("DELETE", "/default-budgets/{id}", AdminRole::Admin),
     ("GET", "/requests", AdminRole::Viewer),
     ("GET", "/decisions", AdminRole::Viewer),
+    ("GET", "/tool-reviews", AdminRole::Viewer),
+    ("GET", "/tool-reviews/{id}", AdminRole::Viewer),
+    ("POST", "/tool-reviews/{id}/approve", AdminRole::Admin),
+    ("POST", "/tool-reviews/{id}/reject", AdminRole::Admin),
     ("GET", "/changes", AdminRole::Viewer),
     ("GET", "/export", AdminRole::Viewer),
     ("POST", "/import", AdminRole::Admin),
@@ -140,6 +144,10 @@ pub fn router(state: AdminState) -> Router {
         )
         .route(&path("/requests"), get(requests))
         .route(&path("/decisions"), get(decisions))
+        .route(&path("/tool-reviews"), get(pending_tools))
+        .route(&path("/tool-reviews/{id}"), get(tool_review))
+        .route(&path("/tool-reviews/{id}/approve"), post(approve_tool))
+        .route(&path("/tool-reviews/{id}/reject"), post(reject_tool))
         .route(&path("/changes"), get(changes))
         .route(&path("/export"), get(export))
         .route(&path("/import"), post(import))
@@ -729,6 +737,65 @@ async fn decisions(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> 
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
     match store::decisions_of_caller(&state.pool, &caller, before, limit).await {
         Ok(items) => ok(json!({"items": items})),
+        Err(error) => failed(error),
+    }
+}
+
+async fn pending_tools(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+    let parameters = answer!(query(raw, &["before", "limit"]));
+    let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
+    let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
+    match store::pending_tools(&state.pool, before, limit).await {
+        Ok(items) => {
+            let next = (items.len() as i64 == limit)
+                .then(|| items.last().map(|item| item["id"].clone()))
+                .flatten();
+            ok(json!({"items": items, "next_before": next}))
+        }
+        Err(error) => failed(error),
+    }
+}
+
+type ReviewId = Result<Path<i64>, axum::extract::rejection::PathRejection>;
+
+fn review_id(path: ReviewId) -> Result<i64, Response> {
+    path.map(|Path(id)| id).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "The review ID must be a whole number.",
+        )
+    })
+}
+
+async fn tool_review(State(state): State<AdminState>, path: ReviewId) -> Response {
+    let id = answer!(review_id(path));
+    match store::tool_review(&state.pool, id).await {
+        Ok(review) => ok(review),
+        Err(error) => failed(error),
+    }
+}
+
+async fn approve_tool(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    path: ReviewId,
+) -> Response {
+    let id = answer!(review_id(path));
+    match store::decide_tool(&state.pool, &admin.id, id, true).await {
+        Ok(review) => ok(review),
+        Err(error) => failed(error),
+    }
+}
+
+async fn reject_tool(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    path: ReviewId,
+) -> Response {
+    let id = answer!(review_id(path));
+    match store::decide_tool(&state.pool, &admin.id, id, false).await {
+        Ok(review) => ok(review),
         Err(error) => failed(error),
     }
 }

@@ -14,9 +14,8 @@
 //!    filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
-//! For a `tools/list` result (`CheckResponse`), the caller is identified again and each tool is
-//! kept only if Cedar says some arguments could be permitted. A tool hidden this way is still
-//! decided like any other when called, so a caller who knows its name is refused. Every refusal
+//! Tool calls require current approval and a Cedar decision for the caller, server, tool, and arguments. The hook records tool definitions before asking Cedar to filter a list, and returns only approved definitions that Cedar could permit.
+//! Every refusal
 //! of a call, whether the tool is hidden, unknown, or refused for its arguments, has the same
 //! text ([`REFUSED`]), so a caller cannot tell them apart.
 //!
@@ -27,6 +26,7 @@
 //! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
 //! (`failClosed`) turns into a refusal.
 
+pub mod reviews;
 pub mod wire;
 
 use std::future::Future;
@@ -105,7 +105,7 @@ pub const ANSWER_ONLY: [&str; 3] = [
 ];
 
 /// Whether a caller may make requests at all (a blocked user or team may not).
-pub trait Standing: Send + Sync + 'static {
+pub trait Standing: reviews::Reviews + 'static {
     /// The refusal for `caller` if their user or team is blocked; creates their records when
     /// first seen.
     fn blocked(
@@ -316,6 +316,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .map_err(failed(Stage::Policy))?;
         record.policy_version = decision.policy_version;
         record.policy_reason = decision.policy_reason;
+        let approved = self
+            .standing
+            .approved(server, &tool)
+            .await
+            .map_err(failed(Stage::Policy))?;
+        if !approved {
+            "the current tool definition is not approved".clone_into(&mut record.reason);
+            return Ok(Decided::Refuse {
+                told: REFUSED,
+                status: 403,
+            });
+        }
         match decision.verdict {
             Verdict::Allow => {
                 "allowed".clone_into(&mut record.reason);
@@ -355,12 +367,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         let Some(Value::Array(tools)) = result.get_mut("tools") else {
             return Err(failed(Stage::Request)("the tool list has no tools".into()));
         };
-        // Every entry gets a record, so the whole list is bounded, not only the names asked about.
-        if tools.len() > crate::check::policy::MAX_TOOLS {
-            return Err(failed(Stage::Request)(
-                "the tool list holds more tools than the hook decides at once".into(),
-            ));
-        }
         let raw_names: Vec<Option<String>> = tools
             .iter()
             .map(|tool| {
@@ -380,6 +386,24 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
+        let definitions: Vec<_> = names
+            .iter()
+            .zip(tools.iter_mut())
+            .filter_map(|(name, value)| {
+                name.as_ref()
+                    .map(|(server, tool)| reviews::Definition::new(server, tool, value))
+            })
+            .collect();
+        // Observe changes before enforcing the policy batch limit. Oversized lists still receive a single refusal record instead of an audit record for each tool.
+        self.standing
+            .observe(&definitions)
+            .await
+            .map_err(failed(Stage::Policy))?;
+        if tools.len() > crate::check::policy::MAX_TOOLS {
+            return Err(failed(Stage::Request)(
+                "the tool list holds more tools than the hook decides at once".into(),
+            ));
+        }
         let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
         let listing = self
             .policy
@@ -391,13 +415,22 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the policy answered for another number of tools".into(),
             ));
         }
-        let mut answers = listing.allowed.iter().zip(listing.reasons.iter());
+        let approved = self
+            .standing
+            .visible(&definitions)
+            .await
+            .map_err(failed(Stage::Policy))?;
+        let mut answers = listing
+            .allowed
+            .iter()
+            .zip(listing.reasons.iter())
+            .zip(approved);
         let mut records = Vec::with_capacity(names.len());
         let mut keep = Vec::with_capacity(names.len());
         for (name, raw) in names.iter().zip(raw_names.iter()) {
             let (shown, reason) = match name {
                 Some(_) => match answers.next() {
-                    Some((shown, reason)) => (*shown, reason.clone()),
+                    Some(((shown, reason), approved)) => (*shown && approved, reason.clone()),
                     None => (false, None),
                 },
                 // A name that names no server the list came from cannot be called.
@@ -693,6 +726,7 @@ mod tests {
         /// Tools the policy says could be permitted, as `server/tool`.
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
+        observed: Mutex<usize>,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -701,6 +735,21 @@ mod tests {
     impl Standing for Fake {
         async fn blocked(&self, _caller: &Caller) -> Result<Option<String>, Error> {
             Ok(self.0.blocked.then(|| "the user is blocked".to_owned()))
+        }
+    }
+
+    impl reviews::Reviews for Fake {
+        async fn observe(&self, tools: &[reviews::Definition<'_>]) -> Result<(), Error> {
+            *self.0.observed.lock().unwrap() += tools.len();
+            Ok(())
+        }
+
+        async fn visible(&self, tools: &[reviews::Definition<'_>]) -> Result<Vec<bool>, Error> {
+            Ok(vec![true; tools.len()])
+        }
+
+        async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
+            Ok(true)
         }
     }
 
@@ -1217,18 +1266,21 @@ mod tests {
                 .await
                 .is_err()
         );
-        let names: Vec<String> = (0..=crate::check::policy::MAX_TOOLS)
+        let names: Vec<String> = (0..crate::check::policy::MAX_TOOLS)
             .map(|index| format!("unknown_{index}"))
             .collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("files_read");
         let healthy = self::world(|_| {});
         assert!(
             hook(&healthy)
                 .check_response(list(&["files", "docs"], &names))
                 .await
                 .is_err(),
-            "an oversized list is refused before anything is recorded per tool"
+            "The hook refuses an oversized list before writing decisions for individual tools."
         );
+        assert_eq!(*healthy.observed.lock().unwrap(), 1);
+        assert_eq!(healthy.records.lock().unwrap().len(), 1);
         let mut anonymous = list(&["files"], &["read"]);
         anonymous.metadata_context = None;
         assert!(hook(&healthy).check_response(anonymous).await.is_err());

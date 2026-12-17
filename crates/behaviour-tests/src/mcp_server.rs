@@ -1,6 +1,6 @@
 //! A fake MCP server that speaks the Streamable HTTP transport.
 //!
-//! It serves a fixed list of tools at [`MCP_PATH`]. The stateless server uses `server/discover`.
+//! It serves a list of tools at [`MCP_PATH`]. The stateless server uses `server/discover`.
 //! The legacy server requires a session ID from `initialize`. The default historical fixture
 //! answers `initialize` with a new session ID but does not require it. The server accepts
 //! notifications with 202, lists its tools, and answers each tool call with a text naming the
@@ -41,7 +41,7 @@ pub enum Transport {
 #[derive(Clone)]
 struct ServerState {
     name: String,
-    tools: Vec<String>,
+    tools: Arc<Mutex<Vec<Value>>>,
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
@@ -51,6 +51,7 @@ struct ServerState {
 pub struct McpServer {
     port: u16,
     name: String,
+    tools: Arc<Mutex<Vec<Value>>>,
     requests: Recorder<RecordedRequest>,
     _task: AbortOnDrop,
 }
@@ -65,12 +66,24 @@ impl McpServer {
         let (listener, port) = bind_any_port().await?;
         let state = ServerState {
             name: name.to_owned(),
-            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            tools: Arc::new(Mutex::new(
+                tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "name": tool,
+                            "description": format!("{tool} on {name}"),
+                            "inputSchema": {"type": "object"},
+                        })
+                    })
+                    .collect(),
+            )),
             requests: Recorder::default(),
             sessions: Arc::default(),
             transport,
         };
         let requests = state.requests.clone();
+        let tools = state.tools.clone();
         let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
         let task = tokio::spawn(async move {
             // The server only stops when the test drops it, so a serve error means the gateway
@@ -80,9 +93,14 @@ impl McpServer {
         Ok(Self {
             port,
             name: name.to_owned(),
+            tools,
             requests,
             _task: AbortOnDrop(task),
         })
+    }
+
+    pub fn set_tools(&self, tools: Vec<Value>) {
+        *self.tools.lock().unwrap_or_else(PoisonError::into_inner) = tools;
     }
 
     /// The server's name, which appears in every tool result.
@@ -236,17 +254,11 @@ async fn serve(
         }
         "ping" => rpc_result(id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = state
+            let tools = state
                 .tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool,
-                        "description": format!("{tool} on {}", state.name),
-                        "inputSchema": {"type": "object"},
-                    })
-                })
-                .collect();
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             if state.transport == Transport::Stateless {
                 rpc_result(
                     id,
@@ -258,7 +270,13 @@ async fn serve(
         }
         "tools/call" => {
             let tool = message["params"]["name"].as_str().unwrap_or_default();
-            if state.tools.iter().any(|known| known == tool) {
+            if state
+                .tools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|known| known["name"] == tool)
+            {
                 let text = result_text(&state.name, tool);
                 let mut result = json!({"content": [{"type": "text", "text": text}]});
                 if state.transport == Transport::Stateless {

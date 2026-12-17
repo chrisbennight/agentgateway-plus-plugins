@@ -10,6 +10,7 @@ use behaviour_tests::gateway::{Gateway, LISTENER_PORT, http_client};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::wait::poll_until;
+use companion::admin::store::{decide_tool, pending_tools};
 use companion::config::{CedarSettings, Policy};
 use companion::mcp::{CLAIMS_ENTRY, REFUSED, TOKEN_TYPE_ENTRY};
 use reqwest::StatusCode;
@@ -420,6 +421,26 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     }
     assert_eq!(slice.docs.requests().len(), dave_first);
 
+    let before = dave.call_tool("docs_search", json!({"query":"x"})).await;
+    assert_eq!(before.content_text(), REFUSED);
+    assert!(dave.list_tools().await.tool_names().is_empty());
+    let pending = dave.call_tool("docs_search", json!({"query":"x"})).await;
+    assert_eq!(pending.content_text(), REFUSED);
+    assert!(slice.docs.tool_calls().is_empty());
+    let pool = &slice.database.pool;
+    let reviews = pending_tools(pool, i64::MAX, 10).await.expect("pending");
+    assert_eq!(reviews.len(), 4);
+    for item in reviews {
+        decide_tool(
+            pool,
+            "https://issuer#ada",
+            item["id"].as_i64().unwrap(),
+            true,
+        )
+        .await
+        .expect("approval");
+    }
+
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never the undeclared `delete`. The close tool is shown to
     // support although some tickets may not be closed.
@@ -524,10 +545,10 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             && issued_for(&support).contains(&docs_calls[1]),
         "a docs call did not carry its own caller's exchanged token"
     );
-    // Discovery and both lists also carry their own caller's exchanged token.
+    // Discovery and each list carry their own caller's exchanged token.
     let (alice_tokens, dave_tokens) = (issued_for(&platform), issued_for(&support));
     let requests = slice.docs.requests();
-    assert_eq!(slice.docs.requests_for("tools/list").len(), 2);
+    assert_eq!(slice.docs.requests_for("tools/list").len(), 3);
     for (index, request) in requests.iter().enumerate() {
         let tokens = if (first_alice_request..before_dave_search).contains(&index) {
             &alice_tokens
@@ -614,6 +635,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(
         calls,
         [
+            (Some("docs"), Some("search"), false),
+            (Some("docs"), Some("search"), false),
             (Some("tickets"), Some("read"), true),
             (Some("tickets"), Some("close"), true),
             (Some("docs"), Some("search"), true),
@@ -700,6 +723,54 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
+    let mut definition = json!({
+        "name":"search", "description":"Changed", "inputSchema":{"type":"object"}
+    });
+    slice.docs.set_tools(vec![definition.clone()]);
+    let changed = dave.list_tools().await;
+    assert_eq!(changed.tool_names(), ["tickets_close", "tickets_read"]);
+    assert!(!changed.result().to_string().contains("Changed"));
+    let count = slice.docs.tool_calls().len();
+    let unapproved = dave.call_tool("docs_search", json!({"query":"x"})).await;
+    assert_eq!(unapproved.content_text(), REFUSED);
+    assert_eq!(slice.docs.tool_calls().len(), count);
+    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    decide_tool(
+        pool,
+        "https://issuer#ada",
+        pending[0]["id"].as_i64().unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dave.list_tools()
+            .await
+            .result()
+            .to_string()
+            .contains("Changed")
+    );
+    definition["inputSchema"]["required"] = json!(["query"]);
+    slice.docs.set_tools(vec![definition]);
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    decide_tool(
+        pool,
+        "https://issuer#ada",
+        pending[0]["id"].as_i64().unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let rejected = dave.call_tool("docs_search", json!({"query":"x"})).await;
+    assert_eq!(rejected.content_text(), REFUSED);
+    assert_eq!(slice.docs.tool_calls().len(), count);
+
     // With the companion service stopped, calls and lists are refused and reach no server.
     if let Some(stop) = slice.stop_companion.take() {
         let _ = stop.send(());
@@ -717,6 +788,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     for answer in [
         &failed_call,
         &failed_list,
+        &unapproved,
+        &rejected,
         &dave_list,
         &alice_list,
         &read,

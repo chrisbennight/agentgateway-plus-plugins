@@ -389,8 +389,8 @@ The service answers agentgateway's `ExtMcp` hook on the check address. The [test
 Use upstream servers that handle 2026-07-28 requests without initialization. A server that requires a legacy session cannot participate, including alongside a modern server.
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as the sole incoming audience across all upstreams. The companion also requires `sign_in.model_resource` to distinguish model tokens and rejects mixed API audiences before dispatch. The processor forwards verified claims and the token type on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** `server/discover` and `tools/list` run after sign-in. Cedar filters the combined tool list to tools it can permit. When multiple servers are configured, tool names start with the server name followed by `_`.
-- **Calls.** Cedar evaluates every `tools/call` against the caller, server, tool, and arguments. Hidden, unknown, and refused tools return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Discovery and tool lists.** After sign-in, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
+- **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
 
 The processor checks each supported request and filters the returned tool list.
@@ -414,6 +414,18 @@ mcpGuardrails:
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs). The
 configuration check does not accept MCP settings yet.
+
+### Review MCP tool definitions
+
+Every server requires review. For each ordinary `tools/list` response, the companion creates a fingerprint of the entire tool definition, including descriptions, schemas, annotations, and extra fields. It sorts object keys before computing the SHA-256 digest. After PostgreSQL records a new or changed version, that version receives a new review ID and calls are blocked. Discovering the same version again keeps the existing decision. A rejected version stays hidden until PostgreSQL records another version.
+
+If the database cannot record discovery, the companion rejects the list. After recovery, calls continue using the last recorded approval until discovery succeeds. Each server must give its tools distinct names. If a server returns multiple definitions for the same name, only one version is available for review. Before returning any definition, the companion checks every one against the approved fingerprint.
+
+Run the [review command](../../examples/clients/mcp-review.py) with Python 3. Pass the admin service origin using `--url`. HTTPS works for remote access, while plain HTTP works only on loopback. Pipe an admin API access token to standard input for each command. The examples use 42 as the review ID.
+
+Run `pending` to find a review, and pass `--before` with `next_before` to fetch another page. Run `compare 42` to view the current definition alongside the last approved version. Treat the content as untrusted data. Run `approve 42` or `reject 42` only after checking the definition. A stale decision returns 409. Read `/changes?target_kind=mcp_tool` to see who made each decision, when it happened, and which server, tool, review ID, and fingerprint were involved.
+
+This check covers only versions seen during normal discovery. The companion trusts the server to run the tool and does not monitor tool code, inspect tool results, poll for updates, or fetch definitions on each call.
 
 ## Budgets
 
@@ -710,6 +722,9 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
 | `GET /requests?user=` or `?team=` | viewer | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
 | `GET /decisions?request_id=` | viewer | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
+| `GET /tool-reviews` | viewer | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
+| `GET /tool-reviews/{id}` | viewer | Returns the current definition and the last approved definition for comparison. |
+| `POST /tool-reviews/{id}/approve`, `/reject` | admin | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
