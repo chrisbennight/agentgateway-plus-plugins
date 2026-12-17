@@ -419,6 +419,7 @@ fn walk(
                     ));
                 } else if lower.starts_with("a2a")
                     || (lower.starts_with("mcp")
+                        && !within.telemetry_fields
                         && !(mcp && matches!(name, "mcp" | "mcpAuthentication" | "mcpGuardrails")))
                 {
                     problems.push(problem(

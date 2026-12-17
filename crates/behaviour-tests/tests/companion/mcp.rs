@@ -135,11 +135,12 @@ impl Slice {
         .expect("tickets");
         let tls = tls::Listener::start(tickets.port()).await;
         let check = address_from_gateway(started.checks.port());
+        let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
         // Only the local issuer uses cleartext. The external target keeps HTTPS.
         let config = include_str!("../../../../examples/agentgateway/mcp.yaml")
             .replace(
-                "https://identity.example.test/jwks",
-                &issuer.jwks_url_from_gateway(),
+                "url: https://identity.example.test/jwks",
+                "file: /etc/agentgateway/jwks.json",
             )
             .replace("https://identity.example.test", &issuer.issuer())
             .replace("identity.example.test:443", &issuer.address_from_gateway())
@@ -160,6 +161,7 @@ impl Slice {
             &config,
             &[
                 (TICKETS_KEY_FILE, tickets_key.as_bytes()),
+                ("jwks.json", jwks.as_bytes()),
                 ("tickets.crt", tls.certificate.as_bytes()),
             ],
         )

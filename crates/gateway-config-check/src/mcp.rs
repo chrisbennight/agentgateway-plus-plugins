@@ -142,6 +142,17 @@ pub(super) fn check(
         "routes[0].policies.mcpAuthentication",
         problems,
     );
+    let keys = &auth["jwks"];
+    let secure_url = keys["url"]
+        .as_str()
+        .and_then(|url| url.parse::<http::Uri>().ok())
+        .is_some_and(|url| url.scheme_str() == Some("https") && url.host().is_some());
+    if !secure_url && !super::is_file_reference(keys) {
+        problems.push(problem(
+            "routes[0].policies.mcpAuthentication.jwks",
+            "fetch MCP signing keys over HTTPS or mount the public keys in a file".into(),
+        ));
+    }
     let resource = &audiences.sign_in.mcp_resource;
     let overlaps = |entries: &[Issuer]| entries.iter().any(|i| i.audiences.contains(resource));
     if resource == &audiences.sign_in.model_resource

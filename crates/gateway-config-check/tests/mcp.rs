@@ -77,6 +77,17 @@ fn an_optional_exchange_secret_must_come_from_a_file() {
         )
     };
     assert_eq!(with_secret("{file: /run/secrets/exchange}"), []);
+    for parameter in ["client_secret", "client_assertion"] {
+        let text = name.replace(
+            "host: identity.example.test:443",
+            &format!("host: identity.example.test:443\n              additionalParams: {{{parameter}: inline}}"),
+        );
+        assert!(
+            check(&text, &["docs".to_owned()])
+                .iter()
+                .any(|p| p.setting.ends_with(".additionalParams"))
+        );
+    }
     assert!(
         with_secret("inline")
             .iter()
@@ -85,10 +96,33 @@ fn an_optional_exchange_secret_must_come_from_a_file() {
 }
 
 #[test]
+fn mcp_log_labels_do_not_change_which_expressions_are_safe() {
+    let config = EXAMPLE.replace(
+        "frontendPolicies:",
+        "frontendPolicies:\n  accessLog:\n    add:\n      mcp_tool_name: mcp.tool.name",
+    );
+    let internal = ["docs".to_owned()];
+    assert_eq!(check(&config, &internal), []);
+    assert!(
+        check(
+            &config.replace("mcp.tool.name", "mcp.tool.arguments"),
+            &internal
+        )
+        .iter()
+        .any(|p| p.setting.ends_with(".mcp_tool_name"))
+    );
+}
+
+#[test]
 fn the_checked_endpoint_serves_both_paths_and_requires_the_companion() {
     let internal = ["docs".to_owned()];
     assert_eq!(check(EXAMPLE, &internal), []);
     for (from, to, expected) in [
+        (
+            "https://identity.example.test/jwks",
+            "http://identity.example.test/jwks",
+            "mcpAuthentication.jwks",
+        ),
         (
             "  - path: {exact: /.well-known/oauth-protected-resource/mcp}",
             "",
