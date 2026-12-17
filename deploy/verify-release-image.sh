@@ -45,8 +45,10 @@ commit="$(gh attestation verify "oci://${image}" \
   | jq --raw-output '
       [.[].verificationResult.signature.certificate.sourceRepositoryDigest] | unique
       | if length == 1 then .[0] else error("the attestations name different commits") end')"
-if ! printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
-  echo "the provenance of ${image} names no source commit" >&2
+# A commit ID is 40 hex characters in a repository using SHA-1, and 64 in one using SHA-256, as
+# this repository does.
+if ! printf '%s\n' "$commit" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
+  echo "the provenance of ${image} names no valid source commit (found: ${commit:-nothing})" >&2
   exit 1
 fi
 

@@ -251,7 +251,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "behaviour-tests"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "base64ct",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "cedar-pdp"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "cedar-policy",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "companion"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "clap",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "gateway-config-check"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "heck",
  "http",
@@ -1866,7 +1866,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "ledger-prototype"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "deadpool-postgres",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "mock-model-server"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "base64ct",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "price-list"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "serde",
  "sha2",
