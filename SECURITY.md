@@ -23,5 +23,5 @@ The examples under `examples/` are for local testing and are not meant for produ
 
 ## Supported versions
 
-The project has not published a release yet. Once it does, security fixes go into the latest
-release.
+Security fixes go into the
+[latest release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/latest).
