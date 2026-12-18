@@ -18,7 +18,9 @@ The local scripts use the password grant only as a demo shortcut.
 ## Data and secrets
 
 PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volume. The collector
-uses `collector-queue` for pending reports. `docker compose down -v` deletes both.
+uses `collector-queue` for pending reports. `docker compose down -v` deletes both. Keycloak keeps
+no volume: recreating its container, for example after changing its port, resets the demo realm
+and loses any edits made in its console.
 
 Keep real credentials out of the checkout. Replace demo credentials and configure encrypted
 connections before using real accounts.

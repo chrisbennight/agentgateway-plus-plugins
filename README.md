@@ -22,7 +22,7 @@ an audit log of every decision, and dollar budgets for each user, team and organ
 
 Alice can run the fraud model because she is a researcher. Dave cannot. When an administrator
 sets Alice's hourly budget to zero, even her usual chat request stops. This is real output from
-the [Python example](examples/clients/python-examples.py) on the v0.1.0 quick start below.
+the [Python example](examples/clients/python-examples.py) on the quick start below.
 
 ```text
 4. alice runs the KServe model fraud-detector
@@ -47,7 +47,7 @@ server|general-chat|429|budget 2 is used up|
 
 ## What you get
 
-<img src="docs/images/checkpoint.png" width="640" alt="People, programs and AI agents send requests through one checkpoint that checks sign-in, policy, budget and records an audit entry, before reaching language models, KServe models and MCP tools.">
+<img src="docs/images/checkpoint.png" width="640" alt="People, programs and AI agents send requests through one checkpoint that checks sign-in and policy, checks budgets for model requests, and records an audit entry, before reaching language models, KServe models and MCP tools.">
 
 - **Sign-in.** Callers use an OAuth 2.0 or OpenID Connect access token from your identity
   provider, or a gateway API key. Requests without either are refused.
@@ -61,16 +61,16 @@ server|general-chat|429|budget 2 is used up|
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429.
-- **An audit log you can query.** Every policy and budget decision is written to PostgreSQL
-  before the response, and records cannot be edited or deleted for six months. Sign-ins that
+- **An audit log you can query.** Every policy decision and every refusal is written to
+  PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.
 - **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers.
   Every change is recorded with who made it.
 - **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budgets,
   failover and per-request prices.
-- **A token for each server.** agentgateway's own token exchange (RFC 8693) gives each model
-  server a token issued for it that names the caller, instead of a shared key. This project
-  configures and tests it.
+- **A token for each server.** Where it is configured, agentgateway's own token exchange
+  (RFC 8693) gives a model server a token issued for it that names the caller, instead of a
+  shared key. This project configures and tests it; in the demo, other servers get none.
 
 <img src="docs/images/admin-budgets.png" width="760" alt="The admin web page listing three budgets: a daily and a weekly budget for the team ml-platform and a daily budget for one user, each with its limit, amount spent, amount remaining and reset time.">
 
@@ -131,8 +131,8 @@ python3 examples/clients/python-examples.py
 
 The image digests come from the [v0.1.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v0.1.0);
 [verify their signatures](RELEASING.md#verify-a-release) first if you like. The first start
-builds the small test images and takes a few minutes. On an ARM machine, Docker runs the
-x86-64 images under emulation, which is slower but works.
+builds the small test images and takes a few minutes. On an ARM machine, Docker must be
+able to run x86-64 images, as Docker Desktop and Colima can; otherwise build from source as below.
 
 Expect the 403 and 429 above and, at the end, `Every step gave the expected answer.` To see
 the decisions yourself, wait a few seconds for cost reports, then run:
@@ -150,7 +150,7 @@ lines and run `docker compose up --wait`.
 
 ## How it works
 
-![A caller signs in with Keycloak and calls agentgateway. Before forwarding to a model, KServe or MCP server, the gateway asks the companion service to check Cedar policy and PostgreSQL budgets.](docs/architecture.png)
+![A caller signs in with Keycloak and calls agentgateway. Before forwarding to a model, KServe or MCP server, the gateway asks the companion service to check Cedar policy and, for model requests, PostgreSQL budgets.](docs/architecture.png)
 
 1. agentgateway, unmodified, verifies the caller's access token or API key.
 2. The companion service asks the Cedar policy service whether the caller may use the model
