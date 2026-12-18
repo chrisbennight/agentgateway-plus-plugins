@@ -62,8 +62,9 @@ delete one.
 4. **Watch the workflow** under Actions, "Release". When it succeeds, the GitHub release exists
    with the image digests and the agentgateway image in its notes, and `images.json`, which
    records the released digests, attached.
-5. **First release only:** GHCR makes new packages private. In each package's settings
-   (your profile, Packages), change its visibility to public, so anyone can pull it.
+5. **Check that anyone can pull the images.** Packages the release workflow creates take this
+   public repository's visibility, so they are public. If a package shows as private (your profile,
+   Packages), change its visibility to public in its settings.
 
 A tag with a hyphen, such as `v0.2.0-rc.1`, makes a GitHub pre-release. The weekly scan only
 looks at full releases.
