@@ -49,7 +49,7 @@ client:
 
 ## Run them
 
-Start the stack as in "Run the stack" in the [README](../../README.md#run-the-stack), then, from
+Start the stack as in the [README quick start](../../README.md#quick-start), then, from
 the repository root:
 
 ```sh

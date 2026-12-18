@@ -6,41 +6,38 @@
   </picture>
 </h1>
 
-Teams running shared models can use [agentgateway](https://github.com/agentgateway/agentgateway)
-with these two Rust services to control who can call each model and how much each user, team
-and organization can spend.
+For teams that share language models, KServe models and MCP tools: run open-source
+[agentgateway](https://github.com/agentgateway/agentgateway) with sign-in, Cedar access rules,
+an audit log of every decision, and dollar budgets for each user, team and organization.
 
 [![CI](https://github.com/chrisbennight/agentgateway-plus-plugins/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chrisbennight/agentgateway-plus-plugins/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/chrisbennight/agentgateway-plus-plugins?include_prereleases)](https://github.com/chrisbennight/agentgateway-plus-plugins/releases)
+[![Latest release](https://img.shields.io/github/v/release/chrisbennight/agentgateway-plus-plugins)](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/latest)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-2B5089)](LICENSE)
 
-## A request, a policy refusal and a budget refusal
+[Quick start](#quick-start) · [What you get](#what-you-get) · [Why this project](#why-this-project) · [How it works](#how-it-works) · [Documentation](#documentation-by-task)
+
+## One request allowed, one refused by policy, one refused by budget
+
+<img src="docs/images/three-outcomes.png" width="480" alt="Three callers pass through the same checkpoint: the first reaches a model server, the second is stopped by a policy, the third is stopped because its budget is used up.">
 
 Alice can run the fraud model because she is a researcher. Dave cannot. When an administrator
-sets Alice's hourly budget to zero, even her usual chat request stops. Here is the output from
-the [Python example](examples/clients/python-examples.py), steps 4–6 on a fresh demo stack.
+sets Alice's hourly budget to zero, even her usual chat request stops. This is real output from
+the [Python example](examples/clients/python-examples.py) on the v0.1.0 quick start below.
 
 ```text
 4. alice runs the KServe model fraud-detector
   HTTP 200
-  fraud-score between 0 and 1: true
   fraud-score: 0.747
 5. dave (team support, not a researcher) is refused the KServe model
   HTTP 403
-  error: forbidden
   message: You may not use this model.
 6. erin gives alice a budget of $0 an hour; alice's next chat is refused
-  HTTP 201
-  limit: 0.00
   HTTP 429
-  error: budget_exceeded
-  budget: user hour $0.00
-  message naming the budget: true
-  message: The user budget of $0.00 per hour is used up. It resets at 2026-12-16T11:00:00Z.
+  message: The user budget of $0.00 per hour is used up. It resets at 2026-12-18T16:00:00Z.
 ```
 
-The same three requests appear in the audit log. Only the first has a charge, in billionths
-of a dollar. The reset time and budget number vary between runs.
+Each decision is in the audit log before the caller gets an answer. Only the allowed request
+is charged, here 1,000 billionths of a dollar:
 
 ```text
 server|fraud-detector|200|allowed|1000
@@ -48,52 +45,94 @@ gateway|fraud-detector|403|the policy does not allow the request|
 server|general-chat|429|budget 2 is used up|
 ```
 
+## What you get
+
+<img src="docs/images/checkpoint.png" width="640" alt="People, programs and AI agents send requests through one checkpoint that checks sign-in, policy, budget and records an audit entry, before reaching language models, KServe models and MCP tools.">
+
+- **Sign-in.** Callers use an OAuth 2.0 or OpenID Connect access token from your identity
+  provider, or a gateway API key. Requests without either are refused.
+- **Cedar access rules.** [Cedar policies](examples/cedar/README.md) decide which users, teams
+  and organizations may use which models, checked before routing and again before each server
+  attempt, including fallbacks.
+- **MCP tool governance.** Tool calls get the same sign-in, Cedar decisions and audit log as
+  model calls. A tool stays hidden until an admin approves its exact definition, and a changed
+  definition is blocked until it is reviewed again. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
+  the default demo stack serves models only.
+- **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
+  such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429.
+- **An audit log you can query.** Every decision is written to PostgreSQL before the response,
+  and records cannot be edited or deleted for six months.
+- **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers.
+  Every change is recorded with who made it.
+- **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budgets,
+  failover and per-request prices.
+- **A token for each server.** agentgateway's own token exchange (RFC 8693) gives each model
+  server a token issued for it that names the caller, instead of a shared key. This project
+  configures and tests it.
+
+<img src="docs/images/admin-budgets.png" width="760" alt="The admin web page listing three budgets: a daily and a weekly budget for the team ml-platform and a daily budget for one user, each with its limit, amount spent, amount remaining and reset time.">
+
+## Why this project
+
+agentgateway's open-source release checks tokens, can ask an outside service before each
+request, filters MCP tools with rules, and exchanges tokens for backends. This project uses
+those features unchanged and adds what the open-source release leaves out or sells separately.
+Checked in December 2026:
+
+| | agentgateway open source | [Solo Enterprise](https://docs.solo.io/agentgateway/kubernetes/latest/documentation/about/overview/) | [LiteLLM](https://docs.litellm.ai/docs/enterprise) open source | This project |
+|---|---|---|---|---|
+| Dollar budgets per user, team and organization | [Per API key only](https://agentgateway.dev/docs/standalone/latest/documentation/llm/cost-controls/budget-limits/) | Yes, paid | Users and teams | Yes |
+| Sign-in with your identity provider's tokens | Yes | Yes | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/jwt_auth_reference) | Yes |
+| Policy decisions recorded in an audit log | Outside service; access logs only | Built-in OPA, paid | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/audit_logs) | Cedar, every decision |
+| KServe v2 `/infer` with prices and budgets | — | — | — | Yes |
+| MCP tool control | [Rules per tool](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/) | Yes | Per key, team and organization | Cedar per call, logged; changed tools wait for review |
+| Runs on | Kubernetes or standalone | Kubernetes or standalone | Anywhere | Docker Compose |
+
+A dash means we found nothing documented.
+
+**Choose something else** if you need Kubernetes or Helm, vendor support or long-term-support
+releases, many providers out of the box, or polished cost dashboards. If agentgateway's
+per-key budgets and rules are enough, run agentgateway alone. This project is new and has one
+maintainer.
+
 ## Status
 
-This project is in early development and has yet to publish its first release.
-The [core gateway](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/1) runs
-on Docker Compose with Linux containers. CI tests on Ubuntu 24.04 with
-[agentgateway v1.8.1](deploy/agentgateway.image). The [release workflow](RELEASING.md)
-targets Linux on x86-64. You can build from source with the quick start below.
+- **v0.1.0**, released December 2026. The two service images are signed, with build provenance
+  and a software bill of materials, and tested against [agentgateway v1.8.1](deploy/agentgateway.image).
+- **Docker Compose on Linux.** The images are built for x86-64. Kubernetes and Helm are out of scope.
+- **Approximate budgets.** Requests still running or waiting for their cost report can take
+  spending over a limit.
+- **Refuses when unsure.** If the companion service or PostgreSQL is down, every model call is
+  refused. Checks add [some latency](crates/companion/README.md#speed).
+- **Upstream pace.** agentgateway ships a minor release every few weeks, sometimes with breaking
+  changes. Follow the [upgrade checks](docs/upgrading-agentgateway.md) before moving the pin.
 
-- Supported requests include chat, messages, embeddings, Responses, image generation and editing,
-  speech, transcription and KServe v2 inference. The demo uses local test models.
-  [MCP tool access](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/92)
-  remains disabled. Kubernetes and Helm deployments are outside this project.
-- Budgets are approximate. Requests in progress or awaiting cost reports can take spending over
-  the limit. Policy checks and audit writes add [latency](crates/companion/README.md#speed).
-  If the companion service or PostgreSQL is unavailable, model calls stop.
-- The gateway runs from a signed upstream image. Upstream releases can break configuration.
-  The project depends on Solo.io's continued work on agentgateway. The pinned upstream release
-  lacks a published [software bill of materials](https://github.com/agentgateway/agentgateway/issues/4287),
-  the list of components inside the image.
+## Quick start
 
-## Run the stack
+You need Git, Docker with Compose, Python 3.9 or later and internet access. Ports 3000, 8080
+and 9200 on `127.0.0.1` must be free. No model account or GPU is needed: the demo uses local
+test models.
 
-For deployed clients, use [authorization code with PKCE for people and client credentials for programs](examples/clients/README.md#registered-mcp-clients). The local scripts use the password grant only as a demo shortcut.
-
-If you already have a Compose `.env` file, rename `KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value. Before restarting the stack, update any custom mounts and gateway file references from `keycloak-client-secret` to `token-exchange-client-secret`.
-
-Use a fresh checkout, Git, Docker with Compose and Python 3.9 or later. Leave ports 3000,
-8080 and 9200 free on the loopback interface. The first build needs internet access and
-can take several minutes. No model account or GPU is needed.
-
-**Local demo only.** This stack uses public demo passwords and plain HTTP. Use a separate
-Docker environment if you already have a Compose project named `agw-plus`. The example
-changes Alice's budget and removes any zero-dollar hourly budget she has.
+**Local demo only.** It uses public demo passwords and plain HTTP, and the Compose project name
+`agw-plus`; use a separate Docker environment if you already have a project with that name.
 
 ```sh
-git clone https://github.com/chrisbennight/agentgateway-plus-plugins.git
+git clone --branch v0.1.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 cp .env.example .env
-docker compose up --wait
+export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:ef5726f0f8cbd74c81e1c7937e544abc21dd0f53f55e10d1f80aeea4a9585643
+export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:b3c64df208fda85bc84766e655f91f94643aa02d683ad233a8d05c563e2a8450
+docker compose --file compose.yaml --file deploy/compose/published-images.yaml up --wait
 python3 examples/clients/python-examples.py
 ```
 
-Expect the 403 and 429 above. The script removes the temporary budget, verifies that chat
-works again and prints `Every step gave the expected answer.` To check the decisions yourself,
-wait a few seconds for cost reports, then run this in the same directory. The columns show
-where the check ran, the model, HTTP status, reason and charge.
+The image digests come from the [v0.1.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v0.1.0);
+[verify their signatures](RELEASING.md#verify-a-release) first if you like. The first start
+builds the small test images and takes a few minutes. On an ARM machine, Docker runs the
+x86-64 images under emulation, which is slower but works.
+
+Expect the 403 and 429 above and, at the end, `Every step gave the expected answer.` To see
+the decisions yourself, wait a few seconds for cost reports, then run:
 
 ```sh
 docker compose exec -T postgres psql -U companion -d companion -At -c "
@@ -102,72 +141,43 @@ docker compose exec -T postgres psql -U companion -d companion -At -c "
   WHERE point = 'server' OR NOT allowed ORDER BY id"
 ```
 
-Stop the demo and delete its containers, networks and data volumes with the command below.
-Docker keeps the images. Recreating Keycloak resets its demo realm, including console edits.
-
-```sh
-docker compose down -v
-```
+The admin web page is at <http://127.0.0.1:9200/>. Stop the demo and delete its data with
+`docker compose down -v`. To build the images from source instead, leave out the two `export`
+lines and run `docker compose up --wait`.
 
 ## How it works
 
-![A caller signs in with Keycloak and calls agentgateway. Before forwarding to a model server, the gateway asks the companion service to check Cedar policy and PostgreSQL budgets.](docs/architecture.png)
+![A caller signs in with Keycloak and calls agentgateway. Before forwarding to a model, KServe or MCP server, the gateway asks the companion service to check Cedar policy and PostgreSQL budgets.](docs/architecture.png)
 
-[Editable diagram](docs/architecture.svg) · [Request flow](docs/design.md#how-a-request-flows)
+1. agentgateway, unmodified, verifies the caller's access token or API key.
+2. The companion service asks the Cedar policy service whether the caller may use the model
+   or tool, checks budgets, and records the decision before answering.
+3. If allowed, the gateway forwards the request, with a token for that server where token
+   exchange is set up.
+4. Cost reports reach the companion through the OpenTelemetry Collector and are charged to
+   every budget that applies.
 
-1. The caller sends an OAuth access token in `Authorization: Bearer` or a gateway API key in
-   `x-api-key`. The unmodified gateway verifies it.
-2. The companion asks Cedar whether the caller may use the model before routing and again
-   before each server attempt, including retries on a fallback server. It checks budgets at
-   the server and records each decision before answering.
-3. For server groups with token exchange enabled, the gateway gets a token for that server
-   identifying the caller. Other groups use their configured credentials.
-4. The OpenTelemetry Collector forwards cost reports to the companion. It records charges in
-   PostgreSQL against the applicable user, team and organization budgets.
+More in the [design](docs/design.md#how-a-request-flows) and the [editable diagram](docs/architecture.svg).
+
+<img src="docs/images/admin-audit.png" width="760" alt="The admin web page's audit log for the team support, with the request id and policy version columns hidden: a gateway check refused Dave's KServe request with status 403 because the policy does not allow it.">
 
 ## Operating it
 
-Only three ports are published, all on `127.0.0.1`. Use 3000 for model requests, 8080 for
-Keycloak and [9200 for administration](http://127.0.0.1:9200/). Use a
-[separate admin token](examples/keycloak/README.md#separate-api-audiences) for Erin (edit)
-or Frank (view). Keep real credentials out of the checkout. Replace demo credentials and
-configure encrypted connections before using real accounts.
-
-PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volume. The collector
-uses `collector-queue` for pending reports. Use the companion's internal
-[`/metrics` endpoint](crates/companion/README.md#metrics) to monitor spending. The
-[reconciliation alert](crates/companion/README.md#prices) compares the ledger with
-agentgateway's reported costs. It cannot detect missing KServe charges because the
-companion prices those requests locally.
-
-The [configuration checker](crates/gateway-config-check/src/lib.rs) checks access settings and
-the [price list](examples/companion/prices.toml). The gateway loads only the copy it approves.
-When you change providers, update the [trusted token endpoints](examples/agentgateway/README.md#token-exchange-destinations) in the Compose checker command before restarting.
-To apply a gateway edit, run both commands together so a failed check prevents the restart.
-
-```sh
-docker compose run --rm gateway-config-check &&
-  docker compose restart agentgateway
-```
-
-A failed check removes the approved copy. A running gateway keeps its previous configuration,
-but cannot restart until a check succeeds. Restarting alone skips validation and loads the last
-approved copy if present.
-
-To change model access, edit the [Cedar policies or schema](examples/cedar/README.md) and run
-`docker compose kill --signal SIGHUP cedar-pdp`. If validation fails,
-the service keeps the previous policies.
-
-Follow the [upgrade checks](docs/upgrading-agentgateway.md) before changing the pinned image.
-This project supplies its own budgets and admin interface. [Solo Enterprise](https://docs.solo.io/agentgateway/kubernetes/latest/documentation/about/overview/)
-separately offers Kubernetes user and group budgets and a cost management interface.
+| Topic | Where to look |
+|---|---|
+| Ports, data, secrets, applying changes | [Operating the stack](docs/operating.md) |
+| Budgets and prices | [Budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices) |
+| Metrics and spending alerts | [Metrics](crates/companion/README.md#metrics) |
+| Upgrading agentgateway | [Upgrade checks](docs/upgrading-agentgateway.md) |
+| Releases and image verification | [RELEASING.md](RELEASING.md) |
 
 ## Documentation by task
 
-- **Connect clients** — [curl and Python](examples/clients/README.md), [sign-in and token exchange](examples/keycloak/README.md).
-- **Control access** — [Cedar policies](examples/cedar/README.md), [gateway configuration](examples/agentgateway/README.md).
-- **Manage spending** — [budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [admin API](crates/companion/README.md#the-admin-interface).
-- **Deploy and verify** — [Compose services](compose.yaml), [design and limits](docs/design.md), [release verification](RELEASING.md).
+- **Connect clients:** [curl and Python](examples/clients/README.md), [sign-in and token exchange](examples/keycloak/README.md).
+- **Control access:** [Cedar policies](examples/cedar/README.md), [gateway configuration](examples/agentgateway/README.md).
+- **Govern MCP tools:** [MCP listener](examples/agentgateway/README.md#mcp-listener), [tool review](crates/companion/README.md#review-mcp-tool-definitions).
+- **Manage spending:** [budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [admin API](crates/companion/README.md#the-admin-interface).
+- **Deploy and verify:** [Compose services](compose.yaml), [design and limits](docs/design.md), [release verification](RELEASING.md).
 
 ## Help and contributing
 

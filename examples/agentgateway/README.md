@@ -163,8 +163,8 @@ copy at all. Runs that write the same `FILE` take turns (each holds a lock on `.
 it for the whole run), so an approval cannot land after a later refusal. Writing a copy is
 supported on Unix only. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
 instead of this file: an edit to this file made while the stack runs reaches agentgateway only
-once the check has run again and passed it, as described in the main
-[README](../../README.md#operating-it). Run it by hand with
+once the check has run again and passed it, as described in
+[Operating the stack](../../docs/operating.md#applying-gateway-changes). Run it by hand with
 
 ```sh
 cargo run -p gateway-config-check -- \

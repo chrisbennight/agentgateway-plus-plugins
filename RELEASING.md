@@ -65,6 +65,9 @@ delete one.
 5. **Check that anyone can pull the images.** Packages the release workflow creates take this
    public repository's visibility, so they are public. If a package shows as private (your profile,
    Packages), change its visibility to public in its settings.
+6. **Update the README quick start** after a full release. In a pull request, change the tag in
+   its `git clone` line and the two image digests to the values in the release's `images.json`,
+   and run the quick start once to check them.
 
 A tag with a hyphen, such as `v0.2.0-rc.1`, makes a GitHub pre-release. The weekly scan only
 looks at full releases.
