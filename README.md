@@ -54,14 +54,16 @@ server|general-chat|429|budget 2 is used up|
 - **Cedar access rules.** [Cedar policies](examples/cedar/README.md) decide which users, teams
   and organizations may use which models, checked before routing and again before each server
   attempt, including fallbacks.
-- **MCP tool governance.** Tool calls get the same sign-in, Cedar decisions and audit log as
-  model calls. A tool stays hidden until an admin approves its exact definition, and a changed
-  definition is blocked until it is reviewed again. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
+- **MCP tool governance.** Tool calls get Cedar decisions and the audit log like model calls,
+  with sign-in by an access token issued for the MCP listener. A tool stays hidden until an
+  admin approves its exact definition, and a changed definition seen in a tool list is blocked
+  until it is reviewed again. Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429.
-- **An audit log you can query.** Every decision is written to PostgreSQL before the response,
-  and records cannot be edited or deleted for six months.
+- **An audit log you can query.** Every policy and budget decision is written to PostgreSQL
+  before the response, and records cannot be edited or deleted for six months. Sign-ins that
+  agentgateway refuses itself, such as expired tokens, are in its own logs instead.
 - **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers.
   Every change is recorded with who made it.
 - **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budgets,
@@ -114,7 +116,8 @@ and 9200 on `127.0.0.1` must be free. No model account or GPU is needed: the dem
 test models.
 
 **Local demo only.** It uses public demo passwords and plain HTTP, and the Compose project name
-`agw-plus`; use a separate Docker environment if you already have a project with that name.
+`agw-plus`; use a separate Docker environment if you already have a project with that name. The
+example removes any zero-dollar hourly budget Alice has, including one you set yourself.
 
 ```sh
 git clone --branch v0.1.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
@@ -151,7 +154,7 @@ lines and run `docker compose up --wait`.
 
 1. agentgateway, unmodified, verifies the caller's access token or API key.
 2. The companion service asks the Cedar policy service whether the caller may use the model
-   or tool, checks budgets, and records the decision before answering.
+   or tool, checks budgets for model requests, and records the decision before answering.
 3. If allowed, the gateway forwards the request, with a token for that server where token
    exchange is set up.
 4. Cost reports reach the companion through the OpenTelemetry Collector and are charged to
