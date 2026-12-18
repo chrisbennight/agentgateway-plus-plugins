@@ -6,7 +6,7 @@
 #   docker compose up --wait
 #
 # and stop it, removing every container, network, and volume, with `docker compose down -v`.
-# The README's "Run the stack" section shows how to sign in and send requests.
+# The README's "Quick start" section shows how to sign in and send requests.
 #
 # What runs, in start order:
 #   volume-setup          prepares the stack's volumes (see the service); runs once and exits

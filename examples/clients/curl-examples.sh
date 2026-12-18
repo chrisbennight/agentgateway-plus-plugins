@@ -2,7 +2,7 @@
 # Client requests against the Compose stack, with curl and jq. NOT FOR PRODUCTION: it signs in
 # with the published demo passwords of examples/keycloak.
 #
-# Start the stack first (see "Run the stack" in the README), then run:
+# Start the stack first (see "Quick start" in the README), then run:
 #
 #   examples/clients/curl-examples.sh
 #

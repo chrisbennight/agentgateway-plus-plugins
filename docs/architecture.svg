@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="402" viewBox="0 0 960 402" role="img" aria-labelledby="title desc">
   <title id="title">How a model request or tool call reaches a server</title>
-  <desc id="desc">The caller signs in with the identity provider and sends a request to agentgateway. Before forwarding it to a model, KServe or MCP server, agentgateway calls the companion, which asks Cedar for a decision and uses PostgreSQL for budgets and audit records.</desc>
+  <desc id="desc">The caller signs in with the identity provider and sends a request to agentgateway. Before forwarding it to a model, KServe or MCP server, agentgateway calls the companion, which asks Cedar for a decision, checks budgets in PostgreSQL for model requests, and records each decision there.</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
       <path d="M0 0L8 4L0 8Z" fill="#2b5089"/>

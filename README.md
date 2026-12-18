@@ -56,13 +56,13 @@ server|general-chat|429|budget 2 is used up|
   attempt, including fallbacks.
 - **MCP tool governance.** Tool calls get Cedar decisions and the audit log like model calls,
   with sign-in by an access token issued for the MCP listener. A tool stays hidden until an
-  admin approves its exact definition, and a changed definition seen in a tool list is blocked
+  admin approves its exact definition, and a changed definition recorded from a tool list is blocked
   until it is reviewed again. Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429.
-- **An audit log you can query.** Every policy decision and every refusal is written to
-  PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
+- **An audit log you can query.** Every policy decision and refusal the companion service
+  makes is written to PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.
 - **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers.
   Every change is recorded with who made it.
@@ -77,8 +77,9 @@ server|general-chat|429|budget 2 is used up|
 ## Why this project
 
 agentgateway's open-source release checks tokens, can ask an outside service before each
-request, filters MCP tools with rules, and exchanges tokens for backends. This project uses
-those features unchanged and adds what the open-source release leaves out or sells separately.
+request, and exchanges tokens for backends. This project uses those features unchanged, decides
+MCP tool calls with Cedar instead of agentgateway's own tool rules, and adds what the
+open-source release leaves out or sells separately.
 Checked in December 2026:
 
 | | agentgateway open source | [Solo Enterprise](https://docs.solo.io/agentgateway/kubernetes/latest/documentation/about/overview/) | [LiteLLM](https://docs.litellm.ai/docs/enterprise) open source | This project |
