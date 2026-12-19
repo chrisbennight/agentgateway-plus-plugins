@@ -11,8 +11,9 @@
 # decision and charge, charges the prices per request of KServe inference calls itself, and
 # refuses models missing the required kind of price from the first request.
 #
-# To change a price: edit this file and the agentgateway configuration's `modelCatalog`, then
-# stop and start the stack, so agentgateway and the companion service read the new version.
+# To change a price: stop the stack first, then edit this file and the agentgateway
+# configuration's `modelCatalog`, then start it again. agentgateway reloads its file while it
+# runs, so an edit made while the stack runs could be charged under the old price version.
 
 [tokens.custom.general-chat]
 input = "0.15"

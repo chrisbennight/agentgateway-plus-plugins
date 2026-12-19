@@ -166,7 +166,7 @@ key got 401.
 
 ## Token exchange destinations
 
-Send each exchange to the issuer's exact token endpoint, copied from the provider's discovery document. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network.
+Send each exchange to the issuer's exact token endpoint, copied from the provider's discovery document. The endpoint must be the right one for every issuer whose tokens can reach the route: for a top-level route shared by several gateways, every issuer of every gateway; for a route local to one gateway, that gateway's issuers. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network.
 
 Use only `backendTLS`, `http`, and `tcp` connection policies on an exchange: a policy that rewrites the request, adds another authentication step, or routes through a tunnel changes where the caller's token goes. If you set `backendTLS.hostname` or `subjectAltNames`, each name must match the endpoint host.
 

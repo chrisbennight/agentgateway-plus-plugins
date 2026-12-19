@@ -1,7 +1,7 @@
 # Example agentgateway configuration for agentgateway-plus-plugins. NOT FOR PRODUCTION as it
 # stands: host names are placeholders for the services in the examples, the API key entry is a
 # placeholder, and traffic is plain HTTP. Written for the agentgateway release pinned in
-# deploy/agentgateway.image (v1.8.1); see examples/agentgateway/README.md for how it is checked,
+# deploy/agentgateway.image (v1.8.1); see examples/agentgateway/README.md for the rules for editing it,
 # and docs/design.md ("How a request flows" and "Sending each model to its own server group") for
 # the design it follows.
 #

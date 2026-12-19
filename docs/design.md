@@ -244,7 +244,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   (the `custom` provider is looked up as `custom`, `openAI` as `openai`); both checks refuse
   models missing the required rate from a configured list. Reports give the cost as text, such as `"0.025"`, and the charge is
   exactly that cost (tested end to end with a model whose built-in price ours replaces).
-  - **One file, checked against agentgateway.** agentgateway accepts custom prices only in its
+  - **One file, copied into agentgateway by hand.** agentgateway accepts custom prices only in its
     own configuration (`config.modelCatalog`: a catalog written inline, a JSON text, or a JSON
     file it watches; a missing file is silently skipped). The price list is our own TOML file
     instead, because it will also hold prices agentgateway cannot apply (KServe inference), and

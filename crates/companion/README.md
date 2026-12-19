@@ -576,8 +576,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
-- To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
-  the stack, so every instance reads the new version.
+- To change prices: stop the stack first, then edit the price list and agentgateway's `modelCatalog`, then start it again. agentgateway reloads its file while running, so an edit made while the stack runs could charge the new rate under the companion's old price version.
 
 **Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the

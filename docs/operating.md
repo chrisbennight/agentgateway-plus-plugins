@@ -46,10 +46,12 @@ keeps the companion's checks, and a failed check refuses the request. Keep the t
 gateway file equal to the [price list](../examples/companion/prices.toml) by hand: nothing compares
 them, and the companion charges the cost agentgateway reports.
 
-agentgateway watches the file and reloads it within seconds when it is written in place, so a
+agentgateway watches the file and can reload it within seconds when it is written in place, so a
 half-finished edit saved to the mounted file can take effect at once. Prepare the change in another
-file and copy it over in one step. An editor that replaces the file instead of writing it leaves
-the container on the old file; apply that with:
+file and copy it over in one step. Whether the reload happens depends on file-change notifications
+reaching the container, which some setups (Colima's default mounts, for example) do not deliver,
+and an editor that replaces the file instead of writing it leaves the container on the old file.
+To be sure an edit is in use, restart agentgateway after copying it:
 
 ```sh
 docker compose restart agentgateway

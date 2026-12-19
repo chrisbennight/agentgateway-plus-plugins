@@ -1,6 +1,6 @@
 //! Our price list in the companion service, and the models refused for having no price.
 //!
-//! The price list (`crates/price-list`) is the file agentgateway's prices are checked against.
+//! The price list (`crates/price-list`) holds the prices agentgateway's configuration repeats.
 //! The service reads it at startup and uses it as follows:
 //!
 //! - **Its version** is recorded with every decision in the audit log and on every charge.
@@ -52,7 +52,7 @@ use crate::metrics::{Metrics, ModelLabels};
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PriceSettings {
-    /// Our price list, the same file agentgateway's `modelCatalog` is checked against.
+    /// Our price list, whose token prices agentgateway's `modelCatalog` repeats.
     pub file: PathBuf,
 }
 
