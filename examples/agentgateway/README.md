@@ -132,7 +132,8 @@ Nothing checks this file before agentgateway loads it, so review every edit agai
 Each keeps a request from getting around the companion service's checks:
 
 - Every gateway and model server keeps its check, sent to the companion service's check address
-  (`companion:9000`), with no decision cache and `failureMode` left out or set to `deny`.
+  (`companion:9000`), with no decision cache, `failureMode` left out or set to `deny`, and an
+  explicit `requestTimeout` so a slow companion gets the request refused quickly.
 - `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
   `optional` mode and reads a header of its own.
 - `frontendPolicies.http.maxBufferSize` stays written out, so the gateway check sees each body it
@@ -143,9 +144,9 @@ Each keeps a request from getting around the companion service's checks:
 - The caller's own token is never forwarded (`backendAuth.passthrough`), and a stored key is read
   from a file and sent to an MCP server only over verified HTTPS.
 - No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
-- `config.modelCatalog` holds exactly the price list's token prices. The companion service's
-  [reconciliation alert](../../crates/companion/README.md#prices) reports when agentgateway's
-  costs and its charges disagree.
+- `config.modelCatalog` holds exactly the price list's token prices, each with the tiers that
+  replace agentgateway's built-in ones. Nothing compares them: the companion service charges the
+  cost agentgateway reports.
 
 ## How it is tested
 
@@ -169,7 +170,7 @@ Send each exchange to the issuer's exact token endpoint, copied from the provide
 
 Use only `backendTLS`, `http`, and `tcp` connection policies on an exchange: a policy that rewrites the request, adds another authentication step, or routes through a tunnel changes where the caller's token goes. If you set `backendTLS.hostname` or `subjectAltNames`, each name must match the endpoint host.
 
-Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides out of `additionalParams`. Other provider parameters can stay.
+Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer, and outside the companion's admin URL and its issuer-specific admin audiences (`admin.resource` and `audiences` under `admin.issuers`): a token issued for one of those would satisfy the admin interface's audience check. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides out of `additionalParams`. Other provider parameters can stay.
 
 Route-level `jwtAuth` can stay if it preserves the verified identity for exchange. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. Use full token access only for the exchange subject and the companion's identity metadata.
 

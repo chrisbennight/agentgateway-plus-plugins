@@ -79,7 +79,7 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. Nothing checks the copy; the reconciliation alert reports when agentgateway's costs and the companion's charges disagree. |
+| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. Nothing compares the two: the companion charges the cost agentgateway reports, so a token price that differs from the list is charged at agentgateway's rate without any alert. |
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
@@ -249,13 +249,13 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     file it watches; a missing file is silently skipped). The price list is our own TOML file
     instead, because it will also hold prices agentgateway cannot apply (KServe inference), and
     its token prices are written into the configuration as one inline catalog, which must hold
-    exactly the list's token prices; the reconciliation alert reports when they drift. Each rate
+    exactly the list's token prices; nothing compares them, so keep them equal by hand. Each rate
     given replaces agentgateway's built-in rate; a rate left out keeps the built-in one, so the
     list requires input and output rates. agentgateway also keeps a built-in model's price tiers
     (other rates above a context length or for a service tier such as `priority`; 326 of its
     1,141 built-in models have some) under an entry that sets only rates, so each entry also
     carries tiers with empty rates for every service tier, which replace the built-in ones and
-    change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
+    change nothing; keep them on every entry (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
   - **Price versions.** Each decision records the price file's SHA-256 digest in `price_version`. Locally calculated audio and image charges use the price list in effect when the completion report arrives. Older image approvals without size or quality keep their recorded rate and gateway version. Other charges use the last allowed server version.
   - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. Add the missing rate to the list and restart the companion to lift the refusal. Token prices must also match agentgateway's catalog. A refusal recorded under the current version stays in place until the list changes.
@@ -796,7 +796,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   without one from another container gets 401 (`compose::admin` stack test). Keep the admin
   port off networks shared with anything not trusted to try tokens against it.
 - **Changing the configuration agentgateway loads.** agentgateway loads its configuration file
-  directly, mounted read-only. Anyone who can write that file on the host can change what
+  directly, mounted read-only, and reloads it when it is written in place, so an edit can take
+  effect before anyone restarts it. Anyone who can write that file on the host can change what
   agentgateway enforces, so keep it under version control and review every change.
 - **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
   path to a model, but its admin console can change which roles and teams a user's token claims.

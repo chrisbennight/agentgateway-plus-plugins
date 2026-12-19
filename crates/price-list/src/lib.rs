@@ -17,8 +17,8 @@
 //! is the name agentgateway looks prices up under: `custom` for a `custom` provider, `openai` for
 //! `openAI`, and so on. Each entry must be copied into the agentgateway configuration as a
 //! `config.modelCatalog` entry for that provider and model, so the cost agentgateway reports and
-//! its cost metric use the same prices. Nothing checks the copy: the companion service's
-//! reconciliation alert reports when its charges and agentgateway's reported costs disagree.
+//! its cost metric use the same prices. Nothing checks the copy, and the companion service
+//! charges the cost agentgateway reports, so a copied price that differs is charged as copied.
 //!
 //! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
 //! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional, and so
@@ -60,8 +60,8 @@
 //!
 //! **Prices per request** (`[inference.<model>]`) are for KServe inference calls, which carry no
 //! token counts, so agentgateway reports no cost for them. The companion service charges these
-//! itself, once for every inference call a model server answered successfully. The configuration
-//! check does not copy them into agentgateway.
+//! itself, once for every inference call a model server answered successfully. They are not
+//! copied into agentgateway.
 //!
 //! ```toml
 //! # US dollars per inference call, written as decimal text.

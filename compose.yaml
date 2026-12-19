@@ -45,8 +45,8 @@
 name: agw-plus
 
 # agentgateway's configuration, mounted read-only. AGW_PLUS_GATEWAY_CONFIG points at another
-# file to try one. agentgateway reads it at startup: `docker compose restart agentgateway` applies
-# an edit.
+# file to try one. agentgateway reloads it when it is written in place; after an editor replaces
+# the file, `docker compose restart agentgateway` applies it (see docs/operating.md).
 x-gateway-config: &gateway-config
   type: bind
   source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}
@@ -54,8 +54,8 @@ x-gateway-config: &gateway-config
   read_only: true
 
 # Our price list, read by the companion service. AGW_PLUS_PRICES points at another file to try
-# one. The prices in agentgateway's configuration must match it; the companion service's
-# reconciliation alert reports when its charges and agentgateway's reported costs disagree.
+# one. The token prices in agentgateway's configuration must match it by hand: nothing compares
+# them, and the companion charges the cost agentgateway reports.
 x-price-list: &price-list
   type: bind
   source: ${AGW_PLUS_PRICES:-./examples/companion/prices.toml}

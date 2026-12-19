@@ -142,7 +142,7 @@ Run each command from the repository root. `NEW` is the release tag being consid
 
 ## What protects against a changed default
 
-- Where the example configuration leaves a setting out, it relies on agentgateway's default, and a
+- Where a configuration leaves a setting out, it relies on agentgateway's default, and a
   behaviour test pins that default: a left-out `failureMode` refuses requests
   (`ext_authz_failure::`), and a left-out `config.adminAddr` keeps the admin interface on the
   loopback address (`defaults::admin_interface_left_unset_listens_on_loopback_only`).

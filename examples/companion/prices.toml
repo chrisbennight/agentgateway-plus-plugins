@@ -12,7 +12,7 @@
 # refuses models missing the required kind of price from the first request.
 #
 # To change a price: edit this file and the agentgateway configuration's `modelCatalog`, then
-# stop and start the stack, so the check runs and the companion service reads the new version.
+# stop and start the stack, so agentgateway and the companion service read the new version.
 
 [tokens.custom.general-chat]
 input = "0.15"

@@ -547,8 +547,8 @@ format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds to
 by provider and model name, and prices per request of KServe models (`[inference.<model>]
 per_request = "..."`, in dollars per inference call). agentgateway applies the token prices: each
 entry is copied into its configuration's `config.modelCatalog`, with tiers that replace
-agentgateway's built-in price tiers so only our rates apply. Nothing checks the copy; the
-reconciliation alert below reports when the two disagree. The service charges the prices per request itself
+agentgateway's built-in price tiers so only our rates apply. Nothing checks the copy, and the
+service charges the cost agentgateway reports, so keep the two equal by hand. The service charges the prices per request itself
 (see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
 startup ([`src/prices.rs`](src/prices.rs)):
 

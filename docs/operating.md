@@ -40,12 +40,16 @@ companion prices those requests locally.
 ## Applying gateway changes
 
 agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so
-review every change against the rules in
-[the agentgateway example](../examples/agentgateway/README.md#things-to-know): every route keeps the
-companion's checks, and a failed check refuses the request. Keep the token prices in the gateway
-file equal to the [price list](../examples/companion/prices.toml); the companion's
-[reconciliation alert](../crates/companion/README.md#prices) reports when they drift apart. To
-apply an edit:
+review every change against the
+[rules for editing it](../examples/agentgateway/README.md#rules-for-editing-this-file): every route
+keeps the companion's checks, and a failed check refuses the request. Keep the token prices in the
+gateway file equal to the [price list](../examples/companion/prices.toml) by hand: nothing compares
+them, and the companion charges the cost agentgateway reports.
+
+agentgateway watches the file and reloads it within seconds when it is written in place, so a
+half-finished edit saved to the mounted file can take effect at once. Prepare the change in another
+file and copy it over in one step. An editor that replaces the file instead of writing it leaves
+the container on the old file; apply that with:
 
 ```sh
 docker compose restart agentgateway
