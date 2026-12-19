@@ -2,7 +2,7 @@
 # mode with its built-in file database and imports a realm whose users and client secret are
 # published demo values. Build from the repository root:
 #   docker build -f examples/keycloak/Dockerfile -t agw-plus-keycloak .
-FROM quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+FROM quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406
 
 # Keycloak imports every realm file in this directory when started with --import-realm. A realm
 # that already exists in the database is left as it is.
