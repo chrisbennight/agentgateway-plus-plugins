@@ -555,7 +555,8 @@ startup ([`src/prices.rs`](src/prices.rs)):
 - **Version.** When a price list is configured, every audit record and charge identifies it by the file's SHA-256 digest (`price_version`).
 - **Missing prices.** For standard token-billed calls, a report with token counts and no cost identifies an unpriced model. Image calls also require evidence of a provider mismatch, as described below. The companion writes the model, request, and price version to `unpriced_models`, logs an error, increments `companion_unpriced_model_reports_total`, and refuses later calls with 403 (`model_not_priced`) at both checks. Every instance reads the table once a second. Only requests checked under the current price list can trigger a refusal. A report from an earlier list is logged and counted without blocking the model.
 - **Each refusal applies to a single price kind** (`unpriced_models.price_kind`). The service records `tokens` when token counts arrive without a cost, and `per_request` when a successful KServe call has no per-request rate. Images use a separate `images` refusal when the report identifies a provider with no applicable rate.
-- **Lifting a refusal.** Add the model's price to the price list and restart the service. A
+- **Lifting a refusal.** Stop the stack, add the model's price, and start it again, as for any
+  price change (below), so agentgateway and the companion start on the same prices. A
   token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
   `modelCatalog`; a KServe model priced per request goes in the price list only
   (`[inference.<model>]`). At startup the service removes
