@@ -26,13 +26,3 @@ services:
   companion:
     volumes:
       - ${AGW_PLUS_TEST_COMPANION_CONFIG:?missing test settings}:/etc/companion/companion.toml:ro
-  gateway-config-check:
-    command:
-      - --token-endpoint
-      - http://oauth:8080/test
-      - http://oauth:8080/test/token
-      - --prices
-      - /etc/agw-plus/prices.toml
-      - --output
-      - /etc/agentgateway/approved/config.yaml
-      - /etc/agentgateway/config.yaml

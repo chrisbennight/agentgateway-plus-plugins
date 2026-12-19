@@ -220,8 +220,7 @@ jobs:
     name: End-to-end tests against the images being released
     needs: [prepare, build]
     runs-on: ubuntu-24.04
-    # Building the stack's other images (the examples and the configuration check) takes most of
-    # this.
+    # Building the stack's other images (the examples) takes most of this.
     timeout-minutes: 60
     permissions:
       contents: read

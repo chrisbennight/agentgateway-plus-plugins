@@ -87,82 +87,6 @@ const CLEARED_VARIABLES: [&str; 10] = [
 /// of this file).
 const TEST_COMPOSE_FILE: &str = "AGW_PLUS_TEST_COMPOSE_FILE";
 
-/// The forbidden settings the configuration check must refuse, each made by one edit of the
-/// example agentgateway configuration: (description, text replaced, replacement, occurrence of
-/// the replaced text counted from 0, the setting the refusal must name).
-const FORBIDDEN: [(&str, &str, &str, usize, &str); 10] = [
-    (
-        "a gateway check that allows requests when it fails",
-        "failureMode: deny",
-        "failureMode: allow",
-        0,
-        "gateways.default.extAuthz.conditional[0].failureMode",
-    ),
-    (
-        "a server check that allows requests when it fails",
-        "failureMode: deny",
-        "failureMode: allow",
-        4,
-        "routes[3].backends[0].ai.groups[0].providers[0].policies.extAuthz.failureMode",
-    ),
-    (
-        "a decision cache on the gateway check",
-        "        failureMode: deny\n        policies: &check-timeout",
-        "        failureMode: deny\n        cache: {}\n        policies: &check-timeout",
-        0,
-        "gateways.default.extAuthz.conditional[0].cache",
-    ),
-    (
-        "no gateway check",
-        "    extAuthz:\n      conditional:\n      - condition:",
-        "    notExtAuthz:\n      conditional:\n      - condition:",
-        0,
-        "gateways.default.extAuthz",
-    ),
-    (
-        "a model server without its server check",
-        "          policies:\n            # The server check,",
-        "          notPolicies:\n            # The server check,",
-        0,
-        "routes[1].backends[0].ai.groups[0].providers[0].policies.extAuthz",
-    ),
-    (
-        "no token verification",
-        "    jwtAuth:\n",
-        "    notJwtAuth:\n",
-        0,
-        "gateways.default.jwtAuth",
-    ),
-    (
-        "the admin interface on every interface",
-        "adminAddr: 127.0.0.1:15000",
-        "adminAddr: 0.0.0.0:15000",
-        0,
-        "config.adminAddr",
-    ),
-    (
-        "a gateway check sent somewhere other than the companion service",
-        "        host: companion:9000\n",
-        "        host: elsewhere:9000\n",
-        0,
-        "gateways.default.extAuthz.conditional[0].host",
-    ),
-    (
-        "an MCP backend",
-        "  backends:\n  - host: companion:9100",
-        "  backends:\n  - mcp: {targets: []}",
-        0,
-        "routes[0].backends[0].mcp",
-    ),
-    (
-        "a price that differs from the price list",
-        "rates: {input: \"0.15\"",
-        "rates: {input: \"0.16\"",
-        0,
-        "config.modelCatalog[0].inline.providers.custom.models.general-chat.rates.input",
-    ),
-];
-
 /// A test-only setting of the end-to-end scenario: the example price of the chat model,
 /// and the price that replaces it, in the agentgateway configuration and in the price list. The
 /// mock model server reports 11 input and 7 output tokens for every chat, so at the replacement
@@ -567,91 +491,13 @@ fn assert_compose_runs_the_pinned_agentgateway_image() {
     assert_eq!(image, pinned.trim());
 }
 
-/// The configuration check refuses each forbidden setting, naming it, when run as the stack's
-/// own one-shot service on the host file the stack is given, and passes the example. Only a file
-/// it passes leaves the copy agentgateway would load: the example's, byte for byte, which the
-/// first refusal removes.
-#[test]
-#[ignore = "builds the configuration check image; run with the compose CI job"]
-fn the_configuration_check_refuses_each_forbidden_setting_by_name() {
-    let mut stack = Stack::new("check");
-    stack.compose_ok(&["build", "gateway-config-check"]);
-    stack.compose_ok(&["pull", "volume-setup"]);
-    // With its dependency, the service that gives the approved copy's volume to the check.
-    let run = ["run", "--rm", "gateway-config-check"];
-
-    let output = stack.compose(&run);
-    assert!(
-        output.status.success(),
-        "the example configuration passes: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let example = provider::gateway_config();
-    assert_eq!(
-        approved_copy(&stack).as_deref(),
-        Some(example.as_str()),
-        "the approved copy is the example"
-    );
-
-    for (index, (what, from, to, occurrence, setting)) in FORBIDDEN.into_iter().enumerate() {
-        let text = edited_example(from, to, occurrence);
-        stack.gateway_config = Some(write_config(
-            &stack.project,
-            &format!("forbidden-{index}"),
-            &text,
-        ));
-        let output = stack.compose(&run);
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{what}: {errors}");
-        assert!(
-            errors.contains(&format!("  {setting}: ")),
-            "{what}: the refusal names {setting}: {errors}"
-        );
-        assert_eq!(
-            approved_copy(&stack),
-            None,
-            "{what}: no approved copy is left"
-        );
-    }
-}
-
-/// Where agentgateway's container reads the copy the configuration check approved.
-const APPROVED_COPY: &str = "/etc/agentgateway/approved/config.yaml";
-
-/// The approved copy in the stack's volume, read through the volume setup service (whose image
-/// has a shell), or `None` if there is none.
-fn approved_copy(stack: &Stack) -> Option<String> {
-    let output = stack.compose(&[
-        "run",
-        "--rm",
-        "--no-deps",
-        "-T",
-        "volume-setup",
-        "sh",
-        "-c",
-        "if [ -e /approved/config.yaml ]; then cat /approved/config.yaml; else echo none >&2; fi",
-    ]);
-    assert!(
-        output.status.success(),
-        "reading the copy: {}",
-        shown(&output)
-    );
-    let errors = String::from_utf8_lossy(&output.stderr);
-    if errors.lines().any(|line| line == "none") {
-        return None;
-    }
-    Some(String::from_utf8(output.stdout).expect("the copy is UTF-8"))
-}
-
 /// The whole stack from a clean state, with the example environment file as the only setting:
-/// it starts healthy; a forbidden setting keeps agentgateway from starting at all; the first
+/// it starts healthy; the first
 /// slice works end to end through the gateway (a signed-in caller reaches one chat model and one
 /// KServe model, a Cedar rule allows one caller and refuses another, the one-dollar budget
 /// refuses a request once a charge has used it up, and every request leaves its audit records);
 /// sign-in refuses every request without a valid access token or a known API key with 401, and
-/// accepts an API key; a forbidden edit of agentgateway's configuration made while the stack runs
-/// never reaches agentgateway, which is not started again once the check refuses it; and
-/// `docker compose down -v` leaves nothing.
+/// accepts an API key; and `docker compose down -v` leaves nothing.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
@@ -660,48 +506,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     stack.build_and_pull();
     let up = ["up", "--wait", "--wait-timeout", "600"];
 
-    // A forbidden setting: `up` fails because the configuration check refuses it, and
-    // agentgateway's container is never started.
-    let (_, from, to, occurrence, setting) = FORBIDDEN[0];
-    stack.gateway_config = Some(write_config(
-        &stack.project,
-        "forbidden",
-        &edited_example(from, to, occurrence),
-    ));
-    let output = stack.compose(&up);
-    let up_output = shown(&output);
-    assert!(
-        !output.status.success(),
-        "up refuses the configuration: {up_output}"
-    );
-    let states = stack.compose_ok(&[
-        "ps",
-        "--all",
-        "--format",
-        "{{.Service}} {{.State}} {{.ExitCode}}",
-    ]);
-    assert!(
-        states
-            .lines()
-            .any(|line| line == "gateway-config-check exited 1"),
-        "the configuration check ran and refused the configuration: {states}\nup: {up_output}"
-    );
-    let check_logs = stack.compose_ok(&["logs", "--no-color", "gateway-config-check"]);
-    assert!(
-        check_logs.contains(setting),
-        "the refusal names {setting}: {check_logs}\nup: {up_output}"
-    );
-    assert!(
-        states
-            .lines()
-            .filter(|line| line.starts_with("agentgateway "))
-            .all(|line| line.starts_with("agentgateway created ")),
-        "agentgateway never ran: {states}\nup: {up_output}"
-    );
-    stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
-
     // The example configuration, with the chat model's test-only price (in the configuration and
-    // the price list, which the configuration check compares) and a made-up API key: every
+    // the price list, which must agree) and a made-up API key: every
     // service becomes healthy (or, for the one-shot services, finishes successfully).
     let priced = edited_example(EXAMPLE_CHAT_PRICE, TEST_CHAT_PRICE, 0);
     // A made-up API key in place of the example's placeholder; only its hash is written.
@@ -945,125 +751,12 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let mut credentials = vec![alice.as_str(), dave.as_str(), api_key.as_str()];
     credentials.extend(sign_in_credentials.iter().map(String::as_str));
     model_lists_are_filtered_and_no_token_is_recorded(&stack, &gateway, &credentials).await;
-    edits_reach_agentgateway_only_through_the_check(&stack, &configured).await;
 
     // `down -v` removes every container, network, and volume of the project.
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {
         assert_eq!(stack.leftovers(kind), "", "no {kind} left");
     }
-}
-
-/// agentgateway's container: its state and when it last started, whether or not it runs.
-fn gateway_started(stack: &Stack) -> String {
-    let id = stack.compose_ok(&["ps", "--all", "--quiet", "agentgateway"]);
-    let output = std::process::Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            "{{.State.Status}} {{.State.StartedAt}}",
-            id.trim(),
-        ])
-        .output()
-        .expect("docker runs");
-    assert!(
-        output.status.success(),
-        "docker inspect: {}",
-        shown(&output)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
-
-/// The running stack loads only a configuration the check approved. `approved` is the host file
-/// the stack started with. A forbidden edit of the host file while the stack runs (a gateway
-/// check that lets requests through when it fails) changes nothing: agentgateway's file stays the
-/// approved copy, byte for byte, and agentgateway reloads nothing, also across
-/// `docker compose restart agentgateway`, which does not run the check. Once the stack is stopped
-/// and started again, the check refuses the edit and agentgateway is not started; the check has
-/// removed the earlier copy, so a restart cannot bring agentgateway back with it either.
-async fn edits_reach_agentgateway_only_through_the_check(stack: &Stack, approved: &str) {
-    let loaded = || {
-        stack.compose_ok(&[
-            "exec",
-            "-T",
-            "agentgateway",
-            "/probe/busybox",
-            "cat",
-            APPROVED_COPY,
-        ])
-    };
-    let reloads = || {
-        stack
-            .compose_ok(&["logs", "--no-color", "agentgateway"])
-            .matches("loaded config from")
-            .count()
-    };
-    assert_eq!(loaded(), approved, "agentgateway loads the approved copy");
-    let reloads_before = reloads();
-
-    let (_, from, to, occurrence, setting) = FORBIDDEN[0];
-    assert_eq!(occurrence, 0, "the first occurrence is edited");
-    assert!(approved.contains(from), "the configuration has {from:?}");
-    let host_file = stack
-        .gateway_config
-        .as_ref()
-        .expect("the stack runs the test's own configuration");
-    // Rewritten in place, as an editor that keeps the file does, so a mount of it sees the edit.
-    std::fs::write(host_file, approved.replacen(from, to, 1)).expect("the edit is written");
-    // agentgateway notices a change to the file it loads within about 3 seconds.
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(loaded(), approved, "the edit does not reach agentgateway");
-    assert_eq!(reloads(), reloads_before, "agentgateway reloaded nothing");
-
-    stack.compose_ok(&["restart", "agentgateway"]);
-    let mut state = String::new();
-    for _ in 0..60 {
-        state = stack.compose_ok(&["ps", "--format", "{{.Health}}", "agentgateway"]);
-        if state.trim() == "healthy" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    assert_eq!(state.trim(), "healthy", "agentgateway restarts");
-    assert_eq!(loaded(), approved, "a restart loads the approved copy");
-
-    // Stopped and started again: the check refuses the edit, and agentgateway is not started.
-    stack.compose_ok(&["stop"]);
-    let stopped = gateway_started(stack);
-    let output = stack.compose(&["up", "--wait", "--wait-timeout", "600"]);
-    let up_output = shown(&output);
-    assert!(!output.status.success(), "up refuses the edit: {up_output}");
-    let check_logs = stack.compose_ok(&["logs", "--no-color", "gateway-config-check"]);
-    assert!(
-        check_logs.contains(setting),
-        "the refusal names {setting}: {check_logs}\nup: {up_output}"
-    );
-    assert_eq!(
-        gateway_started(stack),
-        stopped,
-        "agentgateway was not started: {up_output}"
-    );
-    assert_eq!(approved_copy(stack), None, "no approved copy is left");
-
-    // A restart, which skips the check, finds no copy to load, and agentgateway exits.
-    stack.compose_ok(&["restart", "agentgateway"]);
-    let mut state = String::new();
-    for _ in 0..60 {
-        state = gateway_started(stack);
-        if state.starts_with("exited ") && state != stopped {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    assert!(
-        state.starts_with("exited ") && state != stopped,
-        "agentgateway started again and stopped without an approved copy: {state}"
-    );
-    let gateway_logs = stack.compose_ok(&["logs", "--no-color", "agentgateway"]);
-    assert!(
-        gateway_logs.contains(&format!("failed to open file `{APPROVED_COPY}`")),
-        "agentgateway found no configuration: {gateway_logs}"
-    );
 }
 
 /// Sign-in through the running stack. Every request below without a valid access token or a known

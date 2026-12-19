@@ -39,21 +39,17 @@ companion prices those requests locally.
 
 ## Applying gateway changes
 
-The [configuration checker](../crates/gateway-config-check/src/lib.rs) checks access settings and
-the [price list](../examples/companion/prices.toml). The gateway loads only the copy it approves.
-When you change providers, update the
-[trusted token endpoints](../examples/agentgateway/README.md#token-exchange-destinations) in the
-Compose checker command before restarting. To apply a gateway edit, run both commands together so
-a failed check prevents the restart.
+agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so
+review every change against the rules in
+[the agentgateway example](../examples/agentgateway/README.md#things-to-know): every route keeps the
+companion's checks, and a failed check refuses the request. Keep the token prices in the gateway
+file equal to the [price list](../examples/companion/prices.toml); the companion's
+[reconciliation alert](../crates/companion/README.md#prices) reports when they drift apart. To
+apply an edit:
 
 ```sh
-docker compose run --rm gateway-config-check &&
-  docker compose restart agentgateway
+docker compose restart agentgateway
 ```
-
-A failed check removes the approved copy. A running gateway keeps its previous configuration, but
-cannot restart until a check succeeds. Restarting alone skips validation and loads the last
-approved copy if present.
 
 ## Changing access rules
 

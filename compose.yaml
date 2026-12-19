@@ -10,10 +10,6 @@
 #
 # What runs, in start order:
 #   volume-setup          prepares the stack's volumes (see the service); runs once and exits
-#   gateway-config-check  refuses to let agentgateway start with a configuration that weakens
-#                         the checks or whose prices differ from our price list
-#                         (crates/gateway-config-check), and writes the copy agentgateway loads;
-#                         runs once and exits
 #   postgres, cedar-pdp   the companion service's database and the Cedar policy service
 #   companion             the companion service (crates/companion), once both are healthy; its
 #                         settings (examples/companion/companion.toml) give the example team its
@@ -48,77 +44,37 @@
 # an old image after the pin changes.
 name: agw-plus
 
-# agentgateway's configuration: the check reads this file from the host and, only if it keeps
-# every rule, writes an exact copy into the `approved-gateway-config` volume. agentgateway loads
-# that copy, mounted read-only, never the host file: an edit to the host file changes nothing
-# until the check runs again, at the next `docker compose up`, and agentgateway does not start if
-# the check refuses it. The check removes the previous copy before it checks, so no copy is left
-# for agentgateway to start, or restart, with once a check fails. `docker compose restart
-# agentgateway` does not run the check: it loads the last copy the check approved.
-# AGW_PLUS_GATEWAY_CONFIG points at another file to try one.
+# agentgateway's configuration, mounted read-only. AGW_PLUS_GATEWAY_CONFIG points at another
+# file to try one. agentgateway reads it at startup: `docker compose restart agentgateway` applies
+# an edit.
 x-gateway-config: &gateway-config
   type: bind
   source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}
   target: /etc/agentgateway/config.yaml
   read_only: true
 
-# The volume holding the approved copy, where the check writes it and agentgateway reads it.
-# The whole volume is mounted, not the file alone: a file mounted on its own would stay the old
-# file in the container once the check replaces it.
-x-approved-gateway-config: &approved-gateway-config
-  type: volume
-  source: approved-gateway-config
-  target: /etc/agentgateway/approved
-
-# Our price list. The configuration check compares agentgateway's prices with it, and the
-# companion service reads it. AGW_PLUS_PRICES points at another file to try one.
+# Our price list, read by the companion service. AGW_PLUS_PRICES points at another file to try
+# one. The prices in agentgateway's configuration must match it; the companion service's
+# reconciliation alert reports when its charges and agentgateway's reported costs disagree.
 x-price-list: &price-list
   type: bind
   source: ${AGW_PLUS_PRICES:-./examples/companion/prices.toml}
   read_only: true
 
 services:
-  gateway-config-check:
-    image: agw-plus-gateway-config-check:local
-    pull_policy: build
-    build:
-      context: .
-      dockerfile: crates/gateway-config-check/Dockerfile
-    network_mode: none
-    command:
-      - --token-endpoint
-      - http://keycloak:8080/realms/agw-plus
-      - http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token
-      - --prices
-      - /etc/agw-plus/prices.toml
-      - --output
-      - /etc/agentgateway/approved/config.yaml
-      - /etc/agentgateway/config.yaml
-    volumes:
-      - *gateway-config
-      - <<: *price-list
-        target: /etc/agw-plus/prices.toml
-      - *approved-gateway-config
-    depends_on:
-      volume-setup:
-        condition: service_completed_successfully
-
   # Copies a small static HTTP client (BusyBox's wget) into a volume for the health checks of
-  # agentgateway and the collector, whose images have no shell or HTTP client; gives the
-  # collector's queue volume to the collector's user (10001); and gives the approved
-  # configuration's volume to the configuration check's user (65532), the only one that writes
-  # it. agentgateway reads the copy, which the check makes readable by all.
+  # agentgateway and the collector, whose images have no shell or HTTP client, and gives the
+  # collector's queue volume to the collector's user (10001).
   volume-setup:
     image: docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
     network_mode: none
     command:
       - sh
       - -c
-      - cp /bin/busybox /probe/busybox && chown 10001:10001 /queue && chown 65532:65532 /approved
+      - cp /bin/busybox /probe/busybox && chown 10001:10001 /queue
     volumes:
       - probe:/probe
       - collector-queue:/queue
-      - approved-gateway-config:/approved
 
   postgres:
     image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
@@ -292,11 +248,9 @@ services:
   agentgateway:
     # Must equal deploy/agentgateway.image (see the top of this file).
     image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
-    # The copy the check approved (see x-gateway-config above), never the host file.
-    command: ["--file", "/etc/agentgateway/approved/config.yaml"]
+    command: ["--file", "/etc/agentgateway/config.yaml"]
     volumes:
-      - <<: *approved-gateway-config
-        read_only: true
+      - *gateway-config
       - probe:/probe:ro
     secrets:
       - source: token-exchange-client-secret
@@ -310,8 +264,6 @@ services:
       timeout: 3s
       retries: 30
     depends_on:
-      gateway-config-check:
-        condition: service_completed_successfully
       volume-setup:
         condition: service_completed_successfully
       keycloak:
@@ -354,4 +306,3 @@ volumes:
   postgres-data:
   collector-queue:
   probe:
-  approved-gateway-config:

@@ -1,10 +1,10 @@
-//! agentgateway defaults that the configuration check relies on when a setting is left out.
+//! agentgateway defaults the project relies on when a setting is left out.
 //!
-//! The configuration check accepts a file that leaves out `config.adminAddr`, because agentgateway
-//! then listens for its admin interface, which has no sign-in, on the loopback address only. An
-//! upgrade that changed this default would open the admin interface without any configuration
-//! change, so this test fails if it does. (The other default the check relies on, a left-out
-//! `failureMode` refusing requests, is tested in `ext_authz_failure`.)
+//! With `config.adminAddr` left out, agentgateway listens for its admin interface, which has no
+//! sign-in, on the loopback address only. An upgrade that changed this default would open the
+//! admin interface without any configuration change, so this test fails if it does. (The other
+//! default relied on, a left-out `failureMode` refusing requests, is tested in
+//! `ext_authz_failure`.)
 
 use behaviour_tests::gateway::Gateway;
 use serde_json::json;
@@ -52,8 +52,8 @@ async fn admin_interface_left_unset_listens_on_loopback_only() {
     if let Ok(response) = answer {
         panic!(
             "with config.adminAddr left out, the admin interface answered {} from outside the \
-             container; the configuration check's rule for config.adminAddr relies on it \
-             listening on the loopback address only",
+             container; leaving config.adminAddr out relies on it listening on the \
+             loopback address only",
             response.status()
         );
     }

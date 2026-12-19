@@ -413,7 +413,6 @@ mcpGuardrails:
 
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
-The configuration checker accepts the [dedicated MCP listener](../../examples/agentgateway/mcp.yaml) when it uses the companion's Cedar policy.
 
 ### Review MCP tool definitions
 
@@ -548,8 +547,8 @@ format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds to
 by provider and model name, and prices per request of KServe models (`[inference.<model>]
 per_request = "..."`, in dollars per inference call). agentgateway applies the token prices: each
 entry is copied into its configuration's `config.modelCatalog`, with tiers that replace
-agentgateway's built-in price tiers so only our rates apply, and the configuration check refuses
-a configuration whose prices or tiers differ. The service charges the prices per request itself
+agentgateway's built-in price tiers so only our rates apply. Nothing checks the copy; the
+reconciliation alert below reports when the two disagree. The service charges the prices per request itself
 (see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
 startup ([`src/prices.rs`](src/prices.rs)):
 
@@ -558,9 +557,8 @@ startup ([`src/prices.rs`](src/prices.rs)):
 - **Each refusal applies to a single price kind** (`unpriced_models.price_kind`). The service records `tokens` when token counts arrive without a cost, and `per_request` when a successful KServe call has no per-request rate. Images use a separate `images` refusal when the report identifies a provider with no applicable rate.
 - **Lifting a refusal.** Add the model's price to the price list and restart the service. A
   token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
-  `modelCatalog`, and the configuration check must pass; a KServe model priced per request goes
-  in the price list only (`[inference.<model>]`), because the configuration check refuses a
-  `modelCatalog` entry the list does not have as a token price. At startup the service removes
+  `modelCatalog`; a KServe model priced per request goes in the price list only
+  (`[inference.<model>]`). At startup the service removes
   from `unpriced_models` every refusal whose kind of price the list now gives the model, if it
   was recorded under an earlier version of the list, and logs them. A refusal recorded under the version in force
   stays: that list already named the model, yet agentgateway had no price for it (for example,
@@ -579,7 +577,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
 - To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
-  the stack, so the configuration check runs and every instance reads the new version.
+  the stack, so every instance reads the new version.
 
 **Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the

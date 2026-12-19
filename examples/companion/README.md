@@ -12,9 +12,9 @@ companion service ([`crates/companion`](../../crates/companion/README.md)):
   loaded with [the example policies](../cedar/README.md), turns on the admin interface for the
   demo admins of [the example Keycloak realm](../keycloak/README.md), and gives the `ml-platform`
   team its demo budget.
-- [`prices.toml`](prices.toml): our price list for the example models. The configuration check
-  refuses to start agentgateway unless the example agentgateway configuration holds exactly its
-  token prices, and the companion service charges KServe calls their price per request from it.
+- [`prices.toml`](prices.toml): our price list for the example models. The example agentgateway
+  configuration must hold exactly its token prices, and the companion service charges KServe
+  calls their price per request from it.
 
 [The first slice](../../crates/companion/README.md#the-first-slice) in the companion service's
 README explains how the settings fit together, and its [Settings](../../crates/companion/README.md#settings)

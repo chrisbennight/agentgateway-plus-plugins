@@ -261,7 +261,6 @@ dependencies = [
  "envoy-types",
  "form_urlencoded",
  "futures-util",
- "gateway-config-check",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",
@@ -1171,18 +1170,6 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "gateway-config-check"
-version = "0.1.0"
-dependencies = [
- "heck",
- "http",
- "price-list",
- "serde",
- "toml",
- "yaml-rust2",
 ]
 
 [[package]]

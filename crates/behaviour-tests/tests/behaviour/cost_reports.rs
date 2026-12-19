@@ -365,7 +365,7 @@ async fn custom_price_replaces_the_built_in_price() {
 
 /// Tiers that replace every built-in tier of a model, by service tier, with one that changes no
 /// rate: an overlay entry replaces the built-in tiers of each service tier it gives tiers for.
-/// The same tiers the configuration check requires with each price (`price_list::SERVICE_TIERS`).
+/// The same tiers the example configuration gives each price (`price_list::SERVICE_TIERS`).
 fn neutral_tiers() -> Value {
     let mut tiers = vec![json!({"rates": {}})];
     tiers.extend(

@@ -19,7 +19,7 @@
 //!   checked under an earlier list (delivered late, after the model was priced) is only logged
 //!   and counted. Each instance reads the table every second, so all of them refuse it. The
 //!   refusal is lifted by adding the missing price to the price list (a token price also to
-//!   agentgateway's configuration, which the configuration check enforces; a price per request
+//!   agentgateway's configuration; a price per request
 //!   to the list only) and restarting the service: at startup, every refusal whose kind of price
 //!   the list now gives the model is removed, unless it was recorded under this same version of
 //!   the list, which already priced the model and still left it without a price. An administrator
