@@ -18,9 +18,9 @@
 //!   Only a request checked under the price list now in force can do this: a report of a request
 //!   checked under an earlier list (delivered late, after the model was priced) is only logged
 //!   and counted. Each instance reads the table every second, so all of them refuse it. The
-//!   refusal is lifted by adding the missing price to the price list (a token price also to
-//!   agentgateway's configuration; a price per request
-//!   to the list only) and restarting the service: at startup, every refusal whose kind of price
+//!   refusal is lifted by stopping the stack, adding the missing price to the price list (a token
+//!   price also to agentgateway's configuration; a price per request to the list only), and
+//!   starting it again, so agentgateway and the service start on the same prices: at startup, every refusal whose kind of price
 //!   the list now gives the model is removed, unless it was recorded under this same version of
 //!   the list, which already priced the model and still left it without a price. An administrator
 //!   can also delete a model's rows; each instance stops refusing it once restarted.
@@ -490,8 +490,8 @@ impl Prices {
                     request_id,
                     price_version = current.unwrap_or("none"),
                     "agentgateway has no price for this model, so it charged nothing for the \
-                     request; the model is refused from now on. Add its price to the price list \
-                     and restart to lift the refusal"
+                     request; the model is refused from now on. Stop the stack, add its price, \
+                     and start it again to lift the refusal"
                 );
             } else {
                 tracing::warn!(
