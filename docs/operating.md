@@ -51,10 +51,13 @@ half-finished edit saved to the mounted file can take effect at once. Prepare th
 file and copy it over in one step. Whether the reload happens depends on file-change notifications
 reaching the container, which some setups (Colima's default mounts, for example) do not deliver,
 and an editor that replaces the file instead of writing it leaves the container on the old file.
-To be sure an edit is in use, restart agentgateway after copying it. This applies to edits other
-than prices; to change prices, stop the whole stack first, as described in
-[the companion's price notes](../crates/companion/README.md#prices), because the companion reads
-the price list only when it starts.
+To be sure an edit is in use, restart agentgateway after copying it. That is enough only when
+the edit leaves prices, model groups and every other companion setting unchanged. Any change that
+touches them (a price, a model or group added, renamed or removed) needs the whole stack stopped,
+the files edited, and the stack started again, because the companion reads them only when it
+starts; see [the companion's price notes](../crates/companion/README.md#prices). That is an
+outage: every model request is refused while the companion is down. For an edit to agentgateway's
+file alone:
 
 ```sh
 docker compose restart agentgateway

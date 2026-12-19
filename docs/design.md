@@ -64,7 +64,8 @@ the other items, such as token exchange and custom prices.
   models regenerated from the main branch, and custom prices. Per-request costs are sent to logs,
   OpenTelemetry, and Prometheus. (Tested: custom prices.)
 - **High availability.** Multiple instances can share one Postgres database. Configuration files
-  reload without a restart. (Tested: reload takes about 3 seconds.)
+  reload without a restart when written in place, if file-change notifications reach the container
+  (see [Operating the stack](operating.md#applying-gateway-changes)). (Tested: reload takes about 3 seconds.)
 - **Signed releases.** Release images are signed with cosign by the project's release workflow.
   (Tested.)
 
@@ -258,7 +259,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     change nothing; keep them on every entry (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
   - **Price versions.** Each decision records the price file's SHA-256 digest in `price_version`. Locally calculated audio and image charges use the price list in effect when the completion report arrives. Older image approvals without size or quality keep their recorded rate and gateway version. Other charges use the last allowed server version.
-  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. To lift the refusal, stop the stack, add the missing rate to the list (and a token price to agentgateway's catalog), and start it again, so both start on the same prices. A refusal recorded under the current version stays in place until the list changes.
+  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. To lift the refusal, stop the stack, add the missing rate to the list (and a token price to agentgateway's catalog), and start it again, so both start on the same prices. A refusal recorded under the current version stays in place until the list changes; if the list already had the price, fix agentgateway's catalog and delete the model's rows from `unpriced_models` before starting again.
   - **Before dispatch**, a configured list must cover the required unit. KServe requires a per-request price, transcription requires a per-minute rate, speech requires a per-character rate, and images require either a matching image table entry or token pricing. Other model requests require token pricing. Checks confirm that pricing is available without estimating spend.
   - **Transcription.** Set `per_audio_minute` in each `[tokens.<provider>.<model>]` entry and `rates.perAudioMinute` in agentgateway's `modelCatalog`. Each provider can have a different rate. A successful response with a positive reported cost uses that cost. When the cost is zero or missing, the service needs a reported duration and a rate for `gen_ai.provider.name`. Without a provider match, the service uses a rate only if all entries for the model agree.
   - **Images.** The gateway records size, quality, and count. On success, the companion uses the current image rate or the reported token cost. A report with positive token counts and a cost takes precedence over local pricing. An incomplete report alone cannot disable a model, but a confirmed missing provider price can still block future token-billed image calls.
@@ -796,8 +797,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   without one from another container gets 401 (`compose::admin` stack test). Keep the admin
   port off networks shared with anything not trusted to try tokens against it.
 - **Changing the configuration agentgateway loads.** agentgateway loads its configuration file
-  directly, mounted read-only, and reloads it when it is written in place, so an edit can take
-  effect before anyone restarts it. Anyone who can write that file on the host can change what
+  directly, mounted read-only, and may reload it when it is written in place (if file-change
+  notifications reach the container), so an edit can take effect before anyone restarts it. Anyone who can write that file on the host can change what
   agentgateway enforces, so keep it under version control and review every change.
 - **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
   path to a model, but its admin console can change which roles and teams a user's token claims.

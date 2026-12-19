@@ -124,6 +124,13 @@ Before deploying, replace the public MCP URL in the companion and gateway config
 
 Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name using lowercase letters, digits, dots, or hyphens. Keep the default tool prefixes, one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
 
+The MCP route keeps these settings, which the companion's checks depend on:
+
+- No `mcpAuthorization`, and no route policies other than `mcpAuthentication`, the transport rule and `mcpGuardrails`.
+- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt` and the `tokenType` expression, sends `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
+- `mcpAuthentication.audiences` holds only the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`; it sets no `provider` or `clientId`, and `resourceMetadata.authorizationServers` names only the issuer.
+- The backend uses `statefulMode: stateless`, and each target has exactly one `backendAuth`: a token exchange or a stored key read from a file.
+
 Clients must use protocol `2026-07-28` without sessions. The example advertises that version in the protected resource metadata. Omit `config.session.key` or set it to `disabled` on the dedicated listener. The pinned gateway does not initialize older upstream servers that require sessions on this route. Use Streamable HTTP servers that accept stateless discovery and calls. The `cedar_decides_every_mcp_tool_call_through_the_companion` integration test runs the example against a local test issuer and two local servers. It verifies exchange and stored-key delivery, approvals, Cedar decisions, refusal when the companion stops, and matching admin history.
 
 ## Rules for editing this file
@@ -143,6 +150,23 @@ Each keeps a request from getting around the companion service's checks:
   reads a tool call's arguments or result, or a request or response body.
 - The caller's own token is never forwarded (`backendAuth.passthrough`), and a stored key is read
   from a file and sent to an MCP server only over verified HTTPS.
+- Each check's `context` is exactly `{check: gateway}` on a gateway check or `{server: <label>}`
+  on a server check; otherwise a server check can be taken for a gateway check, which skips
+  budgets.
+- Check metadata holds only the model entry and `agw-plus-token`, `agw-plus-token-type` and
+  `agw-plus-key`, taken from agentgateway's own verification. The gateway check's model entry is
+  the `bodyTooLarge` expression; a server check's is `llm.requestModel` (or the KServe path), never
+  the routed group header.
+- The conditional upload check sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
+  (at most 16 MiB) and `allowPartialMessage: false`, uses the same protocol as the fallback, and is
+  followed by an unconditional fallback check that sends no body.
+- Model listeners use only `ai` backends and a plain `host` backend to the companion: no
+  `dynamic` or `internal` backends, named backends or services, `requestMirror`, gateway
+  `listeners`, TCP or TLS protocols, or top-level sections other than `config`,
+  `frontendPolicies`, `gateways` and `routes`.
+- `preserveToken` stays off on every `jwtAuth` and on `mcpAuthentication`.
+- The model gateway's `jwtAuth.audiences` is written out, non-empty, and limited to the companion's
+  `model_resource` and its issuer aliases, so the gateway refuses exchanged tokens.
 - No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
 - `config.modelCatalog` holds exactly the price list's token prices, each with the tiers that
   replace agentgateway's built-in ones. Nothing compares them: the companion service charges the

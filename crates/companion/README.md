@@ -563,7 +563,10 @@ startup ([`src/prices.rs`](src/prices.rs)):
   from `unpriced_models` every refusal whose kind of price the list now gives the model, if it
   was recorded under an earlier version of the list, and logs them. A refusal recorded under the version in force
   stays: that list already named the model, yet agentgateway had no price for it (for example,
-  the list names it under another provider than agentgateway looks it up under). Deleting a model's
+  the catalog in agentgateway's file is missing the entry, or names it under another provider).
+  To lift it: stop agentgateway and the companion (`docker compose stop agentgateway companion`),
+  fix the catalog, delete the model's rows with `docker compose exec postgres psql` (Postgres keeps
+  running), then `docker compose up --wait`. Deleting a model's
   rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
   restarted; until then the instances that had read it keep refusing it.
 - **Images** use `generate_image` for `/v1/images/generations` and `edit_image` for multipart `/v1/images/edits`. Add both actions to the Cedar schema on upgrade. In the price list, `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image. An image table requires an exact match for size and quality, with omitted values defaulting to `auto`. The gateway records these options and the requested count (default one). On success, the service applies the current rate to all requested images. Within one export, a reported cost with positive token counts takes precedence. If a custom exporter omits those counts, the local image rate still applies and the gateway cost can appear as a reconciliation shortfall. Without an image table, the model needs token prices. A positive cost is enough even without token counts, while a zero cost requires positive token counts. An incomplete report leaves the request uncharged. Only a report identifying an unpriced provider under the current list can disable later token-billed image requests. Across exports, the first committed charge stands.
@@ -577,7 +580,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
-- To change prices: stop the stack first, then edit the price list and agentgateway's `modelCatalog`, then start it again. agentgateway reloads its file while running, so an edit made while the stack runs could charge the new rate under the companion's old price version.
+- To change prices: stop the stack first, then edit the price list and agentgateway's `modelCatalog`, then start it again. agentgateway may reload its file while running, so an edit made while the stack runs could charge the new rate under the companion's old price version. The same applies to adding, renaming or removing a model or group.
 
 **Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
