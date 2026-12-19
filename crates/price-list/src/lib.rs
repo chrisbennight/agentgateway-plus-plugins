@@ -19,6 +19,8 @@
 //! `config.modelCatalog` entry for that provider and model, so the cost agentgateway reports and
 //! its cost metric use the same prices. Nothing checks the copy, and the companion service
 //! charges the cost agentgateway reports, so a copied price that differs is charged as copied.
+//! The catalog spells the rates `input`, `output`, `cacheRead`, `cacheWrite`, `reasoning`, and
+//! `perAudioMinute`.
 //!
 //! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
 //! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional, and so

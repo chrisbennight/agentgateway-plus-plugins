@@ -135,7 +135,7 @@ Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models an
 
 At startup, the companion rejects overlapping API identifiers. At request time, it rejects tokens that name more than one configured API. A single API audience can appear alongside an unrelated provider audience. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. API keys continue to work for models. MCP sign-in responds with a metadata challenge when a token is missing or targets another API. If the gateway accepts a token naming both MCP and another API, the companion refuses it in the MCP hook before dispatch.
 
-Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, and the configuration integration in #98 must enforce this across routes.
+Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, across every route. Nothing checks this automatically; review each exchange route by hand.
 
 To migrate, configure the issuer to issue separate tokens first. Give the admin client
 only the admin audience and keep the existing model audience on the model client. Remove
