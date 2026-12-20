@@ -340,6 +340,8 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         logs.contains("agentgateway has no price for this model"),
         "the alert is logged: {logs}"
     );
+    // Every instance reads the refusals once a second, so both know of this one after two.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let (status, body) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
     assert_eq!(
         status,

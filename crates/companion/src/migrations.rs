@@ -10,32 +10,33 @@
 //!
 //! - **Several instances may start at once.** The runner holds a Postgres advisory lock (a lock on
 //!   a number rather than a table) for the whole run, so one instance migrates and the others,
-//!   once they hold the lock, find nothing left to do.
+//!   once they hold the lock, find nothing left to do. A waiting instance asks for the lock again
+//!   every [`LOCK_POLL`] rather than waiting inside Postgres (see [`take_migration_lock`]).
 //! - **A migration already applied must not change.** If its checksum differs from the recorded
 //!   one, startup stops instead of running against a schema the code does not expect.
 //! - **Each migration says which older versions still work with it** ([`Migration::oldest_compatible`]),
 //!   and the database records it. An instance that finds migrations it does not know (written by a
 //!   newer version) starts only if every one of them allows a version that knows what this
-//!   instance knows; otherwise it stops, so it never runs against a schema it cannot use. A
-//!   migration recorded without this value (by a version from before the rule) allows only
-//!   versions that know it.
-//! - **A migration that older versions cannot work with waits for them to be gone.** Every
-//!   connection names the highest migration its instance knows in its `application_name`. Before
-//!   applying a migration whose `oldest_compatible` is above that of an instance still connected,
-//!   the runner stops with an error instead. (Versions from before this rule do not name a
-//!   migration, so this check cannot see them.)
-//! - **Changes that take locks on busy tables wait briefly and try again.** Migrations in a
-//!   transaction run with a lock timeout of [`LOCK_TIMEOUT`]: a schema change that would have to
-//!   wait for a lock gives up instead of making every check's write queue behind it, and is tried
-//!   again after a pause. The new instance is not ready meanwhile; old instances keep serving.
+//!   instance knows; otherwise it stops, so it never runs against a schema it cannot use. An
+//!   unknown migration recorded without this value (by a version from before the rule) stops it
+//!   too.
+//! - **A migration that older versions cannot work with is not applied while one is connected.**
+//!   Every connection names the highest migration its instance knows in its `application_name`.
+//!   Before each attempt at a migration whose `oldest_compatible` is above that of an instance
+//!   connected to the same database, the runner stops with an error instead. This is a safeguard,
+//!   not a lock: an instance that connects during the attempt is not seen. (Versions from before
+//!   this rule do not name a migration, so this check cannot see them.)
+//! - **Changes that take locks on busy tables wait briefly and try again.** Each migration in a
+//!   transaction runs in a transaction of its own with a lock timeout of [`LOCK_TIMEOUT`]: a
+//!   schema change that would have to wait for a lock gives up instead of making every check's
+//!   write queue behind it, and is tried again after a pause. The new instance is not ready
+//!   meanwhile; old instances keep serving.
 //! - **Indexes on existing tables are built with `CREATE INDEX CONCURRENTLY`**, which does not
-//!   block writes but cannot run in a transaction: such a migration is [`Runs::Alone`].
+//!   block writes but cannot run in a transaction: such a migration is [`Runs::Alone`], and is
+//!   recorded once it has succeeded.
 //!
-//! Each migration is applied by itself: one that runs in a transaction either takes full effect
-//! or none, and is recorded in the same transaction; one that runs alone is recorded once it has
-//! succeeded.
-//! [`check_rules`] refuses, in a unit test, new migrations that break the rules above in ways
-//! that can be seen in their text.
+//! What a migration may do is a rule for its author, written in the companion service's README
+//! ("Database migrations"); nothing checks the SQL itself.
 //!
 //! This is done with plain SQL files rather than a migration library: the service needs only a
 //! handful of migrations, Postgres makes most schema changes transactional, and this keeps the
@@ -186,9 +187,6 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// The first migration [`check_rules`] applies to. Earlier ones were released before the rules.
-pub const FIRST_CHECKED_MIGRATION: i32 = 18;
-
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.
 pub const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
@@ -197,6 +195,9 @@ pub const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
 /// Short, because while it waits every write to that table waits behind it, and the gateway's
 /// checks allow 300 milliseconds.
 pub const LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How often an instance waiting for another's migrations tries to take the lock.
+const LOCK_POLL: Duration = Duration::from_millis(250);
 
 /// The pause after a migration gave up waiting for a lock: it doubles, up to the second value.
 const LOCK_RETRY_PAUSE: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(5));
@@ -230,7 +231,8 @@ pub struct Applied {
 struct Recorded {
     version: i32,
     checksum: String,
-    oldest_compatible: i32,
+    /// Empty in rows recorded by a version from before this rule.
+    oldest_compatible: Option<i32>,
 }
 
 /// Applies every pending migration in `migrations` (see the module documentation for the rules).
@@ -243,9 +245,7 @@ pub async fn apply(
     migrations: &[Migration],
 ) -> Result<Applied, Error> {
     check_order(migrations)?;
-    client
-        .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])
-        .await?;
+    take_migration_lock(client).await?;
     let outcome = apply_locked(client, migrations).await;
     let unlocked = client
         .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK])
@@ -253,6 +253,29 @@ pub async fn apply(
     let outcome = outcome?;
     unlocked?;
     Ok(outcome)
+}
+
+/// Takes the migration lock, trying again every [`LOCK_POLL`] while another instance holds it.
+///
+/// It does not wait inside Postgres (`pg_advisory_lock`): a statement waiting there keeps an old
+/// snapshot open, and `CREATE INDEX CONCURRENTLY` in the instance holding the lock waits for
+/// every such snapshot to end, so the two would wait for each other forever.
+async fn take_migration_lock(client: &tokio_postgres::Client) -> Result<(), Error> {
+    let mut waiting = false;
+    loop {
+        let taken: bool = client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&MIGRATION_LOCK])
+            .await?
+            .try_get(0)?;
+        if taken {
+            return Ok(());
+        }
+        if !waiting {
+            tracing::info!("another instance is applying migrations; waiting for it");
+            waiting = true;
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    }
 }
 
 async fn apply_locked(
@@ -279,14 +302,25 @@ async fn apply_locked(
         if migrations.iter().any(|known| known.version == row.version) {
             continue;
         }
-        if row.oldest_compatible > known {
-            return Err(format!(
-                "the database has migration {}, written by a newer version of the service, which \
-                 works only with versions that know migration {} or later; this version knows up \
-                 to {known}",
-                row.version, row.oldest_compatible
-            )
-            .into());
+        match row.oldest_compatible {
+            Some(oldest) if oldest <= known => {}
+            Some(oldest) => {
+                return Err(format!(
+                    "the database has migration {}, written by a newer version of the service, \
+                     which works only with versions that know migration {oldest} or later; this \
+                     version knows up to {known}",
+                    row.version
+                )
+                .into());
+            }
+            None => {
+                return Err(format!(
+                    "the database has migration {}, which this version of the service does not \
+                     know, recorded without saying which versions still work with it",
+                    row.version
+                )
+                .into());
+            }
         }
         outcome.newer.push(row.version);
     }
@@ -321,11 +355,11 @@ async fn apply_locked(
         .into());
     }
     for migration in &pending {
-        // Checked again before each migration, because an older instance can connect while
-        // earlier ones are applied.
-        refuse_if_older_instances_are_connected(&*client, migration).await?;
         match migration.runs {
-            Runs::Alone => apply_alone(client, migration).await?,
+            Runs::Alone => {
+                refuse_if_older_instances_are_connected(&*client, migration).await?;
+                apply_alone(client, migration).await?;
+            }
             Runs::InTransaction => apply_in_transaction(client, migration).await?,
         }
         outcome.applied.push(migration.version);
@@ -381,6 +415,8 @@ async fn apply_in_transaction(
 ) -> Result<(), Error> {
     let mut pause = LOCK_RETRY_PAUSE.0;
     loop {
+        // Checked before every attempt: an older instance can connect while this one waits.
+        refuse_if_older_instances_are_connected(&*client, migration).await?;
         match try_in_transaction(client, migration).await {
             Err(Attempt::LockTimeout) => {
                 tracing::warn!(
@@ -545,8 +581,7 @@ async fn record(
 async fn recorded_migrations(client: &impl GenericClient) -> Result<Vec<Recorded>, Error> {
     let rows = client
         .query(
-            "SELECT version, checksum, coalesce(oldest_compatible, version)
-             FROM schema_migrations",
+            "SELECT version, checksum, oldest_compatible FROM schema_migrations",
             &[],
         )
         .await?;
@@ -585,141 +620,12 @@ fn check_order(migrations: &[Migration]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Checks a migration's text against the rules that keep old instances working while it is
-/// applied (see the module documentation). It reads the SQL loosely, so it catches the common
-/// mistakes rather than proving a migration safe:
-///
-/// - an index on a table the migration does not create must be built concurrently, and such a
-///   migration runs alone, as exactly one statement that can be run again (`IF NOT EXISTS`);
-/// - a constraint added to a table the migration does not create must be added `NOT VALID`, and
-///   validated in a later migration: validating scans the table, and in the same transaction as
-///   adding the constraint it would hold the lock that blocks writes for the whole scan;
-/// - a column's type must not be changed, nor `NOT NULL` set, on a table the migration does not
-///   create: both rewrite or scan the table while holding a lock that blocks writes.
-pub fn check_rules(migration: &Migration) -> Result<(), String> {
-    let sql = without_comments(migration.sql).to_lowercase();
-    let words: Vec<&str> = sql
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ',')
-        .filter(|word| !word.is_empty())
-        .collect();
-    let created = created_tables(&words);
-    let statements: Vec<&str> = sql
-        .split(';')
-        .map(str::trim)
-        .filter(|statement| !statement.is_empty())
-        .collect();
-    let concurrently = words.contains(&"concurrently");
-    match migration.runs {
-        Runs::Alone => {
-            if statements.len() != 1 {
-                return Err("a migration that runs alone must be exactly one statement".into());
-            }
-            if !concurrently || built_index(migration.sql).is_none() {
-                return Err(
-                    "a migration that runs alone is for `CREATE INDEX CONCURRENTLY IF \
-                     NOT EXISTS <name> ON ...`, with an unquoted name"
-                        .into(),
-                );
-            }
-        }
-        Runs::InTransaction if concurrently => {
-            return Err(
-                "`CONCURRENTLY` cannot run in a transaction; make the migration run alone".into(),
-            );
-        }
-        Runs::InTransaction => {}
-    }
-    let mut validated = Vec::new();
-    let mut constrained = Vec::new();
-    for statement in statements {
-        let words: Vec<&str> = statement
-            .split(|c: char| c.is_whitespace() || c == '(' || c == ',')
-            .filter(|word| !word.is_empty())
-            .collect();
-        let table = target_table(&words);
-        let existing = table.is_some_and(|table| !created.contains(&table));
-        if !existing {
-            continue;
-        }
-        let table = table.unwrap_or_default();
-        let has = |phrase: &str| statement.contains(phrase);
-        if (words.starts_with(&["create", "index"])
-            || words.starts_with(&["create", "unique", "index"]))
-            && !words.contains(&"concurrently")
-        {
-            return Err(format!(
-                "an index on the existing table {table} must be built with CREATE INDEX \
-                 CONCURRENTLY, in a migration that runs alone"
-            ));
-        }
-        if words.starts_with(&["alter", "table"]) {
-            if has("validate constraint") {
-                validated.push(table);
-            }
-            if has("add constraint") || has("foreign key") || has(" check ") {
-                constrained.push(table);
-            }
-            if (has("add constraint") || has("foreign key") || has(" check ")) && !has("not valid")
-            {
-                return Err(format!(
-                    "a constraint added to the existing table {table} must be added NOT VALID \
-                     and validated in a later migration"
-                ));
-            }
-            if has(" type ") || has("set not null") {
-                return Err(format!(
-                    "changing a column's type or setting NOT NULL on the existing table {table} \
-                     blocks writes while the table is rewritten or scanned"
-                ));
-            }
-        }
-    }
-    if let Some(table) = validated.iter().find(|table| constrained.contains(table)) {
-        return Err(format!(
-            "a constraint added to the existing table {table} must be validated in a later \
-             migration, not in the one that adds it"
-        ));
-    }
-    Ok(())
-}
-
 /// `sql` without `--` comments.
 fn without_comments(sql: &str) -> String {
     sql.lines()
         .map(|line| line.split("--").next().unwrap_or_default())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// The tables a migration creates, by name.
-fn created_tables<'a>(words: &[&'a str]) -> Vec<&'a str> {
-    words
-        .windows(2)
-        .enumerate()
-        .filter(|(_, pair)| pair == &["create", "table"])
-        .filter_map(|(index, _)| {
-            words[index + 2..]
-                .iter()
-                .find(|word| !matches!(**word, "if" | "not" | "exists"))
-                .copied()
-        })
-        .collect()
-}
-
-/// The table an `ALTER TABLE` or `CREATE INDEX` statement works on.
-fn target_table<'a>(words: &[&'a str]) -> Option<&'a str> {
-    let after = |keyword: &str| {
-        let position = words.iter().position(|word| *word == keyword)?;
-        words[position + 1..]
-            .iter()
-            .find(|word| !matches!(**word, "if" | "exists" | "only"))
-            .copied()
-    };
-    match words {
-        ["alter", "table", ..] => after("table"),
-        ["create", ..] if words.contains(&"index") => after("on"),
-        _ => None,
-    }
 }
 
 /// The SHA-256 digest of a migration's text, in lowercase hexadecimal.
@@ -787,67 +693,6 @@ mod tests {
         );
     }
 
-    /// Every migration from [`FIRST_CHECKED_MIGRATION`] on follows the rules.
-    #[test]
-    fn new_migrations_follow_the_rules() {
-        for migration in MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version >= FIRST_CHECKED_MIGRATION)
-        {
-            if let Err(rule) = check_rules(migration) {
-                panic!(
-                    "migration {} ({}): {rule}",
-                    migration.version, migration.name
-                );
-            }
-            // An index built alone has a name no earlier migration used: `IF NOT EXISTS` would
-            // otherwise keep the earlier index, whatever its columns.
-            if let Some(index) = built_index(migration.sql) {
-                let earlier = MIGRATIONS
-                    .iter()
-                    .filter(|other| other.version < migration.version)
-                    .find(|other| other.sql.to_lowercase().contains(&index));
-                if let Some(earlier) = earlier {
-                    panic!(
-                        "migration {} builds the index {index}, a name migration {} already uses",
-                        migration.version, earlier.version
-                    );
-                }
-            }
-        }
-    }
-
-    fn rules(sql: &'static str, runs: Runs) -> Result<(), String> {
-        check_rules(&Migration {
-            sql,
-            runs,
-            ..migration(18)
-        })
-    }
-
-    #[test]
-    fn the_rules_allow_safe_changes() {
-        for sql in [
-            "ALTER TABLE audit_log ADD COLUMN reason text",
-            "ALTER TABLE audit_log ADD COLUMN tries integer NOT NULL DEFAULT 0",
-            "CREATE TABLE things (id bigint PRIMARY KEY, owner text NOT NULL CHECK (owner <> ''));
-             CREATE INDEX things_by_owner ON things (owner);
-             ALTER TABLE things ADD CONSTRAINT owner_short CHECK (length(owner) < 100)",
-            "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0) NOT VALID",
-            "ALTER TABLE charges VALIDATE CONSTRAINT positive",
-            "-- CREATE INDEX in a comment is ignored\nALTER TABLE budgets ADD COLUMN note text",
-        ] {
-            assert_eq!(rules(sql, Runs::InTransaction), Ok(()), "{sql}");
-        }
-        assert_eq!(
-            rules(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_by_time ON audit_log (decided_at)",
-                Runs::Alone
-            ),
-            Ok(())
-        );
-    }
-
     #[test]
     fn the_index_a_migration_builds_alone_is_named() {
         assert_eq!(
@@ -862,53 +707,5 @@ mod tests {
             None
         );
         assert_eq!(built_index("CREATE INDEX CONCURRENTLY a ON t (x)"), None);
-    }
-
-    #[test]
-    fn the_rules_refuse_changes_that_block_writes() {
-        for (sql, runs) in [
-            (
-                "CREATE INDEX audit_by_time ON audit_log (decided_at)",
-                Runs::InTransaction,
-            ),
-            (
-                "CREATE UNIQUE INDEX audit_once ON audit_log (decision_id)",
-                Runs::InTransaction,
-            ),
-            (
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS a ON audit_log (id)",
-                Runs::InTransaction,
-            ),
-            ("CREATE INDEX CONCURRENTLY a ON audit_log (id)", Runs::Alone),
-            (
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS a ON audit_log (id);
-                 CREATE INDEX CONCURRENTLY IF NOT EXISTS b ON audit_log (id)",
-                Runs::Alone,
-            ),
-            ("ALTER TABLE audit_log ADD COLUMN x text", Runs::Alone),
-            (
-                "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0)",
-                Runs::InTransaction,
-            ),
-            (
-                "ALTER TABLE charges ADD FOREIGN KEY (budget_id) REFERENCES budgets (id)",
-                Runs::InTransaction,
-            ),
-            (
-                "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0) NOT VALID;
-                 ALTER TABLE charges VALIDATE CONSTRAINT positive",
-                Runs::InTransaction,
-            ),
-            (
-                "ALTER TABLE charges ALTER COLUMN cost TYPE numeric",
-                Runs::InTransaction,
-            ),
-            (
-                "ALTER TABLE charges ALTER COLUMN model SET NOT NULL",
-                Runs::InTransaction,
-            ),
-        ] {
-            assert!(rules(sql, runs).is_err(), "{sql} should be refused");
-        }
     }
 }

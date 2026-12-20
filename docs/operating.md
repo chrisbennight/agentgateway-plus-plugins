@@ -69,7 +69,10 @@ docker compose restart agentgateway
 
 The stack runs two companion instances, `companion-1` and `companion-2`, and agentgateway sends
 each check to one that answers. Restart or upgrade them one at a time, waiting until each is
-healthy and then about 10 seconds more before the next, and no request is refused:
+healthy and then about 10 seconds more before the next. No model request is refused, except an
+upload larger than the check relay's retry buffer that lands on the instance being stopped (an
+MCP gateway set up from `examples/agentgateway/mcp.yaml`, which this stack does not run, sends
+its tool checks to one address and can refuse requests meanwhile):
 
 ```sh
 for instance in companion-1 companion-2; do

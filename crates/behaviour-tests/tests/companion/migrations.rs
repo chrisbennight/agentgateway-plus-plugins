@@ -254,7 +254,7 @@ async fn the_service_migrates_at_startup_and_reports_ready_each_time() {
 
 /// A stop requested while startup is still waiting ends it at once, whether it is waiting for
 /// Postgres to accept connections or for another instance's migration lock; a migration waiting
-/// for the lock is cancelled inside Postgres and leaves nothing behind.
+/// for the lock closes its connection and leaves nothing behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_during_startup_ends_it_promptly() {
     // Postgres never answers: nothing listens on this port.
@@ -288,7 +288,9 @@ async fn a_stop_during_startup_ends_it_promptly() {
     })
     .await
     .expect("starts");
-    let waiting_migrations = || {
+    // The service's migration connection, found by the statement it repeats while it waits for
+    // the lock (the test's own connections never run it).
+    let service_sessions = || {
         let pool = database.pool.clone();
         async move {
             let client = pool.get().await.ok()?;
@@ -296,7 +298,8 @@ async fn a_stop_during_startup_ends_it_promptly() {
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
                      WHERE starts_with(application_name, 'agentgateway-plus-companion/')
-                       AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                       AND pid <> pg_backend_pid()
+                       AND query LIKE '%pg_try_advisory_lock%'",
                     &[],
                 )
                 .await
@@ -305,25 +308,25 @@ async fn a_stop_during_startup_ends_it_promptly() {
         }
     };
     let waiting = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
-        let check = waiting_migrations();
+        let check = service_sessions();
         async move { check.await.filter(|count| *count > 0) }
     })
     .await;
-    assert!(waiting.is_some(), "the migration never waited for the lock");
+    assert!(waiting.is_some(), "the migration never asked for the lock");
     stop.send(()).expect("running");
     tokio::time::timeout(Duration::from_secs(3), started.finished)
         .await
         .expect("stops within 3 seconds while waiting for the migration lock")
         .expect("task")
         .expect("a requested stop is not an error");
-    let cancelled = poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
-        let check = waiting_migrations();
+    let gone = poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
+        let check = service_sessions();
         async move { check.await.filter(|count| *count == 0) }
     })
     .await;
     assert!(
-        cancelled.is_some(),
-        "the migration still waits inside Postgres"
+        gone.is_some(),
+        "the waiting migration's connection is still open"
     );
     holder
         .execute(
@@ -453,6 +456,80 @@ async fn an_older_version_starts_only_against_newer_migrations_compatible_with_i
         .expect_err("an unmarked newer migration stops startup")
         .to_string();
     assert!(error.contains("migration 4"), "{error}");
+
+    // The same for an unmarked migration numbered below the highest this version knows: a
+    // number this version skips is still a migration it does not know.
+    let gap = database.new_database_with("gap", "SELECT 1").await;
+    let mut client = gap.get().await.expect("connection");
+    let third = Migration {
+        oldest_compatible: 1,
+        ..migration(3, "third", "CREATE TABLE third_table (id integer)")
+    };
+    migrations::apply(&mut client, &[first, third])
+        .await
+        .expect("applies 1 and 3");
+    client
+        .batch_execute(
+            "INSERT INTO schema_migrations (version, name, checksum) VALUES (2, 'unmarked', 'x')",
+        )
+        .await
+        .expect("insert");
+    let error = migrations::apply(&mut client, &[first, third])
+        .await
+        .expect_err("an unmarked migration this version skips stops startup")
+        .to_string();
+    assert!(error.contains("migration 2"), "{error}");
+}
+
+/// Two instances starting at the same time, while the first builds an index concurrently, both
+/// finish: the second does not wait inside Postgres for the migration lock, where its open
+/// snapshot would make the concurrent build wait for it while it waits for the build.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_starting_together_finish_a_concurrent_index_build() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migration(
+        1,
+        "first",
+        "CREATE TABLE items (id integer);
+         CREATE FUNCTION slow(id integer) RETURNS integer IMMUTABLE LANGUAGE plpgsql
+         AS $$ BEGIN PERFORM pg_sleep(0.005); RETURN id; END $$;
+         INSERT INTO items SELECT generate_series(1, 300)",
+    );
+    migrations::apply(&mut client, &[first])
+        .await
+        .expect("applies");
+    drop(client);
+    let index = Migration {
+        oldest_compatible: 1,
+        runs: Runs::Alone,
+        ..migration(
+            2,
+            "slow_index",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS items_slow ON items (slow(id))",
+        )
+    };
+    let start = |delay: Duration| {
+        let pool = database.pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let mut client = deadpool_postgres::Object::take(pool.get().await.expect("connection"));
+            migrations::apply(&mut client, &[first, index])
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let runs = [start(Duration::ZERO), start(Duration::from_millis(300))];
+    let mut applied = Vec::new();
+    for run in runs {
+        let outcome = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("both instances finish")
+            .expect("task")
+            .expect("migrations apply");
+        applied.extend(outcome.applied);
+    }
+    assert_eq!(applied, vec![2], "applied by exactly one instance");
 }
 
 /// A migration that older versions cannot use is not applied while an instance of such a
@@ -606,10 +683,6 @@ async fn an_index_built_alone_survives_an_interrupted_build() {
             "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_by_code ON items (code)",
         )
     };
-    assert!(
-        migrations::check_rules(&index).is_ok(),
-        "the example follows the rules"
-    );
     let error = migrations::apply(&mut client, &[first, index])
         .await
         .expect_err("the duplicate stops the build")

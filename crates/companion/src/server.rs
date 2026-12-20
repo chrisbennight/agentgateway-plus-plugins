@@ -91,9 +91,10 @@ pub fn pipeline(
 /// Binds every listener, then starts the service in the background.
 ///
 /// The HTTP server starts first, so health checks answer (and readiness says why it is not ready)
-/// while the service waits for Postgres and applies migrations. The check listener is bound at
-/// once but answers only after migrations: until then the gateway's check timeout refuses
-/// requests.
+/// while the service waits for Postgres and applies migrations. The check and cost report ports
+/// are taken at once but accept connections only once the service is ready: until then a
+/// connection is refused at once, so the gateway's check relay and the collector use another
+/// instance.
 pub async fn start(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,

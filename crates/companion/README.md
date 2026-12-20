@@ -123,6 +123,15 @@ these categories: invalid syntax, wrong type, unknown
 setting, missing setting, or invalid value (or, for the checks the service adds, the rule
 broken). It never repeats the file's text, the parser's message, or a configured value.
 
+## Connections
+
+Each instance opens up to `pool_size` + 2 × `audit_writers` + `charge_pool_size` connections,
+plus 4 for the admin interface and 6 for realtime sessions, each pool only as it needs them.
+With the defaults that is 48 + 8 + 4 + 4 + 6 = 70. Add this up over every instance that uses the
+database, during a rolling upgrade too, and keep the total below Postgres's `max_connections`
+(100 by default, 3 of them reserved for superusers) with room left for administration and
+migrations. The example settings run two instances with `pool_size = 16`: 38 each, 76 together.
+
 ## Stopping
 
 On SIGTERM or Ctrl-C the service stops accepting connections on all its ports, lets the calls
@@ -133,8 +142,9 @@ deployment must give the container more than 20 seconds between the stop signal 
 [`bench/compose.yaml`](bench/compose.yaml) does, or a longer termination grace period
 elsewhere). A
 stop that comes while startup is still waiting, for Postgres or for another instance's
-migration, ends it at once: a migration waiting for the lock is cancelled inside Postgres, and
-the service exits without taking any checks. Until startup is done, the check and cost report
+migration, ends it at once: a migration in progress is cancelled inside Postgres, an instance
+waiting for another's migration stops asking for the lock, and the service exits without taking
+any checks. Until startup is done, the check and cost report
 ports refuse connections, so agentgateway and the collector send to another instance (see
 [Restarting and upgrading](#restarting-and-upgrading)).
 
@@ -654,14 +664,14 @@ Instances of an old and a new version run against one database during a
 - **An instance that finds migrations it does not know** (written by a newer version) starts only
   if every one of them still works with it, and reports them in its startup log
   (`newer_compatible`). Otherwise it stops with an error naming the version it needs, so it never
-  runs against a schema it cannot use. A migration recorded before this rule existed counts as
-  working only with versions that know it.
+  runs against a schema it cannot use. An unknown migration recorded before this rule existed
+  (with no such value) stops it too.
 - **A migration that older versions cannot work with is not applied while one is connected.**
   Every connection names the highest migration its instance knows in its `application_name`
   (`agentgateway-plus-companion/<number>`). An instance that would apply such a migration while an
   older instance is connected to the same database stops with an error instead; replace the older
-  instances first. This is checked before each migration, as a safeguard rather than a lock: an
-  older instance that connects while the migration runs is not seen.
+  instances first. This is checked before each attempt at such a migration, as a safeguard rather
+  than a lock: an older instance that connects during the attempt is not seen.
   Versions from before this rule do not name their migration, so this check cannot see them.
 - **No long locks on the tables checks write.** Migrations in a transaction run with a lock
   timeout of 100 milliseconds: a schema change that would have to wait for a table in use gives
@@ -672,15 +682,21 @@ Instances of an old and a new version run against one database during a
   constraint checked as it is added) is not allowed in new migrations.
 - **Indexes on existing tables are built with `CREATE INDEX CONCURRENTLY IF NOT EXISTS`**, which
   does not block writes but cannot run in a transaction. Such a migration is marked
-  `Runs::Alone` and is exactly one statement. If a build is interrupted, the next start drops the
-  invalid index it left and builds it again.
+  `Runs::Alone` and is exactly one statement, with an index name no earlier migration used. If a
+  build is interrupted, the next start drops the invalid index it left and builds it again.
+- **No unique indexes built concurrently.** A concurrent unique index starts refusing duplicate
+  values as soon as its build finishes, before the migration is recorded; if startup stops in
+  between, an older version that does not expect the rule can start and have its writes refused.
+  A unique index goes on a new table, created in the same migration, until that is made safe
+  ([issue 159](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/159)).
 
 Each migration is applied by itself, a transactional one in a transaction of its own: a lock a
 statement takes is held until its transaction ends, so a constraint is validated in a later
 migration than the one that adds it `NOT VALID` (validating scans the table, which then does not
-block writes). A unit test (`new_migrations_follow_the_rules`) refuses new migrations whose text
-breaks the last two rules in ways it can see, or that build an index under a name an earlier
-migration used; it reads the SQL loosely, so review each migration against the rules too.
+block writes). A column added with a default that must be computed for each row (such as
+`gen_random_uuid()`, as migration 0004 did) rewrites the table under a lock that blocks writes;
+add it without a default, or with a constant one, instead. Nothing checks a migration's SQL
+against these rules: they are for its author and reviewer.
 
 Plain SQL files are used rather than a migration library because the service needs only a
 handful of migrations, Postgres runs most schema changes inside transactions, and this needs no
@@ -722,33 +738,36 @@ find out why before touching the next: the other instance is the only one answer
 `companion`. The first time, agentgateway's configuration changes too (it gains the check
 relay), and agentgateway restarts, which refuses requests while it starts:
 `docker compose up --detach --wait --remove-orphans` replaces the old `companion` container,
-which also frees its admin port, with both instances and restarts agentgateway with the new
-configuration. Every later restart or upgrade follows the procedure above.
+which also frees its admin port, with both instances, and
+`docker compose up --detach --wait --no-deps --force-recreate agentgateway` then restarts
+agentgateway, so it reads the new configuration even if it kept the old file. Every later
+restart or upgrade follows the procedure above.
 
 `compose::rolling` in [`crates/behaviour-tests`](../behaviour-tests/README.md) does this under
 steady traffic, for a restart and for an upgrade to a version with a migration that adds a column
 and one that builds an index on the audit log concurrently, and checks that no request is refused.
+A rolling restart refuses no request except an upload larger than the check relay's retry buffer
+that lands on the instance being stopped (see
+[the check relay](../../examples/agentgateway/README.md#the-check-relay)), and except an MCP
+request through a gateway set up from [`mcp.yaml`](../../examples/agentgateway/mcp.yaml), whose
+tool checks go to one address without the relay.
 
 The first new instance applies the new migrations while the old instances keep answering, which
 the rules in [Database migrations](#database-migrations) make safe. An old instance that restarts
 in the middle starts again if the new migrations still work with it. Two limits:
 
-- **The first upgrade to a version with these rules.** Earlier versions refuse to start against
-  any migration they do not know. Once the first instance of the new version has started, do not
-  restart an instance of the earlier version; finish the upgrade. Instances already running are
-  not affected.
-- **Settings both versions accept.** During the upgrade, both versions read the settings file.
-  Before rolling, change the settings file to a form both the old and the new version accept, and
-  restart the instances with it one at a time. A setting the new version removes is left out
-  first if the old version treats it as optional; a setting the new version requires is added
-  after the upgrade if the old version would refuse it. For the version that moves prices out of
-  the companion service, which no longer reads the `[prices]` and `[realtime]` settings: remove
-  both sections from `companion.toml` first, then roll. Older versions accept the file without
-  them, because both are optional there. But an older instance without `[prices]` cannot price
-  the calls its price list priced (a KServe inference call, speech by its input): it records
-  such a model as having no price, and the checks then refuse it with 403
-  (`model_not_priced`); and it serves no realtime sessions. So restart with the new file and roll
-  straight after, and check `unpriced_models` once the upgrade is done.
+- **Versions from before these rules.** They refuse to start against any migration they do not
+  know. This version adds no migration of its own, so an older instance can still restart during
+  the upgrade to it. But when upgrading from such a version straight to one that adds
+  migrations, do not restart an instance of the older version once the first new instance has
+  started; finish the upgrade. Instances already running are not affected.
+- **Settings both versions accept.** During the upgrade, both versions read the settings file, so
+  it must be one both accept. A setting the new version adds is written into the file after the
+  upgrade, unless the old version accepts it too; a setting the new version no longer uses is
+  removed after the upgrade, once no old instance needs it. For the version that moves prices out
+  of the companion service: roll every instance to the new version first, which accepts the
+  `[prices]` and `[realtime]` settings for one release and ignores them with a warning naming each,
+  and then remove both sections from `companion.toml`.
 
 Until every instance runs the new version, a request may be checked by either version, so keep
 the roll short. A single agentgateway is still one point that a restart of agentgateway itself
