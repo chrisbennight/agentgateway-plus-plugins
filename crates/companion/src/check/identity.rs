@@ -420,6 +420,7 @@ mod tests {
             image: None,
             input_characters: None,
             routed_model: None,
+            routed_group: None,
             token: token.map(|(claims, token_type)| Token {
                 claims: object(claims),
                 token_type: token_type.map(str::to_owned),

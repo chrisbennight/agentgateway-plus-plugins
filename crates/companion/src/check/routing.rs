@@ -148,8 +148,12 @@ impl ModelRouting {
         }
     }
 
-    /// The route of a server check: the model the server's policy sent must be in a group, and
-    /// must be the model the gateway check routed on.
+    /// The route of a server check: the model the server's policy sent must be the model the
+    /// gateway check routed on, and the group is the one the gateway check routed to (its group
+    /// header), which the request's route matched. Looking the group up again could name another
+    /// group if an admin moved the model in between, and the policy and audit record would then
+    /// describe a group other than the one whose server is being tried. Without the header, the
+    /// model must be in a group now.
     pub fn route_server_check(&self, check: &CheckInput) -> Route {
         if check.upgrade {
             return Route::Refuse(upgrade_refusal());
@@ -163,7 +167,16 @@ impl ModelRouting {
                     "the server check's model differs from the model the gateway check routed on",
                 ))
             }
-            Some(model) => self.group_of(model),
+            Some(model) => match check.routed_group.as_deref() {
+                Some(group) if crate::config::is_plain_name(group) => match invalid_model(model) {
+                    Some(refusal) => Route::Refuse(refusal),
+                    None => Route::Group {
+                        model: model.to_owned(),
+                        group: group.to_owned(),
+                    },
+                },
+                _ => self.group_of(model),
+            },
             None => Route::Refuse(Refusal::new(
                 400,
                 "model_required",
@@ -174,13 +187,8 @@ impl ModelRouting {
     }
 
     fn group_of(&self, model: &str) -> Route {
-        if model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0') {
-            return Route::Refuse(Refusal::new(
-                400,
-                "invalid_model",
-                "The model name is not valid.",
-                "the model name is empty, too long, or not storable text",
-            ));
+        if let Some(refusal) = invalid_model(model) {
+            return Route::Refuse(refusal);
         }
         match self.groups.current().group_of(model) {
             Some(group) => Route::Group {
@@ -195,6 +203,18 @@ impl ModelRouting {
             )),
         }
     }
+}
+
+/// The refusal of a model name that is empty, too long, or not storable text, if it is one.
+fn invalid_model(model: &str) -> Option<Refusal> {
+    (model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0')).then(|| {
+        Refusal::new(
+            400,
+            "invalid_model",
+            "The model name is not valid.",
+            "the model name is empty, too long, or not storable text",
+        )
+    })
 }
 
 /// The refusal of a request asking to switch protocols.
@@ -237,6 +257,7 @@ mod tests {
             input_characters: None,
             // The gateway check routed on the same model, unless a test says otherwise.
             routed_model: model.map(str::to_owned),
+            routed_group: None,
             token: None,
             api_key: None,
             upgrade: false,
@@ -455,6 +476,24 @@ mod tests {
             status(routing.route_server_check(&check(server(), "/v1/chat/completions", Some("x")))),
             404
         );
+    }
+
+    /// The server check names the group the gateway check routed to, even if an admin has moved
+    /// the model to another group since, because that group's route is the one being tried.
+    #[test]
+    fn a_server_check_keeps_the_group_the_gateway_check_routed_to() {
+        let server = Point::Server {
+            label: "a-primary".to_owned(),
+        };
+        let mut input = check(server, "/v1/chat/completions", Some("model-a"));
+        input.routed_group = Some("group-old".to_owned());
+        assert_eq!(
+            routing().route_server_check(&input),
+            group("model-a", "group-old")
+        );
+        input.model = Some(String::new());
+        input.routed_model = Some(String::new());
+        assert_eq!(status(routing().route_server_check(&input)), 400);
     }
 
     #[test]

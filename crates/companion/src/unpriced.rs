@@ -62,6 +62,10 @@ pub async fn lock_models(
 #[derive(Debug, Default)]
 pub struct Unpriced {
     models: RwLock<Arc<BTreeSet<String>>>,
+    /// Counts the refusals this instance has recorded. A read of the table that started before
+    /// one was recorded may not include it, so it does not replace the set (see
+    /// [`Unpriced::refresh`]).
+    recorded: std::sync::atomic::AtomicU64,
 }
 
 impl Unpriced {
@@ -90,6 +94,7 @@ impl Unpriced {
             .clone()
     }
 
+    #[cfg(test)]
     fn replace(&self, models: BTreeSet<String>, metrics: &Metrics) {
         metrics
             .unpriced_models
@@ -100,15 +105,27 @@ impl Unpriced {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(models);
     }
 
+    /// Adds `added` under the write lock, so two exports adding at once both keep their models.
     fn add(&self, added: impl IntoIterator<Item = String>, metrics: &Metrics) {
-        let mut models = (*self.current()).clone();
+        let mut held = self
+            .models
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut models = (**held).clone();
         models.extend(added);
-        self.replace(models, metrics);
+        metrics
+            .unpriced_models
+            .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
+        *held = Arc::new(models);
+        self.recorded
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Reads the models refused for having no price, which any instance may have added or an
-    /// admin lifted, and replaces those known.
+    /// admin lifted, and replaces those known. If this instance recorded a refusal while the read
+    /// ran, the read may predate it, so the set is left as it is until the next read.
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
+        let recorded = self.recorded.load(std::sync::atomic::Ordering::SeqCst);
         let client = pool.get().await?;
         let rows = client
             .query("SELECT DISTINCT model FROM unpriced_models", &[])
@@ -117,7 +134,16 @@ impl Unpriced {
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<BTreeSet<String>, _>>()?;
-        self.replace(models, metrics);
+        let mut held = self
+            .models
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.recorded.load(std::sync::atomic::Ordering::SeqCst) == recorded {
+            metrics
+                .unpriced_models
+                .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
+            *held = Arc::new(models);
+        }
         Ok(())
     }
 

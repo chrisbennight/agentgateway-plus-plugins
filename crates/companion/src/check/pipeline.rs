@@ -702,6 +702,7 @@ mod tests {
             image: None,
             input_characters: None,
             routed_model: None,
+            routed_group: None,
             token: None,
             api_key: None,
             upgrade: false,
@@ -715,6 +716,7 @@ mod tests {
             },
             request_id: request_id.map(str::to_owned),
             routed_model: Some("model-a".to_owned()),
+            routed_group: None,
             ..gateway_check("/v1/chat/completions", Some("model-a"))
         }
     }

@@ -47,6 +47,7 @@ fn route(routing: &ModelRouting, model: &str) -> String {
         image: None,
         input_characters: None,
         routed_model: None,
+        routed_group: None,
         token: None,
         api_key: None,
         upgrade: false,
@@ -158,7 +159,10 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
     .await
     .expect("changed");
     assert!(changed && moved.is_empty());
-    assert_eq!(written["version"], version + 1);
+    assert!(
+        written["version"].as_i64().expect("version") > version,
+        "{written}"
+    );
     for routing in &instances {
         routes_within_seconds(routing, "new-model", "general").await;
     }
@@ -203,12 +207,31 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
     )
     .await
     .expect("created");
-    assert_eq!(written["version"], 1);
     assert_eq!(moved, ["general"]);
+    let fast_version = written["version"].as_i64().expect("version");
     for routing in &instances {
         routes_within_seconds(routing, "chat", "fast").await;
         assert_eq!(route(routing, "embed"), "general");
     }
+
+    // A group removed and created again under the same name gets a version never used before,
+    // so a change or removal based on what was read before is refused.
+    remove_model_group(&database.pool, "admin#erin", "fast", fast_version)
+        .await
+        .expect("removed");
+    let (written, _, _) = set_model_group(
+        &database.pool,
+        "admin#erin",
+        "fast",
+        &change(&["chat"], None),
+    )
+    .await
+    .expect("created again");
+    assert_ne!(written["version"], fast_version, "{written}");
+    assert!(matches!(
+        remove_model_group(&database.pool, "admin#erin", "fast", fast_version).await,
+        Err(StoreError::Conflict(..))
+    ));
 
     // A group removed: its models are refused.
     let read = model_groups(&database.pool).await.expect("read");
@@ -256,6 +279,8 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
         [
             ("model_group.change", "general"),
             ("model_group.change", "general"),
+            ("model_group.create", "fast"),
+            ("model_group.remove", "fast"),
             ("model_group.create", "fast"),
             ("model_group.remove", "premium"),
         ]

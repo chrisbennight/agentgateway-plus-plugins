@@ -591,7 +591,10 @@ Nothing could be charged for either, so ([`src/unpriced.rs`](src/unpriced.rs)):
   reads the table every second and replaces what it held, so a refusal added or lifted at any
   instance applies at all of them within about a second; `companion_unpriced_models` counts the
   models an instance refuses. A report with neither usage nor a cost above zero (a failed call, or
-  one agentgateway cannot price) charges nothing and refuses nothing.
+  one agentgateway cannot price) charges nothing and refuses nothing, and neither does a cost
+  above zero too small to charge (under a billionth of a dollar). Because the refusal covers every
+  API, price every API a model may be used for: a model allowed to transcribe needs a per-minute
+  rate, or its first transcription stops its chats too.
 - **Lifting a refusal.** Give the model a price above zero in agentgateway's `modelCatalog` and
   write the file in place; agentgateway reloads it within seconds. Then lift the refusal through
   the admin interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the
@@ -752,7 +755,7 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `GET /tool-reviews/{id}` | viewer | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | admin | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
 | `GET /model-groups` | viewer | Every model group with its `version` and the models it serves. |
-| `PUT /model-groups/{name}` | admin | Create a group (`{"models": [...]}`, no `version`; 201) or set the models of one still at the version read (`{"models": [...], "version": 3}`). A listed model that another group serves moves to this group in the same change, so it is never left without a group; that group's version counts the change too (`moved_from` names it). Applies at every instance within about a second. |
+| `PUT /model-groups/{name}` | admin | Create a group (`{"models": [...]}`, no `version`; 201) or set the models of one still at the version read (`{"models": [...], "version": 3}`). A listed model that another group serves moves to this group in the same change, so it is never left without a group; that group gets a new version too (`moved_from` names it). Applies at every instance within about a second. |
 | `DELETE /model-groups/{name}?version=3` | admin | Remove a group; its models are then refused (404) until a group serves them. |
 | `GET /unpriced-models` | viewer | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
 | `POST /unpriced-models/{model}/lift` | admin | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
@@ -762,7 +765,7 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
-A budget, default budget, or model group answer includes its `version`, which counts its changes.
+A budget, default budget, or model group answer includes its `version`, which changes with every change (a model group's versions are never reused, even by a group removed and created again under the same name).
 A change or removal must give the version it read, and is refused with 409 (with the target as it
 is now) if it has changed since, so each change record says exactly what it replaced.
 

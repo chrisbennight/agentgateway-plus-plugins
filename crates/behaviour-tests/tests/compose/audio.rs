@@ -2,11 +2,15 @@
 //! cost agentgateway reports. agentgateway cannot price speech (the reply carries no usage), so
 //! speech is not charged and refuses nothing. A transcription is priced per minute of audio by the
 //! catalog's `perAudioMinute` rate; for a model without one, agentgateway reports the audio's
-//! length at a cost of zero, which is no price, so the model is refused after its first call.
+//! length at a cost of zero, which is no price, so the model is refused after its first call. The
+//! test removes the chat model's per-minute rate from the example catalog to show that.
 
 use std::time::Duration;
 
-use super::{IdentityProvider, Stack, StatusCode, client, json, post, prices::sql_until};
+use super::{
+    IdentityProvider, Stack, StatusCode, client, edited_example, json, post, prices::sql_until,
+    write_config,
+};
 
 /// A transcription upload of a short WAV file for `model`.
 fn upload(model: &str) -> Vec<u8> {
@@ -38,7 +42,13 @@ async fn transcribe(gateway: &str, token: Option<&str>, model: &str) -> (StatusC
 #[ignore = "builds the Compose stack"]
 async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
-    let stack = Stack::new("audio");
+    let mut stack = Stack::new("audio");
+    let without_minute_rate = edited_example(
+        "rates: {input: \"0.15\", output: \"0.60\", perAudioMinute: \"0.006\"}",
+        "rates: {input: \"0.15\", output: \"0.60\"}",
+        0,
+    );
+    stack.gateway_config = Some(write_config(&stack.project, "audio", &without_minute_rate));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");

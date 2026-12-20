@@ -1930,7 +1930,7 @@
           },
           "version": {
             "type": "integer",
-            "description": "Counts the group's changes; a change or removal names the version read."
+            "description": "Changes with every change to the group and is never reused; a change or removal names the version read."
           },
           "models": {
             "type": "array",

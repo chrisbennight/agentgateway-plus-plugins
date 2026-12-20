@@ -6,11 +6,14 @@
 -- longer writes (`charges.price_version`, `audit_log.price_version`, `unpriced_models.price_version`)
 -- are left in place; a later migration can drop them once no older release runs.
 
--- Each server group. Its version counts its changes, so an admin changes or removes it only if it
--- is still as they read it.
+-- Each server group. Its version changes with every change, so an admin changes or removes it
+-- only if it is still as they read it. Versions come from one sequence and are never reused, so a
+-- group removed and created again under the same name never repeats a version an admin may still
+-- hold.
+CREATE SEQUENCE model_group_versions;
 CREATE TABLE model_groups (
     name text PRIMARY KEY,
-    version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+    version bigint NOT NULL DEFAULT nextval('model_group_versions') CHECK (version >= 1)
 );
 
 -- The model each group serves. The key on `model` keeps a model in at most one group.
@@ -37,13 +40,13 @@ CREATE TABLE unpriced_model_lifts (
     last_audit_id bigint NOT NULL
 );
 
--- Admin changes may now name model groups and lifted refusals. The check is added unvalidated and
--- then validated, which reads the table without blocking writes to it.
+-- Admin changes may now name model groups and lifted refusals. Replacing the check locks
+-- `admin_changes` until the migration commits, while it reads the table once; only admin changes
+-- wait for it, never a model request's checks.
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check
     CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team', 'organization', 'mcp_tool',
-                           'model_group', 'unpriced_model')) NOT VALID;
-ALTER TABLE admin_changes VALIDATE CONSTRAINT admin_changes_target_kind_check;
+                           'model_group', 'unpriced_model'));
 
 -- The service no longer has a price per request of its own, so a refusal for lacking one means
 -- nothing now. Refusals found from reports (`tokens`, `images`) stay.

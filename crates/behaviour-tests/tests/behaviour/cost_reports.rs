@@ -636,31 +636,56 @@ async fn explicit_standard_user_attribute_is_the_recorded_user() {
 
 /// A price changed in agentgateway's configuration applies to the next request while the same
 /// gateway keeps running: agentgateway's catalog is the only source of prices, so changing a
-/// price, or giving a model without one a price, needs no restart anywhere.
+/// price, or giving a model without one a price, needs no restart anywhere. A marker route that
+/// changes with the prices shows, independently of any cost, when the new file is in use; the
+/// first requests after that are priced at the new rates.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catalog_price_change_applies_without_a_restart() {
     let model = ModelServer::start().await.expect("start model server");
-    let config = |catalog: Value| {
+    let config = |marker: &str, catalog: Value| {
         json!({
             "config": {"logging": {"format": "json"}, "modelCatalog": catalog},
             "gateways": {"default": {"port": LISTENER_PORT}},
-            "routes": [{"name": "chat", "backends": [custom_ai_backend("self-hosted", &model)]}],
+            "routes": [
+                {
+                    "name": "marker",
+                    "matches": [{"path": {"exact": "/reload-marker"}}],
+                    "policies": {"directResponse": {"body": marker, "status": 200}},
+                },
+                {"name": "chat", "backends": [custom_ai_backend("self-hosted", &model)]},
+            ],
         })
     };
-    let gateway = Gateway::start(config(json!([price_overlay(
-        "custom",
-        PRICED_MODEL,
-        "3",
-        "5"
-    )])))
+    let gateway = Gateway::start(config(
+        "before",
+        json!([price_overlay("custom", PRICED_MODEL, "3", "5")]),
+    ))
     .await
     .expect("start gateway");
+    let marker = || async {
+        let response = gateway
+            .client()
+            .get(gateway.url("/reload-marker"))
+            .send()
+            .await
+            .ok()?;
+        response.text().await.ok()
+    };
+    assert_eq!(marker().await.as_deref(), Some("before"));
 
     let reply = chat(&gateway, PRICED_MODEL, &[]).await;
     assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
     let reply = chat(&gateway, UNPRICED_MODEL, &[]).await;
     assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
-    let entries = wait_for_access_log(&gateway, 2).await;
+    // The marker request has an access log entry too.
+    let chats = |entries: Vec<Value>| -> Vec<Value> {
+        entries
+            .into_iter()
+            .filter(|entry| entry["http.path"] == "/v1/chat/completions")
+            .collect()
+    };
+    let entries = chats(wait_for_access_log(&gateway, 3).await);
+    assert_eq!(entries.len(), 2, "{entries:?}");
     assert_cost(
         parse_cost(entries[0][COST_FIELD].as_str().expect("a cost")),
         expected_cost(3.0, 5.0),
@@ -669,32 +694,49 @@ async fn a_catalog_price_change_applies_without_a_restart() {
     assert!(entries[1].get(COST_FIELD).is_none(), "{}", entries[1]);
 
     gateway
-        .replace_config(config(json!([
-            price_overlay("custom", PRICED_MODEL, "30", "50"),
-            price_overlay("custom", UNPRICED_MODEL, "7", "11"),
-        ])))
+        .replace_config(config(
+            "after",
+            json!([
+                price_overlay("custom", PRICED_MODEL, "30", "50"),
+                price_overlay("custom", UNPRICED_MODEL, "7", "11"),
+            ]),
+        ))
         .await
         .expect("rewrite configuration");
-    // Each round sends one request of each model; the last two entries are that round's.
-    let changed = behaviour_tests::wait::poll_until(
+    let reloaded = behaviour_tests::wait::poll_until(
         Duration::from_secs(30),
-        Duration::from_millis(500),
+        Duration::from_millis(200),
+        || async { (marker().await.as_deref() == Some("after")).then_some(()) },
+    )
+    .await;
+    assert!(reloaded.is_some(), "the new configuration was never loaded");
+
+    // The next request of each model, and no later one, is priced at the new rates.
+    let reply = chat(&gateway, PRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let reply = chat(&gateway, UNPRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let entries = behaviour_tests::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(200),
         || async {
-            let priced = chat(&gateway, PRICED_MODEL, &[]).await;
-            let unpriced = chat(&gateway, UNPRICED_MODEL, &[]).await;
-            if priced.status != StatusCode::OK || unpriced.status != StatusCode::OK {
-                return None;
-            }
-            let entries = crate::report_support::access_log(&gateway).await;
-            let [.., priced, unpriced] = entries.as_slice() else {
-                return None;
-            };
-            let priced = parse_cost(priced.get(COST_FIELD)?.as_str()?);
-            let unpriced = parse_cost(unpriced.get(COST_FIELD)?.as_str()?);
-            ((priced - expected_cost(30.0, 50.0)).abs() < 1e-12).then_some(unpriced)
+            let entries = chats(crate::report_support::access_log(&gateway).await);
+            (entries.len() >= 4).then_some(entries)
         },
     )
     .await
-    .expect("the new prices never applied");
-    assert_cost(changed, expected_cost(7.0, 11.0), "the newly priced model");
+    .expect("four chat entries");
+    let [_, _, changed, newly_priced] = entries.as_slice() else {
+        panic!("exactly four chat entries: {entries:?}");
+    };
+    assert_cost(
+        parse_cost(changed[COST_FIELD].as_str().expect("a cost")),
+        expected_cost(30.0, 50.0),
+        "the changed price",
+    );
+    assert_cost(
+        parse_cost(newly_priced[COST_FIELD].as_str().expect("a cost")),
+        expected_cost(7.0, 11.0),
+        "the newly priced model",
+    );
 }

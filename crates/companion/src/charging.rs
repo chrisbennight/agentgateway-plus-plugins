@@ -251,9 +251,18 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
+        // Whether the reported cost is above zero before rounding: a cost below a nano-dollar
+        // rounds to nothing in the ledger, yet shows the model has a price.
+        let mut priced = false;
         let cost = match cost_attribute(&record.attributes) {
-            Cost::Text(text) => parse_dollars(text).map(Some),
-            Cost::Number(text) => parse_dollars(&text).map(Some),
+            Cost::Text(text) => {
+                priced = text.trim().parse::<f64>().is_ok_and(|cost| cost > 0.0);
+                parse_dollars(text).map(Some)
+            }
+            Cost::Number(text) => {
+                priced = text.parse::<f64>().is_ok_and(|cost| cost > 0.0);
+                parse_dollars(&text).map(Some)
+            }
             // A cost that is there but cannot be read is a malformed report, not a model
             // without a price: it is refused and counted, and marks no model as unpriced.
             Cost::Unreadable => {
@@ -273,13 +282,14 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 cost_nanos,
                 ..report
             }),
-            // No cost, or a cost of zero: a zero cost is not a price.
+            // No cost, or a cost of zero: a zero cost is not a price. A cost too small to charge
+            // is a price, so it refuses nothing.
             Ok(_) => {
                 parsed.without_cost += 1;
                 let used = input_tokens.is_some_and(|count| count > 0)
                     || output_tokens.is_some_and(|count| count > 0)
                     || audio_used(&record.attributes);
-                if used {
+                if used && !priced {
                     parsed.unpriced.push(report);
                 }
             }
@@ -543,6 +553,22 @@ mod tests {
             "{parsed:?}"
         );
         assert_eq!(parsed.without_cost, 5);
+    }
+
+    /// A cost above zero but below a nano-dollar rounds to nothing in the ledger, yet it is a
+    /// price: it is not charged and refuses nothing.
+    #[test]
+    fn a_cost_too_small_to_charge_is_still_a_price() {
+        let tokens = [(INPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(4))];
+        let mut as_number = used(B, None, &tokens);
+        as_number.attributes.push(attribute(
+            COST_ATTRIBUTE,
+            any_value::Value::DoubleValue(0.000_000_000_4),
+        ));
+        let parsed = parse_records([used(A, Some("0.0000000004"), &tokens), as_number]);
+        assert!(parsed.reports.is_empty(), "{parsed:?}");
+        assert!(parsed.unpriced.is_empty(), "{parsed:?}");
+        assert_eq!(parsed.without_cost, 2);
     }
 
     #[test]

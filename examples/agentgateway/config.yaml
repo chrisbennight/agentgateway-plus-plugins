@@ -69,7 +69,10 @@ config:
         custom:
           models:
             general-chat:
-              rates: {input: "0.15", output: "0.60"}
+              # The example policies allow transcription on every general model, so it has a
+              # per-minute rate too: a model reported at a cost of zero for one API is refused
+              # for all of them.
+              rates: {input: "0.15", output: "0.60", perAudioMinute: "0.006"}
               tiers: &no-built-in-tiers
               - {rates: {}}
               - {serviceTier: standard, rates: {}}

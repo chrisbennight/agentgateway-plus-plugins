@@ -1673,7 +1673,7 @@ pub async fn set_model_group(
     let version: i64 = transaction
         .query_one(
             "INSERT INTO model_groups (name) VALUES ($1)
-             ON CONFLICT (name) DO UPDATE SET version = model_groups.version + 1
+             ON CONFLICT (name) DO UPDATE SET version = nextval('model_group_versions')
              RETURNING version",
             &[&name],
         )
@@ -1686,19 +1686,21 @@ pub async fn set_model_group(
             .filter(|model| !moved.contains(model))
             .cloned()
             .collect();
-        transaction
-            .execute(
-                "UPDATE model_groups SET version = version + 1 WHERE name = $1",
+        let new_version: i64 = transaction
+            .query_one(
+                "UPDATE model_groups SET version = nextval('model_group_versions')
+                 WHERE name = $1 RETURNING version",
                 &[other],
             )
-            .await?;
+            .await?
+            .try_get(0)?;
         record_change(
             &transaction,
             admin,
             "model_group.change",
             ("model_group", other),
             Some(&group_json(other, *old_version, old_models)),
-            Some(&group_json(other, old_version + 1, &remaining)),
+            Some(&group_json(other, new_version, &remaining)),
         )
         .await?;
     }
