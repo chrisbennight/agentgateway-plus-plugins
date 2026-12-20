@@ -179,8 +179,9 @@ second" means every companion instance applies the change within two seconds, wi
 - **MDL-3** A model must be approved before it is served. A request for a model that is not in the
   registry, is pending approval, or is disabled is refused at the gateway check with a reason the
   caller can read. A missing price is never a reason to refuse (see PRC-9).
-- **MDL-4** On upgrade, and for a new deployment, the registry is seeded from models seen in the
-  last 30 days of traffic, as proposals an admin approves.
+- **MDL-4** A new deployment imports the models in the settings file's groups once, as proposals
+  an admin approves. There is no upgrade path from earlier releases to preserve: nothing is in
+  production.
 - **MDL-5** The gateway's own routes stay in its configuration file. The dashboard shows models
   the gateway was asked for that the registry lacks, so the two cannot silently drift apart.
 
@@ -261,9 +262,12 @@ comparison would only produce differences to explain.
   gateway's request and token counters with the counts the companion recorded, not dollars. A
   shortfall means lost reports; an excess means a report counted twice. The dollar comparison
   against the gateway's cost counter is removed.
-- **CHG-4** Calls the gateway passes through without reading usage (KServe inference, live
-  voice) are charged where the companion has a count (for example, per request) and otherwise
-  recorded as unpriced usage. This replaces the open work in
+- **CHG-4** Calls the gateway passes through without reading usage (KServe inference) are
+  charged where the companion has a count (for example, per request) and otherwise recorded as
+  unpriced usage.
+- **CHG-6** **Live voice works and every response is charged.** The gateway reports only a
+  session's last response, so the companion must see every response's usage itself; built as its
+  own milestone in
   [#156](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156).
 - **CHG-5** The existing refusal of models without a price (`model_not_priced`, the
   `unpriced_models` table and its lift endpoint) is removed.
@@ -442,8 +446,9 @@ with the design artwork). The design review must fix two known weaknesses before
   identity-provider names or demo users outside the clearly marked example deployment.
 - **NFR-2** All settings come from the settings file and environment variables documented in one
   place; the dashboard's public address and the identity provider's address are settings.
-- **NFR-3** Any OpenID Connect provider that issues standard tokens works; tests cover Keycloak and
-  one hosted provider.
+- **NFR-3** Any OpenID Connect provider that issues standard tokens works. Tests run only in the
+  project's own continuous integration, with Keycloak inside the test stack; no test uses an outside
+  service or account.
 - **NFR-4** Docker Compose is the supported way to run it in version 1. Nothing in the product may
   rule out other ways later (for example, Kubernetes): no reliance on shared files between
   services for live data, and all live data in PostgreSQL.
@@ -504,8 +509,8 @@ Acceptance is the automated tests the team builds. The owner does not run checks
 - **Every user task in [section 2](#2-user-tasks) and every requirement has an automated test**
   that runs in continuous integration against the real services (the pinned gateway, both
   companion instances, PostgreSQL).
-- **Browser tests drive the dashboard** in a real browser: one-click sign-in through Keycloak and
-  through one hosted provider, every task per role, the role refusals, and keyboard-only use. The
+- **Browser tests drive the dashboard** in a real browser: one-click sign-in through Keycloak in the
+  test stack, every task per role, the role refusals, and keyboard-only use. The
   tests capture screenshots of each finished task and keep them with the test results.
 - **Agent tests drive the MCP interface** with agent credentials: AG-1 to AG-4 and the default
   permission sets.
@@ -549,11 +554,13 @@ The owner's answers to the review questions, 2026-12-20.
 12. **Retention.** Request detail for a week, then daily, weekly and monthly roll-ups with
     retention per level, based on established practice (SPD-5, SPD-6).
 13. **Price granularity.** Per provider route, charged by the route that answered.
-14. **Unregistered models.** Refused; a model must be approved before it is served. Upgrades seed
-    the registry from recent traffic as proposals.
+14. **Unregistered models.** Refused; a model must be approved before it is served. No upgrade
+    from earlier releases is supported; a new deployment imports its settings file's models as
+    proposals.
 15. **Image platforms.** x86-64 and ARM64.
-16. **Acceptance.** Automated tests, including real browser sign-in against Keycloak and one
-    hosted provider and dashboard tests that capture screenshots. No human acceptance step.
+16. **Acceptance.** Automated tests in the project's own continuous integration only, including
+    real browser sign-in against Keycloak in the test stack and dashboard tests that capture
+    screenshots. No outside services or accounts in tests. No human acceptance step.
 17. **Closing work.** Work closes when the builder has verified it and believes it is done; the
     result is presented to the owner, and problems become follow-up issues.
 
