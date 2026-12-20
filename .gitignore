@@ -28,3 +28,6 @@ __pycache__/
 .vscode/
 *.swp
 .DS_Store
+
+# Tooling for the dashboard prototype checks
+/prototype/tools/node_modules/

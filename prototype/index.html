@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>agentgateway-plus-plugins admin (prototype)</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Engraved fills for meters. Each pattern is 45-degree hatching in the
+       state colour over a lighter wash of the same colour. -->
+  <svg width="0" height="0" class="visually-hidden" aria-hidden="true" focusable="false">
+    <defs>
+      <pattern id="hatch-primary" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-primary" width="4" height="4"/><line class="hatch-primary" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+      <pattern id="hatch-warning" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-warning" width="4" height="4"/><line class="hatch-warning" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+      <pattern id="hatch-critical" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-critical" width="4" height="4"/><line class="hatch-critical" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <nav class="sidebar" id="sidebar" aria-label="Main"></nav>
+    <div class="frame">
+      <div class="band" aria-hidden="true"></div>
+      <header class="toolbar" id="toolbar"></header>
+      <main id="main" tabindex="-1"></main>
+    </div>
+  </div>
+  <div class="tooltip" id="tooltip" role="presentation" hidden></div>
+  <div id="overlay-root"></div>
+  <div id="live" class="visually-hidden" aria-live="polite"></div>
+
+  <script src="assets/icons.js"></script>
+  <script src="assets/data.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>
