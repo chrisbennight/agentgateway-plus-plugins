@@ -1,0 +1,277 @@
+//! Restarting the companion service one instance at a time, under steady traffic, refuses no
+//! request (crates/companion/README.md, "Restarting and upgrading").
+//!
+//! The test sends model requests and model list requests with an API key from several clients
+//! at once for the whole run, and checks afterwards that every one was answered, that each was
+//! checked exactly once (one gateway audit record each, so the check relay never had an instance
+//! answer a check twice), that every chat was charged once, and that the cost agentgateway
+//! counted equals the cost charged, so the relay's own requests reached neither side.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde_json::json;
+
+use crate::{
+    API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
+    provider, write_config,
+};
+
+/// Clients sending requests at the same time.
+const CLIENTS: usize = 4;
+
+/// How long to wait after an instance is healthy before the next is stopped: agentgateway's
+/// check relay sends checks to an instance again once the 2 seconds it leaves out an instance
+/// whose connection failed have passed (see "Restarting and upgrading").
+const BACK_IN_ROTATION: Duration = Duration::from_secs(10);
+
+/// Steady traffic through the gateway until stopped.
+struct Traffic {
+    running: Arc<AtomicBool>,
+    clients: Vec<tokio::task::JoinHandle<Outcome>>,
+}
+
+/// What one client saw.
+#[derive(Default)]
+struct Outcome {
+    chats: u64,
+    lists: u64,
+    refused: Vec<String>,
+}
+
+impl Traffic {
+    fn start(gateway: &str, key: &str) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let clients = (0..CLIENTS)
+            .map(|client_index| {
+                let running = running.clone();
+                let gateway = gateway.to_owned();
+                let key = key.to_owned();
+                tokio::spawn(async move {
+                    let client = client();
+                    let mut outcome = Outcome::default();
+                    let mut turn = client_index;
+                    while running.load(Ordering::Relaxed) {
+                        let chat = turn % 2 == 0;
+                        turn += 1;
+                        let request = if chat {
+                            client
+                                .post(format!("http://{gateway}/v1/chat/completions"))
+                                .json(&json!({
+                                    "model": "general-chat",
+                                    "messages": [{"role": "user", "content": "Hello"}],
+                                }))
+                        } else {
+                            client.get(format!("http://{gateway}/v1/models"))
+                        };
+                        let response = Credential::Key(&key).add_to(request).send().await;
+                        match response {
+                            Ok(response) if response.status() == StatusCode::OK => {
+                                // Answered only once the whole body arrived, as a client
+                                // reads it.
+                                match response.bytes().await {
+                                    Ok(_) if chat => outcome.chats += 1,
+                                    Ok(_) => outcome.lists += 1,
+                                    Err(error) => outcome
+                                        .refused
+                                        .push(format!("{} body lost: {error}", now())),
+                                }
+                            }
+                            Ok(response) => {
+                                let status = response.status();
+                                let body = response.text().await.unwrap_or_default();
+                                outcome.refused.push(format!("{} {status}: {body}", now()));
+                            }
+                            Err(error) => outcome.refused.push(format!("{} {error}", now())),
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    outcome
+                })
+            })
+            .collect();
+        Self { running, clients }
+    }
+
+    async fn stop(self) -> Outcome {
+        self.running.store(false, Ordering::Relaxed);
+        let mut total = Outcome::default();
+        for client in self.clients {
+            let outcome = client.await.expect("client");
+            total.chats += outcome.chats;
+            total.lists += outcome.lists;
+            total.refused.extend(outcome.refused);
+        }
+        total
+    }
+}
+
+/// The time of day, in UTC, as the services' logs write it, to match a refusal with them.
+fn now() -> String {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    let seconds = since_epoch.as_secs() % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        since_epoch.subsec_millis()
+    )
+}
+
+/// Says what the test is doing, with the time, in its output.
+fn step(what: &str) {
+    eprintln!("{} {what}", now());
+}
+
+/// Starts the stack with a made-up API key in the team `support`, which has no budget, and
+/// returns the gateway's address and the key.
+fn start(stack: &mut Stack) -> (String, String) {
+    let example = provider::gateway_config();
+    let (key, digest) = made_up_api_key();
+    assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
+    let configured = example.replacen(
+        EXAMPLE_API_KEY,
+        &format!(
+            "keyHash: sha256:{digest}\n        metadata:\n          name: rolling\n          \
+             team: {API_KEY_TEAM}"
+        ),
+        1,
+    );
+    stack.gateway_config = Some(write_config(&stack.project, "gateway", &configured));
+    stack.build_and_pull();
+    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    (stack.published("agentgateway", "3000"), key)
+}
+
+/// Waits until `instance` is healthy, and then until the check relay uses it again.
+async fn wait_until_serving(stack: &Stack, instance: &str) {
+    stack.compose_ok(&[
+        "up",
+        "--wait",
+        "--wait-timeout",
+        "180",
+        "--no-recreate",
+        "--no-deps",
+        instance,
+    ]);
+    tokio::time::sleep(BACK_IN_ROTATION).await;
+}
+
+/// The value of `metric` (with its labels) in `metrics`, or 0 when it is absent.
+fn sample(metrics: &str, metric: &str) -> f64 {
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{metric} ")))
+        .map_or(0.0, |value| value.parse().expect("a number"))
+}
+
+/// The cost agentgateway counted, in dollars, over all its series.
+fn gateway_cost(stack: &Stack) -> f64 {
+    let metrics = stack.compose_ok(&[
+        "exec",
+        "-T",
+        "agentgateway",
+        "/probe/busybox",
+        "wget",
+        "-q",
+        "-O",
+        "-",
+        "http://127.0.0.1:15020/metrics",
+    ]);
+    metrics
+        .lines()
+        .filter(|line| line.starts_with("agentgateway_gen_ai_client_cost_usd_total"))
+        .filter_map(|line| line.rsplit_once(' '))
+        .map(|(_, value)| value.parse::<f64>().expect("a number"))
+        .sum()
+}
+
+/// Checks what the traffic and the database show after a roll (see the top of this file).
+async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outcome: &Outcome) {
+    assert!(
+        outcome.refused.is_empty(),
+        "{} requests were refused, of {} answered: {:?}",
+        outcome.refused.len(),
+        outcome.chats + outcome.lists,
+        &outcome.refused[..outcome.refused.len().min(10)]
+    );
+    assert!(
+        outcome.chats > 50 && outcome.lists > 50,
+        "too little traffic to show anything: {} chats, {} model lists",
+        outcome.chats,
+        outcome.lists
+    );
+    // One gateway check, so one gateway audit record, for each request.
+    let requests = outcome.chats + outcome.lists;
+    let checked = stack.sql("SELECT count(*) FROM audit_log WHERE point = 'gateway'");
+    assert_eq!(
+        checked.trim(),
+        requests.to_string(),
+        "gateway audit records"
+    );
+    // Every chat charged once, as its cost report arrives.
+    crate::prices::sql_until(
+        stack,
+        "SELECT count(*) FROM charges",
+        &outcome.chats.to_string(),
+    )
+    .await;
+    // The relay's requests reached no cost report: the companion service received none without
+    // a request id (every request here was allowed, so it had one).
+    let metrics = stack.companion_metrics();
+    assert_eq!(
+        sample(
+            &metrics,
+            "companion_cost_report_records_total{outcome=\"without_id\"}"
+        ),
+        0.0,
+        "{metrics}"
+    );
+    // And agentgateway's cost metric, which the reconciliation compares with the ledger, counted
+    // exactly what was charged.
+    let charged: f64 = stack
+        .sql("SELECT coalesce(sum(cost_nanos), 0) FROM charges")
+        .trim()
+        .parse::<f64>()
+        .expect("a number")
+        / 1e9;
+    let counted = gateway_cost(stack);
+    assert!(
+        (charged - counted).abs() < 1e-9,
+        "charged {charged} dollars, agentgateway counted {counted}"
+    );
+    // Both instances answered checks after the roll.
+    for instance in COMPANIONS {
+        let metrics = stack.companion_metrics_of(instance);
+        let answered: f64 = metrics
+            .lines()
+            .filter(|line| line.starts_with("companion_checks_total{"))
+            .filter_map(|line| line.rsplit_once(' '))
+            .map(|(_, value)| value.parse::<f64>().expect("a number"))
+            .sum();
+        assert!(answered > 0.0, "{instance} answered no check");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
+async fn a_rolling_restart_refuses_no_request() {
+    crate::assert_compose_runs_the_pinned_agentgateway_image();
+    let mut stack = Stack::new("restart");
+    let (gateway, key) = start(&mut stack);
+    let traffic = Traffic::start(&gateway, &key);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for instance in COMPANIONS {
+        step(&format!("restarting {instance}"));
+        stack.compose_ok(&["restart", instance]);
+        wait_until_serving(&stack, instance).await;
+        step(&format!("{instance} serves again"));
+    }
+    let outcome = traffic.stop().await;
+    assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
+}

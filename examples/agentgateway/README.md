@@ -16,8 +16,8 @@ server group"), and every setting the project relies on is explained by a commen
   and a `team` in their metadata. An invalid token or an unknown key is refused with 401, also
   when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
   as a default header in an OpenAI client; Anthropic clients send it already).
-- **The gateway check** (`gateways.default.extAuthz`) to the companion service, with a 600 ms
-  timeout. Individual server checks use 300 ms. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
+- **The gateway check** (`gateways.default.extAuthz`) to the companion service, through the
+  [check relay](#the-check-relay), with a 600 ms timeout. Individual server checks use 300 ms. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
   text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
@@ -25,7 +25,8 @@ server group"), and every setting the project relies on is explained by a commen
   access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
   `x-agw-plus-request-id`.
 - **Exact-path routes** for `/v1/realtime` (authorized WebSocket relay), `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
-  `/v2/health/ready` to the companion service.
+  `/v2/health/ready` to the companion service, sent to an instance that answers as checks are
+  (see [the check relay](#the-check-relay)), and tried on another instance when one answers that it is still starting.
 - **One route per model group**, matching the group header:
 
   | Group | Models | Servers |
@@ -61,6 +62,39 @@ server group"), and every setting the project relies on is explained by a commen
   lists every way into the deployment and what stops it.
 
 The model groups match the example Cedar policies in [`examples/cedar`](../cedar/README.md).
+
+## The check relay
+
+The companion service runs as more than one instance, so that one can restart or be upgraded
+while another answers: agentgateway refuses every request whose check cannot be made. But
+agentgateway's `extAuthz` sends a check to one address and never tries another, and refuses the
+request when that check fails. So every check, the gateway check and each server check, goes to
+`127.0.0.1:9001`, the check relay:
+
+- **`gateways.checks`** listens on the container's loopback address only, so nothing outside
+  agentgateway's container can reach it. It has no sign-in and no checks of its own: every request
+  on it is a check agentgateway itself sends.
+- **`routes` `check-relay`**, the only route attached to it, sends each check over HTTP/2 to the
+  `companion` service. It tries another instance, after a 25 millisecond pause, when the connection to
+  one fails (refused, or not made within 50 milliseconds), with `codes: []` so it never tries again after an instance has
+  answered, and so no check is decided twice. An instance whose connection failed is left out for
+  2 seconds (`health.eviction`), so the next checks go straight to the other. Each check's own
+  `requestTimeout` still bounds the whole attempt. To try again, agentgateway keeps a copy of the
+  check, up to `frontendPolicies.http.maxBufferSize`; an upload check whose body comes close to
+  that size is sent once, without a second try.
+- **`services` and `workloads`** name the instances by host name (`companion-1` and
+  `companion-2`, the Compose services in [`compose.yaml`](../../compose.yaml)). A deployment that
+  runs another number of instances lists each one here.
+- **The access log export** leaves out the relay's own requests (the `otlp.filter`): they are
+  checks, not model requests, and carry no cost, so the companion service never receives them as
+  cost reports.
+
+An instance accepts connections on its check port only once it is ready, so a starting instance
+refuses connections and checks go to the other; a stopping instance stops accepting connections
+at once and finishes the checks it has. agentgateway documents `services` and `workloads` as an
+advanced feature, so the behaviour test `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`
+pins what the deployment relies on, and an agentgateway upgrade checks it again (see
+[Upgrading agentgateway](../../docs/upgrading-agentgateway.md)).
 
 ## Things to know
 
@@ -114,7 +148,7 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 ## MCP listener
 
-Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` without rewriting either path. Keep the admin interface private.
+Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Its tool checks go to one address (`companion:9000`), not through a [check relay](#the-check-relay), so while a companion instance restarts, MCP requests that reach it are refused. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` without rewriting either path. Keep the admin interface private.
 
 Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients rely on its 401 challenge to find the sign-in metadata, and `optional` mode would skip it. Run the companion with a copy of [companion.toml](../companion/companion.toml) in which the three lines from `# mcp_resource` through `# issuer` under `[sign_in]` are uncommented. This enables the MCP URL and its example issuer without changing the model or admin audiences. List each model audience other than the model resource under the matching issuer in `sign_in.issuers`, and set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
 
@@ -138,8 +172,8 @@ Clients must use protocol `2026-07-28` without sessions. The example advertises 
 Nothing checks this file before agentgateway loads it, so review every edit against these rules.
 Each keeps a request from getting around the companion service's checks:
 
-- Every gateway and model server keeps its check, sent to the companion service's check address
-  (`companion:9000`), with no decision cache, `failureMode` left out or set to `deny`, and an
+- Every gateway and model server keeps its check, sent to the [check relay](#the-check-relay)
+  (`127.0.0.1:9001`) and never straight to an instance, with no decision cache, `failureMode` left out or set to `deny`, and an
   explicit `requestTimeout` so a slow companion gets the request refused quickly.
 - `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
   `optional` mode and reads a header of its own.
@@ -166,10 +200,16 @@ Each keeps a request from getting around the companion service's checks:
   It sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
   (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol and policies (such as `requestTimeout`) as the fallback, and is
   followed by an unconditional fallback check that sends no body.
-- Model listeners use only `ai` backends and a plain `host` backend to the companion: no
-  `dynamic` or `internal` backends, named backends or services, `requestMirror`, gateway
-  `listeners`, TCP or TLS protocols, or top-level sections other than `config`,
-  `frontendPolicies`, `gateways` and `routes`.
+- Model listeners use only `ai` backends and the companion's `service` backend (for the
+  exact-path routes): no `dynamic` or `internal` backends, named backends, other services,
+  `requestMirror`, gateway `listeners`, TCP or TLS protocols, or top-level sections other than
+  `config`, `frontendPolicies`, `gateways`, `routes`, and the `services` and `workloads` that
+  describe the companion instances.
+- The check relay is the only other gateway. It keeps `bindAddress: 127.0.0.1`, carries only the
+  `check-relay` route, which sends to the companion service and nothing else, has no sign-in,
+  checks, or other policies, and retries only failed connections (`codes: []`). No route of the
+  model gateway leads to it, and the companion `service` lists only companion instances.
+- The access log export keeps the filter that leaves out the check relay's requests.
 - `preserveToken` stays off on every `jwtAuth` and on `mcpAuthentication`.
 - The model gateway's `jwtAuth.audiences` is written out, non-empty, and limited to the companion's
   `model_resource` and its issuer aliases, so the gateway refuses exchanged tokens.
@@ -188,6 +228,12 @@ in its log; that a request with no credential is refused with 403 (the gateway c
 made); that an unknown API key in `x-api-key` and an invalid token in `Authorization` are each
 refused with 401 by sign-in; and that a chat request with a
 valid access token is refused with 403 and reaches no model group route.
+
+The behaviour test `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`
+takes the check relay's gateway, route, and companion service from this file, with two fake
+companion instances, and checks that stopping and restarting each instance in turn under steady
+traffic refuses no request and checks each request once. The Compose stack test
+`rolling::a_rolling_restart_refuses_no_request` does the same with the whole stack.
 
 It was also run by hand on 2026-12-09 next to the example Keycloak image on one Docker network:
 the gateway became ready with no warnings; a real token for alice passed sign-in and was refused

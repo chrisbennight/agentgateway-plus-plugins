@@ -1,8 +1,8 @@
 //! The admin web page in a real browser: headless Chromium, driven over the WebDriver protocol
 //! (plain JSON over HTTP, so no client library is needed) from the image pinned in
 //! `deploy/browser-test.image`. The browser runs as an extra Compose service on the network that
-//! publishes the admin port, and opens the page at `http://companion:9200/`, so the page's own
-//! address is the only one it may use.
+//! publishes the admin port, and opens the page of the first companion instance at
+//! `http://companion-1:9200/`, so the page's own address is the only one it may use.
 
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use crate::{Stack, client, write_config};
 const BROWSER_IMAGE: &str = include_str!("../../../../../deploy/browser-test.image");
 
 /// The admin page's address as the browser sees it, inside the Compose network.
-const PAGE_ORIGIN: &str = "http://companion:9200";
+const PAGE_ORIGIN: &str = "http://companion-1:9200";
 
 /// The content security policy every answer of the admin port must carry: the page may load and
 /// call only its own address, and cannot be framed. Written out here, not taken from the
@@ -40,12 +40,12 @@ struct Browser {
 impl Browser {
     /// Waits until the driver at `driver` (`127.0.0.1:port`) is ready, then opens a session that
     /// records every network request the page makes and every message it logs. Chromium resolves
-    /// no host name but `companion`, so a request elsewhere fails without leaving the machine,
+    /// no host name but `companion-1`, so a request elsewhere fails without leaving the machine,
     /// and still shows up in the network log this test checks.
     async fn open(driver: &str) -> Self {
         Self::start(
             driver,
-            "companion",
+            "companion-1",
             json!({"performance": "ALL", "browser": "ALL"}),
         )
         .await
@@ -418,7 +418,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
-    let admin = stack.published("companion", "9200");
+    let admin = stack.published("companion-1", "9200");
     let driver = stack.published("browser", "4444");
 
     // Every answer of the admin port, the page and the API alike, carries the strict policy;

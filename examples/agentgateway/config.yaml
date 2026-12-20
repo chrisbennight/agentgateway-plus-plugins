@@ -7,8 +7,9 @@
 #
 # Placeholder host names:
 #   keycloak:8080             the identity provider (examples/keycloak)
-#   companion:9000            the companion service's authorization checks (gRPC ext_authz)
-#   companion:9100            the companion service's HTTP API (model list, KServe server paths)
+#   companion-1, companion-2  the two companion service instances: their authorization checks
+#                             (gRPC ext_authz, port 9000) and HTTP API (model list, KServe server
+#                             paths, port 9100), reached through the `companion` service below
 #   mock-model-*:8000         mock OpenAI-compatible model servers (examples/mock-model-server)
 #   kserve-fraud-*:8080       KServe model servers (examples/kserve-model)
 #   otel-collector:4317       an OpenTelemetry collector that forwards cost reports
@@ -21,6 +22,13 @@
 #
 # This listener serves model traffic. See mcp.yaml for the MCP listener. docs/design.md ("Paths
 # around the checks") lists every way into the deployment and what stops it.
+#
+# Every check goes to the check relay, a gateway of its own that listens on the container's
+# loopback address only (127.0.0.1:9001) and sends each check on to a companion instance that
+# answers: agentgateway's `extAuthz` sends a check to one address and never tries another, while
+# a route can try again and stops using an instance whose connections fail for a moment. So one
+# instance can restart, or be upgraded, while the other answers every check (see "The check
+# relay" in examples/agentgateway/README.md).
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries
 # the same identity entries and the timeout for its check type.
@@ -114,8 +122,46 @@ frontendPolicies:
     otlp:
       host: otel-collector:4317
       protocol: grpc
+      # Checks passing through the check relay are requests too, from the gateway itself on the
+      # loopback address. They are not model requests, carry no cost, and are left out of the
+      # export, so the companion service never receives them as cost reports.
+      filter: "!(source.address == '127.0.0.1' && request.path == '/envoy.service.auth.v3.Authorization/Check')"
+
+# The companion service instances, for the check relay and the companion's HTTP paths. These
+# sections name the instances by host name; add an entry for each instance a deployment runs.
+workloads:
+- uid: companion-1
+  name: companion-1
+  namespace: default
+  hostname: companion-1
+  workloadIps: []
+  services:
+    default/companion.local: &companion-ports
+      9000: 9000
+      9100: 9100
+- uid: companion-2
+  name: companion-2
+  namespace: default
+  hostname: companion-2
+  workloadIps: []
+  services:
+    default/companion.local: *companion-ports
+services:
+- name: companion
+  namespace: default
+  hostname: companion.local
+  vips: []
+  ports:
+    9000: 9000
+    9100: 9100
 
 gateways:
+  # The check relay: reachable only from inside agentgateway's container, carrying only the
+  # route `check-relay` below, and without sign-in or checks of its own, because every request
+  # on it is a check the gateway itself sends.
+  checks:
+    port: 9001
+    bindAddress: 127.0.0.1
   default:
     port: 3000
     # Sign-in, before any route is chosen. Access tokens and API keys arrive in different headers,
@@ -177,7 +223,7 @@ gateways:
           maxRequestBytes: 16777216
           packAsBytes: true
           allowPartialMessage: false
-        host: companion:9000
+        host: 127.0.0.1:9001
         # Refuse the request when the companion service cannot answer: unreachable, failing, or
         # slower than the timeout. This is agentgateway's default, written out because sign-in
         # depends on it: never set a failure mode that allows requests.
@@ -200,15 +246,41 @@ gateways:
               agw-plus-token: &token-entry "{'claims': jwt}"
               agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
               agw-plus-key: &key-entry "{'apiKey': apiKey}"
-      - host: companion:9000
+      - host: 127.0.0.1:9001
         policies: *check-timeout
         protocol: *gateway-protocol
       # No `cache`: a cached decision would skip both the decision and the audit record.
 
 routes:
+# The check relay's only route: every check to the companion service. A check is tried again on
+# another instance, after 25 milliseconds, when the connection to one fails (refused, or not made
+# within 50 milliseconds), never after an instance has answered, so no check is answered twice. An
+# instance whose connection failed is left out for 2 seconds, so the next checks go to the other
+# at once. The check's own timeout (`requestTimeout` on each `extAuthz`) still bounds all of it.
+- name: check-relay
+  gateways: checks
+  matches:
+  - path: {pathPrefix: /}
+  policies:
+    retry:
+      attempts: 3
+      # A pause before each new try gives agentgateway time to leave out the instance whose
+      # connection failed (it does so in the background), so the next try goes to another.
+      backoff: 25ms
+      codes: []
+  backends:
+  - service: {name: default/companion.local, port: 9000}
+    policies:
+      http: {version: HTTP/2.0}
+      tcp: &instance-connect {connectTimeout: 50ms}
+      health: &instance-health {eviction: {duration: 2s}}
+
 # Requests that name no model, served by the companion service: the model list filtered by the
 # caller's Cedar permissions, and KServe's server-level metadata and health paths. Exact-path
-# routes take priority over agentgateway's own model list.
+# routes take priority over agentgateway's own model list. They go to an instance that answers,
+# as checks do, and are also tried on another instance when one answers that it is still
+# starting (503 with `x-agw-plus-starting`): it has read nothing and used up no request id. Any
+# other answer, a 503 included, goes back to the caller.
 - name: companion-paths
   matches:
   - path: {exact: /v1/realtime}
@@ -217,8 +289,17 @@ routes:
   - path: {exact: /v2}
   - path: {exact: /v2/health/live}
   - path: {exact: /v2/health/ready}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+      condition: "'x-agw-plus-starting' in response.headers"
   backends:
-  - host: companion:9100
+  - service: {name: default/companion.local, port: 9100}
+    policies:
+      tcp: *instance-connect
+      health: *instance-health
 
 # The "general" server group: the general chat and embedding models, with a fallback group.
 # Every model group route matches the group header that only the gateway check sets.
@@ -268,7 +349,7 @@ routes:
             # model comes from `llm.requestModel`; the companion service refuses it (400
             # model_mismatch) unless it is the model the gateway check routed on.
             extAuthz:
-              host: companion:9000
+              host: 127.0.0.1:9001
               failureMode: deny
               policies: &server-timeout
                 http:
@@ -289,7 +370,7 @@ routes:
           hostOverride: mock-model-general-fallback:8000
           policies:
             extAuthz:
-              host: companion:9000
+              host: 127.0.0.1:9001
               failureMode: deny
               policies: *server-timeout
               protocol:
@@ -367,7 +448,7 @@ routes:
                     file: /etc/agentgateway/secrets/token-exchange-client-secret
                   method: clientSecretBasic
             extAuthz:
-              host: companion:9000
+              host: 127.0.0.1:9001
               failureMode: deny
               policies: *server-timeout
               protocol:
@@ -422,7 +503,7 @@ routes:
             # The server check for KServe. The model is named in the path,
             # /v2/models/{name}/..., whose fourth part is the name.
             extAuthz:
-              host: companion:9000
+              host: 127.0.0.1:9001
               failureMode: deny
               policies: *server-timeout
               protocol:
@@ -450,7 +531,7 @@ routes:
                 audiences: [kserve-fraud-fallback]
                 clientAuth: *gateway-client
             extAuthz:
-              host: companion:9000
+              host: 127.0.0.1:9001
               failureMode: deny
               policies: *server-timeout
               protocol:

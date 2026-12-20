@@ -96,7 +96,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
-    let admin = stack.published("companion", "9200");
+    let admin = stack.published("companion-1", "9200");
     assert!(
         admin.starts_with("127.0.0.1:"),
         "the admin interface is published on the loopback address only: {admin}"
@@ -192,7 +192,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         "postgres",
         "sh",
         "-c",
-        "wget -S -O /dev/null http://companion:9200/api/v1/me 2>&1; true",
+        "wget -S -O /dev/null http://companion-1:9200/api/v1/me 2>&1; true",
     ]);
     assert!(
         from_postgres.contains("401 Unauthorized"),

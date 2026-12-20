@@ -27,10 +27,7 @@ limit = "0.000005"
     stack.override_file = Some(write_config(
         &stack.project,
         "override",
-        &format!(
-            "services:\n  companion:\n    volumes:\n      - {}:/etc/companion/companion.toml:ro\n",
-            file.display()
-        ),
+        &format!("services:\n{}", crate::companion_settings_override(&file)),
     ));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);

@@ -147,7 +147,7 @@ async fn model_list(
     headers: HeaderMap,
 ) -> Response {
     let Some(models) = state.models.get() else {
-        return refused(&Refusal::failed("the service is starting"));
+        return starting();
     };
     let request_id = headers
         .get(REQUEST_ID_HEADER)
@@ -187,7 +187,7 @@ async fn kserve_server_path(
     headers: HeaderMap,
 ) -> Response {
     let Some(models) = state.models.get() else {
-        return refused(&Refusal::failed("the service is starting"));
+        return starting();
     };
     let request_id = headers
         .get(REQUEST_ID_HEADER)
@@ -234,6 +234,21 @@ async fn kserve_server_path(
         body.to_string(),
     )
         .into_response()
+}
+
+/// The header marking an answer from an instance that has not finished starting, so it has
+/// read nothing and used up no request id. agentgateway's route to these paths tries another
+/// instance only on such an answer (see examples/agentgateway/config.yaml).
+pub const STARTING_HEADER: &str = "x-agw-plus-starting";
+
+/// The answer of a path that needs the database before the service is ready: 503, marked with
+/// [`STARTING_HEADER`].
+fn starting() -> Response {
+    let mut refusal = Refusal::failed("the service is starting");
+    refusal
+        .headers
+        .push((STARTING_HEADER.to_owned(), "true".to_owned()));
+    refused(&refusal)
 }
 
 /// A refusal as an HTTP answer: its status, JSON body, and headers.
@@ -324,6 +339,18 @@ mod tests {
             let (status, body) = get(router(state.clone()), path).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert!(body.contains("check_unavailable"), "{path}: {body}");
+            let response = router(state.clone())
+                .oneshot(Request::get(path).body(Body::empty()).expect("request"))
+                .await
+                .expect("answer");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(STARTING_HEADER)
+                    .map(|v| v.as_bytes()),
+                Some(b"true".as_slice()),
+                "{path}: a starting instance marks its answer"
+            );
         }
         for path in ["/budgets", "/budgets/team/blue"] {
             let (status, body) = get(router(state.clone()), path).await;

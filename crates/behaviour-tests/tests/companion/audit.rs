@@ -381,6 +381,8 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
     })
     .await
     .expect("starts");
+    // The check port accepts connections once the service is ready.
+    crate::support::wait_until_ready(&started).await;
     let checks =
         AuthorizationClient::connect(format!("http://127.0.0.1:{}", started.checks.port()))
             .await

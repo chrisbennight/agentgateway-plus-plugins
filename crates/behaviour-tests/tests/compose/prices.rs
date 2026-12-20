@@ -183,17 +183,7 @@ service:
 
 /// The companion service's metrics, read from inside the stack's private network.
 fn companion_metrics(stack: &Stack) -> String {
-    stack.compose_ok(&[
-        "exec",
-        "-T",
-        "agentgateway",
-        "/probe/busybox",
-        "wget",
-        "-q",
-        "-O",
-        "-",
-        "http://companion:9100/metrics",
-    ])
+    stack.companion_metrics()
 }
 
 /// The value of the series `series` (a metric name with its labels, if any) in `metrics`.
@@ -267,19 +257,14 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     let collector = write_config(&stack.project, "collector", COLLECTOR);
     let override_text = format!(
         "services:\n\
-         \x20 companion:\n\
-         \x20   volumes:\n\
-         \x20     - type: bind\n\
-         \x20       source: {settings}\n\
-         \x20       target: /etc/companion/companion.toml\n\
-         \x20       read_only: true\n\
+         {companions}\
          \x20 otel-collector:\n\
          \x20   volumes:\n\
          \x20     - type: bind\n\
          \x20       source: {collector}\n\
          \x20       target: /etc/otelcol-contrib/config.yaml\n\
          \x20       read_only: true\n",
-        settings = settings.display(),
+        companions = crate::companion_settings_override(&settings),
         collector = collector.display(),
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
@@ -350,11 +335,13 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         .is_some_and(|count| count >= 1.0),
         "{metrics}"
     );
-    let logs = stack.compose_ok(&["logs", "--no-color", "companion"]);
+    let logs = stack.companion_logs();
     assert!(
         logs.contains("agentgateway has no price for this model"),
         "the alert is logged: {logs}"
     );
+    // Every instance reads the refusals once a second, so both know of this one after two.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let (status, body) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
     assert_eq!(
         status,
@@ -397,12 +384,20 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         (shortfall - 0.000_005_85).abs() < 1e-9,
         "the shortfall is the lost chat's cost: {shortfall}\n{metrics}"
     );
-    assert_eq!(
-        value(&metrics, "companion_reconciliation_alerts_total"),
-        Some(1.0),
+    // Every instance makes the same comparison, so each raises the alert itself, once.
+    for instance in crate::COMPANIONS {
+        let own = stack.companion_metrics_of(instance);
+        let raised = value(&own, "companion_reconciliation_alerts_total").unwrap_or(0.0);
+        assert!(
+            raised <= 1.0,
+            "{instance} raised the alert more than once:\n{own}"
+        );
+    }
+    assert!(
+        value(&metrics, "companion_reconciliation_alerts_total").is_some_and(|total| total >= 1.0),
         "{metrics}"
     );
-    let logs = stack.compose_ok(&["logs", "--no-color", "companion"]);
+    let logs = stack.companion_logs();
     assert!(
         logs.contains("the ledger and agentgateway's cost metric disagree"),
         "the reconciliation alert is logged: {logs}"
@@ -422,7 +417,7 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     // without a price would be refused again.
     write_file(&stack.project, "prices.toml", &second_prices);
     write_config(&stack.project, "gateway", &gateway_config(true));
-    for service in ["agentgateway", "companion"] {
+    for service in ["agentgateway", "companion-1", "companion-2"] {
         stack.compose_ok(&["restart", service]);
         stack.compose_ok(&[
             "up",

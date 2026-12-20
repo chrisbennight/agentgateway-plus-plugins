@@ -179,16 +179,21 @@ const EXAMPLE_CONFIG: &str = include_str!("../../../../examples/agentgateway/con
 /// exchange to the caller.
 const EXAMPLE_EXCHANGE_ROUTES: [&str; 2] = ["group-premium", "group-kserve-fraud"];
 
-/// Converts a YAML value to JSON. The example uses only maps with string keys, lists, strings,
-/// integers, and booleans; aliases are already resolved by the loader.
+/// Converts a YAML value to JSON. The example uses only maps with string or integer keys (port
+/// numbers, written as JSON strings), lists, strings, integers, and booleans; aliases are already
+/// resolved by the loader.
 fn yaml_to_json(yaml: &yaml_rust2::Yaml) -> Value {
     use yaml_rust2::Yaml;
     match yaml {
         Yaml::Hash(map) => Value::Object(
             map.iter()
                 .map(|(key, value)| {
-                    let key = key.as_str().expect("the example's keys are strings");
-                    (key.to_owned(), yaml_to_json(value))
+                    let key = match key {
+                        Yaml::String(key) => key.clone(),
+                        Yaml::Integer(key) => key.to_string(),
+                        other => panic!("unexpected key in the example: {other:?}"),
+                    };
+                    (key, yaml_to_json(value))
                 })
                 .collect(),
         ),

@@ -448,8 +448,9 @@ fn private_ports_cannot_be_reached(stack: &Stack) {
         "-c",
         "import socket\n\
          for host, port in [('agentgateway', 15000), ('agentgateway', 15020), \
-         ('agentgateway', 15021), ('companion', 9000), ('companion', 9100), \
-         ('companion', 4317), ('otel-collector', 4317), ('postgres', 5432), \
+         ('agentgateway', 15021), ('companion-1', 9000), ('companion-1', 9100), \
+         ('companion-1', 4317), ('companion-2', 9000), ('companion-2', 9100), \
+         ('companion-2', 4317), ('otel-collector', 4317), ('postgres', 5432), \
          ('cedar-pdp', 8180)]:\n\
          \x20   try:\n\
          \x20       socket.create_connection((host, port), timeout=3).close()\n\
@@ -464,9 +465,12 @@ fn private_ports_cannot_be_reached(stack: &Stack) {
             "agentgateway 15000 unreachable",
             "agentgateway 15020 reachable",
             "agentgateway 15021 reachable",
-            "companion 9000 unreachable",
-            "companion 9100 unreachable",
-            "companion 4317 unreachable",
+            "companion-1 9000 unreachable",
+            "companion-1 9100 unreachable",
+            "companion-1 4317 unreachable",
+            "companion-2 9000 unreachable",
+            "companion-2 9100 unreachable",
+            "companion-2 4317 unreachable",
             "otel-collector 4317 unreachable",
             "postgres 5432 unreachable",
             "cedar-pdp 8180 unreachable",

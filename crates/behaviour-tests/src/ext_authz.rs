@@ -208,10 +208,13 @@ pub(crate) fn new_id() -> std::result::Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// A running fake authorization service. It stops when dropped.
+/// A running fake authorization service. It stops when dropped, or gracefully with
+/// [`ExtAuthzServer::stop`].
 pub struct ExtAuthzServer {
     port: u16,
     service: Service,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
     _task: AbortOnDrop,
 }
 
@@ -234,6 +237,22 @@ impl ExtAuthzServer {
     /// Starts a service that gives `decision` after waiting `delay`.
     pub async fn start_with(decision: Decision, delay: Duration) -> Result<Self> {
         let (listener, port) = bind_any_port().await?;
+        Ok(Self::serve(listener, port, decision, delay))
+    }
+
+    /// Starts a service that allows every request, on `port`, as a restarted instance of a
+    /// service would.
+    pub async fn start_on_port(port: u16) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+        Ok(Self::serve(listener, port, Decision::Allow, Duration::ZERO))
+    }
+
+    fn serve(
+        listener: tokio::net::TcpListener,
+        port: u16,
+        decision: Decision,
+        delay: Duration,
+    ) -> Self {
         let service = Service {
             behaviour: Arc::new(Mutex::new(Behaviour {
                 decision,
@@ -248,18 +267,38 @@ impl ExtAuthzServer {
             AuthorizationServer::new(service.clone())
                 .max_decoding_message_size(companion::check::service::MAX_CHECK_BYTES),
         );
+        let (stop, stop_requested) = tokio::sync::oneshot::channel::<()>();
+        let (finished, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            // The server only stops when the test drops it, so a serve error means checks fail
-            // and the test reports that.
+            // The server only stops when the test stops or drops it, so a serve error means
+            // checks fail and the test reports that.
             let _ = server
-                .serve_with_incoming(TcpIncoming::from(listener))
+                .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
+                    let _ = stop_requested.await;
+                })
                 .await;
+            let _ = finished.send(());
         });
-        Ok(Self {
+        Self {
             port,
             service,
+            stop: Some(stop),
+            stopped: Some(stopped),
             _task: AbortOnDrop(task),
-        })
+        }
+    }
+
+    /// Stops the service as a server process stops on a stop signal: it stops accepting
+    /// connections at once, finishes the checks in progress, closes its connections, and
+    /// releases its port. Returns, once it has, how many checks it answered.
+    pub async fn stop(mut self) -> usize {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(stopped) = self.stopped.take() {
+            let _ = stopped.await;
+        }
+        self.check_count()
     }
 
     /// The local port the service listens on.

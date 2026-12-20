@@ -6,6 +6,7 @@
 mod api_key_metadata;
 mod backend_checks;
 mod budget_refusals;
+mod check_relay;
 mod config_reload;
 mod cost_reports;
 mod defaults;
