@@ -241,6 +241,10 @@ impl Unpriced {
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<_, _>>()?;
+        // Held in memory before the commit releases the per-model locks, so a lift that follows
+        // and the read after it always come later and clear it. Should the commit fail, the
+        // export is sent again, and the next read of the table drops the refusal meanwhile.
+        self.add(&refuse.0, metrics);
         transaction.commit().await?;
         for (model, request_id) in refuse.0.iter().zip(&refuse.1) {
             if added.contains(*model) {
@@ -260,7 +264,6 @@ impl Unpriced {
                 );
             }
         }
-        self.add(&refuse.0, metrics);
         Ok(())
     }
 }

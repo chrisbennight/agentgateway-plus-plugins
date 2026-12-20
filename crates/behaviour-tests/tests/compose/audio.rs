@@ -106,6 +106,17 @@ async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused()
     assert!(refused.contains("model_not_priced"), "{refused}");
     // Nothing else was charged: speech and the zero-cost transcription cost nothing.
     assert_eq!(stack.sql("SELECT count(*) FROM charges").trim(), "1");
+    // Each answered request passed a server check: both speech requests and the two answered
+    // transcriptions. The refused transcription reached no server.
+    assert_eq!(
+        stack
+            .sql(
+                "SELECT action, count(*) FROM audit_log WHERE point = 'server' AND allowed \
+                 AND action IN ('speech', 'transcribe') GROUP BY action ORDER BY action"
+            )
+            .trim(),
+        "speech|2\ntranscribe|2"
+    );
     assert_eq!(
         stack
             .sql("SELECT count(audio_rate_nanos) FROM audit_log")

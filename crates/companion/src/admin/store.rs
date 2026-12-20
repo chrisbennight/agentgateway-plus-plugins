@@ -1667,6 +1667,9 @@ pub async fn set_model_group(
             }
         }
     }
+    // Every group a listed model is in must be named in `from`, and every group named there must
+    // still be at the version read: a group changed since may no longer hold the model, or hold
+    // it for a reason the admin did not see.
     for other in losing.keys() {
         let (current, models) = &groups[*other];
         if change.from.get(*other) != Some(current) {
@@ -1675,6 +1678,20 @@ pub async fn set_model_group(
                  `from`, or read it again if it has changed",
                 group_json(other, *current, models),
             ));
+        }
+    }
+    for (other, read) in &change.from {
+        match groups.get(other) {
+            Some((current, _)) if current == read => {}
+            found => {
+                return Err(StoreError::Conflict(
+                    "a group named in `from` has changed since it was read, or is gone; read \
+                     it again",
+                    found.map_or(Value::Null, |(current, models)| {
+                        group_json(other, *current, models)
+                    }),
+                ));
+            }
         }
     }
     let total: usize = groups

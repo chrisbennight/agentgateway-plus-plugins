@@ -563,15 +563,47 @@ async fn kserve_models_are_checked_fail_over_and_are_not_charged() {
 
     // Charging: agentgateway passes KServe calls through without reading them, so it reports
     // them without usage or a cost. The companion service charges only costs agentgateway
-    // reports, so none of these calls is charged, and none refuses the model.
-    let reported = companion_metrics(&stack);
+    // reports, so none of these calls is charged, and none refuses the model. Every request the
+    // gateway check allowed sends one such report; waiting until the receiver has counted one
+    // for each shows that the inference calls' reports have all arrived before the tables are
+    // read.
+    let allowed: f64 = stack
+        .sql("SELECT count(*) FROM audit_log WHERE point = 'gateway' AND allowed")
+        .trim()
+        .parse()
+        .expect("a number");
+    let mut reported = String::new();
+    for _ in 0..120 {
+        reported = companion_metrics(&stack);
+        if sample(
+            &reported,
+            "companion_cost_report_records_total",
+            "outcome=\"without_cost\"",
+        ) >= allowed
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     assert!(
         sample(
             &reported,
             "companion_cost_report_records_total",
             "outcome=\"without_cost\""
-        ) >= (alice_calls + carol_calls) as f64,
-        "{reported}"
+        ) >= allowed,
+        "a report without a cost for each of the {allowed} allowed requests: {reported}"
+    );
+    let answered: usize = stack
+        .sql(
+            "SELECT count(DISTINCT request_id) FROM audit_log \
+             WHERE point = 'server' AND allowed AND action = 'infer'",
+        )
+        .trim()
+        .parse()
+        .expect("a number");
+    assert!(
+        answered >= alice_calls + carol_calls,
+        "every successful inference call passed a server check: {answered}"
     );
     assert_eq!(stack.sql("SELECT count(*) FROM charges").trim(), "0");
     assert_eq!(

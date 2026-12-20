@@ -220,6 +220,33 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
         set_model_group(&database.pool, "admin#erin", "fast", &stale).await,
         Err(StoreError::Conflict(..))
     ));
+    // A move prepared before another admin changed the source group is refused too, even once
+    // that change took the model out of it.
+    let (written, _, _) = set_model_group(
+        &database.pool,
+        "admin#erin",
+        "general",
+        &change(&["embed", "new-model"], Some(general_version)),
+    )
+    .await
+    .expect("chat taken out of general");
+    let mut prepared = change(&["chat"], None);
+    prepared.from.insert("general".to_owned(), general_version);
+    assert!(matches!(
+        set_model_group(&database.pool, "admin#erin", "fast", &prepared).await,
+        Err(StoreError::Conflict(..))
+    ));
+    // Put chat back, then move it with the current version.
+    let general_version = written["version"].as_i64().expect("version");
+    let (written, _, _) = set_model_group(
+        &database.pool,
+        "admin#erin",
+        "general",
+        &change(&["chat", "embed", "new-model"], Some(general_version)),
+    )
+    .await
+    .expect("chat back in general");
+    let general_version = written["version"].as_i64().expect("version");
     let mut moving = change(&["chat"], None);
     moving.from.insert("general".to_owned(), general_version);
     let (written, moved, _) = set_model_group(&database.pool, "admin#erin", "fast", &moving)
@@ -297,6 +324,8 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
         [
             ("model_group.change", "general"),
             ("model_group.change", "general"),
+            ("model_group.change", "general"),
+            ("model_group.change", "general"),
             ("model_group.create", "fast"),
             ("model_group.remove", "fast"),
             ("model_group.create", "fast"),
@@ -304,7 +333,7 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
         ]
     );
     assert_eq!(
-        records[1].2.as_ref().expect("after")["models"],
+        records[3].2.as_ref().expect("after")["models"],
         serde_json::json!(["embed", "new-model"]),
         "the group that lost a model records what it serves now"
     );
