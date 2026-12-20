@@ -1650,9 +1650,6 @@ pub async fn set_model_group(
         (None, None) => {}
         (None, Some(_)) => return Err(StoreError::NotFound("no model group has this name")),
     }
-    if current.is_some_and(|(_, models)| *models == wanted) {
-        return Ok((before.unwrap_or(Value::Null), Vec::new(), false));
-    }
     // The groups that lose a model to this one.
     let mut losing: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (other, (_, models)) in &groups {
@@ -1693,6 +1690,9 @@ pub async fn set_model_group(
                 ));
             }
         }
+    }
+    if current.is_some_and(|(_, models)| *models == wanted) {
+        return Ok((before.unwrap_or(Value::Null), Vec::new(), false));
     }
     let total: usize = groups
         .iter()
@@ -1839,27 +1839,49 @@ pub async fn unpriced_models(pool: &Pool) -> Result<Vec<Value>> {
         .collect()
 }
 
-/// Lifts the refusal of `model`, once agentgateway's configuration gives it a price: every
-/// instance serves it again within about a second. Records the newest audit log record now, so a
-/// report still queued from a request checked before the lift cannot refuse the model again (see
-/// [`crate::unpriced`]).
-pub async fn lift_unpriced(pool: &Pool, admin: &str, model: &str) -> Result<Value> {
+/// Lifts the refusal of `model` that the admin read, named by the request it was found for, once
+/// agentgateway's configuration gives the model a price: every instance serves it again within
+/// about a second. A refusal found again since (for another request) is not lifted: the admin
+/// has not seen it. Records the newest audit log record now, so a report still queued from a
+/// request checked before the lift cannot refuse the model again (see [`crate::unpriced`]).
+pub async fn lift_unpriced(
+    pool: &Pool,
+    admin: &str,
+    model: &str,
+    request_id: &str,
+) -> Result<Value> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
     crate::unpriced::lock_models(&transaction, &[model].into_iter().collect())
         .await
         .map_err(StoreError::Database)?;
-    let rows = transaction
+    let current = transaction
         .query(
-            "DELETE FROM unpriced_models WHERE model = $1
-             RETURNING to_char(found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                       request_id",
+            "SELECT to_char(found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    request_id
+             FROM unpriced_models WHERE model = $1 ORDER BY found_at",
             &[&model],
         )
         .await?;
-    let Some(found) = rows.first() else {
+    let Some(found) = current.first() else {
         return Err(StoreError::NotFound("this model is not refused"));
     };
+    if !current
+        .iter()
+        .any(|row| row.try_get::<_, &str>(1).is_ok_and(|id| id == request_id))
+    {
+        return Err(StoreError::Conflict(
+            "the model's refusal has been found again since it was read; read it again",
+            json!({
+                "model": model,
+                "found_at": found.try_get::<_, String>(0)?,
+                "request_id": found.try_get::<_, String>(1)?,
+            }),
+        ));
+    }
+    transaction
+        .execute("DELETE FROM unpriced_models WHERE model = $1", &[&model])
+        .await?;
     let before = json!({
         "model": model,
         "found_at": found.try_get::<_, String>(0)?,

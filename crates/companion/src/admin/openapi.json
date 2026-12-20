@@ -1668,6 +1668,17 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": true,
+            "description": "The request of the refusal as read (`request_id` from the list). A refusal found again since is not lifted: 409.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "summary": "Lift a model's refusal once agentgateway's configuration gives it a price above zero. Every instance serves the model again within about a second. A cost report still queued from a request checked before the lift does not refuse the model again.",
         "x-required-role": "admin",
         "security": [
@@ -1710,6 +1721,12 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }

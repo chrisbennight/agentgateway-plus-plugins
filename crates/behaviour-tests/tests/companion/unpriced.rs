@@ -169,12 +169,12 @@ async fn a_refusal_spreads_is_lifted_everywhere_and_a_queued_report_cannot_bring
     assert_eq!(refused(&database, &other, "model-b").await, [false; 2]);
 
     // agentgateway's configuration now prices model-a; an admin lifts the refusal.
-    let lifted = lift_unpriced(&database.pool, "admin#erin", "model-a")
+    let lifted = lift_unpriced(&database.pool, "admin#erin", "model-a", &id(1))
         .await
         .expect("lifted");
     assert_eq!(lifted["model"], "model-a");
     assert!(
-        lift_unpriced(&database.pool, "admin#erin", "model-a")
+        lift_unpriced(&database.pool, "admin#erin", "model-a", &id(1))
             .await
             .is_err(),
         "nothing is left to lift"
@@ -234,6 +234,12 @@ async fn a_refusal_spreads_is_lifted_everywhere_and_a_queued_report_cannot_bring
         refused(&database, &other, "model-a").await == [true; 2]
     })
     .await;
+    // A lift of the refusal as first read, sent late, does not lift the refusal found since.
+    assert!(matches!(
+        lift_unpriced(&database.pool, "admin#frank", "model-a", &id(1)).await,
+        Err(companion::admin::store::StoreError::Conflict(..))
+    ));
+    assert_eq!(refused(&database, &receiving, "model-a").await, [true; 2]);
     stop.send(()).expect("running");
     refreshing.await.expect("stopped");
 }

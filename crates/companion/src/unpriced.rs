@@ -64,13 +64,22 @@ pub struct Unpriced {
     held: std::sync::Mutex<Held>,
 }
 
-/// What an instance holds: the refused models, and the ones it recorded itself since a read of
-/// the table began, each numbered in the order recorded.
+/// What an instance holds: the refused models, and the ones it is recording itself. Each of
+/// those is kept, and added to every read of the table, until a read that began after its
+/// transaction committed, which is sure to include it. Events are numbered in order by `next`.
 #[derive(Debug, Default)]
 struct Held {
     models: Arc<BTreeSet<String>>,
-    recorded: Vec<(u64, String)>,
+    recording: Vec<Recording>,
     next: u64,
+}
+
+/// A refusal this instance is recording: its model, its number, and the number of its commit.
+#[derive(Debug)]
+struct Recording {
+    number: u64,
+    model: String,
+    committed: Option<u64>,
 }
 
 impl Unpriced {
@@ -110,10 +119,12 @@ impl Unpriced {
         self.held().models = Arc::new(models);
     }
 
-    /// Adds the models this instance has just recorded, so it refuses them at once.
-    fn add(&self, added: &[&str], metrics: &Metrics) {
+    /// Adds the models this instance is recording, so it refuses them at once, and returns
+    /// their numbers.
+    fn add(&self, added: &[&str], metrics: &Metrics) -> Vec<u64> {
+        let mut numbers = Vec::with_capacity(added.len());
         if added.is_empty() {
-            return;
+            return numbers;
         }
         let mut held = self.held();
         let mut models = (*held.models).clone();
@@ -121,17 +132,44 @@ impl Unpriced {
             models.insert((*model).to_owned());
             let number = held.next;
             held.next += 1;
-            held.recorded.push((number, (*model).to_owned()));
+            held.recording.push(Recording {
+                number,
+                model: (*model).to_owned(),
+                committed: None,
+            });
+            numbers.push(number);
         }
         metrics
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
         held.models = Arc::new(models);
+        numbers
+    }
+
+    /// Marks the refusals numbered `numbers` as committed, or forgets them if their transaction
+    /// failed (the next read of the table then drops them, and the export is sent again).
+    fn settle(&self, numbers: &[u64], committed: bool) {
+        if numbers.is_empty() {
+            return;
+        }
+        let mut held = self.held();
+        let at = held.next;
+        held.next += 1;
+        if committed {
+            for recording in &mut held.recording {
+                if numbers.contains(&recording.number) {
+                    recording.committed = Some(at);
+                }
+            }
+        } else {
+            held.recording
+                .retain(|recording| !numbers.contains(&recording.number));
+        }
     }
 
     /// Reads the models refused for having no price, which any instance may have added or an
-    /// admin lifted, and replaces those held. A refusal this instance recorded after the read
-    /// began may be missing from it, so those are kept too; the next read includes them.
+    /// admin lifted, and replaces those held. A refusal this instance is recording, or committed
+    /// after the read began, may be missing from it, so those are kept too.
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
         let started = self.held().next;
         let client = pool.get().await?;
@@ -143,8 +181,13 @@ impl Unpriced {
             .map(|row| row.try_get(0))
             .collect::<Result<BTreeSet<String>, _>>()?;
         let mut held = self.held();
-        held.recorded.retain(|(number, _)| *number >= started);
-        models.extend(held.recorded.iter().map(|(_, model)| model.clone()));
+        held.recording
+            .retain(|recording| recording.committed.is_none_or(|at| at >= started));
+        models.extend(
+            held.recording
+                .iter()
+                .map(|recording| recording.model.clone()),
+        );
         metrics
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
@@ -244,8 +287,10 @@ impl Unpriced {
         // Held in memory before the commit releases the per-model locks, so a lift that follows
         // and the read after it always come later and clear it. Should the commit fail, the
         // export is sent again, and the next read of the table drops the refusal meanwhile.
-        self.add(&refuse.0, metrics);
-        transaction.commit().await?;
+        let numbers = self.add(&refuse.0, metrics);
+        let committed = transaction.commit().await;
+        self.settle(&numbers, committed.is_ok());
+        committed?;
         for (model, request_id) in refuse.0.iter().zip(&refuse.1) {
             if added.contains(*model) {
                 tracing::error!(
@@ -286,7 +331,8 @@ mod tests {
         let unpriced = Unpriced::new();
         let metrics = Metrics::default();
         assert_eq!(unpriced.refusal("model-a"), None);
-        unpriced.add(&["model-a"], &metrics);
+        let numbers = unpriced.add(&["model-a"], &metrics);
+        unpriced.settle(&numbers, true);
         let refusal = unpriced.refusal("model-a").expect("refused");
         assert_eq!(refusal.status, 403);
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");

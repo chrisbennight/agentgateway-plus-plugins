@@ -392,6 +392,10 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
     )
     .await;
     assert_eq!(listed["items"][0]["model"], "general-embed", "{listed}");
+    let refusal_request = listed["items"][0]["request_id"]
+        .as_str()
+        .expect("the refusal's request")
+        .to_owned();
 
     // A chat whose cost report is lost: agentgateway's cost metric counts it, the ledger never
     // sees it, and once it should have arrived the reconciliation raises its alert.
@@ -473,7 +477,10 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
         &admin,
         &erin,
         "POST",
-        &format!("/unpriced-models/{}/lift", encoded("general-embed")),
+        &format!(
+            "/unpriced-models/{}/lift?request_id={refusal_request}",
+            encoded("general-embed")
+        ),
         None,
         StatusCode::OK,
     )

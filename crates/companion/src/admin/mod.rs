@@ -754,8 +754,17 @@ async fn lift_unpriced(
     State(state): State<AdminState>,
     axum::Extension(admin): axum::Extension<Admin>,
     Path(model): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
-    match store::lift_unpriced(&state.pool, &admin.id, &model).await {
+    let parameters = answer!(query(raw, &["request_id"]));
+    let Some(request_id) = parameters.get("request_id") else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "request_id is needed: the request of the refusal as read",
+        );
+    };
+    match store::lift_unpriced(&state.pool, &admin.id, &model, request_id).await {
         Ok(lifted) => ok(lifted),
         Err(error) => failed(error),
     }

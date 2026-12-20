@@ -597,8 +597,9 @@ Nothing could be charged for either, so ([`src/unpriced.rs`](src/unpriced.rs)):
   rate, or its first transcription stops its chats too.
 - **Lifting a refusal.** Give the model a price above zero in agentgateway's `modelCatalog` and
   write the file in place; agentgateway reloads it within seconds. Then lift the refusal through
-  the admin interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the
-  model name, a `/` as `%2F`). Every instance serves the model again within about a second, with
+  the admin interface: `POST /api/v1/unpriced-models/{model}/lift?request_id=...` (admin role;
+  percent-encode the model name, a `/` as `%2F`; `request_id` is the refusal's request as listed,
+  so a refusal found again since is never lifted unseen: that gets 409). Every instance serves the model again within about a second, with
   no restart. `GET /api/v1/unpriced-models` lists the refused models, with when and for which
   request each was found. A lift is recorded in `admin_changes` (target kind `unpriced_model`).
   Lift only once agentgateway has the price: a request answered before it reloaded refuses the
@@ -758,7 +759,7 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `PUT /model-groups/{name}` | admin | Create a group (`{"models": [...]}`, no `version`; 201) or set the models of one still at the version read (`{"models": [...], "version": 3}`). A listed model that another group serves moves to this group in the same change, so it is never left without a group, if `from` names that group at the version read (`"from": {"general": 7}`); otherwise, or if that group has changed since, the change is refused with 409. The group moved from gets a new version too (`moved_from` names it). Applies at every instance within about a second. |
 | `DELETE /model-groups/{name}?version=3` | admin | Remove a group; its models are then refused (404) until a group serves them. |
 | `GET /unpriced-models` | viewer | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
-| `POST /unpriced-models/{model}/lift` | admin | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
+| `POST /unpriced-models/{model}/lift?request_id=...` | admin | Lift a model's refusal, named by its `request_id` as listed, once agentgateway's configuration gives it a price. Every instance serves it again within about a second. A refusal found again since gets 409. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |

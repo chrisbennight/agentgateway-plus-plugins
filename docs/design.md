@@ -441,8 +441,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     it) is priced at the input and output token rates, image tokens included. agentgateway's
     price list has no per-image rate.
   - **Speech**: the reply is audio with no usage, so agentgateway reports a cost of zero even for
-    a priced model. Speech can only be priced by counting the input text, which the companion
-    does not do, so speech is not charged (no usage, so the model is not refused either).
+    a priced model. Speech could only be priced by its input text; the companion counts the
+    characters for the audit log but has no prices of its own, so speech is not charged (no
+    usage, so the model is not refused either).
   - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
     does) is priced per minute of audio (`rates.perAudioMinute`); for a model with token rates
     but no minute rate it is reported with a cost of zero rather than none, which the companion
@@ -603,9 +604,8 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
 - The request id from the route check reaches every attempt's server check and the request's
   log record after a failover (tested), so the record that carries the request's cost can be
   linked to the audit records of all its attempts. The cost field itself was tested on a
-  single-attempt request, and the request id across a failover end to end, for a KServe call
-  that failed over to its fallback group (`compose::kserve`); KServe calls themselves are not
-  charged, since agentgateway reports no cost for them.
+  single-attempt request. KServe calls, the end-to-end failover scenario (`compose::kserve`), are
+  not charged, since agentgateway reports no cost for them.
 
 The companion service owns the mapping from model to server group. The group header must only
 ever come from the route check, because the group routes match any path under `/v1/` or `/v2/`:
@@ -822,9 +822,11 @@ blocks users and teams, so it is closed to everyone but admins:
   no removal of a record younger than six months), in the same transaction as the change, with
   the admin, the time, and the target before and after. A change is made only at the version of
   the target the admin read, so the record says exactly what it replaced.
-- **Changes apply from the next request.** Nothing the checks read is cached: blocked flags are
-  read at every gateway check and budgets at every server check, so a change applies at every
-  instance from the first check that starts after the API answers.
+- **Changes apply at once, or within about a second.** Blocked flags are read at every gateway
+  check and budgets at every server check, so those changes apply at every instance from the
+  first check that starts after the API answers. Model groups and lifted refusals are held in
+  memory by each instance and read again every second, so they apply at every instance within
+  about a second; a request checked in that second may still see the previous state.
 
 ## Open-source and paid features
 
