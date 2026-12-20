@@ -157,8 +157,11 @@ Each keeps a request from getting around the companion service's checks:
   `agw-plus-key`, taken from agentgateway's own verification. The gateway check's model entry is
   the `bodyTooLarge` expression; a server check's is `llm.requestModel` (or the KServe path), never
   the routed group header.
+- The gateway check's model entry also passes the image options (`size`, `quality`, `n`) for
+  image generation and the `input` for speech, as the example does; without them those requests
+  are refused with 400.
 - The conditional upload check sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
-  (at most 16 MiB) and `allowPartialMessage: false`, uses the same protocol as the fallback, and is
+  (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol as the fallback, and is
   followed by an unconditional fallback check that sends no body.
 - Model listeners use only `ai` backends and a plain `host` backend to the companion: no
   `dynamic` or `internal` backends, named backends or services, `requestMirror`, gateway
