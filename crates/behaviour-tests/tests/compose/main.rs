@@ -621,7 +621,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         "-I",
         "-c",
         "import socket\n\
-         try:\n    socket.create_connection(('companion', 9000), timeout=3)\n\
+         try:\n    socket.create_connection(('companion-1', 9000), timeout=3)\n\
          except OSError:\n    print('unreachable')\n\
          else:\n    print('reachable')",
     ]);

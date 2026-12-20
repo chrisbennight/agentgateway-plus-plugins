@@ -23,6 +23,7 @@ services:
       keycloak: !reset null
       oauth:
         condition: service_healthy
-  companion:
+  companion-1: &companion
     volumes:
       - ${AGW_PLUS_TEST_COMPANION_CONFIG:?missing test settings}:/etc/companion/companion.toml:ro
+  companion-2: *companion

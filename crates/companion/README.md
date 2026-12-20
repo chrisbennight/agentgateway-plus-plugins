@@ -659,7 +659,9 @@ Instances of an old and a new version run against one database during a
 - **A migration that older versions cannot work with is not applied while one is connected.**
   Every connection names the highest migration its instance knows in its `application_name`
   (`agentgateway-plus-companion/<number>`). An instance that would apply such a migration while an
-  older instance is connected stops with an error instead; replace the older instances first.
+  older instance is connected to the same database stops with an error instead; replace the older
+  instances first. This is checked before each migration, as a safeguard rather than a lock: an
+  older instance that connects while the migration runs is not seen.
   Versions from before this rule do not name their migration, so this check cannot see them.
 - **No long locks on the tables checks write.** Migrations in a transaction run with a lock
   timeout of 100 milliseconds: a schema change that would have to wait for a table in use gives
@@ -673,9 +675,12 @@ Instances of an old and a new version run against one database during a
   `Runs::Alone` and is exactly one statement. If a build is interrupted, the next start drops the
   invalid index it left and builds it again.
 
-Consecutive migrations in a transaction are applied together: all or none. A unit test
-(`new_migrations_follow_the_rules`) refuses new migrations whose text breaks the last two rules
-in ways it can see; it reads the SQL loosely, so review each migration against the rules too.
+Each migration is applied by itself, a transactional one in a transaction of its own: a lock a
+statement takes is held until its transaction ends, so a constraint is validated in a later
+migration than the one that adds it `NOT VALID` (validating scans the table, which then does not
+block writes). A unit test (`new_migrations_follow_the_rules`) refuses new migrations whose text
+breaks the last two rules in ways it can see, or that build an index under a name an earlier
+migration used; it reads the SQL loosely, so review each migration against the rules too.
 
 Plain SQL files are used rather than a migration library because the service needs only a
 handful of migrations, Postgres runs most schema changes inside transactions, and this needs no
@@ -703,10 +708,22 @@ In the Compose stack, for example:
 ```sh
 docker compose build companion-1         # an upgrade: build the new version first
 for instance in companion-1 companion-2; do
-  docker compose up --detach --wait --no-deps --force-recreate "$instance"
+  # Stop at once if this instance does not become healthy: the other must keep answering.
+  docker compose up --detach --wait --no-deps --force-recreate "$instance" \
+    || { echo "$instance is not healthy; not touching the others" >&2; break; }
   sleep 10
 done
 ```
+
+If an instance does not become healthy (a migration that fails, for example), stop there and
+find out why before touching the next: the other instance is the only one answering.
+
+**Moving from a single instance.** A stack from before two instances ran one service named
+`companion`. The first time, agentgateway's configuration changes too (it gains the check
+relay), and agentgateway restarts, which refuses requests while it starts:
+`docker compose up --detach --wait --remove-orphans` replaces the old `companion` container,
+which also frees its admin port, with both instances and restarts agentgateway with the new
+configuration. Every later restart or upgrade follows the procedure above.
 
 `compose::rolling` in [`crates/behaviour-tests`](../behaviour-tests/README.md) does this under
 steady traffic, for a restart and for an upgrade to a version with a migration that adds a column

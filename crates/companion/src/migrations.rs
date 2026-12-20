@@ -31,8 +31,9 @@
 //! - **Indexes on existing tables are built with `CREATE INDEX CONCURRENTLY`**, which does not
 //!   block writes but cannot run in a transaction: such a migration is [`Runs::Alone`].
 //!
-//! Consecutive migrations that run in a transaction are applied together: either all of them or
-//! none. A migration that runs alone is applied by itself and recorded once it has succeeded.
+//! Each migration is applied by itself: one that runs in a transaction either takes full effect
+//! or none, and is recorded in the same transaction; one that runs alone is recorded once it has
+//! succeeded.
 //! [`check_rules`] refuses, in a unit test, new migrations that break the rules above in ways
 //! that can be seen in their text.
 //!
@@ -67,8 +68,7 @@ pub struct Migration {
 /// How a migration is applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
-    /// In a transaction, with the lock timeout, together with the transactional migrations next
-    /// to it.
+    /// In a transaction of its own, with the lock timeout.
     InTransaction,
     /// By itself, outside any transaction, for `CREATE INDEX CONCURRENTLY`. Its SQL is exactly
     /// one statement, and running it again after it was interrupted must work (`IF NOT
@@ -320,50 +320,32 @@ async fn apply_locked(
         )
         .into());
     }
-    refuse_if_older_instances_are_connected(&*client, &pending).await?;
-
-    let mut rest = pending.as_slice();
-    while let Some(first) = rest.first() {
-        match first.runs {
-            Runs::Alone => {
-                apply_alone(client, first).await?;
-                outcome.applied.push(first.version);
-                rest = &rest[1..];
-            }
-            Runs::InTransaction => {
-                let count = rest
-                    .iter()
-                    .take_while(|migration| migration.runs == Runs::InTransaction)
-                    .count();
-                let (group, after) = rest.split_at(count);
-                apply_in_transaction(client, group).await?;
-                outcome
-                    .applied
-                    .extend(group.iter().map(|migration| migration.version));
-                rest = after;
-            }
+    for migration in &pending {
+        // Checked again before each migration, because an older instance can connect while
+        // earlier ones are applied.
+        refuse_if_older_instances_are_connected(&*client, migration).await?;
+        match migration.runs {
+            Runs::Alone => apply_alone(client, migration).await?,
+            Runs::InTransaction => apply_in_transaction(client, migration).await?,
         }
+        outcome.applied.push(migration.version);
     }
     Ok(outcome)
 }
 
-/// Stops with an error if another instance is connected whose version does not work with one of
-/// `pending`.
+/// Stops with an error if another instance using this database is connected whose version does
+/// not work with `migration`. This is a safeguard, not a lock: an older instance that connects
+/// while the migration runs is not seen.
 async fn refuse_if_older_instances_are_connected(
     client: &impl GenericClient,
-    pending: &[Migration],
+    migration: &Migration,
 ) -> Result<(), Error> {
-    let Some(needed) = pending
-        .iter()
-        .map(|migration| migration.oldest_compatible)
-        .max()
-    else {
-        return Ok(());
-    };
+    let needed = migration.oldest_compatible;
     let rows = client
         .query(
             "SELECT DISTINCT application_name FROM pg_stat_activity
-             WHERE pid <> pg_backend_pid() AND starts_with(application_name, $1)",
+             WHERE pid <> pg_backend_pid() AND datname = current_database()
+               AND starts_with(application_name, $1)",
             &[&format!("{APPLICATION_NAME}/")],
         )
         .await?;
@@ -379,8 +361,9 @@ async fn refuse_if_older_instances_are_connected(
         if version < needed {
             return Err(format!(
                 "an instance that knows only up to migration {version} is still connected, and \
-                 the pending migrations need every instance to know migration {needed} or \
-                 later; replace the older instances with a version in between first"
+                 migration {} ({}) needs every instance to know migration {needed} or later; \
+                 replace the older instances with a version in between first",
+                migration.version, migration.name
             )
             .into());
         }
@@ -388,16 +371,18 @@ async fn refuse_if_older_instances_are_connected(
     Ok(())
 }
 
-/// Applies `group` in one transaction, trying again for as long as it gives up waiting for a
-/// lock.
+/// Applies `migration` in a transaction of its own, trying again for as long as it gives up
+/// waiting for a lock. A transaction of its own, because a lock a statement takes is held until
+/// the transaction ends: a later statement that scans a table (such as validating a constraint)
+/// would otherwise hold up writes to it for the whole scan.
 async fn apply_in_transaction(
     client: &mut tokio_postgres::Client,
-    group: &[Migration],
+    migration: &Migration,
 ) -> Result<(), Error> {
     let mut pause = LOCK_RETRY_PAUSE.0;
     loop {
-        match try_in_transaction(client, group).await {
-            Err(Attempt::LockTimeout(migration)) => {
+        match try_in_transaction(client, migration).await {
+            Err(Attempt::LockTimeout) => {
                 tracing::warn!(
                     migration = migration.version,
                     name = migration.name,
@@ -414,10 +399,10 @@ async fn apply_in_transaction(
     }
 }
 
-/// Why one attempt at applying migrations failed.
+/// Why one attempt at applying a migration failed.
 enum Attempt {
-    /// A statement of this migration waited for a lock longer than [`LOCK_TIMEOUT`].
-    LockTimeout(Migration),
+    /// A statement waited for a lock longer than [`LOCK_TIMEOUT`].
+    LockTimeout,
     Failed(Error),
 }
 
@@ -429,7 +414,7 @@ impl From<tokio_postgres::Error> for Attempt {
 
 async fn try_in_transaction(
     client: &mut tokio_postgres::Client,
-    group: &[Migration],
+    migration: &Migration,
 ) -> Result<(), Attempt> {
     let transaction = client.transaction().await?;
     // Read committed, whatever the database's default.
@@ -439,15 +424,13 @@ async fn try_in_transaction(
             LOCK_TIMEOUT.as_millis()
         ))
         .await?;
-    for migration in group {
-        if let Err(error) = transaction.batch_execute(migration.sql).await {
-            if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                return Err(Attempt::LockTimeout(*migration));
-            }
-            return Err(Attempt::Failed(failed(migration, &error)));
+    if let Err(error) = transaction.batch_execute(migration.sql).await {
+        if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
+            return Err(Attempt::LockTimeout);
         }
-        record(&transaction, migration).await?;
+        return Err(Attempt::Failed(failed(migration, &error)));
     }
+    record(&transaction, migration).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -608,8 +591,9 @@ fn check_order(migrations: &[Migration]) -> Result<(), Error> {
 ///
 /// - an index on a table the migration does not create must be built concurrently, and such a
 ///   migration runs alone, as exactly one statement that can be run again (`IF NOT EXISTS`);
-/// - a constraint added to a table the migration does not create must be added `NOT VALID` (and
-///   validated by a later statement, which does not block writes);
+/// - a constraint added to a table the migration does not create must be added `NOT VALID`, and
+///   validated in a later migration: validating scans the table, and in the same transaction as
+///   adding the constraint it would hold the lock that blocks writes for the whole scan;
 /// - a column's type must not be changed, nor `NOT NULL` set, on a table the migration does not
 ///   create: both rewrite or scan the table while holding a lock that blocks writes.
 pub fn check_rules(migration: &Migration) -> Result<(), String> {
@@ -645,6 +629,8 @@ pub fn check_rules(migration: &Migration) -> Result<(), String> {
         }
         Runs::InTransaction => {}
     }
+    let mut validated = Vec::new();
+    let mut constrained = Vec::new();
     for statement in statements {
         let words: Vec<&str> = statement
             .split(|c: char| c.is_whitespace() || c == '(' || c == ',')
@@ -667,11 +653,17 @@ pub fn check_rules(migration: &Migration) -> Result<(), String> {
             ));
         }
         if words.starts_with(&["alter", "table"]) {
+            if has("validate constraint") {
+                validated.push(table);
+            }
+            if has("add constraint") || has("foreign key") || has(" check ") {
+                constrained.push(table);
+            }
             if (has("add constraint") || has("foreign key") || has(" check ")) && !has("not valid")
             {
                 return Err(format!(
                     "a constraint added to the existing table {table} must be added NOT VALID \
-                     and validated in a later statement"
+                     and validated in a later migration"
                 ));
             }
             if has(" type ") || has("set not null") {
@@ -681,6 +673,12 @@ pub fn check_rules(migration: &Migration) -> Result<(), String> {
                 ));
             }
         }
+    }
+    if let Some(table) = validated.iter().find(|table| constrained.contains(table)) {
+        return Err(format!(
+            "a constraint added to the existing table {table} must be validated in a later \
+             migration, not in the one that adds it"
+        ));
     }
     Ok(())
 }
@@ -802,6 +800,20 @@ mod tests {
                     migration.version, migration.name
                 );
             }
+            // An index built alone has a name no earlier migration used: `IF NOT EXISTS` would
+            // otherwise keep the earlier index, whatever its columns.
+            if let Some(index) = built_index(migration.sql) {
+                let earlier = MIGRATIONS
+                    .iter()
+                    .filter(|other| other.version < migration.version)
+                    .find(|other| other.sql.to_lowercase().contains(&index));
+                if let Some(earlier) = earlier {
+                    panic!(
+                        "migration {} builds the index {index}, a name migration {} already uses",
+                        migration.version, earlier.version
+                    );
+                }
+            }
         }
     }
 
@@ -821,8 +833,8 @@ mod tests {
             "CREATE TABLE things (id bigint PRIMARY KEY, owner text NOT NULL CHECK (owner <> ''));
              CREATE INDEX things_by_owner ON things (owner);
              ALTER TABLE things ADD CONSTRAINT owner_short CHECK (length(owner) < 100)",
-            "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0) NOT VALID;
-             ALTER TABLE charges VALIDATE CONSTRAINT positive",
+            "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0) NOT VALID",
+            "ALTER TABLE charges VALIDATE CONSTRAINT positive",
             "-- CREATE INDEX in a comment is ignored\nALTER TABLE budgets ADD COLUMN note text",
         ] {
             assert_eq!(rules(sql, Runs::InTransaction), Ok(()), "{sql}");
@@ -880,6 +892,11 @@ mod tests {
             ),
             (
                 "ALTER TABLE charges ADD FOREIGN KEY (budget_id) REFERENCES budgets (id)",
+                Runs::InTransaction,
+            ),
+            (
+                "ALTER TABLE charges ADD CONSTRAINT positive CHECK (cost >= 0) NOT VALID;
+                 ALTER TABLE charges VALIDATE CONSTRAINT positive",
                 Runs::InTransaction,
             ),
             (

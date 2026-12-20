@@ -80,12 +80,14 @@ impl Traffic {
                         let response = Credential::Key(&key).add_to(request).send().await;
                         match response {
                             Ok(response) if response.status() == StatusCode::OK => {
-                                // Read the whole answer, as a client would.
-                                let _ = response.bytes().await;
-                                if chat {
-                                    outcome.chats += 1;
-                                } else {
-                                    outcome.lists += 1;
+                                // Answered only once the whole body arrived, as a client
+                                // reads it.
+                                match response.bytes().await {
+                                    Ok(_) if chat => outcome.chats += 1,
+                                    Ok(_) => outcome.lists += 1,
+                                    Err(error) => outcome
+                                        .refused
+                                        .push(format!("{} body lost: {error}", now())),
                                 }
                             }
                             Ok(response) => {

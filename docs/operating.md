@@ -73,7 +73,9 @@ healthy and then about 10 seconds more before the next, and no request is refuse
 
 ```sh
 for instance in companion-1 companion-2; do
-  docker compose up --detach --wait --no-deps --force-recreate "$instance"
+  # Stop at once if this instance does not become healthy: the other must keep answering.
+  docker compose up --detach --wait --no-deps --force-recreate "$instance" \
+    || { echo "$instance is not healthy; not touching the others" >&2; break; }
   sleep 10
 done
 ```

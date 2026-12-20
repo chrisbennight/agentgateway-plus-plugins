@@ -26,7 +26,7 @@ server group"), and every setting the project relies on is explained by a commen
   `x-agw-plus-request-id`.
 - **Exact-path routes** for `/v1/realtime` (authorized WebSocket relay), `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service, sent to an instance that answers as checks are
-  (see [the check relay](#the-check-relay)), and tried on another instance after a 503.
+  (see [the check relay](#the-check-relay)), and tried on another instance when one answers that it is still starting.
 - **One route per model group**, matching the group header:
 
   | Group | Models | Servers |
