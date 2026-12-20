@@ -160,7 +160,10 @@ Each keeps a request from getting around the companion service's checks:
 - The gateway check's model entry also passes the image options (`size`, `quality`, `n`) for
   image generation and the `input` for speech, as the example does; without them those requests
   are refused with 400.
-- The conditional upload check sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
+- The conditional upload check applies only to signed-in callers (`jwt != null || apiKey != null`)
+  sending a `multipart/form-data` body to `/v1/audio/transcriptions` or `/v1/images/edits`, as the
+  example's condition does; anonymous uploads must not reach the companion with their raw body.
+  It sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
   (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol and policies (such as `requestTimeout`) as the fallback, and is
   followed by an unconditional fallback check that sends no body.
 - Model listeners use only `ai` backends and a plain `host` backend to the companion: no
