@@ -17,7 +17,7 @@ struct Args {
     #[arg(long, env = "COMPANION_CONFIG")]
     config: PathBuf,
 
-    /// Check the settings file, and the price list it names, and exit.
+    /// Check the settings file and exit.
     #[arg(long, conflicts_with = "ready")]
     check: bool,
 
@@ -39,17 +39,6 @@ fn main() -> ExitCode {
         }
     };
     if args.check {
-        if let Err(error) =
-            companion::prices::Prices::load(config.prices.as_ref()).and_then(|prices| {
-                if let Some(settings) = &config.realtime {
-                    settings.checked(&config, &prices)?;
-                }
-                Ok(())
-            })
-        {
-            eprintln!("companion: invalid price list or realtime settings: {error}");
-            return ExitCode::FAILURE;
-        }
         eprintln!("companion: the settings are valid");
         return ExitCode::SUCCESS;
     }

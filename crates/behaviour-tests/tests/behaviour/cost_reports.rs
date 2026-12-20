@@ -1,8 +1,8 @@
 //! What agentgateway reports about the cost of each request, and how a cost report is matched to
 //! the authorization checks made for the same request.
 //!
-//! The companion service charges budgets from these reports, so the cost must be the one our price
-//! list sets, it must appear in every report the deployment reads (the access log, its OpenTelemetry
+//! The companion service charges budgets from these reports, so the cost must be the one
+//! agentgateway's catalog sets (the only source of prices), it must appear in every report the deployment reads (the access log, its OpenTelemetry
 //! export, and the cost metric), and each report must carry an id the authorization checks also
 //! saw. A model with no price must be recognisable, because the companion service refuses it.
 
@@ -29,7 +29,8 @@ const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";
 /// The access log field (and OTLP attribute) the id is copied into.
 const REQUEST_ID_FIELD: &str = "agw_plus.request_id";
 
-/// A self-hosted model served through a `custom` provider, priced only by our price list.
+/// A self-hosted model served through a `custom` provider, priced only by an entry in
+/// agentgateway's `modelCatalog`.
 const PRICED_MODEL: &str = "agw-plus-priced-model";
 
 /// A model with a built-in price in agentgateway 1.8.1, served through the `openAI` provider.
@@ -287,8 +288,8 @@ async fn caller_cannot_choose_the_request_id_but_chooses_the_trace_id() {
     }
 }
 
-/// Our price list is applied as a catalog overlay. A price it sets for a model name replaces
-/// agentgateway's built-in price for that model. The control gateway, without the overlay, shows
+/// A catalog overlay in agentgateway's configuration sets a model's price. A price it sets for a
+/// model name replaces agentgateway's built-in price for that model. The control gateway, without the overlay, shows
 /// the built-in price is really there.
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_price_replaces_the_built_in_price() {
@@ -365,16 +366,26 @@ async fn custom_price_replaces_the_built_in_price() {
 
 /// Tiers that replace every built-in tier of a model, by service tier, with one that changes no
 /// rate: an overlay entry replaces the built-in tiers of each service tier it gives tiers for.
-/// The same tiers the example configuration gives each price (`price_list::SERVICE_TIERS`).
+/// The same tiers the example configuration gives each price (`SERVICE_TIERS`).
 fn neutral_tiers() -> Value {
     let mut tiers = vec![json!({"rates": {}})];
     tiers.extend(
-        price_list::SERVICE_TIERS
+        SERVICE_TIERS
             .iter()
             .map(|tier| json!({"serviceTier": tier, "rates": {}})),
     );
     Value::Array(tiers)
 }
+
+/// Every service tier agentgateway 1.8.1 prices differently from the standard rates.
+const SERVICE_TIERS: [&str; 6] = [
+    "standard",
+    "flex",
+    "priority",
+    "reserved",
+    "ultrafast",
+    "fast",
+];
 
 /// A built-in model's price tiers survive an overlay that sets only its rates: a reply served at
 /// the `priority` service tier is priced at agentgateway's built-in priority rates, not ours.
@@ -621,4 +632,69 @@ async fn explicit_standard_user_attribute_is_the_recorded_user() {
         string_attribute(&records[1], "agentgateway.user"),
         Some(expected_user.as_str())
     );
+}
+
+/// A price changed in agentgateway's configuration applies to the next request while the same
+/// gateway keeps running: agentgateway's catalog is the only source of prices, so changing a
+/// price, or giving a model without one a price, needs no restart anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_price_change_applies_without_a_restart() {
+    let model = ModelServer::start().await.expect("start model server");
+    let config = |catalog: Value| {
+        json!({
+            "config": {"logging": {"format": "json"}, "modelCatalog": catalog},
+            "gateways": {"default": {"port": LISTENER_PORT}},
+            "routes": [{"name": "chat", "backends": [custom_ai_backend("self-hosted", &model)]}],
+        })
+    };
+    let gateway = Gateway::start(config(json!([price_overlay(
+        "custom",
+        PRICED_MODEL,
+        "3",
+        "5"
+    )])))
+    .await
+    .expect("start gateway");
+
+    let reply = chat(&gateway, PRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let reply = chat(&gateway, UNPRICED_MODEL, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "body: {}", reply.body);
+    let entries = wait_for_access_log(&gateway, 2).await;
+    assert_cost(
+        parse_cost(entries[0][COST_FIELD].as_str().expect("a cost")),
+        expected_cost(3.0, 5.0),
+        "before the change",
+    );
+    assert!(entries[1].get(COST_FIELD).is_none(), "{}", entries[1]);
+
+    gateway
+        .replace_config(config(json!([
+            price_overlay("custom", PRICED_MODEL, "30", "50"),
+            price_overlay("custom", UNPRICED_MODEL, "7", "11"),
+        ])))
+        .await
+        .expect("rewrite configuration");
+    // Each round sends one request of each model; the last two entries are that round's.
+    let changed = behaviour_tests::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        || async {
+            let priced = chat(&gateway, PRICED_MODEL, &[]).await;
+            let unpriced = chat(&gateway, UNPRICED_MODEL, &[]).await;
+            if priced.status != StatusCode::OK || unpriced.status != StatusCode::OK {
+                return None;
+            }
+            let entries = crate::report_support::access_log(&gateway).await;
+            let [.., priced, unpriced] = entries.as_slice() else {
+                return None;
+            };
+            let priced = parse_cost(priced.get(COST_FIELD)?.as_str()?);
+            let unpriced = parse_cost(unpriced.get(COST_FIELD)?.as_str()?);
+            ((priced - expected_cost(30.0, 50.0)).abs() < 1e-12).then_some(unpriced)
+        },
+    )
+    .await
+    .expect("the new prices never applied");
+    assert_cost(changed, expected_cost(7.0, 11.0), "the newly priced model");
 }

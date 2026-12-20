@@ -22,9 +22,12 @@
 //!   413 at the gateway check, before any server is reached.
 //! - A server check is refused unless its model, which agentgateway parsed from the request, is
 //!   the model the gateway check routed on (the routed model header that check set).
-//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
-//!   outside the dedicated realtime relay. A server that accepted the switch would turn the connection into a tunnel
-//!   whose later traffic no check sees and nothing charges.
+//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused.
+//!   A server that accepted the switch would turn the connection into a tunnel whose later traffic
+//!   no check sees and nothing charges.
+//!
+//! The mapping is the model groups held in memory (see [`crate::groups`]), which follow the
+//! database while the service runs.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
 //! field. Under `/v2/` the model comes only from the path `/v2/models/{name}` and everything under
@@ -32,11 +35,13 @@
 //! policy reads the same path segment. Any other `/v2/` path names no model.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::check::input::CheckInput;
 use crate::check::pipeline::Refusal;
 use crate::check::policy::action_for_path;
 use crate::config::MAX_NAME_BYTES;
+use crate::groups::ModelGroups;
 
 /// The exact paths a request may use without naming a model: the model lists and KServe's
 /// server-level health and metadata paths. Each has an exact-path route to this service.
@@ -64,36 +69,27 @@ pub enum Route {
     Refuse(Refusal),
 }
 
-/// The model-to-group mapping from the settings.
+/// The model-to-group mapping.
 #[derive(Clone, Debug, Default)]
 pub struct ModelRouting {
-    groups: HashMap<String, String>,
-    pub(crate) realtime: Option<String>,
+    groups: Arc<ModelGroups>,
 }
 
 impl ModelRouting {
-    /// `groups` maps each model to its group.
+    /// Routing by fixed groups: `groups` maps each model to its group.
     pub fn new(groups: HashMap<String, String>) -> Self {
-        Self {
-            groups,
-            realtime: None,
-        }
+        Self::live(Arc::new(ModelGroups::new(groups)))
+    }
+
+    /// Routing by the groups held in `groups`, which may change while the service runs.
+    pub fn live(groups: Arc<ModelGroups>) -> Self {
+        Self { groups }
     }
 
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
-        if check.upgrade && check.path != "/v1/realtime" {
+        if check.upgrade {
             return Route::Refuse(upgrade_refusal());
-        }
-        if check.path == "/v1/realtime"
-            && (!check.upgrade || self.realtime.is_none() || check.model != self.realtime)
-        {
-            return Route::Refuse(Refusal::new(
-                404,
-                "unsupported_path",
-                "This gateway does not serve this path.",
-                "the path is not an API this gateway serves",
-            ));
         }
         if check.body_too_large {
             return Route::Refuse(Refusal::new(
@@ -186,10 +182,10 @@ impl ModelRouting {
                 "the model name is empty, too long, or not storable text",
             ));
         }
-        match self.groups.get(model) {
+        match self.groups.current().group_of(model) {
             Some(group) => Route::Group {
                 model: model.to_owned(),
-                group: group.clone(),
+                group: group.to_owned(),
             },
             None => Route::Refuse(Refusal::new(
                 404,

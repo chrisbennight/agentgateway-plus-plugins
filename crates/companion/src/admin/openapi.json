@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, and organizations of the companion service. Every operation needs an OAuth access token whose claims grant the role named in `x-required-role` (see `sign_in.admin_claims`): reading needs viewer or admin, every change needs admin. Every change is recorded with who made it, when, and the target before and after (`/changes`), and applies from the next request."
+    "description": "Budgets, users, teams, organizations, model groups, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant the role named in `x-required-role` (see `sign_in.admin_claims`): reading needs viewer or admin, every change needs admin. Every change is recorded with who made it, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; model group changes and lifted refusals apply at every instance within about a second. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -1454,6 +1454,266 @@
         }
       }
     },
+    "/api/v1/model-groups": {
+      "get": {
+        "summary": "Every model group, with the models it serves",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The groups, sorted by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelGroup"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/model-groups/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The group name: the value of the group header its agentgateway route matches.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "summary": "Create a model group, or set the models of one still at the version read. A model listed here that another group serves moves to this group in the same change. Applies at every instance within about a second; a new group also needs its route in agentgateway's configuration.",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelGroupChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The group as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenModelGroup"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The group, created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenModelGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove a model group, if it is still at the version read; its models are then refused",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "description": "The version as read.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/api/v1/unpriced-models": {
+      "get": {
+        "summary": "Every model refused because a cost report showed agentgateway has no price for it",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The refused models, sorted by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UnpricedModel"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/unpriced-models/{model}/lift": {
+      "parameters": [
+        {
+          "name": "model",
+          "in": "path",
+          "required": true,
+          "description": "The model name, percent-encoded (a `/` in it as `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Lift a model's refusal once agentgateway's configuration gives it a price above zero. Every instance serves the model again within about a second. A cost report still queued from a request checked before the lift does not refuse the model again.",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lifted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "model",
+                    "lifted_at"
+                  ],
+                  "properties": {
+                    "model": {
+                      "type": "string"
+                    },
+                    "lifted_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/api/v1/changes": {
       "get": {
         "summary": "The record of admin changes, newest first",
@@ -1657,6 +1917,98 @@
       }
     },
     "schemas": {
+      "ModelGroup": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "models"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "description": "Counts the group's changes; a change or removal names the version read."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The models the group serves, sorted."
+          }
+        }
+      },
+      "WrittenModelGroup": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ModelGroup"
+          },
+          {
+            "type": "object",
+            "required": [
+              "changed",
+              "moved_from"
+            ],
+            "properties": {
+              "changed": {
+                "type": "boolean"
+              },
+              "moved_from": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The groups that models moved from in this change."
+              }
+            }
+          }
+        ]
+      },
+      "ModelGroupChange": {
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every model the group serves from now on."
+          },
+          "version": {
+            "type": "integer",
+            "description": "The version as read; left out to create the group."
+          }
+        }
+      },
+      "UnpricedModel": {
+        "type": "object",
+        "required": [
+          "model",
+          "found_at",
+          "request_id"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "found_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the first report without a price arrived."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "The request that report was for."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "required": [

@@ -39,15 +39,21 @@ pub struct Config {
     #[serde(default)]
     pub sign_in: SignIn,
     /// Each server group and the models it serves: `group = ["model", ...]`. A model belongs to
-    /// at most one group.
+    /// at most one group. Written to the database at the first start only; after that the admin
+    /// interface changes the groups (see [`crate::groups`]).
+    #[serde(default)]
     pub model_groups: BTreeMap<String, Vec<String>>,
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
-    /// Our price list, and whether models it does not name are refused (see
-    /// [`crate::prices`]). Without it, records name no price version.
-    pub prices: Option<crate::prices::PriceSettings>,
-    pub realtime: Option<crate::realtime::Settings>,
+    /// Removed: prices come only from agentgateway's `modelCatalog`. Read only to refuse a file
+    /// that still has it, with a message saying what replaced it.
+    #[serde(default)]
+    prices: Option<serde::de::IgnoredAny>,
+    /// Removed: the realtime relay could only be charged from the companion's own prices, which
+    /// are gone. Read only to refuse a file that still has it.
+    #[serde(default)]
+    realtime: Option<serde::de::IgnoredAny>,
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
@@ -567,6 +573,22 @@ impl Config {
                     .into(),
             );
         }
+        if self.prices.is_some() {
+            return Err(
+                "the [prices] setting is removed: prices now come only from \
+                        agentgateway's modelCatalog, and the companion charges the cost \
+                        agentgateway reports; delete [prices] from the settings"
+                    .into(),
+            );
+        }
+        if self.realtime.is_some() {
+            return Err(
+                "the [realtime] setting is removed: the realtime relay is gone until \
+                        agentgateway can price realtime sessions; delete [realtime] from the \
+                        settings"
+                    .into(),
+            );
+        }
         self.model_routes()?;
         if let Policy::Cedar(cedar) = &self.policy {
             cedar.url()?;
@@ -709,40 +731,10 @@ impl Config {
         Ok(url)
     }
 
-    /// Each model's server group, checked: names are non-empty and at most [`MAX_NAME_BYTES`]
-    /// long, without control characters, quotes, or backslashes; group names are also printable
-    /// ASCII without spaces (a group name becomes a header value that routes match exactly); and
-    /// no model is in two groups.
+    /// Each model's server group in the settings' `model_groups`, checked (see
+    /// [`crate::groups::routes_of`]). They seed the database at the first start only.
     pub fn model_routes(&self) -> Result<HashMap<String, String>, Error> {
-        let mut routes = HashMap::new();
-        if self.model_groups.is_empty() {
-            return Err("model_groups lists no group".into());
-        }
-        for (group, models) in &self.model_groups {
-            if !is_plain_name(group) {
-                return Err(format!(
-                    "model_groups: a group name must be 1 to {MAX_NAME_BYTES} printable ASCII \
-                     characters without spaces, quotes, or backslashes"
-                )
-                .into());
-            }
-            for model in models {
-                if !is_model_name(model) {
-                    return Err(format!(
-                        "model_groups: model names must be 1 to {MAX_NAME_BYTES} bytes without \
-                         control characters, quotes, or backslashes"
-                    )
-                    .into());
-                }
-                if routes.insert(model.clone(), group.clone()).is_some() {
-                    return Err("model_groups: a model is listed in two groups, or twice".into());
-                }
-            }
-        }
-        if routes.len() > MAX_MODELS {
-            return Err(format!("model_groups: at most {MAX_MODELS} models may be listed").into());
-        }
-        Ok(routes)
+        crate::groups::routes_of(&self.model_groups, "model_groups")
     }
 }
 
@@ -786,7 +778,7 @@ fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
 }
 
 /// A group name: printable ASCII without spaces, quotes, or backslashes.
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name
@@ -798,7 +790,7 @@ fn is_plain_name(name: &str) -> bool {
 /// writes each of them as an escape of up to six bytes, so leaving them out keeps the policy
 /// service's batch request for every model within its size limit (a behaviour test checks the
 /// largest one).
-fn is_model_name(name: &str) -> bool {
+pub(crate) fn is_model_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && !name
@@ -1128,6 +1120,33 @@ mod tests {
         assert!(error.contains("at most"), "{error}");
     }
 
+    /// The removed settings fail at startup with a message naming them and what replaced them,
+    /// rather than as an unknown setting.
+    #[test]
+    fn the_removed_price_and_realtime_settings_are_refused_by_name() {
+        let error = Config::parse(&format!(
+            "{MINIMAL}\n[prices]\nfile = \"/etc/prices.toml\"\n"
+        ))
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("[prices] setting is removed"), "{error}");
+        assert!(error.contains("modelCatalog"), "{error}");
+        let error = Config::parse(&format!(
+            "{MINIMAL}\n[realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"\n"
+        ))
+        .expect_err("refused")
+        .to_string();
+        assert!(error.contains("[realtime] setting is removed"), "{error}");
+        // Groups are only a first-start seed, so a file may leave them out.
+        let without_groups = MINIMAL.replace(
+            "[model_groups]\n        group-a = [\"model-a\", \"model-b\"]\n        group-k = [\"fraud-detector\"]\n",
+            "",
+        );
+        assert_ne!(without_groups, MINIMAL);
+        let config = Config::parse(&without_groups).expect("valid");
+        assert!(config.model_routes().expect("routes").is_empty());
+    }
+
     #[test]
     fn the_first_slice_example_settings_are_valid() {
         let config = Config::parse(include_str!("../../../examples/companion/companion.toml"))
@@ -1141,7 +1160,6 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
-        config.prices.expect("a price list");
         config
             .reconciliation
             .expect("a reconciliation")

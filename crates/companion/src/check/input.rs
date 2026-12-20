@@ -162,7 +162,7 @@ impl CheckInput {
         self.point == Point::Gateway
             && matches!(
                 self.path.as_str(),
-                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
+                "/v1/audio/transcriptions" | "/v1/images/edits"
             )
     }
 
@@ -213,23 +213,6 @@ impl CheckInput {
             }
             Some(Kind::StringValue(_)) => Some(String::new()),
             _ => None,
-        };
-        let model = if path == "/v1/realtime" {
-            http.and_then(|h| {
-                if h.method != "GET"
-                    || !h
-                        .headers
-                        .get(UPGRADE_HEADER)?
-                        .eq_ignore_ascii_case("websocket")
-                {
-                    return None;
-                }
-                let mut query = form_urlencoded::parse(h.path.split_once('?')?.1.as_bytes());
-                let (key, value) = query.next()?;
-                (key == "model" && query.next().is_none()).then(|| value.into_owned())
-            })
-        } else {
-            model
         };
         let body_too_large = matches!(
             field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),

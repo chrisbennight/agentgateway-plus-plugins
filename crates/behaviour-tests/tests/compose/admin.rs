@@ -17,7 +17,7 @@ use crate::{Stack, client, post};
 
 /// Sends a request to the admin interface at `admin`, with `token` if given, and returns the
 /// status and the JSON body (or the body as a string when it is not JSON, null when empty).
-async fn send(
+pub(crate) async fn send(
     admin: &str,
     method: &str,
     path: &str,
@@ -44,7 +44,7 @@ async fn send(
 }
 
 /// An API request that must answer `expected`; returns the body.
-async fn api(
+pub(crate) async fn api(
     admin: &str,
     token: &str,
     method: &str,
@@ -73,7 +73,7 @@ async fn refused_for(gateway: &str, token: &str, period: &str, what: &str) {
 }
 
 /// `text` percent-encoded for one path segment or query value.
-fn encoded(text: &str) -> String {
+pub(crate) fn encoded(text: &str) -> String {
     form_urlencoded::byte_serialize(text.as_bytes()).collect()
 }
 
@@ -141,7 +141,12 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         } else {
             "nobody"
         };
-        let path = format!("{API}{}", path.replace("{id}", id));
+        let path = format!(
+            "{API}{}",
+            path.replace("{id}", id)
+                .replace("{name}", id)
+                .replace("{model}", id)
+        );
         let body = matches!(*method, "POST" | "PATCH").then(|| json!({}));
         let (status, answer) = send(&admin, method, &path, None, body.clone()).await;
         assert_eq!(

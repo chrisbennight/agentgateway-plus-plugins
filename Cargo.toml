@@ -6,7 +6,6 @@ members = [
     "crates/behaviour-tests",
     "crates/ledger-prototype",
     "crates/mock-model-server",
-    "crates/price-list",
 ]
 
 [workspace.package]

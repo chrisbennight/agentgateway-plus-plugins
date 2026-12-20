@@ -181,7 +181,16 @@ fn every_operation() -> Vec<(&'static str, String, AdminRole)> {
             } else {
                 "nobody"
             };
-            (*method, format!("{API}{}", path.replace("{id}", id)), *role)
+            (
+                *method,
+                format!(
+                    "{API}{}",
+                    path.replace("{id}", id)
+                        .replace("{name}", id)
+                        .replace("{model}", id)
+                ),
+                *role,
+            )
         })
         .collect()
 }

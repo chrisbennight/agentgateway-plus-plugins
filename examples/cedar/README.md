@@ -13,7 +13,7 @@ previous one kept.
 
 | File | Policy id | Rule |
 |---|---|---|
-| [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with (chat completions, the Responses API, or Anthropic messages), embed with, generate and edit images, start realtime sessions, synthesize speech, transcribe audio, and list the models in the `general` group. |
+| [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with (chat completions, the Responses API, or Anthropic messages), embed with, generate and edit images, synthesize speech, transcribe audio, and list the models in the `general` group. |
 | [`policies/expensive.cedar`](policies/expensive.cedar) | `expensive-model-ml-platform` | Only the `ml-platform` team may use `frontier-large`. |
 | [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |

@@ -38,7 +38,6 @@ mod mcp_client;
 mod policy;
 mod prices;
 mod provider;
-mod realtime;
 mod rotation;
 #[allow(dead_code)]
 #[path = "../companion/support.rs"]
@@ -70,12 +69,11 @@ fn repository() -> PathBuf {
 /// The variables the environment file sets, and those Compose reads from the environment that
 /// would change what the tests run. They are removed from the environment of every `docker
 /// compose` call, because the caller's environment takes priority over the environment file.
-const CLEARED_VARIABLES: [&str; 10] = [
+const CLEARED_VARIABLES: [&str; 9] = [
     "POSTGRES_PASSWORD",
     "KEYCLOAK_ADMIN_PASSWORD",
     "TOKEN_EXCHANGE_CLIENT_SECRET",
     "AGW_PLUS_GATEWAY_CONFIG",
-    "AGW_PLUS_PRICES",
     "COMPOSE_FILE",
     "COMPOSE_PROJECT_NAME",
     "COMPOSE_PROFILES",
@@ -87,8 +85,8 @@ const CLEARED_VARIABLES: [&str; 10] = [
 /// of this file).
 const TEST_COMPOSE_FILE: &str = "AGW_PLUS_TEST_COMPOSE_FILE";
 
-/// A test-only setting of the end-to-end scenario: the example price of the chat model,
-/// and the price that replaces it, in the agentgateway configuration and in the price list. The
+/// A test-only setting of the end-to-end scenario: the example price of the chat model, and the
+/// price that replaces it, in agentgateway's configuration (the only price list). The
 /// mock model server reports 11 input and 7 output tokens for every chat, so at the replacement
 /// price one chat costs $1.100007, more than the example's one-dollar team budget, and a single
 /// charged chat uses the budget up.
@@ -96,10 +94,6 @@ const EXAMPLE_CHAT_PRICE: &str =
     "general-chat:\n              rates: {input: \"0.15\", output: \"0.60\"}";
 const TEST_CHAT_PRICE: &str =
     "general-chat:\n              rates: {input: \"100000\", output: \"1\"}";
-const EXAMPLE_LISTED_CHAT_PRICE: &str =
-    "[tokens.custom.general-chat]\ninput = \"0.15\"\noutput = \"0.60\"";
-const TEST_LISTED_CHAT_PRICE: &str =
-    "[tokens.custom.general-chat]\ninput = \"100000\"\noutput = \"1\"";
 
 /// The example's placeholder API key entry, whose hash belongs to no key. The end-to-end scenario
 /// replaces it with the hash of a key the test makes up, in the team `support`, which has no
@@ -145,17 +139,6 @@ fn write_file(project: &str, file_name: &str, text: &str) -> PathBuf {
     path
 }
 
-/// The example price list with `from` replaced by `to`.
-fn edited_prices(from: &str, to: &str) -> String {
-    let example = std::fs::read_to_string(repository().join("examples/companion/prices.toml"))
-        .expect("the example price list");
-    assert!(
-        example.contains(from),
-        "the example price list has {from:?}"
-    );
-    example.replacen(from, to, 1)
-}
-
 /// Stops and removes every container, network, and volume of a project, including those of
 /// services that start only on request (a Compose profile).
 const DOWN: [&str; 5] = ["--profile", "*", "down", "--volumes", "--remove-orphans"];
@@ -168,8 +151,6 @@ struct Stack {
     provider_settings: Option<PathBuf>,
     /// A Compose file read after `compose.yaml`, changing or adding services for a test, if any.
     override_file: Option<PathBuf>,
-    /// The price list to use instead of the example's, if any.
-    prices: Option<PathBuf>,
 }
 
 impl Stack {
@@ -179,7 +160,6 @@ impl Stack {
             gateway_config: None,
             provider_settings: None,
             override_file: None,
-            prices: None,
         };
         if provider::use_navikt() {
             stack.gateway_config = Some(write_config(
@@ -269,9 +249,6 @@ impl Stack {
         }
         if let Some(config) = &self.gateway_config {
             command.env("AGW_PLUS_GATEWAY_CONFIG", config);
-        }
-        if let Some(prices) = &self.prices {
-            command.env("AGW_PLUS_PRICES", prices);
         }
         command
     }
@@ -506,8 +483,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     stack.build_and_pull();
     let up = ["up", "--wait", "--wait-timeout", "600"];
 
-    // The example configuration, with the chat model's test-only price (in the configuration and
-    // the price list, which must agree) and a made-up API key: every
+    // The example configuration, with the chat model's test-only price and a made-up API key: every
     // service becomes healthy (or, for the one-shot services, finishes successfully).
     let priced = edited_example(EXAMPLE_CHAT_PRICE, TEST_CHAT_PRICE, 0);
     // A made-up API key in place of the example's placeholder; only its hash is written.
@@ -525,11 +501,6 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         1,
     );
     stack.gateway_config = Some(write_config(&stack.project, "priced", &configured));
-    stack.prices = Some(write_file(
-        &stack.project,
-        "prices.toml",
-        &edited_prices(EXAMPLE_LISTED_CHAT_PRICE, TEST_LISTED_CHAT_PRICE),
-    ));
     stack.compose_ok(&up);
 
     // The model servers are on a network of their own with agentgateway: they cannot reach the
@@ -591,26 +562,27 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     assert_eq!(status, StatusCode::OK, "alice chats: {body}");
 
     // Cost reports go from agentgateway through the collector to the companion service, which
-    // charges alice's embedding (a positive cost: a pricing mistake that charged nothing would
-    // fail here), her KServe inference call (at the example price per request, $0.000001, from
-    // the price list), and her chat (more than the whole budget).
+    // charges exactly the cost agentgateway reports: alice's embedding (a positive cost: a pricing
+    // mistake that charged nothing would fail here) and her chat (more than the whole budget).
+    // Her KServe inference call is not charged: agentgateway passes it through without reading
+    // it, so it reports no cost, and the companion has no prices of its own.
     let query = "SELECT count(*), \
                         count(*) FILTER (WHERE cost_nanos > 0), \
                         count(*) FILTER (WHERE cost_nanos > 1000000000), \
-                        count(*) FILTER (WHERE cost_nanos = 1000 AND price_source = 'price_list') \
+                        count(*) FILTER (WHERE price_source = 'cost_report') \
                  FROM charges";
     let mut charged = String::new();
     for _ in 0..60 {
         charged = stack.sql(query);
-        if charged.trim() == "3|3|1|1" {
+        if charged.trim() == "2|2|1|2" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(
         charged.trim(),
-        "3|3|1|1",
-        "the embedding, the inference call, and the chat are charged, the chat above one dollar"
+        "2|2|1|2",
+        "the embedding and the chat are charged, the chat above one dollar"
     );
 
     // The charge used up the team's one-dollar budget, so the server check refuses alice's next
@@ -689,8 +661,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         assert_eq!(record[3], user, "record {index}: {records:?}");
     }
 
-    // Each charge is for the request it priced: the embedding (record 0) and the inference call
-    // (record 2) at a positive cost below the budget, and the first chat (record 5) above it.
+    // Each charge is for the request it priced: the embedding (record 0) at a positive cost below
+    // the budget, and the first chat (record 5) above it. The inference call (record 2) has none.
     let mut charges: Vec<String> = stack
         .sql("SELECT request_id, cost_nanos > 1000000000 FROM charges")
         .lines()
@@ -699,7 +671,6 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     charges.sort_unstable();
     let mut expected = vec![
         format!("{}|f", records[0][0]),
-        format!("{}|f", records[2][0]),
         format!("{}|t", records[5][0]),
     ];
     expected.sort_unstable();

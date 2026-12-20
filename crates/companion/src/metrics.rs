@@ -284,9 +284,9 @@ impl Default for Metrics {
         let unpriced_reports = Family::<ModelLabels, Counter>::default();
         registry.register(
             "unpriced_model_reports",
-            "Cost reports with token counts but no cost: agentgateway had no price for the model, \
-             so it charged nothing; the model is refused from then on if the request was checked \
-             under the price list in force",
+            "Cost reports with usage but no cost, or a cost of zero: agentgateway had no price for \
+             the model, so nothing was charged; the model is refused from then on unless the \
+             request was checked before the model's refusal was lifted",
             unpriced_reports.clone(),
         );
         let unpriced_models = Gauge::default();

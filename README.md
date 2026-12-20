@@ -60,14 +60,17 @@ server|general-chat|429|budget 2 is used up|
   until it is reviewed again. Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
-  such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429.
+  such as $5 an hour and $100 a week, charged the cost agentgateway reports from its model
+  catalog, the one price list. A used-up budget refuses the next request with 429.
 - **An audit log you can query.** Every policy decision and refusal the companion service
   makes is written to PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.
-- **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers.
-  Every change is recorded with who made it.
-- **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budgets,
-  failover and per-request prices.
+- **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers;
+  the API also changes model groups and lifts the refusal of a model without a price, applied
+  within a second, without a restart. Every change is recorded with who made it.
+- **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budget
+  checks and failover. Its calls are not charged yet, because agentgateway cannot price them
+  ([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).
 - **A token for each server.** Where it is configured, agentgateway's own token exchange
   (RFC 8693) gives a model server a token issued for it that names the caller, instead of a
   shared key. This project configures and tests it; in the demo, other servers get none.
@@ -87,7 +90,7 @@ Checked in December 2026:
 | Dollar budgets per user, team and organization | [Per API key only](https://agentgateway.dev/docs/standalone/latest/documentation/llm/cost-controls/budget-limits/) | Yes, paid | Users and teams | Yes |
 | Sign-in with your identity provider's tokens | Yes | Yes | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/jwt_auth_reference) | Yes |
 | Policy decisions recorded in an audit log | Outside service; access logs only | Built-in OPA, paid | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/audit_logs) | Cedar, every decision |
-| KServe v2 `/infer` with prices and budgets | — | — | — | Yes |
+| KServe v2 `/infer` with sign-in, policy and budget checks | — | — | — | Yes (not yet charged) |
 | MCP tool control | [Rules per tool](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/) | Yes | Per key, team and organization | Cedar per call, logged; changed tools wait for review |
 | Runs on | Kubernetes or standalone | Kubernetes or standalone | Anywhere | Docker Compose |
 
@@ -170,7 +173,7 @@ More in the [design](docs/design.md#how-a-request-flows) and the [editable diagr
 | Topic | Where to look |
 |---|---|
 | Ports, data, secrets, applying changes | [Operating the stack](docs/operating.md) |
-| Budgets and prices | [Budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices) |
+| Budgets and prices | [Budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [models without a price](crates/companion/README.md#models-without-a-price) |
 | Metrics and spending alerts | [Metrics](crates/companion/README.md#metrics) |
 | Upgrading agentgateway | [Upgrade checks](docs/upgrading-agentgateway.md) |
 | Releases and image verification | [RELEASING.md](RELEASING.md) |
@@ -178,7 +181,7 @@ More in the [design](docs/design.md#how-a-request-flows) and the [editable diagr
 ## Documentation by task
 
 - **Connect clients:** [curl and Python](examples/clients/README.md), [sign-in and token exchange](examples/keycloak/README.md).
-- **Control access:** [Cedar policies](examples/cedar/README.md), [gateway configuration](examples/agentgateway/README.md).
+- **Control access:** [Cedar policies](examples/cedar/README.md), [gateway configuration](examples/agentgateway/README.md), [model groups](crates/companion/README.md#model-groups).
 - **Govern MCP tools:** [MCP listener](examples/agentgateway/README.md#mcp-listener), [tool review](crates/companion/README.md#review-mcp-tool-definitions).
 - **Manage spending:** [budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [admin API](crates/companion/README.md#the-admin-interface).
 - **Deploy and verify:** [Compose services](compose.yaml), [design and limits](docs/design.md), [release verification](RELEASING.md).

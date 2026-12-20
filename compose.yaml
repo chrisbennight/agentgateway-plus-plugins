@@ -45,20 +45,12 @@
 name: agw-plus
 
 # agentgateway's configuration, mounted read-only. AGW_PLUS_GATEWAY_CONFIG points at another
-# file to try one. agentgateway may reload it when it is written in place, but only if file-change
-# notifications reach the container; restart agentgateway to be sure (see docs/operating.md).
+# file to try one. agentgateway reloads it while running when it is written in place (see
+# docs/operating.md); prices live only here, in its modelCatalog.
 x-gateway-config: &gateway-config
   type: bind
   source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}
   target: /etc/agentgateway/config.yaml
-  read_only: true
-
-# Our price list, read by the companion service. AGW_PLUS_PRICES points at another file to try
-# one. The token prices in agentgateway's configuration must match it by hand: nothing compares
-# them, and the companion charges the cost agentgateway reports.
-x-price-list: &price-list
-  type: bind
-  source: ${AGW_PLUS_PRICES:-./examples/companion/prices.toml}
   read_only: true
 
 services:
@@ -125,12 +117,10 @@ services:
       COMPANION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
     volumes:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
-      - <<: *price-list
-        target: /etc/companion/prices.toml
     # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.
     ports:
       - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
-    networks: [companion-private, gateway-private, realtime-private, admin-edge]
+    networks: [companion-private, gateway-private, admin-edge]
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.
     stop_grace_period: 30s
@@ -201,16 +191,6 @@ services:
         aliases: [mock-model-general-primary, mock-model-premium]
     # The image's own health check (mock-model-server --health-check).
 
-  # Trusted test fixture on its own internal network. Regular model servers
-  # remain isolated from the companion.
-  realtime-fixture:
-    image: agw-plus-mock-model-server:local
-    pull_policy: build
-    build:
-      context: .
-      dockerfile: examples/mock-model-server/Dockerfile
-    networks: [realtime-private]
-
   mock-model-fallback:
     image: agw-plus-mock-model-server:local
     pull_policy: build
@@ -274,8 +254,6 @@ services:
         condition: service_healthy
       mock-model:
         condition: service_healthy
-      realtime-fixture:
-        condition: service_healthy
       mock-model-fallback:
         condition: service_healthy
       kserve-model:
@@ -292,8 +270,6 @@ secrets:
 networks:
   edge: {}
   gateway-private:
-    internal: true
-  realtime-private:
     internal: true
   model-private:
     internal: true

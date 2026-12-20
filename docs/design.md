@@ -31,9 +31,9 @@ the other items, such as token exchange and custom prices.
 | OAuth sign-in | Token validation: signature, issuer, audience, expiry, key rotation | Configuration and tests |
 | Token exchange | OAuth token exchange (RFC 8693) per server group | Configuration and tests |
 | Cedar model access | Calls to an external authorization service on the route and on every server attempt | The Cedar policy service, the policy check, the audit log, and the policy-filtered model list |
-| Dollar budgets per user, team, and organization | Cost and token counts per request; custom prices; dollar budgets per API key only | The spend ledger with overlapping budget periods, our price list, user and team records, and spend metrics |
+| Dollar budgets per user, team, and organization | Cost and token counts per request; custom prices; dollar budgets per API key only | The spend ledger with overlapping budget periods, charged at the costs agentgateway reports from its catalog, user and team records, and spend metrics |
 | Admin interface | An admin port with no sign-in, kept on localhost | An admin API and web interface in the companion service |
-| KServe v2 | Routing and failover | Per-request pricing and tests verifying each outcome for KServe |
+| KServe v2 | Routing and failover | Sign-in, policy and budget checks, and tests verifying each outcome for KServe (charging it is [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)) |
 
 ## What agentgateway already provides
 
@@ -56,13 +56,14 @@ the other items, such as token exchange and custom prices.
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
-  timeout is 2 seconds; the example uses 300 ms for server checks and 600 ms for gateway checks to allow both checks during a realtime upgrade. (Tested.)
+  timeout is 2 seconds; the example uses 300 ms for server checks and 600 ms for gateway checks. (Tested.)
 - **OAuth token exchange** (RFC 8693) per server group, each with its own audience. (Tested.)
 - **Token rate limits per user** through an external rate-limit service. These count tokens, not
   dollars.
 - **Prices.** Includes a built-in price list fixed at build time, a downloadable list of about 1,150
   models regenerated from the main branch, and custom prices. Per-request costs are sent to logs,
-  OpenTelemetry, and Prometheus. (Tested: custom prices.)
+  OpenTelemetry, and Prometheus. (Tested: custom prices, and a price changed in the configuration
+  applying to the next request without a restart.)
 - **High availability.** Multiple instances can share one Postgres database. Configuration files
   reload without a restart when written in place, if file-change notifications reach the container
   (see [Operating the stack](operating.md#applying-gateway-changes)). (Tested: reload takes about 3 seconds.)
@@ -80,10 +81,10 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. Nothing compares the two: the companion charges the cost agentgateway reports, so a token price that differs from the list is charged at agentgateway's rate without any alert. |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Prices | agentgateway's model catalog (`config.modelCatalog` in its configuration, under version control) is the only price list: entries keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`) replace agentgateway's built-in price for each model they name, and give self-hosted models their prices. The companion service charges exactly the cost agentgateway reports and keeps no prices of its own, so there is nothing to keep in step. agentgateway reloads its configuration while running, so a price changes without a restart (tested). |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, model groups and models refused for having no price), on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
-| KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
+| Model groups | Which server group serves each model is data in Postgres, changed through the admin API; every companion instance reads it every second, so a change routes requests within about a second, without a restart (tested). The settings file seeds it at the first start only. |
 | Cedar decisions for MCP tools | The companion service checks each stateless request through `mcpGuardrails`. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each decision. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
@@ -205,11 +206,11 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    API-key callers have no token to exchange, so their requests to such servers are refused.
 5. After the response, agentgateway reports the request; the access log copies the request id from
    the header. The companion service charges the cost to every budget that applies and links it to
-   the audit records by that id. For chat and embeddings the cost
-   comes from the report; KServe inference calls carry no cost in the report, so the companion
-   service charges the model's price per request from our price list when the report shows the
-   call succeeded (tested end to end). KServe metadata, readiness, and health calls are checked but
-   not charged (tested end to end).
+   the audit records by that id. The cost is exactly the one the report gives, for every API; the
+   companion service has no prices of its own. KServe calls carry no cost in the report, because
+   agentgateway passes them through without reading them, so they are checked but not charged
+   ([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156); tested
+   end to end).
 
 ## Budgets
 
@@ -231,7 +232,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   (tested end to end). After that the database holds the budgets: admins change them in
   [the admin interface](#paths-around-the-checks), and later starts ignore the settings' budgets,
   so they neither overwrite a change nor add back a budget an admin removed. Budgets can be exported to a file and imported
-  again. Prices are not managed there; they stay a reviewed file.
+  again. Prices are not managed there; they live in agentgateway's reviewed configuration.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
   does not depend on the request's content (the gateway check reads the model and any billing units). Budgets are therefore approximate: a caller can go over by the cost of their requests
@@ -241,53 +242,42 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   their requests (measured in [the ledger prototype](ledger-prototype.md#overspend-at-a-limit):
   50 concurrent one-second requests went over by exactly those 50). A lost report is found when
   the ledger is compared with agentgateway's cost metric, which raises an alert.
-- **Prices.** Our price list overrides agentgateway's built-in prices by provider and model name
-  (the `custom` provider is looked up as `custom`, `openAI` as `openai`); both checks refuse
-  models missing the required rate from a configured list. Reports give the cost as text, such as `"0.025"`, and the charge is
-  exactly that cost (tested end to end with a model whose built-in price ours replaces).
-  - **One file, copied into agentgateway by hand.** agentgateway accepts custom prices only in its
-    own configuration (`config.modelCatalog`: a catalog written inline, a JSON text, or a JSON
-    file it watches; a missing file is silently skipped). The price list is our own TOML file
-    instead, because it will also hold prices agentgateway cannot apply (KServe inference), and
-    its token prices are written into the configuration as one inline catalog, which must hold
-    exactly the list's token prices; nothing compares them, so keep them equal by hand. Each rate
-    given replaces agentgateway's built-in rate; a rate left out keeps the built-in one, so the
-    list requires input and output rates. agentgateway also keeps a built-in model's price tiers
-    (other rates above a context length or for a service tier such as `priority`; 326 of its
-    1,141 built-in models have some) under an entry that sets only rates, so each entry also
-    carries tiers with empty rates for every service tier, which replace the built-in ones and
-    change nothing; keep them on every entry (tested on 1.8.1: a reply served at the `priority`
-    tier is charged at our rate only with them).
-  - **Price versions.** Each decision records the price file's SHA-256 digest in `price_version`. Locally calculated audio and image charges use the price list in effect when the completion report arrives. Older image approvals without size or quality keep their recorded rate and gateway version. Other charges use the last allowed server version.
-  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. To lift a refusal, add the missing rate and restart (see the companion README's price notes). If the list already had the price, the refusal for that model and price kind stays after a restart until its row (`model` and `price_kind`) is deleted from `unpriced_models`; delete it before restarting, since a running instance never drops a refusal it has read.
-  - **Before dispatch**, a configured list must cover the required unit. KServe requires a per-request price, transcription requires a per-minute rate, speech requires a per-character rate, and images require either a matching image table entry or token pricing. Other model requests require token pricing. Checks confirm that pricing is available without estimating spend.
-  - **Transcription.** Set `per_audio_minute` in each `[tokens.<provider>.<model>]` entry and `rates.perAudioMinute` in agentgateway's `modelCatalog`. Each provider can have a different rate. A successful response with a positive reported cost uses that cost. When the cost is zero or missing, the service needs a reported duration and a rate for `gen_ai.provider.name`. Without a provider match, the service uses a rate only if all entries for the model agree.
-  - **Images.** The gateway records size, quality, and count. On success, the companion uses the current image rate or the reported token cost. A report with positive token counts and a cost takes precedence over local pricing. An incomplete report alone cannot disable a model, but a confirmed missing provider price can still block future token-billed image calls.
-  - **Speech.** For the `speech` action, the service records the Unicode scalar count and applies the current `[speech.<model>]` character rate on success. Failed calls are free. Missing reports can leave work uncharged. No media path reserves funds.
-
-  - **KServe prices** are a table of their own in the same file, `[inference.<model>]
-    per_request = "0.000001"`, in dollars per inference call, which is not copied into
-    agentgateway. A model is priced by tokens or per request, never both.
-    agentgateway passes KServe calls through unchanged and reads no token counts, so its access
-    log record of the call carries no cost; it does carry the request id, the path (`url.path`),
-    and the status answered to the caller (`http.response.status_code`) (tested on 1.8.1). The
-    companion service takes that record as the sign that the call finished: a record for an
-    inference path (`/v2/models/{name}[/versions/{version}]/infer`) with a 2xx status is charged
-    the model's price per request, if the request's gateway check recorded the action `infer`
-    and a server check allowed an attempt, in the same transaction and with the same rules as a
-    reported cost (once per request, to the budgets the last allowed server check read). A call
-    that failed, including one that failed in every server group, and the metadata, readiness,
-    and health paths are not charged. A successful call of a model the list has no price per
-    request for is handled like a model without a price: it is refused from then on. The price
-    is the one in the list the service runs with when the record arrives, so a request checked
-    just before a restart with a new price is charged the new one. Each charge records where its
-    cost came from (`charges.price_source`: `cost_report` or `price_list`); agentgateway's cost
-    metric does not count KServe calls, so the reconciliation below compares only `cost_report`
-    charges (tested end to end, and in `companion::charging`). agentgateway exposes no counter
-    of KServe calls or their cost at all, so KServe charges are outside the reconciliation: a
-    KServe call whose access log record is lost is neither charged nor detected. The collector's
-    disk-backed queue, which keeps records through restarts and retries them until the companion
-    service accepts them, is the guard against such losses.
+- **Prices.** agentgateway's model catalog is the only price list. An entry overrides
+  agentgateway's built-in price by provider and model name (the `custom` provider is looked up as
+  `custom`, `openAI` as `openai`), and every self-hosted model needs one. Reports give the cost as
+  text, such as `"0.025"`, and the charge is exactly that cost (tested end to end with a model
+  whose built-in price an entry replaces). agentgateway reloads its configuration file while
+  running when it is written in place, so a price added or changed there applies to the next
+  request, with no restart anywhere (tested against the pinned image, and end to end).
+  - **Tiers.** Each rate given replaces agentgateway's built-in rate; a rate left out keeps the
+    built-in one. agentgateway also keeps a built-in model's price tiers (other rates above a
+    context length or for a service tier such as `priority`; 326 of its 1,141 built-in models
+    have some) under an entry that sets only rates, so each entry also carries tiers with empty
+    rates for every service tier, which replace the built-in ones and change nothing; keep them on
+    every entry (tested on 1.8.1: a reply served at the `priority` tier is charged at the entry's
+    rate only with them).
+  - **Models without a price.** agentgateway reports a model it has no price for with its usage
+    but no cost, and one whose rate for what was used is missing (audio without a per-minute rate,
+    for example) at a cost of zero. A report with usage (tokens or seconds of audio above zero)
+    and no cost, or a cost of exactly zero, makes the companion record the model in
+    `unpriced_models`, log an error, and count it in `companion_unpriced_model_reports_total`;
+    from then on both checks refuse the model with 403 (`model_not_priced`), for every API. A
+    refusal is keyed by the model name only. Every instance reads the table every second and
+    replaces what it held, so a refusal added or lifted anywhere applies everywhere within about a
+    second. A cost of zero is not a price, so every model's rates must make its cost above zero;
+    a deliberately free model is not supported. A report with no usage and no cost above zero
+    charges nothing and refuses nothing.
+  - **Lifting a refusal.** An admin gives the model a price in agentgateway's configuration, then
+    lifts the refusal through the admin API; no restart. A report still queued in the collector
+    from before the lift cannot refuse the model again: while it was refused its requests were
+    refused at the gateway check, so such a report belongs to a request checked before the lift.
+    The lift records the newest audit log record at that moment, a report refuses the model again
+    only if its request's gateway check was recorded after it, and recording and lifting take the
+    same per-model lock (tested in `companion::unpriced`).
+  - **Calls agentgateway cannot price** are not charged: KServe inference, which agentgateway
+    passes through without reading, and speech or images it reports without usage. Charging them
+    is [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156). The
+    realtime relay, which priced sessions itself, is removed until then.
 - **Reconciliation.** The companion service reads `agentgateway_gen_ai_client_cost_usd_total`
   from every agentgateway instance (its metrics port, 15020, on the private network) at a fixed
   interval and records how much it grew in each interval. Both sides are dated by completion: the
@@ -296,7 +286,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   day by default) with the charges recorded in them, so many small losses add up and newer,
   correctly charged traffic does not hide them. A positive total (shortfall) means lost reports; a
   negative one (excess) a report charged more than once. A total beyond the tolerance ($0.01 by
-  default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an error. An
+  default) for the settling time sets `companion_reconciliation_alert` to 1 and logs an error.
+  With agentgateway's catalog the only price source, the two sides can only disagree when reports
+  are lost or charged twice, which is what this detects. An
   interval in which a gateway restarted (a counter series went down or disappeared; agentgateway
   exposes no process start time) is left out on both sides. The remaining limit: up to one report
   delay's worth of traffic can be on one side only at the edges of the compared time, so the
@@ -313,16 +305,16 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   database write every 5 seconds. Pull request 4314, which proposed sharing one budget across keys,
   was closed without merging. Because of this, the companion service maintains its own ledger.
 - **Models without a price are not charged** against a dollar budget (agentgateway issue 4143; the
-  documentation now states this). The companion service refuses missing rates from the first request with a
-  configured list and still checks for missing costs in reports, as described in [Budgets](#budgets).
+  documentation now states this). The companion service refuses such a model after its first
+  report without a cost, as described in [Budgets](#budgets).
 - **Logs and OpenTelemetry exports can drop entries** under load, and a disk-backed collector queue
   can deliver a report more than once. agentgateway does not resend an OTLP export that failed
   (tested in [the ledger prototype](ledger-prototype.md#postgres-restart-under-load)), so cost
   reports go through an OpenTelemetry Collector with a disk-backed queue. The companion service
   writes the audit log itself; the ledger ignores duplicate reports and reconciles against
   agentgateway's cost metric.
-- **Cost reports carry our prices** (tested). A price in our list, applied as a
-  `config.modelCatalog` entry without `metadata`, replaces agentgateway's built-in price for that
+- **Cost reports carry the catalog's prices** (tested). A `config.modelCatalog` entry without
+  `metadata` replaces agentgateway's built-in price for that
   provider and model name. The cost appears as `agw.ai.usage.cost.total` in the access log and its
   OpenTelemetry export (written as text, such as `"0.025"`) and in the
   `agentgateway_gen_ai_client_cost_usd_total` metric, which the ledger is compared with. A model
@@ -449,15 +441,18 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     it) is priced at the input and output token rates, image tokens included. agentgateway's
     price list has no per-image rate.
   - **Speech**: the reply is audio with no usage, so agentgateway reports a cost of zero even for
-    a priced model. Speech can only be priced by counting the input text.
+    a priced model. Speech can only be priced by counting the input text, which the companion
+    does not do, so speech is not charged (no usage, so the model is not refused either).
   - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
     does) is priced per minute of audio (`rates.perAudioMinute`); for a model with token rates
-    but no minute rate it is reported with a cost of zero rather than none.
+    but no minute rate it is reported with a cost of zero rather than none, which the companion
+    treats as no price.
   - **Realtime** over WebSocket: the upgrade passes through with the model in the query string,
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
     writes the session's one record when the connection closes, so a session with several
-    responses is under-reported, and nothing is reported while it runs. The example routes realtime directly to the companion to charge each response as it arrives.
+    responses is under-reported, and nothing is reported while it runs. The deployment therefore
+    refuses realtime: the companion refuses every upgrade request.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first and follows
@@ -625,7 +620,7 @@ ever come from the route check, because the group routes match any path under `/
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
 - A request to any path other than those and the model APIs the policies have an action for
-  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, realtime, image generation and editing, and KServe's inference, model metadata,
+  (chat completions, the Responses API, embeddings, Anthropic messages, speech, transcription, image generation and editing, and KServe's inference, model metadata,
   and readiness paths) is refused with 404, whatever model it names. The group routes match any
   path under `/v1/` or `/v2/`, and agentgateway reads a path missing from `policies.ai.routes` as
   a chat completion, so without this rule other APIs would reach a server group (tested; see
@@ -682,19 +677,16 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 - **Chat completions, embeddings, and KServe inference.** Sign-in, then the gateway check
   (Cedar), then the server check before every attempt (Cedar and budgets)
   (`compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed`,
-  `compose::kserve::kserve_models_are_checked_fail_over_and_are_charged_per_request`). Chat and
-  embedding calls are charged their reported cost, and successful KServe inference calls their
-  price per request (see [Budgets](#budgets)).
-- **Realtime.** The companion accepts a WebSocket at /v1/realtime after sign-in,
-  Cedar decisions for the gateway and server, and a budget check. It charges each
-  completed response and enforces the session deadline (compose::realtime).
+  `compose::kserve::kserve_models_are_checked_fail_over_and_are_not_charged`). Chat and
+  embedding calls are charged their reported cost; KServe inference calls are not charged, because
+  agentgateway reports no cost for them (see [Budgets](#budgets)).
 - **Images.** JSON generation at /v1/images/generations and multipart editing at
   /v1/images/edits require sign-in, Cedar approval at both checks and remaining budget.
-  Successful responses use the configured per-image rate or reported token cost
-  (compose::images).
+  They are charged the cost agentgateway reports (compose::images).
 - **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
   sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
-  server check. Successful speech is billed by input characters. Transcription uses the reported cost, or calculates the charge from the reported duration when the report arrives (`compose::audio`).
+  server check. They are charged the cost agentgateway reports; a model reported with usage at a
+  cost of zero is refused after its first call (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions
@@ -753,7 +745,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   checks this; it is a rule for reviewing configuration changes.
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
-  service reserves WebSocket for its [realtime relay](../crates/companion/README.md#realtime-sessions). Other paths refuse upgrades with 400
+  service refuses upgrades on every path with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** Never configure a missing body size limit
@@ -784,12 +776,12 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   sign-in of their own: a check request carries the identity agentgateway verified, and a cost
   report charges budgets. In the Compose stack they listen on every interface of the companion's
   container, and the containers sharing a network with it are agentgateway, the collector and
-  Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`);
-  the trusted realtime test fixture also shares the internal network `realtime-private`. It must be trusted like the gateway. The ordinary model servers cannot reach them (`compose::` stack test). Anything that can reach them
+  Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`).
+  The ordinary model servers cannot reach them (`compose::` stack test). Anything that can reach them
   must be trusted like the gateway itself.
 - **The admin interface from the containers beside the companion service.** In the Compose
   stack the admin port (9200) listens on every interface of the companion's container, so
-  agentgateway, the collector, Keycloak, Postgres, the realtime fixture and the Cedar policy service can open
+  agentgateway, the collector, Keycloak, Postgres and the Cedar policy service can open
   connections to it directly, not only through the port published on 127.0.0.1. Restricting
   the listener to one network would need a fixed address on that network, which Compose can
   only give with a fixed subnet that may collide with the host's own networks, so it is not
@@ -797,8 +789,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   without one from another container gets 401 (`compose::admin` stack test). Keep the admin
   port off networks shared with anything not trusted to try tokens against it.
 - **Changing the configuration agentgateway loads.** agentgateway loads its configuration file
-  directly, mounted read-only, and may reload it when it is written in place (if file-change
-  notifications reach the container), so an edit can take effect before anyone restarts it. Anyone who can write that file on the host can change what
+  directly, mounted read-only, and reloads it when it is written in place (if file-change
+  notifications reach the container), so an edit takes effect within seconds. The file also holds
+  every price. Anyone who can write that file on the host can change what
   agentgateway enforces, so keep it under version control and review every change.
 - **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
   path to a model, but its admin console can change which roles and teams a user's token claims.
