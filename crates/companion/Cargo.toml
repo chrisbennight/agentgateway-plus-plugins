@@ -9,9 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 multer = "3.1.0"
 deadpool-postgres = "0.15.0"
@@ -46,8 +44,6 @@ http-body-util = "0.1.5"
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "tls12", "ring", "rustls-platform-verifier"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-# Our price list.
-price-list = { path = "../price-list" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Checksums of applied migrations.

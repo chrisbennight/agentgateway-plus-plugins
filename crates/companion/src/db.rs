@@ -97,6 +97,48 @@ pub async fn wait_until_reachable(pool: &Pool, limit: Duration) -> Result<(), Er
     }
 }
 
+/// Calls `read` every `every` until `stop` resolves, to keep what the service holds in memory
+/// in step with the database (such as model groups and the models refused for having no price).
+/// A failed read keeps what is held, and is logged once until a read succeeds again; `what`
+/// names what is read, for the log.
+pub async fn keep_reading<F, Fut>(
+    what: &str,
+    every: Duration,
+    stop: impl std::future::Future<Output = ()>,
+    mut read: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Error>>,
+{
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = false;
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stop => return,
+            _ = ticks.tick() => {}
+        }
+        match read().await {
+            Ok(()) if failing => {
+                failing = false;
+                tracing::info!(what, "reading works again");
+            }
+            Ok(()) => {}
+            Err(error) if !failing => {
+                failing = true;
+                tracing::warn!(
+                    what,
+                    error = %describe_any(&error),
+                    "could not read; keeping what was read before"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// A description of a database error that is safe to log: the SQLSTATE code and a fixed category
 /// for its class. Postgres's own message, detail, and hint are never included, because they can
 /// quote the values of a row or the bytes Postgres refused.

@@ -1,0 +1,187 @@
+//! Models refused because agentgateway has no price for them.
+//!
+//! agentgateway's model catalog is the only source of prices: the service charges exactly the
+//! cost agentgateway reports (see [`crate::charging`]), and a cost of zero is a valid price for a
+//! free model. A model missing from the catalog is answered and reported with its token counts
+//! but no cost at all, so nothing can be charged:
+//!
+//! - the model is recorded in the `unpriced_models` table, an error is logged and counted
+//!   (`companion_unpriced_model_reports_total`), and every check refuses the model from then on.
+//!   Each instance reads the whole table every [`REFRESH_EVERY`] and replaces what it held, so a
+//!   refusal added or lifted at any instance applies at all of them within about a second.
+//! - An administrator lifts the refusal through the admin interface once agentgateway's
+//!   configuration gives the model a price (agentgateway reloads it while running). No restart is
+//!   needed anywhere. A report of a request answered before the price was added can still arrive
+//!   after the lift and refuse the model again; the administrator then lifts it again.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use deadpool_postgres::Pool;
+
+use crate::Error;
+use crate::check::pipeline::Refusal;
+use crate::metrics::{Metrics, ModelLabels};
+
+/// How often each instance reads the models refused for having no price.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
+
+/// The models refused for having no price, as last read.
+#[derive(Debug, Default)]
+pub struct Unpriced {
+    models: RwLock<Arc<BTreeSet<String>>>,
+}
+
+impl Unpriced {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The refusal of `model`, if a report showed agentgateway has no price for it.
+    pub fn refusal(&self, model: &str) -> Option<Refusal> {
+        self.current().contains(model).then(|| {
+            Refusal::new(
+                403,
+                "model_not_priced",
+                "This model has no price, so its use cannot be charged to a budget. It is \
+                 refused until an administrator adds its price.",
+                "a cost report showed the model has no price",
+            )
+        })
+    }
+
+    fn current(&self) -> Arc<BTreeSet<String>> {
+        // A poisoned lock means a panic while swapping in a new set; the old one is still valid.
+        self.models
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn update(&self, metrics: &Metrics, change: impl FnOnce(&mut BTreeSet<String>)) {
+        let mut held = self
+            .models
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut models = (**held).clone();
+        change(&mut models);
+        metrics
+            .unpriced_models
+            .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
+        *held = Arc::new(models);
+    }
+
+    /// Reads the models refused for having no price, which any instance may have added or an
+    /// admin lifted, and replaces those held.
+    pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
+        let client = pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT DISTINCT model FROM unpriced_models WHERE price_kind = 'tokens'",
+                &[],
+            )
+            .await?;
+        let read = rows
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<BTreeSet<String>, _>>()?;
+        self.update(metrics, |models| *models = read);
+        Ok(())
+    }
+
+    /// Reads the refused models every [`REFRESH_EVERY`] until `stop` resolves. A failed read
+    /// keeps the models already known and is logged once until a read succeeds again.
+    pub async fn keep_refreshed(
+        self: Arc<Self>,
+        pool: Pool,
+        metrics: Arc<Metrics>,
+        stop: impl std::future::Future<Output = ()>,
+    ) {
+        crate::db::keep_reading("the models without a price", REFRESH_EVERY, stop, || {
+            self.refresh(&pool, &metrics)
+        })
+        .await;
+    }
+
+    /// Records the models that reports showed have no price, so that every instance refuses
+    /// them. Returns once the records are durable; an error means they may not be, and the
+    /// reports should be sent again.
+    pub async fn record(
+        &self,
+        pool: &Pool,
+        reports: &[UnpricedReport],
+        metrics: &Metrics,
+    ) -> Result<(), Error> {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        for report in reports {
+            metrics
+                .unpriced_reports
+                .get_or_create(&ModelLabels {
+                    model: report.model.clone(),
+                })
+                .inc();
+        }
+        let models: Vec<&str> = reports.iter().map(|r| r.model.as_str()).collect();
+        let request_ids: Vec<&str> = reports.iter().map(|r| r.request_id.as_str()).collect();
+        let client = pool.get().await?;
+        let added: BTreeSet<String> = client
+            .query(
+                "INSERT INTO unpriced_models (model, price_kind, request_id)
+                 SELECT DISTINCT ON (model) model, 'tokens', request_id
+                 FROM unnest($1::text[], $2::text[]) AS t(model, request_id)
+                 ORDER BY model
+                 ON CONFLICT (model, price_kind) DO NOTHING
+                 RETURNING model",
+                &[&models, &request_ids],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?;
+        for model in &added {
+            tracing::error!(
+                model,
+                "agentgateway has no price for this model, so it charged nothing for the \
+                 request; the model is refused from now on. Give it a price in agentgateway's \
+                 modelCatalog, then lift the refusal in the admin interface (see \"Models \
+                 without a price\" in the companion README)"
+            );
+        }
+        self.update(metrics, |held| {
+            held.extend(models.iter().map(|model| (*model).to_owned()));
+        });
+        Ok(())
+    }
+}
+
+/// A report showing a model has no price: token counts but no cost. It names the model its
+/// gateway check recorded, and the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpricedReport {
+    pub model: String,
+    pub request_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_models_found_without_a_price_are_refused_and_a_refresh_replaces_them() {
+        let unpriced = Unpriced::new();
+        let metrics = Metrics::default();
+        assert_eq!(unpriced.refusal("model-a"), None);
+        unpriced.update(&metrics, |held| {
+            held.insert("model-a".to_owned());
+        });
+        let refusal = unpriced.refusal("model-a").expect("refused");
+        assert_eq!(refusal.status, 403);
+        assert_eq!(refusal.body["error"]["type"], "model_not_priced");
+        assert_eq!(unpriced.refusal("model-b"), None);
+        unpriced.update(&metrics, BTreeSet::clear);
+        assert_eq!(unpriced.refusal("model-a"), None);
+    }
+}

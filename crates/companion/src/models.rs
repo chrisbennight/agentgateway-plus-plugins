@@ -25,6 +25,7 @@
 //! so there is nothing to ask the policy service about; the gateway check has already required
 //! sign-in and refused blocked callers, and recorded the request.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::Pool;
@@ -37,6 +38,7 @@ use crate::check::pipeline::{AuditRecord, Refusal};
 use crate::check::policy::{
     ConfiguredPolicy, LIST_ACTION, LIST_MODELS_ACTION, Listing, SERVER_STATUS_ACTION,
 };
+use crate::groups::{Groups, ModelGroups};
 use crate::is_request_id;
 
 /// The audit record point of a model list decision.
@@ -47,12 +49,12 @@ pub const LIST_POINT: &str = "list";
 /// gateway to this service and a difference between the clocks of this service's instances.
 pub const CLAIM_WINDOW: Duration = Duration::from_secs(10);
 
-/// What the model list needs: the database to find callers in, every model with its group, the
-/// policy, and the audit log.
+/// What the model list needs: the database to find callers in, the model groups, the policy, and
+/// the audit log.
 pub struct ModelList {
     pool: Pool,
-    /// Every model and its group, sorted by model name.
-    models: Vec<(String, String)>,
+    /// Every model and its group, as held now (see [`crate::groups`]).
+    groups: Arc<ModelGroups>,
     policy: ConfiguredPolicy,
     audit: AuditLog,
 }
@@ -79,23 +81,22 @@ enum Claim {
 
 /// What was decided, before the records are written.
 enum Decision {
-    Listed(Listing),
+    /// The policy's answer, and the groups it was asked about.
+    Listed(Listing, Arc<Groups>),
     Refused(Refusal),
 }
 
 impl ModelList {
-    /// `models` maps each model to its group, as [`crate::config::Config::model_routes`] does.
+    /// The list shows the models of `groups` as they are when it is asked for.
     pub fn new(
         pool: Pool,
-        models: impl IntoIterator<Item = (String, String)>,
+        groups: Arc<ModelGroups>,
         policy: ConfiguredPolicy,
         audit: AuditLog,
     ) -> Self {
-        let mut models: Vec<(String, String)> = models.into_iter().collect();
-        models.sort();
         Self {
             pool,
-            models,
+            groups,
             policy,
             audit,
         }
@@ -122,9 +123,9 @@ impl ModelList {
         };
         let request_id = record.request_id.clone();
         let (answer, records) = match decision {
-            Decision::Listed(listing) => {
-                let records = self
-                    .models
+            Decision::Listed(listing, groups) => {
+                let records = groups
+                    .models()
                     .iter()
                     .zip(listing.allowed.iter().zip(listing.reasons))
                     .map(|((model, group), (shown, reason))| AuditRecord {
@@ -145,7 +146,8 @@ impl ModelList {
                     })
                     .collect();
                 let body = list_body(
-                    self.models
+                    groups
+                        .models()
                         .iter()
                         .zip(&listing.allowed)
                         .filter(|(_, shown)| **shown)
@@ -228,12 +230,13 @@ impl ModelList {
                 .push(("allow".to_owned(), "GET, HEAD".to_owned()));
             return Ok(Decision::Refused(refusal));
         }
+        let groups = self.groups.current();
         let listing = self
             .policy
-            .list(&caller, &self.models)
+            .list(&caller, groups.models())
             .await
             .map_err(|error| ("policy", error))?;
-        Ok(Decision::Listed(listing))
+        Ok(Decision::Listed(listing, groups))
     }
 
     /// Admits a request to one of KServe's server-level paths if its gateway check allowed it:

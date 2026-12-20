@@ -14,7 +14,7 @@ use crate::check::input::Point;
 use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
-use crate::prices::{PriceKind, Prices};
+use crate::unpriced::Unpriced;
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,10 +281,8 @@ pub async fn budgets_for(
 /// organization must have money left. The gateway check reads no budgets; it chooses where the
 /// request goes, and each attempt is checked on its own.
 ///
-/// Both checks first refuse a model whose use cannot be charged with the kind of price the
-/// request needs (per request for KServe paths, by tokens otherwise): one a report showed has no
-/// such price, and one the configured price list does not price that way (see
-/// [`crate::prices`]).
+/// Both checks first refuse a model whose use cannot be charged: one a cost report showed
+/// agentgateway has no price for (see [`crate::unpriced`]).
 ///
 /// Budgets are checked first and charged after the response, from cost reports, so a caller can
 /// go over by the cost of requests not yet charged when the budget ran out. The ids of the
@@ -294,7 +292,7 @@ pub async fn budgets_for(
 pub struct LedgerBudgets {
     pub pool: Pool,
     pub zone: Zone,
-    pub prices: Arc<Prices>,
+    pub unpriced: Arc<Unpriced>,
 }
 
 impl BudgetStage for LedgerBudgets {
@@ -304,18 +302,7 @@ impl BudgetStage for LedgerBudgets {
         target: &Target<'_>,
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
-        let kind = PriceKind::for_path(target.path);
-        let refusal = target.model.and_then(|model| {
-            if matches!(target.path, "/v1/images/generations" | "/v1/images/edits") {
-                self.prices
-                    .check_image(model, target.image)
-                    .err()
-                    .map(|e| *e)
-            } else {
-                self.prices.refusal(model, kind)
-            }
-        });
-        if let Some(refusal) = refusal {
+        if let Some(refusal) = target.model.and_then(|model| self.unpriced.refusal(model)) {
             return Ok(BudgetDecision {
                 verdict: Verdict::Refuse(refusal),
                 budget_ids: None,
@@ -377,40 +364,11 @@ pub fn used_up(budget: &BudgetState, now: i64, zone: &Zone) -> Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub request_id: String,
+    /// The cost agentgateway reported, in nano-dollars.
     pub cost_nanos: i64,
     /// The token counts the report gives, if any.
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
-    /// The provider named in a media completion, if present.
-    pub provider: Option<String>,
-    /// Where the cost comes from.
-    pub source: PriceSource,
-}
-
-/// Where a charge's cost comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PriceSource {
-    /// The cost agentgateway reported, which its cost metric also counts.
-    #[default]
-    CostReport,
-    /// A positive cost reported for a successful transcription.
-    Transcription,
-    /// A successful image response with reported token usage.
-    Image,
-    /// A price per request from our price list, for a call agentgateway reports no cost for
-    /// (KServe inference). agentgateway's cost metric does not count it, so the comparison with
-    /// that metric leaves it out.
-    PriceList,
-}
-
-impl PriceSource {
-    /// The name stored in `charges.price_source`.
-    pub fn stored(self) -> &'static str {
-        match self {
-            Self::Image | Self::Transcription | Self::CostReport => "cost_report",
-            Self::PriceList => "price_list",
-        }
-    }
 }
 
 /// What happened to a batch of cost reports.
@@ -447,44 +405,30 @@ struct NewCharge {
     budget_ids: Vec<i64>,
 }
 
-/// The charge's first statement: for request ids `$1` with costs `$2` from the price sources
-/// `$3`, find each request's gateway allow and its last server allow, insert a `charges` row for
-/// those not yet charged, using the completion list version $4 for local media, and return
-/// every matched request with whom it is charged to, its model, the budgets its server check
-/// recorded, and whether it was charged now.
+/// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
+/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, and
+/// return every matched request with whom it is charged to, its model, the budgets its server
+/// check recorded, and whether it was charged now.
 pub const CHARGE_INSERT: &str = "WITH input AS (
-                 SELECT * FROM unnest($1::text[], $2::bigint[], $3::text[])
-                     AS t(request_id, cost_nanos, price_source)
+                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
              ),
              matched AS (
-                 SELECT i.request_id, i.cost_nanos,
-                        CASE WHEN i.price_source IN ('transcription','image') THEN 'cost_report' ELSE i.price_source END AS price_source, a.recorded_at, a.user_id,
-                        a.team_id, a.org_id, a.model, s.budget_ids,
-                        CASE WHEN i.price_source = 'price_list' AND a.image_rate_nanos IS NOT NULL THEN a.price_version
-                             WHEN i.price_source = 'price_list' AND a.action IN ('speech','transcribe','generate_image','edit_image') THEN $4::text
-                             ELSE s.price_version END AS price_version
+                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id,
+                        a.org_id, a.model, s.budget_ids
                  FROM input i
                  JOIN audit_log a
-                   ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
-                  AND CASE WHEN a.action = 'realtime'
-                      THEN EXISTS (SELECT FROM realtime_sessions r WHERE r.request_id=a.request_id) AND i.price_source = 'price_list' AND strpos(i.request_id, ':') > 0
-                      ELSE a.request_id = i.request_id END
-                  AND CASE WHEN a.action = 'speech' THEN i.price_source = 'price_list'
-                           WHEN a.action = 'transcribe' THEN i.price_source IN ('price_list','transcription')
-                           WHEN a.action IN ('generate_image','edit_image') THEN i.price_source IN ('image','price_list')
-                           ELSE i.price_source NOT IN ('transcription','image') END
+                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
                  -- The last attempt allowed is the one whose answer was reported. No allowed
                  -- attempt means no model answered, so nothing can be charged.
                  JOIN LATERAL (
-                     SELECT budget_ids, price_version FROM audit_log
+                     SELECT budget_ids FROM audit_log
                      WHERE request_id = a.request_id AND point = 'server' AND allowed
                      ORDER BY id DESC LIMIT 1
                  ) s ON true
              ),
              inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at, price_version,
-                                      price_source)
-                 SELECT request_id, cost_nanos, recorded_at, price_version, price_source
+                 INSERT INTO charges (request_id, cost_nanos, started_at)
+                 SELECT request_id, cost_nanos, recorded_at
                  FROM matched
                  -- Overlapping batches insert in the same order, so they cannot deadlock.
                  ORDER BY request_id
@@ -511,32 +455,13 @@ pub const CHARGE_INSERT: &str = "WITH input AS (
 /// code cannot read is skipped (its owner's checks are refused on the same budget), and a report
 /// whose request cannot be charged to anyone is counted as unmatched.
 pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<ChargeOutcome, Error> {
-    charge_with_version(pool, reports, zone, None).await
-}
-
-pub(crate) async fn charge_with_version(
-    pool: &Pool,
-    reports: &[Report],
-    zone: &Zone,
-    media_version: Option<&str>,
-) -> Result<ChargeOutcome, Error> {
     let (distinct, within_batch_duplicates) = distinct_reports(reports);
     let request_ids: Vec<&str> = distinct.keys().copied().collect();
     let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
-    let sources: Vec<&str> = distinct
-        .values()
-        .map(|report| match report.source {
-            PriceSource::Transcription => "transcription",
-            PriceSource::Image => "image",
-            source => source.stored(),
-        })
-        .collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
     let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
-    let rows = transaction
-        .query(&insert, &[&request_ids, &costs, &sources, &media_version])
-        .await?;
+    let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
     let mut new_charges = Vec::new();
     let mut outcome = ChargeOutcome {
         duplicates: within_batch_duplicates,
@@ -692,34 +617,25 @@ fn usage_additions(
 }
 
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
-/// check allowed, and the price list version its last allowed server check recorded.
+/// check allowed, and whether it is charged.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            s.price_version, a.action, a.input_characters, a.image_size, a.image_quality, a.image_count, a.image_rate_nanos,
+            a.action,
             EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
      FROM audit_log a
-     JOIN LATERAL (
-         SELECT price_version FROM audit_log
-         WHERE request_id = a.request_id AND point = 'server' AND allowed
-         ORDER BY id DESC LIMIT 1
-     ) s ON true
-     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed";
+     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
+       AND EXISTS (
+           SELECT FROM audit_log s
+           WHERE s.request_id = a.request_id AND s.point = 'server' AND s.allowed
+       )";
 
 /// Who made a request, for which model, and what it asked to do (its policy action), as its
-/// gateway allow recorded them, and the price list version its last allowed server check
-/// recorded.
+/// gateway allow recorded them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
-    /// Legacy approvals have a unit rate but no size or quality.
-    pub legacy_image_rate: Option<i64>,
-    pub image_size: Option<String>,
-    pub image_quality: Option<String>,
-    pub image_count: Option<i64>,
-    pub charged: bool,
-    pub input_characters: Option<i64>,
     pub owners: Owners,
     pub model: Option<String>,
     pub action: Option<String>,
-    pub price_version: Option<String>,
+    pub charged: bool,
 }
 
 /// The caller of each request, by request id; only for requests a server check allowed, as for
@@ -734,20 +650,14 @@ pub async fn callers_of(
     let mut callers = HashMap::with_capacity(rows.len());
     for row in &rows {
         let caller = RequestCaller {
-            charged: row.try_get("charged")?,
             owners: Owners {
                 user: row.try_get(1)?,
                 team: row.try_get(2)?,
                 org: row.try_get(3)?,
             },
             model: row.try_get(4)?,
-            price_version: row.try_get(5)?,
-            action: row.try_get(6)?,
-            input_characters: row.try_get(7)?,
-            image_size: row.try_get(8)?,
-            image_quality: row.try_get(9)?,
-            image_count: row.try_get(10)?,
-            legacy_image_rate: row.try_get(11)?,
+            action: row.try_get(5)?,
+            charged: row.try_get("charged")?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);
     }

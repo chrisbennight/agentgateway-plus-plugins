@@ -107,36 +107,11 @@ where
         } else {
             Ok(upload)
         };
-        let mut outcome = self
+        let outcome = self
             .pipeline
             .check_request(&input, SystemTime::now(), upload)
             .await;
         self.record_check(&input, &outcome, started);
-        // Realtime has one fixed upstream. Run its server check here, before the
-        // exact route hands the socket to the companion. Never select an AI route.
-        if input.path == "/v1/realtime"
-            && input.point == crate::check::input::Point::Gateway
-            && let Answer::Allow { set, remove } = &mut outcome.answer
-        {
-            set.retain(|(key, _)| key != crate::MODEL_GROUP_HEADER);
-            remove.push(crate::MODEL_GROUP_HEADER.to_owned());
-            let mut server = input.clone();
-            server.point = crate::check::input::Point::Server {
-                label: "realtime".into(),
-            };
-            server.upgrade = false;
-            server.routed_model = server.model.clone();
-            server.request_id = set
-                .iter()
-                .find(|(key, _)| key == crate::REQUEST_ID_HEADER)
-                .map(|(_, value)| value.clone());
-            let server_started = Instant::now();
-            let checked = self.pipeline.check(&server, SystemTime::now()).await;
-            self.record_check(&server, &checked, server_started);
-            if matches!(checked.answer, Answer::Refuse(_)) {
-                outcome = checked;
-            }
-        }
         Ok(Response::new(match &outcome.answer {
             Answer::Allow { set, remove } => allowed(set, remove),
             Answer::Refuse(refusal) => denied(refusal),

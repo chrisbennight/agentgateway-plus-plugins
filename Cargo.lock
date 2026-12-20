@@ -268,7 +268,6 @@ dependencies = [
  "jsonwebtoken",
  "mock-model-server",
  "opentelemetry-proto",
- "price-list",
  "prost",
  "rcgen",
  "reqwest",
@@ -280,6 +279,8 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tonic",
  "tonic-prost",
+ "tracing",
+ "tracing-subscriber",
  "yaml-rust2",
 ]
 
@@ -567,7 +568,6 @@ dependencies = [
  "deadpool-postgres",
  "envoy-types",
  "form_urlencoded",
- "futures-util",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper-rustls",
@@ -576,7 +576,6 @@ dependencies = [
  "jsonwebtoken",
  "multer",
  "opentelemetry-proto",
- "price-list",
  "prometheus-client",
  "prost",
  "reqwest",
@@ -586,7 +585,6 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-postgres",
- "tokio-tungstenite 0.30.0",
  "toml",
  "tonic",
  "tonic-prost",
@@ -2477,15 +2475,6 @@ dependencies = [
  "arrayvec",
  "typed-arena",
  "unicode-width 0.2.3",
-]
-
-[[package]]
-name = "price-list"
-version = "0.1.0"
-dependencies = [
- "serde",
- "sha2",
- "toml",
 ]
 
 [[package]]

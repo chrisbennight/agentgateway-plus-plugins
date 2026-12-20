@@ -386,14 +386,13 @@ async fn token_exchange_from_the_redacted_raw_token_refuses_the_request() {
 /// Headers describing a request body.
 type Headers = Vec<(&'static str, String)>;
 
-/// What the companion service charges KServe inference calls by. agentgateway passes the calls
-/// through unchanged and reads no token counts, so the access log record it exports for each
-/// request carries no cost and no token counts; it does carry the request id the access log
-/// copies from the header, the path without its query (`url.path`), and the status answered to
-/// the caller (`http.response.status_code`), for inference, metadata, and failed calls alike. The
-/// companion service charges a price per request on a record for an inference path with a 2xx
-/// status. The answers, JSON and binary alike, reach the caller byte for byte as the server sent
-/// them.
+/// What agentgateway reports for KServe calls. It passes the calls through unchanged and reads no
+/// token counts, so the access log record it exports for each request carries no cost and no
+/// token counts; it does carry the request id the access log copies from the header, the path
+/// without its query (`url.path`), and the status answered to the caller
+/// (`http.response.status_code`), for inference, metadata, and failed calls alike. The companion
+/// service charges only costs agentgateway reports, so these calls are not charged. The answers,
+/// JSON and binary alike, reach the caller byte for byte as the server sent them.
 #[tokio::test(flavor = "multi_thread")]
 async fn kserve_access_log_records_carry_the_path_and_status_and_no_cost() {
     const REQUEST_ID_HEADER: &str = "x-agw-plus-request-id";

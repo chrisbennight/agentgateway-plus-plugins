@@ -39,15 +39,20 @@ pub struct Config {
     #[serde(default)]
     pub sign_in: SignIn,
     /// Each server group and the models it serves: `group = ["model", ...]`. A model belongs to
-    /// at most one group.
+    /// at most one group. Read again whenever the settings file changes (see [`crate::groups`]).
     pub model_groups: BTreeMap<String, Vec<String>>,
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
-    /// Our price list, and whether models it does not name are refused (see
-    /// [`crate::prices`]). Without it, records name no price version.
-    pub prices: Option<crate::prices::PriceSettings>,
-    pub realtime: Option<crate::realtime::Settings>,
+    /// Removed: prices come only from agentgateway's `modelCatalog`. Accepted and ignored for one
+    /// release, so instances of the previous release, which still read it, keep their prices
+    /// while every instance is upgraded in turn (see [`Config::ignored_sections`]).
+    #[serde(default)]
+    prices: Option<serde::de::IgnoredAny>,
+    /// Removed: the realtime relay could only be charged from the companion's own prices, which
+    /// are gone. Accepted and ignored for one release, like `prices`.
+    #[serde(default)]
+    realtime: Option<serde::de::IgnoredAny>,
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
@@ -55,6 +60,10 @@ pub struct Config {
     pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
+    /// The file the settings were loaded from, if any: the service reads its model groups again
+    /// when it changes.
+    #[serde(skip)]
+    pub source: Option<std::path::PathBuf>,
 }
 
 /// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
@@ -482,7 +491,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
+        let mut config =
+            Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        config.source = Some(path.to_owned());
+        Ok(config)
     }
 
     /// Parses and checks settings written in TOML.
@@ -709,6 +721,26 @@ impl Config {
         Ok(url)
     }
 
+    /// The removed sections the settings still have, each with what replaced it: they are ignored,
+    /// and the service warns at startup. Remove them once every instance runs this release.
+    pub fn ignored_sections(&self) -> Vec<(&'static str, &'static str)> {
+        let mut ignored = Vec::new();
+        if self.prices.is_some() {
+            ignored.push((
+                "prices",
+                "prices now come only from agentgateway's modelCatalog, and the companion \
+                 charges the cost agentgateway reports",
+            ));
+        }
+        if self.realtime.is_some() {
+            ignored.push((
+                "realtime",
+                "the realtime relay is gone until agentgateway can price realtime sessions",
+            ));
+        }
+        ignored
+    }
+
     /// Each model's server group, checked: names are non-empty and at most [`MAX_NAME_BYTES`]
     /// long, without control characters, quotes, or backslashes; group names are also printable
     /// ASCII without spaces (a group name becomes a header value that routes match exactly); and
@@ -786,7 +818,7 @@ fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
 }
 
 /// A group name: printable ASCII without spaces, quotes, or backslashes.
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name
@@ -1128,6 +1160,30 @@ mod tests {
         assert!(error.contains("at most"), "{error}");
     }
 
+    /// For one release the removed sections are accepted and ignored, so a file still holding
+    /// them, as the previous release needs during a rolling upgrade, starts; each is named for
+    /// the startup warning.
+    #[test]
+    fn the_removed_price_and_realtime_settings_are_ignored_and_named() {
+        let config = Config::parse(&format!(
+            "{MINIMAL}\n[prices]\nfile = \"/etc/prices.toml\"\n\
+             [realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"\n"
+        ))
+        .expect("accepted");
+        let names: Vec<&str> = config
+            .ignored_sections()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(names, ["prices", "realtime"]);
+        assert!(
+            Config::parse(MINIMAL)
+                .expect("valid")
+                .ignored_sections()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn the_first_slice_example_settings_are_valid() {
         let config = Config::parse(include_str!("../../../examples/companion/companion.toml"))
@@ -1141,7 +1197,6 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
-        config.prices.expect("a price list");
         config
             .reconciliation
             .expect("a reconciliation")

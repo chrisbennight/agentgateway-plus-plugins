@@ -1,49 +1,40 @@
-//! Our price list through the running stack: a price list entry replaces agentgateway's built-in
-//! price and is what gets charged; a model with no price raises an alert and is refused after
-//! its first cost report, until a price is added and the companion service restarted; a configured list
-//! refuses a model the list does not name from its first request; every charge links to its
-//! request, its audit records, and a price version; and cost reports that are lost or delivered
-//! twice raise the reconciliation alert without anything being charged twice.
+//! Prices through the running stack. agentgateway's catalog is the only source of prices, and the
+//! companion service charges exactly the cost agentgateway reports. A catalog entry replaces
+//! agentgateway's built-in price and is what gets charged; a model with no price raises an alert
+//! and is refused after its first cost report; a price changed in agentgateway's configuration
+//! applies to the next request with no restart anywhere; an admin lifts a refusal through the
+//! admin interface, again with no restart; every charge links to its request and its audit records; and cost
+//! reports that are lost or delivered twice raise the reconciliation alert without anything being
+//! charged twice.
 
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use crate::admin::{api, encoded};
 use crate::provider::IdentityProvider;
 use crate::{Stack, post, write_config, write_file};
 
 /// A model agentgateway 1.8.1 has a built-in price for, under the provider `openai`.
 const BUILT_IN_MODEL: &str = "gpt-4o-mini";
 
-/// What one chat with the built-in model costs at this test's price ($1,000 and $2,000 per million
-/// input and output tokens; the mock model server reports 11 and 7), in nano-dollars. At the
-/// built-in price it would cost 5,850.
-const BUILT_IN_MODEL_CHAT_NANOS: i64 = 25_000_000;
+/// What one chat with the built-in model costs at this test's first price ($1,000 and $2,000 per
+/// million input and output tokens; the mock model server reports 11 and 7), in nano-dollars, and
+/// at its second price (twice as much). At the built-in price it would cost 5,850.
+const FIRST_CHAT_NANOS: i64 = 25_000_000;
+const SECOND_CHAT_NANOS: i64 = 50_000_000;
 
-/// The price lists of the two phases: the first lists the embedding model under the wrong
-/// provider. The second corrects its provider. Both omit the premium model. The general
-/// group's primary server is an `openAI` provider in this test, so its models are priced under
-/// `openai`.
-const FIRST_PRICES: &str = r#"# The price list of the first phase.
-[tokens.openai.gpt-4o-mini]
-input = "1000"
-output = "2000"
-
-[tokens.openai.general-chat]
-input = "0.15"
-output = "0.60"
-"#;
-
-const EMBEDDING_PRICE: &str = r#"
-[tokens.openai.general-embed]
-input = "0.02"
-output = "0"
-"#;
-
-/// The agentgateway prices that match each price list, each with the tiers that replace
-/// agentgateway's built-in ones.
-fn catalog(with_embedding: bool) -> String {
+/// agentgateway's prices: the built-in model at `built_in` (input and output dollars per million
+/// tokens) and the general group's models, each with the tiers that replace agentgateway's
+/// built-in ones. The general group's primary server is an `openAI` provider in this test, so its
+/// models are priced under `openai`; with `embedding_priced` false the embedding model is listed
+/// under the wrong provider, as a mistake would, so agentgateway has no price for it.
+fn catalog(built_in: (&str, &str), embedding_priced: bool) -> String {
+    let built_in_rates = format!(
+        "              rates: {{input: \"{}\", output: \"{}\"}}",
+        built_in.0, built_in.1
+    );
     let mut lines = vec![
         "  modelCatalog:",
         "  - inline:",
@@ -51,7 +42,7 @@ fn catalog(with_embedding: bool) -> String {
         "        openai:",
         "          models:",
         "            gpt-4o-mini:",
-        "              rates: {input: \"1000\", output: \"2000\"}",
+        &built_in_rates,
         "              tiers: &no-built-in-tiers",
         "              - {rates: {}}",
         "              - {serviceTier: standard, rates: {}}",
@@ -64,7 +55,7 @@ fn catalog(with_embedding: bool) -> String {
         "              rates: {input: \"0.15\", output: \"0.60\"}",
         "              tiers: *no-built-in-tiers",
     ];
-    if with_embedding {
+    if embedding_priced {
         lines.extend([
             "            general-embed:",
             "              rates: {input: \"0.02\", output: \"0\"}",
@@ -84,7 +75,7 @@ fn catalog(with_embedding: bool) -> String {
 
 /// The example agentgateway configuration with the general group's primary server as an `openAI`
 /// provider, so a model with a built-in price can be served, and with `catalog` as its prices.
-fn gateway_config(with_embedding: bool) -> String {
+fn gateway_config(catalog: &str) -> String {
     let example = crate::provider::gateway_config();
     let start = example
         .find("  modelCatalog:\n")
@@ -92,13 +83,7 @@ fn gateway_config(with_embedding: bool) -> String {
     let end = example.find("frontendPolicies:").expect("the next section");
     let primary = "        - name: general-primary\n          provider:\n            custom:\n              formats: [{type: completions}, {type: embeddings}]\n";
     assert!(example.contains(primary), "the general primary server");
-    format!(
-        "{}{}{}",
-        &example[..start],
-        catalog(with_embedding),
-        &example[end..]
-    )
-    .replacen(
+    format!("{}{}{}", &example[..start], catalog, &example[end..]).replacen(
         primary,
         "        - name: general-primary\n          provider:\n            openAI: {}\n",
         1,
@@ -110,16 +95,13 @@ fn gateway_config(with_embedding: bool) -> String {
 fn companion_settings() -> String {
     let example = crate::provider::companion_config();
     let edits = [
-        // This fixture moves general-chat to the openai catalog.
-        ("provider = \"custom\"", "provider = \"openai\"".to_owned()),
         (
             "general = [\"general-chat\", \"general-embed\"]",
-            "general = [\"general-chat\", \"general-embed\", \"gpt-4o-mini\"]".to_owned(),
+            "general = [\"general-chat\", \"general-embed\", \"gpt-4o-mini\"]",
         ),
         (
             "interval_seconds = 15\nsettle_seconds = 60\nhorizon_seconds = 86400\ntolerance = \"0.01\"",
-            "interval_seconds = 1\nsettle_seconds = 8\nhorizon_seconds = 86400\ntolerance = \"0.000001\""
-                .to_owned(),
+            "interval_seconds = 1\nsettle_seconds = 8\nhorizon_seconds = 86400\ntolerance = \"0.000001\"",
         ),
     ];
     let mut settings = example;
@@ -128,9 +110,56 @@ fn companion_settings() -> String {
             settings.contains(from),
             "the example settings have {from:?}"
         );
-        settings = settings.replacen(from, &to, 1);
+        settings = settings.replacen(from, to, 1);
     }
     settings
+}
+
+/// Writes `text` over the file at `target` in place, keeping the file, as an operator does with
+/// `cp`. The write is made by a container, from inside the machine that runs Docker: where that
+/// is a virtual machine (Colima, Docker Desktop), a write made on the host may not reach
+/// agentgateway's file watcher, while on a Linux host either way works.
+fn write_in_place(stack: &Stack, target: &std::path::Path, text: &str) {
+    let staged = write_file(&stack.project, "staged-gateway.yaml", text);
+    let output = std::process::Command::new("docker")
+        .args(["run", "--rm", "--network", "none", "--volume"])
+        .arg(format!("{}:/config.yaml", target.display()))
+        .arg("--volume")
+        .arg(format!("{}:/staged.yaml:ro", staged.display()))
+        .arg(stack.service_image("volume-setup"))
+        .args(["sh", "-c", "cat /staged.yaml > /config.yaml"])
+        .output()
+        .expect("docker runs");
+    assert!(output.status.success(), "writing in place: {output:?}");
+}
+
+/// When the agentgateway and companion containers last started, and how often Docker restarted
+/// them: the same answer later means neither was restarted or replaced.
+fn started_at(stack: &Stack) -> String {
+    let ids = stack.compose_ok(&[
+        "ps",
+        "--quiet",
+        "agentgateway",
+        "companion-1",
+        "companion-2",
+    ]);
+    let mut command = std::process::Command::new("docker");
+    command
+        .args([
+            "inspect",
+            "--format",
+            "{{.Name}} {{.State.StartedAt}} {{.RestartCount}}",
+        ])
+        .args(ids.split_whitespace());
+    let output = command.output().expect("docker inspect runs");
+    assert!(output.status.success(), "docker inspect: {output:?}");
+    let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    lines.join("\n")
 }
 
 /// The collector of the example stack, changed for this test: it drops the reports of
@@ -239,19 +268,14 @@ fn refusal_type(body: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
-async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
+async fn prices_come_from_agentgateway_and_change_without_a_restart() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("prices");
-    let first_prices = format!(
-        "{FIRST_PRICES}{}",
-        EMBEDDING_PRICE.replace("openai", "custom")
+    let gateway = write_config(
+        &stack.project,
+        "gateway",
+        &gateway_config(&catalog(("1000", "2000"), false)),
     );
-    let second_prices = format!("{FIRST_PRICES}{EMBEDDING_PRICE}");
-    let first_version = price_list::version_of(first_prices.as_bytes());
-    let second_version = price_list::version_of(second_prices.as_bytes());
-    let prices = write_file(&stack.project, "prices.toml", &first_prices);
-    stack.prices = Some(prices.clone());
-    let gateway = write_config(&stack.project, "gateway", &gateway_config(false));
     stack.gateway_config = Some(gateway.clone());
     let settings = write_file(&stack.project, "companion.toml", &companion_settings());
     let collector = write_config(&stack.project, "collector", COLLECTOR);
@@ -270,13 +294,15 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
-    let mut gateway_address = stack.published("agentgateway", "3000");
+    let gateway_address = stack.published("agentgateway", "3000");
+    let admin = stack.published("companion-1", "9200");
     let provider = IdentityProvider::discover(&stack).await;
     let dave = provider.user_token("dave").await;
-    let alice = provider.user_token("alice").await;
+    let erin = provider.admin_token("erin").await;
+    let before_changes = started_at(&stack);
 
-    // Our price replaces the built-in one, and is exactly what is charged, once, although the
-    // collector delivers the report twice; the charge records the price list's version.
+    // The catalog's price replaces the built-in one, and is exactly what is charged, once,
+    // although the collector delivers the report twice.
     let (status, body) = post(
         &gateway_address,
         "/v1/chat/completions",
@@ -287,8 +313,8 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
     assert_eq!(status, StatusCode::OK, "dave chats: {body}");
     sql_until(
         &stack,
-        "SELECT count(*), sum(cost_nanos), min(price_version) FROM charges",
-        &format!("1|{BUILT_IN_MODEL_CHAT_NANOS}|{first_version}"),
+        "SELECT count(*), sum(cost_nanos) FROM charges",
+        &format!("1|{FIRST_CHAT_NANOS}"),
     )
     .await;
     metrics_until(&stack, "the second delivery", |metrics| {
@@ -316,16 +342,11 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         "{metrics}"
     );
 
-    // The embedding model is listed under the wrong provider: its first request is answered, reported with
-    // tokens but no cost, and raises the alert; from then on it is refused.
+    // The embedding model is listed under the wrong provider: its first request is answered,
+    // reported with tokens but no cost, and raises the alert; from then on it is refused.
     let (status, body) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
     assert_eq!(status, StatusCode::OK, "dave embeds: {body}");
-    sql_until(
-        &stack,
-        "SELECT model, price_version FROM unpriced_models",
-        &format!("general-embed|{first_version}"),
-    )
-    .await;
+    sql_until(&stack, "SELECT model FROM unpriced_models", "general-embed").await;
     let metrics = companion_metrics(&stack);
     assert!(
         value(
@@ -349,16 +370,16 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         "dave's next embedding: {body}"
     );
     assert_eq!(refusal_type(&body), "model_not_priced", "{body}");
-    // Priced models are still served.
-    let (status, body) = post(
-        &gateway_address,
-        "/v1/chat/completions",
-        &dave,
-        chat(BUILT_IN_MODEL),
+    let listed = api(
+        &admin,
+        &erin,
+        "GET",
+        "/unpriced-models",
+        None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "dave chats again: {body}");
-    sql_until(&stack, "SELECT count(*) FROM charges", "2").await;
+    assert_eq!(listed["items"][0]["model"], "general-embed", "{listed}");
 
     // A chat whose cost report is lost: agentgateway's cost metric counts it, the ledger never
     // sees it, and once it should have arrived the reconciliation raises its alert.
@@ -402,106 +423,103 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         logs.contains("the ledger and agentgateway's cost metric disagree"),
         "the reconciliation alert is logged: {logs}"
     );
-    // Nothing was charged twice: one charge for each of the two chats whose reports arrived.
-    assert_eq!(
-        stack
-            .sql("SELECT count(*), count(DISTINCT request_id) FROM charges")
-            .trim(),
-        "2|2"
-    );
 
-    // The test adds the embedding model's price to the price list and to agentgateway's
-    // configuration in place and restarts the two services, to save time; an operator stops both
-    // first instead (docs/operating.md). agentgateway is restarted rather than left to reload the
-    // file by itself, which it is not certain to notice, and a request it then still answered
-    // without a price would be refused again.
-    write_file(&stack.project, "prices.toml", &second_prices);
-    write_config(&stack.project, "gateway", &gateway_config(true));
-    for service in ["agentgateway", "companion-1", "companion-2"] {
-        stack.compose_ok(&["restart", service]);
-        stack.compose_ok(&[
-            "up",
-            "--wait",
-            "--wait-timeout",
-            "120",
-            "--no-recreate",
-            service,
-        ]);
+    // Prices change while everything runs: the built-in model's price doubles and the embedding
+    // model gets its price under the right provider. The file is written in place, which
+    // agentgateway notices and reloads; nothing is restarted. Each round sends one chat, so the
+    // first chat charged at the new price shows the reload has happened.
+    write_in_place(
+        &stack,
+        &gateway,
+        &gateway_config(&catalog(("2000", "4000"), true)),
+    );
+    let mut sent = 1;
+    let mut repriced = false;
+    for _ in 0..60 {
+        let (status, body) = post(
+            &gateway_address,
+            "/v1/chat/completions",
+            &dave,
+            chat(BUILT_IN_MODEL),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "dave chats while prices change: {body}"
+        );
+        sent += 1;
+        sql_until(
+            &stack,
+            &format!("SELECT count(*) FROM charges WHERE cost_nanos IN ({FIRST_CHAT_NANOS}, {SECOND_CHAT_NANOS})"),
+            &sent.to_string(),
+        )
+        .await;
+        let newest = stack.sql(
+            "SELECT c.cost_nanos FROM charges c JOIN audit_log a \
+               ON a.request_id = c.request_id AND a.point = 'gateway' \
+             ORDER BY a.id DESC LIMIT 1",
+        );
+        if newest.trim() == SECOND_CHAT_NANOS.to_string() {
+            repriced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // A restarted container may be published on another free port.
-    gateway_address = stack.published("agentgateway", "3000");
-    // The refusal is lifted: the embedding model is served and charged at its new price, under
-    // the new version.
-    assert_eq!(
-        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
-        "0"
-    );
-    let (status, body) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
-    assert_eq!(
-        status,
+    assert!(repriced, "the new price never applied without a restart");
+
+    // The embedding model now has a price, so an admin lifts its refusal; it is served and
+    // charged at once, without a restart.
+    let lifted = api(
+        &admin,
+        &erin,
+        "POST",
+        &format!("/unpriced-models/{}/lift", encoded("general-embed")),
+        None,
         StatusCode::OK,
-        "dave embeds once it is priced: {body}"
-    );
+    )
+    .await;
+    assert_eq!(lifted["model"], "general-embed", "{lifted}");
+    let mut served = false;
+    for _ in 0..20 {
+        let (status, _) = post(&gateway_address, "/v1/embeddings", &dave, embed()).await;
+        if status == StatusCode::OK {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(served, "the lifted model is served again within seconds");
     sql_until(
         &stack,
-        &format!(
-            "SELECT count(*) FROM charges WHERE price_version = '{second_version}' \
-             AND cost_nanos > 0"
-        ),
+        "SELECT count(*) FROM charges c JOIN audit_log a \
+           ON a.request_id = c.request_id AND a.point = 'gateway' \
+         WHERE a.model = 'general-embed' AND c.cost_nanos > 0",
         "1",
     )
     .await;
-    // The premium model, which the price list does not name, is refused from its
-    // very first request, although the example Cedar rules allow alice to use it.
-    let (status, body) = post(
-        &gateway_address,
-        "/v1/chat/completions",
-        &alice,
-        chat("frontier-large"),
-    )
-    .await;
     assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "alice's premium chat: {body}"
-    );
-    assert_eq!(refusal_type(&body), "model_not_priced", "{body}");
-    assert_eq!(
-        stack
-            .sql(
-                "SELECT count(*) FROM audit_log WHERE model = 'frontier-large' AND allowed \
-                 AND point = 'server'"
-            )
-            .trim(),
+        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
         "0",
-        "no server attempt for the premium model"
+        "the priced embedding's report refused nothing"
     );
 
-    // Every charge links to its request, its audit records (a gateway allow and the last server
-    // allow), and the price version that server check recorded; every decision names a version.
+    // Nothing was restarted for any of these changes: agentgateway and the companion service
+    // run in the containers, and the processes, they started with.
+    assert_eq!(started_at(&stack), before_changes, "nothing was restarted");
+
+    // Every charge links to its request and its audit records (a gateway allow and a server
+    // allow), and nothing was charged twice.
     let unlinked = stack.sql(
-        "SELECT count(*) FROM charges c WHERE c.price_version IS NULL \
-           OR NOT EXISTS (SELECT 1 FROM audit_log g WHERE g.request_id = c.request_id \
-                          AND g.point = 'gateway' AND g.allowed) \
-           OR c.price_version IS DISTINCT FROM ( \
-               SELECT s.price_version FROM audit_log s WHERE s.request_id = c.request_id \
-                 AND s.point = 'server' AND s.allowed ORDER BY s.id DESC LIMIT 1)",
+        "SELECT count(*) FROM charges c WHERE \
+           NOT EXISTS (SELECT 1 FROM audit_log g WHERE g.request_id = c.request_id \
+                       AND g.point = 'gateway' AND g.allowed) \
+           OR NOT EXISTS (SELECT 1 FROM audit_log s WHERE s.request_id = c.request_id \
+                          AND s.point = 'server' AND s.allowed)",
     );
     assert_eq!(unlinked.trim(), "0", "every charge links to its checks");
-    assert_eq!(
-        stack
-            .sql("SELECT count(*) FROM audit_log WHERE price_version IS NULL")
-            .trim(),
-        "0",
-        "every decision names a price version"
-    );
-    assert_eq!(
-        stack
-            .sql("SELECT count(DISTINCT price_version) FROM audit_log")
-            .trim(),
-        "2",
-        "the decisions name the two versions"
-    );
+    let distinct = stack.sql("SELECT count(*) = count(DISTINCT request_id) FROM charges");
+    assert_eq!(distinct.trim(), "t", "nothing was charged twice");
 
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {

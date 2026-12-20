@@ -1,8 +1,13 @@
+//! Image generation and edits through the running stack. The companion service charges exactly
+//! the cost agentgateway reports: a reply with token usage is priced at the model's catalog rates
+//! and charged once; a reply without usage (agentgateway has no per-image price) is reported at
+//! a cost of zero, charged as nothing, and refuses nothing.
+
 use super::{IdentityProvider, Stack, StatusCode, client, json, post, prices::sql_until};
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds the Compose stack"]
-async fn image_rates_and_reported_usage_are_charged_once() {
+async fn images_are_charged_the_cost_agentgateway_reports_once() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
     let stack = Stack::new("images");
     stack.build_and_pull();
@@ -24,9 +29,10 @@ async fn image_rates_and_reported_usage_are_charged_once() {
             json!({"model":"general-chat","prompt":"sky","size":"1024x1024","quality":"standard","n":2}),
             StatusCode::OK,
         ),
+        // No per-image price exists anywhere now, so an unusual quality is simply passed on.
         (
             json!({"model":"general-chat","prompt":"sky","size":"1024x1024","quality":"unlisted"}),
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             json!({"model":"general-embed","prompt":"sky"}),
@@ -35,11 +41,7 @@ async fn image_rates_and_reported_usage_are_charged_once() {
     ] {
         let (status, body) = post(&gateway, "/v1/images/generations", &token, request).await;
         assert_eq!(status, expected, "{body}");
-        if expected == StatusCode::FORBIDDEN {
-            assert!(body.contains("model_not_priced"));
-        } else {
-            assert!(body.contains("b64_json"));
-        }
+        assert!(body.contains("b64_json"), "{body}");
     }
     let upload = |model: &str| {
         [b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename=\"test.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\x00\xff\r\n--sample\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n".as_slice(),model.as_bytes(),b"\r\n--sample--\r\n"].concat()
@@ -80,9 +82,16 @@ async fn image_rates_and_reported_usage_are_charged_once() {
             .trim(),
         "0"
     );
-    assert_eq!(stack.sql("SELECT image_size, image_quality, image_count FROM audit_log WHERE point='gateway' AND action='generate_image' AND allowed AND model='general-chat'").trim(),"1024x1024|standard|2");
-    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\nedit_image|50000000|price_list\ngenerate_image|2000|cost_report\ngenerate_image|80000000|price_list").await;
-    assert_eq!(stack.sql("SELECT sum(u.spent_nanos) FROM budget_usage u JOIN budgets b ON b.id=u.budget_id WHERE b.owner_kind='team' AND b.owner_id='ml-platform'").trim(),"130004000");
-    assert_eq!(stack.sql("SELECT action,status FROM audit_log WHERE point='gateway' AND NOT allowed ORDER BY action,status").trim(),"edit_image|401\ngenerate_image|401\ngenerate_image|403");
-    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"4");
+    assert_eq!(stack.sql("SELECT image_size, image_quality, image_count FROM audit_log WHERE point='gateway' AND action='generate_image' AND allowed AND model='general-chat' ORDER BY id").trim(),"1024x1024|standard|2\n1024x1024|unlisted|1");
+    // The embedding model's replies report token usage, priced at its catalog rates (100 input
+    // tokens at $0.02 per million); the chat model's replies report none, so agentgateway reports
+    // them at a cost of zero, charged as nothing.
+    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|0|cost_report\nedit_image|2000|cost_report\ngenerate_image|0|cost_report\ngenerate_image|0|cost_report\ngenerate_image|2000|cost_report").await;
+    assert_eq!(stack.sql("SELECT sum(u.spent_nanos) FROM budget_usage u JOIN budgets b ON b.id=u.budget_id WHERE b.owner_kind='team' AND b.owner_id='ml-platform'").trim(),"4000");
+    assert_eq!(
+        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
+        "0"
+    );
+    assert_eq!(stack.sql("SELECT action,status FROM audit_log WHERE point='gateway' AND NOT allowed ORDER BY action,status").trim(),"edit_image|401\ngenerate_image|401");
+    assert_eq!(stack.sql("SELECT count(*) FROM audit_log WHERE point='server' AND action IN ('generate_image','edit_image')").trim(),"5");
 }

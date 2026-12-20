@@ -53,16 +53,18 @@ config:
     # subject identify a person across identity providers. Requests made with an API key have no
     # token; the companion service identifies them from the key's metadata instead.
     user: "jwt.iss + '#' + jwt.sub"
-  # Our price list (examples/companion/prices.toml), in US dollars per million tokens, written as
-  # decimal text, keyed by provider and model name. An entry without `metadata` replaces
-  # agentgateway's built-in price for that model, so the cost agentgateway reports, and its cost
-  # metric, already use our prices. Models served by a `custom` provider are looked up under the
-  # provider name `custom`. This must hold exactly the price list's token prices. Nothing compares
-  # them: the companion service charges the cost agentgateway reports at these rates.
-  # The companion service refuses a model once a cost report shows it has no price. KServe
-  # inference calls carry no token counts, so they are not priced here: the companion service
-  # charges their price per request from the price list itself, when their access log record
-  # (below) shows the call succeeded.
+  # The deployment's only price list, in US dollars per million tokens, written as decimal text,
+  # keyed by provider and model name. An entry without `metadata` replaces agentgateway's built-in
+  # price for that model; hosted models agentgateway already knows keep their built-in prices.
+  # Models served by a `custom` provider are looked up under the provider name `custom`, so every
+  # self-hosted model needs an entry here. The companion service charges exactly the cost
+  # agentgateway reports at these rates. agentgateway reloads this file while running, so a price
+  # added or changed here applies to the next request, with no restart anywhere.
+  #
+  # A model with no entry, which agentgateway reports with token counts but no cost, is refused by
+  # the companion service until an admin lifts the refusal (see "Models without a price" in
+  # crates/companion/README.md). A model priced at zero is free. KServe inference calls carry no
+  # token counts, so agentgateway cannot price them, and they are not charged.
   #
   # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
   # length, or for a service tier such as priority) with ones that change no rate, so only our
@@ -99,7 +101,7 @@ frontendPolicies:
     # tensors.
     maxBufferSize: 16777216
   accessLog:
-    # agentgateway already writes, for every model request, the cost in our prices
+    # agentgateway already writes, for every model request, the cost at its catalog's prices
     # (`agw.ai.usage.cost.total`), the token counts (`gen_ai.usage.input_tokens` and
     # `gen_ai.usage.output_tokens`), the token's subject (`jwt.sub`), and the user chosen by
     # `config.standardAttributes.user` above. The model group the gateway check chose shows as
@@ -230,7 +232,6 @@ gateways:
         failureMode: deny
         policies: &check-timeout
           http:
-            # The gateway RPC includes both authorization checks for realtime.
             requestTimeout: 600ms
         protocol: &gateway-protocol
           grpc:
@@ -283,7 +284,6 @@ routes:
 # other answer, a 503 included, goes back to the caller.
 - name: companion-paths
   matches:
-  - path: {exact: /v1/realtime}
   - path: {exact: /v1/models}
   - path: {exact: /models}
   - path: {exact: /v2}

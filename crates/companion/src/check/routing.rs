@@ -22,9 +22,12 @@
 //!   413 at the gateway check, before any server is reached.
 //! - A server check is refused unless its model, which agentgateway parsed from the request, is
 //!   the model the gateway check routed on (the routed model header that check set).
-//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
-//!   outside the dedicated realtime relay. A server that accepted the switch would turn the connection into a tunnel
-//!   whose later traffic no check sees and nothing charges.
+//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused.
+//!   A server that accepted the switch would turn the connection into a tunnel whose later traffic
+//!   no check sees and nothing charges.
+//!
+//! The mapping is the model groups held in memory (see [`crate::groups`]), which follow the
+//! database while the service runs.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
 //! field. Under `/v2/` the model comes only from the path `/v2/models/{name}` and everything under
@@ -32,11 +35,13 @@
 //! policy reads the same path segment. Any other `/v2/` path names no model.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::check::input::CheckInput;
 use crate::check::pipeline::Refusal;
 use crate::check::policy::action_for_path;
 use crate::config::MAX_NAME_BYTES;
+use crate::groups::ModelGroups;
 
 /// The exact paths a request may use without naming a model: the model lists and KServe's
 /// server-level health and metadata paths. Each has an exact-path route to this service.
@@ -64,36 +69,27 @@ pub enum Route {
     Refuse(Refusal),
 }
 
-/// The model-to-group mapping from the settings.
+/// The model-to-group mapping.
 #[derive(Clone, Debug, Default)]
 pub struct ModelRouting {
-    groups: HashMap<String, String>,
-    pub(crate) realtime: Option<String>,
+    groups: Arc<ModelGroups>,
 }
 
 impl ModelRouting {
-    /// `groups` maps each model to its group.
+    /// Routing by fixed groups: `groups` maps each model to its group.
     pub fn new(groups: HashMap<String, String>) -> Self {
-        Self {
-            groups,
-            realtime: None,
-        }
+        Self::live(Arc::new(ModelGroups::new(groups)))
+    }
+
+    /// Routing by the groups held in `groups`, which may change while the service runs.
+    pub fn live(groups: Arc<ModelGroups>) -> Self {
+        Self { groups }
     }
 
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
-        if check.upgrade && check.path != "/v1/realtime" {
+        if check.upgrade {
             return Route::Refuse(upgrade_refusal());
-        }
-        if check.path == "/v1/realtime"
-            && (!check.upgrade || self.realtime.is_none() || check.model != self.realtime)
-        {
-            return Route::Refuse(Refusal::new(
-                404,
-                "unsupported_path",
-                "This gateway does not serve this path.",
-                "the path is not an API this gateway serves",
-            ));
         }
         if check.body_too_large {
             return Route::Refuse(Refusal::new(
@@ -152,8 +148,12 @@ impl ModelRouting {
         }
     }
 
-    /// The route of a server check: the model the server's policy sent must be in a group, and
-    /// must be the model the gateway check routed on.
+    /// The route of a server check: the model the server's policy sent must be the model the
+    /// gateway check routed on, and the group is the one the gateway check routed to (its group
+    /// header), which the request's route matched. Looking the group up again could name another
+    /// group if an admin moved the model in between, and the policy and audit record would then
+    /// describe a group other than the one whose server is being tried. Without the header, the
+    /// model must be in a group now.
     pub fn route_server_check(&self, check: &CheckInput) -> Route {
         if check.upgrade {
             return Route::Refuse(upgrade_refusal());
@@ -167,7 +167,16 @@ impl ModelRouting {
                     "the server check's model differs from the model the gateway check routed on",
                 ))
             }
-            Some(model) => self.group_of(model),
+            Some(model) => match check.routed_group.as_deref() {
+                Some(group) if crate::config::is_plain_name(group) => match invalid_model(model) {
+                    Some(refusal) => Route::Refuse(refusal),
+                    None => Route::Group {
+                        model: model.to_owned(),
+                        group: group.to_owned(),
+                    },
+                },
+                _ => self.group_of(model),
+            },
             None => Route::Refuse(Refusal::new(
                 400,
                 "model_required",
@@ -178,18 +187,13 @@ impl ModelRouting {
     }
 
     fn group_of(&self, model: &str) -> Route {
-        if model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0') {
-            return Route::Refuse(Refusal::new(
-                400,
-                "invalid_model",
-                "The model name is not valid.",
-                "the model name is empty, too long, or not storable text",
-            ));
+        if let Some(refusal) = invalid_model(model) {
+            return Route::Refuse(refusal);
         }
-        match self.groups.get(model) {
+        match self.groups.current().group_of(model) {
             Some(group) => Route::Group {
                 model: model.to_owned(),
-                group: group.clone(),
+                group: group.to_owned(),
             },
             None => Route::Refuse(Refusal::new(
                 404,
@@ -199,6 +203,18 @@ impl ModelRouting {
             )),
         }
     }
+}
+
+/// The refusal of a model name that is empty, too long, or not storable text, if it is one.
+fn invalid_model(model: &str) -> Option<Refusal> {
+    (model.is_empty() || model.len() > MAX_NAME_BYTES || model.contains('\0')).then(|| {
+        Refusal::new(
+            400,
+            "invalid_model",
+            "The model name is not valid.",
+            "the model name is empty, too long, or not storable text",
+        )
+    })
 }
 
 /// The refusal of a request asking to switch protocols.
@@ -241,6 +257,7 @@ mod tests {
             input_characters: None,
             // The gateway check routed on the same model, unless a test says otherwise.
             routed_model: model.map(str::to_owned),
+            routed_group: None,
             token: None,
             api_key: None,
             upgrade: false,
@@ -459,6 +476,24 @@ mod tests {
             status(routing.route_server_check(&check(server(), "/v1/chat/completions", Some("x")))),
             404
         );
+    }
+
+    /// The server check names the group the gateway check routed to, even if an admin has moved
+    /// the model to another group since, because that group's route is the one being tried.
+    #[test]
+    fn a_server_check_keeps_the_group_the_gateway_check_routed_to() {
+        let server = Point::Server {
+            label: "a-primary".to_owned(),
+        };
+        let mut input = check(server, "/v1/chat/completions", Some("model-a"));
+        input.routed_group = Some("group-old".to_owned());
+        assert_eq!(
+            routing().route_server_check(&input),
+            group("model-a", "group-old")
+        );
+        input.model = Some(String::new());
+        input.routed_model = Some(String::new());
+        assert_eq!(status(routing().route_server_check(&input)), 400);
     }
 
     #[test]

@@ -21,11 +21,12 @@ use crate::check::policy::ConfiguredPolicy;
 use crate::check::routing::ModelRouting;
 use crate::check::service::CheckService;
 use crate::config::Config;
+use crate::groups::ModelGroups;
 use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 use crate::models::ModelList;
-use crate::prices::Prices;
+use crate::unpriced::Unpriced;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
@@ -51,30 +52,29 @@ pub async fn run(
     start(config, shutdown).await?.finished.await?
 }
 
-/// The service's pipeline: the sign-in rule with caller records, the configured model routing
-/// and policy, budgets from the ledger with the refusal of models without a price, and the audit
-/// log, which records `prices`' version. Starts the audit log's writers.
+/// The service's pipeline: the sign-in rule with caller records, routing by `groups`, the
+/// configured policy, budgets from the ledger with the refusal of the models in `unpriced`, and
+/// the audit log. Starts the audit log's writers.
 pub fn pipeline(
     config: &Config,
     pool: &Pool,
     metrics: &Arc<Metrics>,
-    prices: &Arc<Prices>,
+    unpriced: &Arc<Unpriced>,
+    groups: &Arc<ModelGroups>,
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
-    let mut routing = ModelRouting::new(config.model_routes()?);
-    routing.realtime = config.realtime.as_ref().map(|s| s.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
             sign_in: SignInRule::from_config(config),
             pool: pool.clone(),
         },
-        routing,
+        routing: ModelRouting::live(groups.clone()),
         policy,
         budget: LedgerBudgets {
             pool: pool.clone(),
             zone: budgets.zone,
-            prices: prices.clone(),
+            unpriced: unpriced.clone(),
         },
         audit: AuditLog::start(
             crate::audit::writer_pool(
@@ -83,8 +83,7 @@ pub fn pipeline(
             )?,
             config.database.audit_writers,
             metrics.clone(),
-        )
-        .with_price_version(prices.version()),
+        ),
     })
 }
 
@@ -99,9 +98,17 @@ pub async fn start(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Started, Error> {
+    for (section, replaced_by) in config.ignored_sections() {
+        tracing::warn!(
+            section,
+            "the [{section}] settings section is ignored: {replaced_by}; remove it once every \
+             instance runs this version"
+        );
+    }
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
-    let prices = Arc::new(Prices::load(config.prices.as_ref())?);
+    let unpriced = Arc::new(Unpriced::new());
+    let groups = Arc::new(ModelGroups::new(config.model_routes()?));
     let reconciliation = config
         .reconciliation
         .as_ref()
@@ -145,10 +152,6 @@ pub async fn start(
         shutdown.await;
         let _ = stop_sender.send(true);
     });
-    // The last sender drops after the HTTP router, upgraded sessions and
-    // any charges still committing have all exited.
-    let (active, mut drained) = tokio::sync::mpsc::channel::<()>(1);
-    let realtime_audit = Arc::new(std::sync::OnceLock::new());
     let http_task = tokio::spawn(
         axum::serve(
             http_listener,
@@ -156,16 +159,7 @@ pub async fn start(
                 metrics: metrics.clone(),
                 readiness: readiness.clone(),
                 models: models.clone(),
-            })
-            .merge(crate::realtime::router(
-                &config,
-                &prices,
-                (realtime_audit.clone(), charge_pool.clone()),
-                budgets.zone.clone(),
-                metrics.clone(),
-                stop.clone(),
-                active,
-            )?),
+            }),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future(),
@@ -259,21 +253,14 @@ pub async fn start(
             );
         }
 
-        // Models the price list now prices are no longer refused; then every instance's
-        // refusals are read before the first check.
-        let lifted = prices.lift_priced(&pool).await?;
-        if !lifted.is_empty() {
-            tracing::warn!(
-                models = ?lifted,
-                "the price list now prices these models, so they are no longer refused"
-            );
+        // Every instance's refusals are read before the first check, and then every second, so
+        // refusals added or lifted at any instance apply here without a restart. The model groups
+        // follow the settings file the same way.
+        if let Some(path) = config.source.clone() {
+            tokio::spawn(groups.clone().keep_reloaded(path, stopped(stop.clone())));
         }
-        prices.refresh(&pool, &metrics).await?;
-        tracing::info!(
-            price_version = prices.version().unwrap_or("none"),
-            "price list loaded"
-        );
-        tokio::spawn(prices.clone().keep_refreshed(
+        unpriced.refresh(&pool, &metrics).await?;
+        tokio::spawn(unpriced.clone().keep_refreshed(
             pool.clone(),
             metrics.clone(),
             stopped(stop.clone()),
@@ -284,14 +271,11 @@ pub async fn start(
             tokio::spawn(reconciler.run(stopped(stop.clone())));
         }
 
-        let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &prices)?);
-        realtime_audit
-            .set(pipeline.audit.clone())
-            .map_err(|_| "audit writer already set")?;
+        let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &unpriced, &groups)?);
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
-            config.model_routes()?,
+            groups.clone(),
             pipeline.policy.clone(),
             pipeline.audit.clone(),
         ));
@@ -321,7 +305,7 @@ pub async fn start(
             pool: charge_pool.clone(),
             metrics: metrics.clone(),
             zone: budgets.zone.clone(),
-            prices: prices.clone(),
+            unpriced: unpriced.clone(),
         };
         let cost_reports_task = tokio::spawn(
             Server::builder()
@@ -404,9 +388,7 @@ pub async fn start(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            let servers = tokio::join!(http, checks, cost_reports, admin);
-            drained.recv().await;
-            servers
+            tokio::join!(http, checks, cost_reports, admin)
         })
         .await
         {

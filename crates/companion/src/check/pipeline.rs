@@ -210,11 +210,6 @@ pub struct AuditRecord {
     pub policy_version: Option<String>,
     /// The policy service's reason for its decision, when it was asked.
     pub policy_reason: Option<String>,
-    /// The version of the price list in force when the decision was made. Left empty here, the
-    /// audit log fills it in with the version the service loaded (see
-    /// [`crate::audit::AuditLog::with_price_version`]); it stays empty only when the settings
-    /// name no price list.
-    pub price_version: Option<String>,
     /// The budgets the budget stage read, when it ran: the budgets a charge for the request
     /// goes to.
     pub budget_ids: Option<Vec<i64>>,
@@ -246,7 +241,6 @@ impl AuditRecord {
             reason: String::new(),
             policy_version: None,
             policy_reason: None,
-            price_version: None,
             budget_ids: None,
         }
     }
@@ -708,6 +702,7 @@ mod tests {
             image: None,
             input_characters: None,
             routed_model: None,
+            routed_group: None,
             token: None,
             api_key: None,
             upgrade: false,
@@ -721,6 +716,7 @@ mod tests {
             },
             request_id: request_id.map(str::to_owned),
             routed_model: Some("model-a".to_owned()),
+            routed_group: None,
             ..gateway_check("/v1/chat/completions", Some("model-a"))
         }
     }
@@ -777,7 +773,6 @@ mod tests {
         assert_eq!(record.policy_reason.as_deref(), Some("policy"));
         assert_eq!(record.action, Some("chat"));
         assert_eq!(record.roles.as_deref(), Some(&[][..]));
-        assert_eq!(record.price_version, None);
         assert_eq!(record.budget_ids.as_deref(), Some(&[3, 5][..]));
     }
 

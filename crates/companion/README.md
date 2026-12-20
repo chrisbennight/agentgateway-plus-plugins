@@ -41,9 +41,11 @@ audit_writers = 4             # optional; must be smaller than pool_size
 startup_wait_seconds = 60     # optional: how long to wait for Postgres at startup
 charge_pool_size = 4          # optional: connections of their own for charging cost reports
 
-# Each server group and the models it serves. A model belongs to at most one group. Group names
-# become the value of the x-agw-plus-model-group header, so they are printable ASCII without spaces.
-# Neither group nor model names may hold control characters, quotes, or backslashes.
+# Each server group and the models it serves, read again when this file changes (see "Model
+# groups" below). A model
+# belongs to at most one group. Group names become the value of the x-agw-plus-model-group header,
+# so they are printable ASCII without spaces. Neither group nor model names may hold control
+# characters, quotes, or backslashes.
 [model_groups]
 group-a = ["model-a", "model-b"]
 group-k = ["fraud-detector"]
@@ -94,10 +96,7 @@ length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
 start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
 limit = "2.00"
 
-[prices]                      # optional; see "Prices" below
-file = "/etc/companion/prices.toml"   # our price list (crates/price-list)
-
-[reconciliation]              # optional; see "Prices" below
+[reconciliation]              # optional; see "Reconciliation" below
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
 interval_seconds = 15         # optional: how often to compare
 settle_seconds = 60           # optional: how long a report may take; also how long a difference must last
@@ -126,8 +125,8 @@ broken). It never repeats the file's text, the parser's message, or a configured
 ## Connections
 
 Each instance opens up to `pool_size` + 2 × `audit_writers` + `charge_pool_size` connections,
-plus 4 for the admin interface and 6 for realtime sessions, each pool only as it needs them.
-With the defaults that is 48 + 8 + 4 + 4 + 6 = 70. Add this up over every instance that uses the
+plus 4 for the admin interface, each pool only as it needs them.
+With the defaults that is 48 + 8 + 4 + 4 = 64. Add this up over every instance that uses the
 database, during a rolling upgrade too, and keep the total below Postgres's `max_connections`
 (100 by default, 3 of them reserved for superusers) with room left for administration and
 migrations. The example settings run two instances with `pool_size = 16`: 38 each, 76 together.
@@ -158,7 +157,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Except for [realtime sessions](#realtime-sessions), a request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -169,6 +168,32 @@ recorded. If any step fails (returns an error), the request is refused with 503 
 503, so nothing is allowed without a durable record. Each stage is a trait with one method, so
 later work replaces one implementation without touching the others; the tests wrap the
 service's own stages to break each one.
+
+### Model groups
+
+Which server group serves each model comes from the settings file's `[model_groups]`
+([`src/groups.rs`](src/groups.rs)). Each instance reads the file again every second; when it
+has changed, its new groups route requests within about a second, with no restart. An edit that
+is not valid is logged as an error and the groups in use stay. Write the file in place, as for
+agentgateway's file (see [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
+A group's name is the value of the group header its agentgateway route matches, so a new group
+also needs its route in agentgateway's configuration, which agentgateway reloads while running.
+
+**Upgrading to this version.** Do it in this order:
+
+1. Make sure agentgateway's `modelCatalog` prices every model the price list priced by tokens;
+   from now on it is the only price list (calls it cannot price, such as KServe, are not charged).
+2. Upgrade every instance, one at a time if you like, keeping the settings file as it is,
+   `[prices]` and `[realtime]` included: instances still on the previous release read them, so
+   they keep their prices while the others are upgraded. This version starts with both, ignores
+   them, and logs a warning naming each one.
+3. Once every instance runs this version, remove `[prices]` and `[realtime]` from the settings.
+   A later release will stop accepting them.
+
+The migration only widens the check on `admin_changes` and deletes refusals for a missing price
+per request; the `price_version` columns are no longer written or read, and are left for a later
+migration to drop. During the upgrade, instances still on the previous release keep refusing a
+model whose refusal was lifted until they are replaced.
 
 ### Users, teams, and organizations
 
@@ -223,7 +248,7 @@ role = "admin"                # or "viewer"
 | AuthZEN | Sent |
 |---|---|
 | subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
-| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, realtime is `realtime`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
@@ -281,7 +306,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (whether one tool was shown in a tool list). |
 | `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call or a tool in a tool list. |
 | `tool` | The MCP tool called or listed, as its server names it. |
-| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `realtime`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
+| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
@@ -289,7 +314,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `input_characters` | Unicode scalar count for speech at the gateway. |
 | `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
 | `audio_rate_nanos`, `image_rate_nanos` | Historical rates. New approvals leave these empty. |
-| `price_version` | The SHA-256 digest of the price list at decision time, prefixed with `sha256:`. Empty when no list is configured. New local audio and image charges record the list version used when the completion report arrives. |
+| `price_version` | No longer written (prices come only from agentgateway's catalog); older records keep the version of the price list the service used then. A later migration can drop the column. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
 or result: identity comes from the verified claims agentgateway sends, and only the claims named
@@ -312,17 +337,15 @@ end, run a job such as this once a day, with a longer interval to keep records l
 
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
-DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
 ```
-
-`realtime_sessions` prevents upgrade approvals from being reused. Charges require both the session claim and the audit records. The example cleanup intervals assume the 60-second session limit. If you allow longer sessions, keep both sets of records until every session ends and its final charge finishes.
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
-the request id. Realtime charges append a colon and the SHA-256 digest of the response id. Sum those charges for a session.
+the request id. Charges made by the realtime relay, which is gone, appended a colon and a digest
+to the request id; the query below adds those up too.
 
 ```sql
 SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,
@@ -366,8 +389,8 @@ SELECT model, allowed, policy_reason FROM audit_log
 WHERE request_id = $1 AND point = 'list' ORDER BY model;
 ```
 
-The policy service accepts at most 1,000 questions in one request, so `model_groups` may list at
-most 1,000 models. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
+The policy service accepts at most 1,000 questions in one request, so the model groups may list
+at most 1,000 models in all. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
 1,000 models): the policy service's largest decision is about 9 KiB, and an ordinary one about
 150 bytes; a larger answer refuses the list with 503. With the allow-signed-in policy, every
 model is listed.
@@ -515,6 +538,9 @@ frontendPolicies:
       host: otel-collector:4317   # which forwards to the companion service's cost_reports port
 ```
 
+- The service charges exactly the cost agentgateway reports, whatever the API (chat,
+  embeddings, images, audio, and the rest): it has no prices of its own (see [Prices](#prices)).
+  A cost of zero is a free model's price, charged as nothing.
 - A whole export is charged in one transaction, and the receiver answers only after it commits.
   If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
   a code the collector treats as permanent. Exports compressed with gzip, the collector's default,
@@ -532,78 +558,68 @@ frontendPolicies:
   a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
   is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
   stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`. Speech and locally priced images use the saved quantity and the rate in effect when the report arrives.
+  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
-  report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`), and records the
-  price version in `charges.price_version`. Local media charges record the version used at report time. Older image approvals with a rate but no size or quality still use their original rate and gateway version. Other charges use the last allowed server version.
-- A token report without a cost can show that a model has no price (see [Prices](#prices)). If the service cannot save the refusal, it returns `UNAVAILABLE` so the collector retries.
-- **KServe inference calls** are passed through unchanged, so agentgateway reads no token counts
-  and their records carry no cost. Their record still arrives when the call finishes, with the
-  request id, the path (`url.path`), and the status answered to the caller
-  (`http.response.status_code`). A record for an inference path
-  (`/v2/models/{name}[/versions/{version}]/infer`) with a 2xx status is charged the model's price
-  per request from the price list, in the same transaction as the export's other charges and
-  with the same rules (once per request, to the budgets of the last allowed server check), if the
-  request's gateway check recorded the action `infer` and a server check allowed an attempt. The
-  charge is recorded with `charges.price_source = 'price_list'` (also used for per-image charges, speech and locally priced transcription) and counted in the spending metrics under the model's name. Failed calls (any other
-  status) and the metadata, readiness, and health paths are not charged. A successful call of a
-  model the price list has no price per request for is not charged, and the model is refused
-  from then on, as above. The price is the one in the list the service runs with when the
-  record arrives.
+  report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
+- A report with token counts but no cost at all shows that a model has no price (see
+  [Models without a price](#models-without-a-price)). If the service cannot save the refusal, it
+  returns `UNAVAILABLE` so the collector retries.
+- **Calls agentgateway cannot price are not charged.** KServe inference calls are passed through
+  unchanged, so agentgateway reads no usage and reports no cost; the same holds for speech or
+  image calls it reports without usage. Such a record (no cost and no token counts) charges
+  nothing and refuses nothing. Charging them is
+  [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156).
 
 ## Prices
 
-Our price list ([`examples/companion/prices.toml`](../../examples/companion/prices.toml); the
-format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds token prices keyed
-by provider and model name, and prices per request of KServe models (`[inference.<model>]
-per_request = "..."`, in dollars per inference call). agentgateway applies the token prices: each
-entry is copied into its configuration's `config.modelCatalog`, with tiers that replace
-agentgateway's built-in price tiers so only our rates apply. Nothing checks the copy, and the
-service charges the cost agentgateway reports, so keep the two equal by hand. The service charges the prices per request itself
-(see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
-startup ([`src/prices.rs`](src/prices.rs)):
+agentgateway's model catalog (`config.modelCatalog` in its configuration) is the only price list.
+Hosted models agentgateway knows keep its built-in prices; every other model, including
+self-hosted ones served through a `custom` provider, needs an entry there, with tiers that replace
+agentgateway's built-in price tiers so only its own rates apply (see the
+[example](../../examples/agentgateway/config.yaml)). The service charges exactly the cost
+agentgateway reports for each request ([Cost reports](#cost-reports)); it has no prices of its
+own. agentgateway reloads its configuration file while running when it is written in place, so a
+price added or changed there applies to the next request, with no restart anywhere (see
+[Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
 
-- **Version.** When a price list is configured, every audit record and charge identifies it by the file's SHA-256 digest (`price_version`).
-- **Missing prices.** For standard token-billed calls, a report with token counts and no cost identifies an unpriced model. Image calls also require evidence of a provider mismatch, as described below. The companion writes the model, request, and price version to `unpriced_models`, logs an error, increments `companion_unpriced_model_reports_total`, and refuses later calls with 403 (`model_not_priced`) at both checks. Every instance reads the table once a second. Only requests checked under the current price list can trigger a refusal. A report from an earlier list is logged and counted without blocking the model.
-- **Each refusal applies to a single price kind** (`unpriced_models.price_kind`). The service records `tokens` when token counts arrive without a cost, and `per_request` when a successful KServe call has no per-request rate. Images use a separate `images` refusal when the report identifies a provider with no applicable rate.
-- **Lifting a refusal.** Stop agentgateway and the companion (Postgres keeps running), add the model's price, and start them again, as for any
-  price change (below), so agentgateway and the companion start on the same prices. A
-  token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
-  `modelCatalog`; a KServe model priced per request goes in the price list only
-  (`[inference.<model>]`). At startup the service removes
-  from `unpriced_models` every refusal whose kind of price the list now gives the model, if it
-  was recorded under an earlier version of the list, and logs them. A refusal recorded under the version in force
-  stays: that list already named the model, yet agentgateway had no price for it (for example,
-  the catalog in agentgateway's file is missing the entry, or names it under another provider).
-  After fixing the catalog, the refusal for that model and price kind stays after a restart until its row (`model` and `price_kind`) is deleted from `unpriced_models`. Delete only that row, so the model's other refusals
-  stay, and delete it before restarting: a running instance never drops a refusal it has read. Each instance stops refusing it once restarted; until then the instances that had read it
-  keep refusing it.
-- **Images** use `generate_image` for `/v1/images/generations` and `edit_image` for multipart `/v1/images/edits`. Add both actions to the Cedar schema on upgrade. In the price list, `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image. An image table requires an exact match for size and quality, with omitted values defaulting to `auto`. The gateway records these options and the requested count (default one). On success, the service applies the current rate to all requested images. Within one export, a reported cost with positive token counts takes precedence. If a custom exporter omits those counts, the local image rate still applies and the gateway cost can appear as a reconciliation shortfall. Without an image table, the model needs token prices. A positive cost is enough even without token counts, while a zero cost requires positive token counts. An incomplete report leaves the request uncharged. Only a report identifying an unpriced provider under the current list can disable later token-billed image requests. Across exports, the first committed charge stands.
-- **Speech** at `/v1/audio/speech` uses `per_character = "0.000015"` in `[speech.<model>]` for character-billed models. The service multiplies the recorded Unicode scalar count by the rate in effect when a successful report arrives.
-- **Transcription** at `/v1/audio/transcriptions` requires a multipart upload with one `model` field. Set `per_audio_minute` in each token entry for that model and `perAudioMinute` in the gateway catalog. Providers can have different rates. A positive reported cost takes precedence. When the cost is zero or missing, the service uses `gen_ai.usage.audio_seconds` and the current rate for `gen_ai.provider.name`. Without a matching provider, all listed rates for the model must agree. Missing duration or ambiguous pricing leaves the report uncharged and logs an error. Both audio paths refuse missing rates even without a price list. Local calculations must fit in a signed 64-bit count of nanodollars. The $10,000 ceiling applies only to raw provider costs. Failed requests are free, and duplicates cannot add a second charge.
+A model priced at zero, such as a local model, is free: its requests are charged nothing and it
+is served normally.
 
-- **Upgrading.** Remove `strict` from `[prices]`. With a configured list, both checks now
-  refuse the first request missing the required rate (403, `model_not_priced`). Add any models
-  previously relying on built-in prices before restarting. KServe needs a per-request price,
-  transcription a minute rate and speech a character rate. Images need either matching per-image rates or token prices with reported costs. Other model APIs need token prices. Without a list, the service
-  still checks reports for missing costs.
-- Models are matched by name alone, whatever their provider, because the checks see the model a
-  request names, not the provider agentgateway prices it under.
-- To change prices: stop the stack first, then edit the price list and agentgateway's `modelCatalog`, then start it again. agentgateway may reload its file while running, so an edit made while the stack runs could charge the new rate under the companion's old price version. The same applies to adding, renaming or removing a model or group.
+Models are matched by name alone, whatever their provider, because the checks see the model a
+request names, not the provider agentgateway prices it under.
 
-**Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
+### Models without a price
+
+agentgateway reports a model it has no price for with its token counts but no cost at all, so
+nothing can be charged ([`src/unpriced.rs`](src/unpriced.rs)):
+
+- **Refusal.** Such a report records the model in `unpriced_models`, logs an error
+  (`agentgateway has no price for this model ...`), and adds to
+  `companion_unpriced_model_reports_total`. From then on both checks refuse the model with 403
+  (`model_not_priced`), for every API. Every instance reads the table every second and replaces
+  what it held, so a refusal added or lifted at any instance applies at all of them within about
+  a second; `companion_unpriced_models` counts the models an instance refuses.
+- **Lifting a refusal.** Give the model a price in agentgateway's `modelCatalog` and write the
+  file in place; agentgateway reloads it within seconds. Then lift the refusal through the admin
+  interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the model
+  name, a `/` as `%2F`). Every instance serves the model again within about a second, with no
+  restart. `GET /api/v1/unpriced-models` lists the refused models, with when and for which
+  request each was found. A lift is recorded in `admin_changes` (target kind `unpriced_model`).
+  A report of a request answered before the price was added can still arrive afterwards and
+  refuse the model again; lift it again then.
+
+### Reconciliation
+
+The reconciliation ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
 metrics port (15020) of every gateway in `[reconciliation] gateways`. Both sides are dated by
 completion: the counter grows when a request finishes, and a charge is recorded
-(`charges.charged_at`) when its report arrives a moment later. Only charges of reported costs are
-compared (`charges.price_source = 'cost_report'`): agentgateway's counter does not count KServe
-inference calls, which are charged from the price list.
-
-**KServe charges are outside the reconciliation.** agentgateway exposes no counter of KServe calls
-or their cost, so there is nothing to compare them with: a KServe call whose access log record is
-lost is neither charged nor detected. The OpenTelemetry Collector's disk-backed queue, which keeps
-records through a collector or companion restart and retries them until the companion service
-accepts them, is what guards against such losses.
+(`charges.charged_at`) when its report arrives a moment later. Every charge is a cost
+agentgateway reported, so with one price source the two disagree only when reports are lost on
+the way or charged twice: that is what the comparison detects. Older charges made from the removed
+price list (`charges.price_source = 'price_list'`) are left out. The OpenTelemetry Collector's
+disk-backed queue, which keeps records through a collector or companion restart and retries them
+until the companion service accepts them, is what guards against losses in the first place.
 
 - Every `interval_seconds` it reads every gateway's counter series and records the interval since
   the last reading with how much the counters grew in it (a reading that fails makes the next
@@ -701,7 +717,7 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 ## The admin interface
 
 With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
-users, teams, and organizations on `admin.listen` (127.0.0.1:9200 by default), described in
+users, teams, organizations, and models refused for having no price on `admin.listen` (127.0.0.1:9200 by default), described in
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), and a small
 web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway's admin port
 (15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
@@ -712,7 +728,7 @@ itself.
 The admin API requires `Authorization: Bearer <token>`, and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claims listed in `sign_in.admin_claims` grant a role. An **admin** can read and change settings, and a **viewer** can only read.
 
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or a
-  viewer on a changing endpoint (every `POST`, `PATCH`, and `DELETE`): 403. Both are decided
+  viewer on a changing endpoint (every `POST`, `PUT`, `PATCH`, and `DELETE`): 403. Both are decided
   before anything else in the request is read.
 - Signing keys are fetched over https (TLS with rustls, checking certificates against the
   operating system's trusted ones). A `jwks_url` that is plain http is refused, because anyone
@@ -747,19 +763,21 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `GET /tool-reviews` | viewer | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
 | `GET /tool-reviews/{id}` | viewer | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | admin | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
+| `GET /unpriced-models` | viewer | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
+| `POST /unpriced-models/{model}/lift` | admin | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
-A budget or default budget answer includes its `version`, which counts its changes. A change or
-removal must give the version it read, and is refused with 409 (with the budget as it is now) if
-the budget has changed since, so each change record says exactly what it replaced.
+A budget or default budget answer includes its `version`, which counts its changes.
+A change or removal must give the version it read, and is refused with 409 (with the target as it
+is now) if it has changed since, so each change record says exactly what it replaced.
 
 **Every change is recorded.** Each change is written to `admin_changes` in the same transaction
 as the change itself, so no change is committed without its record: who made it (`issuer#user`),
-when, the action (such as `budget.change` or `user.block`), the target, and the target before and
+when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
 after the change as JSON (empty before a creation and after a removal). A request that changes
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
@@ -769,10 +787,12 @@ of a record younger than six months. `GET /changes` shows the records.
 until it commits. A removal in progress makes a charge wait and then skip the removed budget, so
 it never fails the other charges of its batch; a limit change does not make charging wait.
 
-**Changes apply at once.** Nothing the checks read is cached: the gateway check reads the
-blocked flags of the caller's user and team on every request, and the server check reads every
-budget of the caller on every attempt. So a change applies from the first check that starts after
-the API has answered, at every instance; there is no delay to wait for. A request already allowed
+**Changes apply at once.** The gateway check reads the blocked flags of the caller's user and team
+on every request, and the server check reads every budget of the caller on every attempt. So a
+budget or block change applies from the first check that starts after the API has answered, at
+every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
+every second, so they apply at every instance within about a second. No change
+needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
 change applies from its next server check.
 
@@ -826,7 +846,8 @@ records. Each audit record written therefore updates up to three more indexes. S
 **Where to run it.** Keep the admin port off the gateway's path and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
 uses a small connection pool of its own (four connections, ten seconds per statement), so it can
-never take the connections checks need. Prices are not managed here; they stay a reviewed file.
+never take the connections checks need. Prices are not managed here: they live in agentgateway's
+`modelCatalog` (see [Prices](#prices)).
 
 ## Metrics
 
@@ -847,12 +868,12 @@ was recorded under:
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including successful audio responses without a cost. Failed audio responses and malformed costs used for billing are excluded. |
-| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price. Only reports checked against the current list can trigger a refusal. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including those reported without a cost. Malformed costs are excluded. |
+| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price: token counts with no cost. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
-| `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Prices](#prices)): cost counted but not charged, or charged but not counted; zero when they agree. |
+| `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
@@ -867,8 +888,7 @@ lost. To keep fewer series for long, add up with a recording rule instead, such 
 
 A report without a cost (a model without a price) is not charged and adds nothing to the dollar
 and charged-request counters, but the tokens it reports are counted, under the caller and model
-of its gateway allow. A successful KServe inference call is charged its price per request and
-counted in the dollar and charged-request counters, with no tokens. The receiver ignores incomplete records for already charged requests. If an incomplete record arrives before the charge, its token counts can be included again when the complete record arrives. For an uncharged request nothing records such a report as seen, so one the
+of its gateway allow. The receiver ignores incomplete records for already charged requests. If an incomplete record arrives before the charge, its token counts can be included again when the complete record arrives. For an uncharged request nothing records such a report as seen, so one the
 collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,
@@ -1186,31 +1206,3 @@ These belong to later work; the places they plug in are in place:
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
   added.
-
-## Realtime sessions
-
-Leave out `[realtime]` to disable WebSockets. The example accepts only
-`GET /v1/realtime?model=general-chat` with a WebSocket upgrade.
-Configure one routed model, a provider with flat input and output token rates in the price list, a private `ws://` endpoint, and a positive `max_seconds` value.
-Use a trusted adapter with
-manual response creation, no separately billed transcription, and the same rates for
-cached, audio and text tokens. The example uses an isolated test fixture. Only trusted
-services may share a network with the companion's authorization and cost ports.
-
-Add the `realtime` Cedar action to the schema. The companion checks the signed-in caller
-at the gateway and again for server `realtime`, including recorded spending. The relay
-claims those approvals once and opens a fresh upstream socket without caller credentials.
-For incoming client traffic, the relay uses the WebSocket library defaults of 16 MiB per frame and 64 MiB per complete message. Include the base64 data and JSON wrapper when sizing an audio append.
-It accepts text JSON messages to create conversation items, append, commit or clear
-input audio, and create or cancel a response. Session changes and concurrent response
-requests close the socket. A rejected create can be retried when the adapter echoes its event ID in the error. Each `response.done` needs a unique nonempty string id and nonnegative input and
-output integer token counts that fit signed 64-bit counters and charges in `response.usage`. The ledger records each response once under
-`session-request-id:sha256-of-response-id` using the session's approved budgets and price version.
-The session closes if usage is incomplete or a socket write blocks for five seconds. Received charges retry database errors for up to ten seconds. The service waits for them on graceful shutdown. A longer outage or process crash can lose a charge. A disconnect before the backend reports usage can
-leave work unbilled.
-
-The relay checks spending before each response, after charging, and once a second while idle for callers with budgets. A dedicated pool of up to four connections serves these reads. Two separate connections handle upgrade claims. Both pools limit statements to one second. Budget refusals including idle and post-charge closures are audited under the session ID. For callers without budgets, newly added limits are detected before the next response. It closes when applicable budget IDs change, at budget exhaustion, period rollover or the session deadline (60 seconds
-in the example). **Maximum overspend per session is the cost of one in-flight response**
-with a manual backend that emits one response per request. There is no fixed dollar
-ceiling without a backend limit on response cost. Concurrent sessions can each overshoot.
-The relay does not reserve funds or predict charges.

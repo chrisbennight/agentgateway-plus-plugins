@@ -22,7 +22,7 @@ use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
 use serde_json::{Map, Value};
 
-use crate::{REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
+use crate::{MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
 
 /// The metadata entry carrying the requested model.
 pub const MODEL_ENTRY: &str = "agw-plus";
@@ -89,6 +89,9 @@ pub struct CheckInput {
     /// The routed model header as the gateway passed it on, if any. Only the server check trusts
     /// it, because the gateway check replaces any value the caller sent.
     pub routed_model: Option<String>,
+    /// The group header as the gateway passed it on, if any: the group the gateway check routed
+    /// to. Only the server check trusts it, for the same reason.
+    pub routed_group: Option<String>,
     pub token: Option<Token>,
     /// A verified API key's metadata.
     pub api_key: Option<Map<String, Value>>,
@@ -162,7 +165,7 @@ impl CheckInput {
         self.point == Point::Gateway
             && matches!(
                 self.path.as_str(),
-                crate::prices::TRANSCRIPTION_PATH | "/v1/images/edits"
+                "/v1/audio/transcriptions" | "/v1/images/edits"
             )
     }
 
@@ -199,6 +202,9 @@ impl CheckInput {
         let routed_model = http
             .and_then(|http| http.headers.get(ROUTED_MODEL_HEADER))
             .cloned();
+        let routed_group = http
+            .and_then(|http| http.headers.get(MODEL_GROUP_HEADER))
+            .cloned();
         let upgrade = http.is_some_and(|http| http.headers.contains_key(UPGRADE_HEADER));
         let metadata = |entry: &str| {
             attributes
@@ -213,23 +219,6 @@ impl CheckInput {
             }
             Some(Kind::StringValue(_)) => Some(String::new()),
             _ => None,
-        };
-        let model = if path == "/v1/realtime" {
-            http.and_then(|h| {
-                if h.method != "GET"
-                    || !h
-                        .headers
-                        .get(UPGRADE_HEADER)?
-                        .eq_ignore_ascii_case("websocket")
-                {
-                    return None;
-                }
-                let mut query = form_urlencoded::parse(h.path.split_once('?')?.1.as_bytes());
-                let (key, value) = query.next()?;
-                (key == "model" && query.next().is_none()).then(|| value.into_owned())
-            })
-        } else {
-            model
         };
         let body_too_large = matches!(
             field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),
@@ -287,6 +276,7 @@ impl CheckInput {
                 None
             },
             routed_model,
+            routed_group,
             token,
             api_key,
             upgrade,
@@ -430,11 +420,15 @@ mod tests {
         let request = check_request(
             &[(SERVER_CONTEXT, "a-primary")],
             "/v1/chat/completions",
-            &[(ROUTED_MODEL_HEADER, "model-a")],
+            &[
+                (ROUTED_MODEL_HEADER, "model-a"),
+                (MODEL_GROUP_HEADER, "group-a"),
+            ],
             &[(MODEL_ENTRY, json!({"model": "model-b"}))],
         );
         let input = CheckInput::read(&request).expect("readable");
         assert_eq!(input.routed_model.as_deref(), Some("model-a"));
+        assert_eq!(input.routed_group.as_deref(), Some("group-a"));
         assert_eq!(input.model.as_deref(), Some("model-b"));
         assert!(!input.body_too_large);
 

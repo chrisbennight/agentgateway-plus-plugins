@@ -15,11 +15,14 @@ use companion::models::{CLAIM_WINDOW, ListAnswer, ModelList};
 use crate::support::Database;
 
 /// The models the lists below show.
-fn models() -> Vec<(String, String)> {
-    vec![
-        ("model-a".to_owned(), "group-a".to_owned()),
-        ("fraud-detector".to_owned(), "group-k".to_owned()),
-    ]
+fn models() -> std::sync::Arc<companion::groups::ModelGroups> {
+    std::sync::Arc::new(companion::groups::ModelGroups::new(
+        [
+            ("model-a".to_owned(), "group-a".to_owned()),
+            ("fraud-detector".to_owned(), "group-k".to_owned()),
+        ]
+        .into(),
+    ))
 }
 
 /// The audit log writers, on their own connections to `database`.

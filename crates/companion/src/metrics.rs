@@ -285,8 +285,7 @@ impl Default for Metrics {
         registry.register(
             "unpriced_model_reports",
             "Cost reports with token counts but no cost: agentgateway had no price for the model, \
-             so it charged nothing; the model is refused from then on if the request was checked \
-             under the price list in force",
+             so nothing was charged; the model is refused from then on",
             unpriced_reports.clone(),
         );
         let unpriced_models = Gauge::default();

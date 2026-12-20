@@ -1,11 +1,11 @@
 //! KServe models through the running stack, end to end: sign-in, Cedar checks at the gateway and
 //! at each KServe server, failover between the two KServe server groups, token exchange for each
-//! group, the metadata, readiness, and health paths, and dollar budgets charged at the price per
-//! request in our price list.
+//! group, the metadata, readiness, and health paths, and no charge: agentgateway passes KServe
+//! calls through without reading them, so it reports no cost, and the companion service has no
+//! prices of its own.
 //!
-//! The stack is the example one, with what only this test changes: a price list whose KServe
-//! price is high enough for a few calls to use up the example team budget, Cedar policy files of
-//! the test's own next to the example ones, and a primary KServe server that can be made to fail.
+//! The stack is the example one, with what only this test changes: Cedar policy files of the
+//! test's own next to the example ones, and a primary KServe server that can be made to fail.
 
 use std::time::Duration;
 
@@ -14,18 +14,12 @@ use serde_json::{Value, json};
 
 use crate::provider::{IdentityProvider, assert_exchanged_by_gateway};
 use crate::{
-    DOWN, Stack, audit_since, client, edited_prices, last_audit_id, repository, set_policy,
-    subject, summary, write_config, write_file,
+    DOWN, Stack, audit_since, client, last_audit_id, repository, set_policy, subject, summary,
+    write_config,
 };
 
 /// The inference path of the example KServe model.
 const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
-
-/// The example price per request of the KServe model, and this test's: $0.20, so five calls use
-/// up the ml-platform team's example budget of one dollar a day.
-const EXAMPLE_INFER_PRICE: &str = "per_request = \"0.000001\"";
-const TEST_INFER_PRICE: &str = "per_request = \"0.2\"";
-const INFER_NANOS: i64 = 200_000_000;
 
 /// The test's policy files. The first keeps the ml-platform team off the KServe fallback server.
 const ML_PLATFORM_NOT_ON_FALLBACK: &str = r#"
@@ -206,19 +200,6 @@ fn direct_inference(stack: &Stack, token: &str, request: &Inference) -> Vec<u8> 
         .collect()
 }
 
-/// Waits until the charges table has `count` rows.
-async fn charged(stack: &Stack, count: usize) {
-    let mut found = String::new();
-    for _ in 0..120 {
-        found = stack.sql("SELECT count(*) FROM charges");
-        if found.trim() == count.to_string() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("expected {count} charges, found {found}");
-}
-
 /// The companion service's metrics, read from inside the gateway's container.
 fn companion_metrics(stack: &Stack) -> String {
     stack.companion_metrics()
@@ -250,7 +231,7 @@ fn sample(metrics: &str, name: &str, labels: &str) -> f64 {
 ///   once the team's budget is used up the caller gets 429.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
-async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
+async fn kserve_models_are_checked_fail_over_and_are_not_charged() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("kserve");
     let directory = repository()
@@ -281,11 +262,6 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
         policies = policies.display(),
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
-    stack.prices = Some(write_file(
-        &stack.project,
-        "prices.toml",
-        &edited_prices(EXAMPLE_INFER_PRICE, TEST_INFER_PRICE),
-    ));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
 
@@ -575,97 +551,57 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_request() {
         "the fallback server received none of carol's refused requests"
     );
 
-    // Charging: every successful inference call, and only those, is charged the price per
-    // request from the price list, marked as such, to the caller, team, and organization its
-    // gateway check recorded. Failed and refused calls, metadata, readiness, and health calls
-    // are not charged.
-    charged(&stack, alice_calls + carol_calls).await;
-    let charges = stack.sql(
-        "SELECT g.user_id, g.team_id, g.org_id, g.action, c.cost_nanos, c.price_source \
-         FROM charges c JOIN audit_log g ON g.request_id = c.request_id \
-           AND g.point = 'gateway' AND g.allowed \
-         ORDER BY c.charged_at",
-    );
-    let alice_user = provider.user_id(&alice);
-    let carol_user = provider.user_id(&carol);
-    let mut per_caller = std::collections::BTreeMap::new();
-    for line in charges.lines() {
-        let fields: Vec<&str> = line.split('|').collect();
-        assert_eq!(
-            fields[3..].join("|"),
-            format!("infer|{INFER_NANOS}|price_list"),
-            "{charges}"
-        );
-        *per_caller.entry(fields[..3].join("|")).or_insert(0_usize) += 1;
-    }
-    assert_eq!(
-        per_caller,
-        std::collections::BTreeMap::from([
-            (format!("{alice_user}|ml-platform|acme"), alice_calls),
-            (format!("{carol_user}|support|globex"), carol_calls),
-        ]),
-        "{charges}"
-    );
-    let metrics = companion_metrics(&stack);
-    for (user, team, organization, calls) in [
-        (&alice_user, "ml-platform", "acme", alice_calls),
-        (&carol_user, "support", "globex", carol_calls),
-    ] {
-        let labels = format!(
-            "user=\"{user}\",team=\"{team}\",organization=\"{organization}\",model=\"fraud-detector\""
-        );
-        let dollars = sample(&metrics, "companion_spend_dollars_total", &labels);
-        assert!(
-            (dollars - calls as f64 * 0.2).abs() < 1e-9,
-            "{labels}: {dollars}\n{metrics}"
-        );
-        assert_eq!(
-            sample(&metrics, "companion_charged_requests_total", &labels),
-            calls as f64,
-            "{labels}"
-        );
-    }
-
-    // The ml-platform team's budget of one dollar a day: alice's calls are charged to it until it
-    // is used up, and then she is refused with 429 before any server is tried.
-    let team_spent = |stack: &Stack| -> i64 {
-        stack
-            .sql(
-                "SELECT coalesce(sum(u.spent_nanos), 0) FROM budget_usage u \
-                 JOIN budgets b ON b.id = u.budget_id \
-                 WHERE b.owner_kind = 'team' AND b.owner_id = 'ml-platform'",
-            )
-            .trim()
-            .parse()
-            .expect("a number")
-    };
-    assert_eq!(team_spent(&stack), alice_calls as i64 * INFER_NANOS);
-    let (refusal, cutoff) = loop {
-        let cutoff = last_audit_id(&stack);
-        let reply = infer(&gateway, Some(&alice), &json_inference()).await;
-        if reply.status == StatusCode::TOO_MANY_REQUESTS {
-            break (reply.json(), cutoff);
+    // Charging: agentgateway passes KServe calls through without reading them, so it reports
+    // them without usage or a cost. The companion service charges only costs agentgateway
+    // reports, so none of these calls is charged, and none refuses the model. Every request the
+    // gateway check allowed sends one such report; waiting until the receiver has counted one
+    // for each shows that the inference calls' reports have all arrived before the tables are
+    // read.
+    let allowed: f64 = stack
+        .sql("SELECT count(*) FROM audit_log WHERE point = 'gateway' AND allowed")
+        .trim()
+        .parse()
+        .expect("a number");
+    let mut reported = String::new();
+    for _ in 0..120 {
+        reported = companion_metrics(&stack);
+        if sample(
+            &reported,
+            "companion_cost_report_records_total",
+            "outcome=\"without_cost\"",
+        ) >= allowed
+        {
+            break;
         }
-        assert_scored(&reply, "alice within her team's budget");
-        alice_calls += 1;
-        assert!(alice_calls <= 5, "five calls use up one dollar");
-        charged(&stack, alice_calls + carol_calls).await;
-    };
-    assert_eq!(refusal["error"]["type"], "budget_exceeded", "{refusal}");
-    assert_eq!(refusal["error"]["budget"]["owner"], "team", "{refusal}");
-    assert_eq!(
-        alice_calls, 5,
-        "the budget allows exactly five calls at $0.20"
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        sample(
+            &reported,
+            "companion_cost_report_records_total",
+            "outcome=\"without_cost\""
+        ) >= allowed,
+        "a report without a cost for each of the {allowed} allowed requests: {reported}"
     );
-    assert_eq!(team_spent(&stack), 5 * INFER_NANOS);
-    let records = audit_since(&stack, cutoff);
-    assert_eq!(
-        summary(&records),
-        [
-            "gateway - ml-platform fraud-detector t 200 permitted",
-            "server kserve-fraud-primary ml-platform fraud-detector f 429 permitted",
-        ]
+    let answered: usize = stack
+        .sql(
+            "SELECT count(DISTINCT request_id) FROM audit_log \
+             WHERE point = 'server' AND allowed AND action = 'infer'",
+        )
+        .trim()
+        .parse()
+        .expect("a number");
+    assert!(
+        answered >= alice_calls + carol_calls,
+        "every successful inference call passed a server check: {answered}"
     );
+    assert_eq!(stack.sql("SELECT count(*) FROM charges").trim(), "0");
+    assert_eq!(
+        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
+        "0"
+    );
+    let reply = infer(&gateway, Some(&alice), &json_inference()).await;
+    assert_scored(&reply, "alice after the uncharged calls");
 
     stack.compose_ok(&DOWN);
     for kind in ["ps", "network", "volume"] {

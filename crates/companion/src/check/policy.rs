@@ -422,7 +422,6 @@ pub fn action_for_path(path: &str) -> Option<&'static str> {
     match path {
         "/v1/chat/completions" => Some("chat"),
         "/v1/responses" => Some("responses"),
-        "/v1/realtime" => Some("realtime"),
         "/v1/audio/speech" => Some("speech"),
         "/v1/images/generations" => Some("generate_image"),
         "/v1/images/edits" => Some("edit_image"),

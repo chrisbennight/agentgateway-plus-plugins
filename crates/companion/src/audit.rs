@@ -130,8 +130,6 @@ pub struct AuditLog {
     health: Arc<AuditHealth>,
     pool: Pool,
     metrics: Arc<Metrics>,
-    /// The version of the price list in force, written into every record that does not name one.
-    price_version: Option<Arc<str>>,
 }
 
 impl AuditLog {
@@ -154,23 +152,7 @@ impl AuditLog {
             health,
             pool,
             metrics,
-            price_version: None,
         }
-    }
-
-    /// Writes `version`, the version of the price list in force, into every record that does not
-    /// name one, so each decision can be traced to the prices that applied when it was made.
-    pub fn with_price_version(mut self, version: Option<&str>) -> Self {
-        self.price_version = version.map(Arc::from);
-        self
-    }
-
-    /// `record` with the price list's version, unless it names one already.
-    fn stamped(&self, mut record: AuditRecord) -> AuditRecord {
-        if record.price_version.is_none() {
-            record.price_version = self.price_version.as_deref().map(str::to_owned);
-        }
-        record
     }
 
     /// Whether the writers can write, for readiness.
@@ -185,11 +167,7 @@ impl AuditLog {
     /// the queue; such groups are rare, so they gain little from sharing a commit.
     pub async fn record_together(&self, records: &[AuditRecord]) -> Result<(), Error> {
         self.metrics.audit_statements.inc();
-        let records: Vec<AuditRecord> = records
-            .iter()
-            .map(|record| self.stamped(record.clone()))
-            .collect();
-        let written = insert(&self.pool, &records).await;
+        let written = insert(&self.pool, records).await;
         let count = records.len() as u64;
         match &written {
             Ok(()) => {
@@ -212,7 +190,7 @@ impl AuditStage for AuditLog {
     async fn record(&self, record: AuditRecord) -> Result<(), Error> {
         let (waiter, done) = oneshot::channel();
         self.sender
-            .send((self.stamped(record), waiter))
+            .send((record, waiter))
             .await
             .map_err(|_| "the audit log writers have stopped")?;
         match done.await {
@@ -364,7 +342,6 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut policy_reasons = Vec::with_capacity(batch.len());
     let mut actions = Vec::with_capacity(batch.len());
     let mut roles = Vec::with_capacity(batch.len());
-    let mut price_versions = Vec::with_capacity(batch.len());
     let mut budget_ids = Vec::with_capacity(batch.len());
     let mut tools = Vec::with_capacity(batch.len());
     for record in batch {
@@ -398,7 +375,6 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 .map(serde_json::to_string)
                 .transpose()?,
         );
-        price_versions.push(record.price_version.as_deref());
         // Each record's budget ids go as one Postgres array literal, such as {3,5}, because an
         // array of arrays cannot be unnested one record at a time.
         budget_ids.push(record.budget_ids.as_ref().map(|ids| {
@@ -412,19 +388,21 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
             "INSERT INTO audit_log
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
-                  policy_reason, action, roles, price_version, budget_ids, tool, input_characters, image_size, image_quality, image_count)
+                  policy_reason, action, roles, budget_ids, tool, input_characters, image_size,
+                  image_quality, image_count)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
-                    policy_reason, action, roles::jsonb, price_version, budget_ids::bigint[],
+                    policy_reason, action, roles::jsonb, budget_ids::bigint[],
                     tool, input_characters, image_size, image_quality, image_count
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
-                         $14::text[], $15::text[], $16::text[], $17::text[], $18::text[],
-                         $19::text[], $20::text[], $21::bigint[], $22::text[], $23::text[], $24::bigint[])
+                         $14::text[], $15::text[], $16::text[], $17::text[],
+                         $18::text[], $19::text[], $20::bigint[], $21::text[], $22::text[],
+                         $23::bigint[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
-                            policy_version, policy_reason, action, roles, price_version,
+                            policy_version, policy_reason, action, roles,
                             budget_ids, tool, input_characters, image_size, image_quality, image_count)",
         )
         .await?;
@@ -449,7 +427,6 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &policy_reasons,
                 &actions,
                 &roles,
-                &price_versions,
                 &budget_ids,
                 &tools,
                 &characters,

@@ -24,7 +24,7 @@ server group"), and every setting the project relies on is explained by a commen
   `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
   access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
   `x-agw-plus-request-id`.
-- **Exact-path routes** for `/v1/realtime` (authorized WebSocket relay), `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
+- **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service, sent to an instance that answers as checks are
   (see [the check relay](#the-check-relay)), and tried on another instance when one answers that it is still starting.
 - **One route per model group**, matching the group header:
@@ -54,9 +54,9 @@ server group"), and every setting the project relies on is explained by a commen
   token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
   default, plus `agw_plus.request_id` and an API key's name and team (`agw_plus.api_key.name`,
   `agw_plus.api_key.team`);
-  `config.standardAttributes.user`; our price list's token prices in `config.modelCatalog`, keyed
-  by provider and model, exactly as in [`examples/companion/prices.toml`](../companion/prices.toml), each with tiers
-  that replace agentgateway's built-in price tiers;
+  `config.standardAttributes.user`; the deployment's only price list in `config.modelCatalog`,
+  keyed by provider and model, each entry with tiers that replace agentgateway's built-in price
+  tiers (agentgateway reloads the file while running, so a price change needs no restart);
   the admin port bound to the container's loopback address; `config.session.key:
   disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
   lists every way into the deployment and what stops it.
@@ -214,9 +214,10 @@ Each keeps a request from getting around the companion service's checks:
 - The model gateway's `jwtAuth.audiences` is written out, non-empty, and limited to the companion's
   `model_resource` and its issuer aliases, so the gateway refuses exchanged tokens.
 - No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
-- `config.modelCatalog` holds exactly the price list's token prices, each with the tiers that
-  replace agentgateway's built-in ones. Nothing compares them: the companion service charges the
-  cost agentgateway reports.
+- `config.modelCatalog` is the only price list: the companion service charges exactly the cost
+  agentgateway reports. Every self-hosted model needs an entry, each with the tiers that replace
+  agentgateway's built-in ones; a model priced at zero is free. The companion service refuses a
+  model reported with token counts but no cost until an admin lifts the refusal.
 
 ## How it is tested
 

@@ -1,5 +1,6 @@
-//! The admin interface: an HTTP JSON API for budgets, users, teams, and organizations, and a
-//! small web page built on it, served on a port of its own (`admin.listen`).
+//! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, and models
+//! refused for having no price, and a small web page built on it, served on a port of
+//! its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]); [`ROUTES`] lists
 //! every operation and the role it needs. Every API request needs an access token (see
@@ -9,8 +10,11 @@
 //! document hold no data and are served without a token.
 //!
 //! Every change is recorded with who made it, when, and the target before and after, in the same
-//! transaction as the change (see [`store`]). Changes apply from the next check that starts after
-//! the API answers, at every instance: nothing the checks read is cached.
+//! transaction as the change (see [`store`]). Changes to budgets and blocks apply from the next
+//! check that starts after the API answers, at every instance. Lifted refusals are held in memory by each
+//! instance and read again every second (see [`crate::unpriced`]), so they apply at every instance
+//! within about a second. No change needs
+//! a restart.
 
 pub mod auth;
 pub mod store;
@@ -79,6 +83,8 @@ pub const ROUTES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/tool-reviews/{id}", AdminRole::Viewer),
     ("POST", "/tool-reviews/{id}/approve", AdminRole::Admin),
     ("POST", "/tool-reviews/{id}/reject", AdminRole::Admin),
+    ("GET", "/unpriced-models", AdminRole::Viewer),
+    ("POST", "/unpriced-models/{model}/lift", AdminRole::Admin),
     ("GET", "/changes", AdminRole::Viewer),
     ("GET", "/export", AdminRole::Viewer),
     ("POST", "/import", AdminRole::Admin),
@@ -148,6 +154,8 @@ pub fn router(state: AdminState) -> Router {
         .route(&path("/tool-reviews/{id}"), get(tool_review))
         .route(&path("/tool-reviews/{id}/approve"), post(approve_tool))
         .route(&path("/tool-reviews/{id}/reject"), post(reject_tool))
+        .route(&path("/unpriced-models"), get(list_unpriced))
+        .route(&path("/unpriced-models/{model}/lift"), post(lift_unpriced))
         .route(&path("/changes"), get(changes))
         .route(&path("/export"), get(export))
         .route(&path("/import"), post(import))
@@ -674,6 +682,24 @@ async fn remove_default(
     };
     match store::remove_default(&state.pool, &state.zone, &admin.id, id, version).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => failed(error),
+    }
+}
+
+async fn list_unpriced(State(state): State<AdminState>) -> Response {
+    match store::unpriced_models(&state.pool).await {
+        Ok(items) => ok(json!({"items": items})),
+        Err(error) => failed(error),
+    }
+}
+
+async fn lift_unpriced(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    Path(model): Path<String>,
+) -> Response {
+    match store::lift_unpriced(&state.pool, &admin.id, &model).await {
+        Ok(lifted) => ok(lifted),
         Err(error) => failed(error),
     }
 }

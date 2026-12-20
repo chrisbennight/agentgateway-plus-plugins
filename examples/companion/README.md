@@ -8,13 +8,15 @@ These are the settings the Compose stack ([`compose.yaml`](../../compose.yaml)) 
 companion service ([`crates/companion`](../../crates/companion/README.md)):
 
 - [`companion.toml`](companion.toml): the service's settings. It names the model groups of the
-  [example agentgateway configuration](../agentgateway/README.md), asks the Cedar policy service
+  [example agentgateway configuration](../agentgateway/README.md) (read again whenever the file
+  changes), asks the Cedar policy service
   loaded with [the example policies](../cedar/README.md), turns on the admin interface for the
   demo admins of [the example Keycloak realm](../keycloak/README.md), and gives the `ml-platform`
   team its demo budget.
-- [`prices.toml`](prices.toml): our price list for the example models. The example agentgateway
-  configuration must hold exactly its token prices, and the companion service charges KServe
-  calls their price per request from it.
+
+The example models' prices are in the
+[example agentgateway configuration's `modelCatalog`](../agentgateway/config.yaml), the only price
+list: the companion service charges exactly the cost agentgateway reports.
 
 [The first slice](../../crates/companion/README.md#the-first-slice) in the companion service's
 README explains how the settings fit together, and its [Settings](../../crates/companion/README.md#settings)

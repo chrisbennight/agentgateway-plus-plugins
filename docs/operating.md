@@ -35,35 +35,56 @@ Before restarting the stack, update any custom mounts and gateway file reference
 ## Monitoring spending
 
 Use the companion's internal [`/metrics` endpoint](../crates/companion/README.md#metrics) to
-monitor spending. The [reconciliation alert](../crates/companion/README.md#prices) compares the
-ledger with agentgateway's reported costs. It cannot detect missing KServe charges because the
-companion prices those requests locally.
+monitor spending. The [reconciliation alert](../crates/companion/README.md#reconciliation)
+compares the ledger with agentgateway's cost counter, so it detects cost reports lost or charged
+twice on the way. Watch `companion_unpriced_model_reports_total` too: it counts reports of a model
+agentgateway has no price for, which the companion then refuses (see
+[Models without a price](../crates/companion/README.md#models-without-a-price)). KServe calls are
+not charged, because agentgateway cannot price them
+([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).
 
 ## Applying gateway changes
 
 agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so
 review every change against the
 [rules for editing it](../examples/agentgateway/README.md#rules-for-editing-this-file): every route
-keeps the companion's checks, and a failed check refuses the request. Keep the token prices in the
-gateway file equal to the [price list](../examples/companion/prices.toml) by hand: nothing compares
-them, and the companion charges the cost agentgateway reports.
+keeps the companion's checks, and a failed check refuses the request. Its `modelCatalog` is the
+deployment's only price list: the companion charges exactly the cost agentgateway reports.
 
-agentgateway watches the file and can reload it within seconds when it is written in place, so a
-half-finished edit saved to the mounted file can take effect at once. Prepare the change in another
-file and copy it over in one step. Whether the reload happens depends on file-change notifications
-reaching the container, which some setups (Colima's default mounts, for example) do not deliver,
-and an editor that replaces the file instead of writing it leaves the container on the old file.
-To be sure an edit is in use, restart agentgateway after copying it. That is enough only when
-the edit leaves prices, model groups and every other companion setting unchanged. Any change that
-touches them (a price, a model or group added, renamed or removed) needs the whole stack stopped,
-the files edited, and the stack started again, because the companion reads them only when it
-starts; see [the companion's price notes](../crates/companion/README.md#prices). That is an
-outage: every model request is refused while the companion is down. For an edit to agentgateway's
-file alone:
+agentgateway watches the file and reloads it within seconds when it is written in place, with no
+restart: a price added or changed there applies to the next request. Because a half-finished edit
+saved to the mounted file takes effect at once, prepare the change in another file and copy it
+over in one step:
 
 ```sh
-docker compose restart agentgateway
+cp prepared-config.yaml examples/agentgateway/config.yaml
 ```
+
+Copying over the file writes it in place. An editor that saves by replacing the file with a new
+one is not seen through the single-file mount in `compose.yaml`: the container keeps the old file.
+The reload also needs file-change notifications to reach the container. Where Docker runs
+containers in a virtual machine (Colima or Docker Desktop on a Mac, for example), a copy made on
+the host may not deliver them; make the copy from a container instead, so the write happens where
+agentgateway watches (run it from the checkout's root):
+
+```sh
+docker run --rm --network none \
+  -v "$PWD/examples/agentgateway/config.yaml:/config.yaml" \
+  -v "$PWD/prepared-config.yaml:/prepared.yaml:ro" \
+  busybox sh -c 'cat /prepared.yaml > /config.yaml'
+```
+
+To confirm an edit is in use, send a request and check the cost it is charged, or agentgateway's
+access log.
+
+Model groups live in the companion's settings file (`examples/companion/companion.toml`); write it
+in place the same way, and every companion instance routes by the new groups within about a
+second, without a restart. A new group also needs its route in agentgateway's file. Refusals of
+models without a price are lifted through the
+[companion's admin interface](../crates/companion/README.md#the-admin-interface), also without a
+restart. To give a refused model a price, add it to `modelCatalog`, copy
+the file in place, then lift the refusal (see
+[Models without a price](../crates/companion/README.md#models-without-a-price)).
 
 ## Restarting or upgrading the companion service
 
