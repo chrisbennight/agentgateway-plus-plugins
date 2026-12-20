@@ -744,13 +744,23 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   use, so this is left until a client needs it.
 - **MCP and agent-to-agent (A2A).** The model listener refuses both protocols. The dedicated MCP listener accepts only its one route. Cedar controls tool access through the companion service. Do not configure agentgateway's own MCP authorization rules or expression processors. Logging, tracing, and metrics expressions must never read tool arguments, results, or request and response bodies.
 - **Backends other than checked model servers.** On the model listener, configure only `ai`
-  backends whose every server has a server check, and a plain `host` backend only to the
-  companion service. Do not configure dynamic backends (whose target comes from the request; advisory
-  GHSA-8qfj-9cv9-8898 let such a route reach loopback addresses in 1.7.0), the `internal` backend
-  that serves agentgateway's admin interface, named backends and services, `requestMirror` (a
-  copy of each request to an unchecked backend), TCP and TLS gateways, separate `listeners`, and
-  the sections that add any of these, such as `tcpRoutes`, `llm`, `backends`, and `ui`. Nothing
-  checks this; it is a rule for reviewing configuration changes.
+  backends whose every server has a server check, and the `companion` service backend only for
+  the companion service's exact-path routes. Do not configure dynamic backends (whose target
+  comes from the request; advisory GHSA-8qfj-9cv9-8898 let such a route reach loopback addresses
+  in 1.7.0), the `internal` backend that serves agentgateway's admin interface, named backends,
+  services other than the companion's, `requestMirror` (a copy of each request to an unchecked
+  backend), TCP and TLS gateways, separate `listeners`, and the sections that add any of these,
+  such as `tcpRoutes`, `llm`, `backends`, and `ui`. Nothing checks this; it is a rule for
+  reviewing configuration changes.
+- **The check relay.** The one other gateway, `checks`, listens on `127.0.0.1:9001` inside
+  agentgateway's container, so no caller and no other container can reach it, and carries only
+  the route that sends checks to the companion service's instances (see
+  [the check relay](../examples/agentgateway/README.md#the-check-relay)). It has no sign-in or
+  checks because every request on it is a check agentgateway itself sends; every gateway and
+  server check goes through it, and no model route leads to it. Its own requests are left out of
+  the access log export, so they never reach the companion service as cost reports
+  (`compose::rolling`; behaviour test
+  `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`).
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
   service reserves WebSocket for its [realtime relay](../crates/companion/README.md#realtime-sessions). Other paths refuse upgrades with 400

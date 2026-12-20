@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use behaviour_tests::gateway::http_client;
 use behaviour_tests::wait::poll_until;
-use companion::migrations::{self, MIGRATIONS, Migration};
+use companion::migrations::{self, MIGRATIONS, Migration, Runs};
 
 use crate::support::{Database, config};
 
@@ -47,6 +47,17 @@ async fn adding_tool_reviews_preserves_existing_admin_changes() {
         .unwrap();
     assert_eq!(row.get::<_, &str>(0), "alice");
     assert_eq!(row.get::<_, &str>(1), "true");
+}
+
+/// A migration in a transaction that only older versions of itself work with.
+fn migration(version: i32, name: &'static str, sql: &'static str) -> Migration {
+    Migration {
+        version,
+        name,
+        sql,
+        oldest_compatible: version,
+        runs: Runs::InTransaction,
+    }
 }
 
 async fn table_count(database: &Database) -> i64 {
@@ -137,11 +148,11 @@ async fn migrations_apply_once_even_when_repeated_or_run_at_the_same_time() {
 async fn a_changed_migration_a_newer_database_or_a_failing_migration_is_refused() {
     let database = Database::empty().await;
     let mut client = database.pool.get().await.expect("connection");
-    let original = [Migration {
-        version: 1,
-        name: "first",
-        sql: "CREATE TABLE first_table (id integer)",
-    }];
+    let original = [migration(
+        1,
+        "first",
+        "CREATE TABLE first_table (id integer)",
+    )];
     migrations::apply(&mut client, &original)
         .await
         .expect("applies");
@@ -164,11 +175,11 @@ async fn a_changed_migration_a_newer_database_or_a_failing_migration_is_refused(
 
     let failing = [
         original[0],
-        Migration {
-            version: 2,
-            name: "second",
-            sql: "CREATE TABLE second_table (id integer); SELECT * FROM no_such_table",
-        },
+        migration(
+            2,
+            "second",
+            "CREATE TABLE second_table (id integer); SELECT * FROM no_such_table",
+        ),
     ];
     let error = migrations::apply(&mut client, &failing)
         .await
@@ -284,7 +295,7 @@ async fn a_stop_during_startup_ends_it_promptly() {
             let row = client
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE application_name = 'agentgateway-plus-companion'
+                     WHERE starts_with(application_name, 'agentgateway-plus-companion/')
                        AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
                     &[],
                 )
@@ -390,4 +401,250 @@ async fn the_services_connections_always_commit_durably() {
             .get(0);
         assert_eq!(setting, "on");
     }
+}
+
+/// An older version starts against a database a newer version migrated when every migration it
+/// does not know says it still works with that older version, and refuses otherwise; rows
+/// recorded before the rule existed count as working only with versions that know them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_version_starts_only_against_newer_migrations_compatible_with_it() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migration(1, "first", "CREATE TABLE first_table (id integer)");
+    let compatible = Migration {
+        oldest_compatible: 1,
+        ..migration(2, "add", "ALTER TABLE first_table ADD COLUMN note text")
+    };
+    migrations::apply(&mut client, &[first, compatible])
+        .await
+        .expect("the newer version applies both");
+
+    let old = migrations::apply(&mut client, &[first])
+        .await
+        .expect("the older version still starts");
+    assert_eq!(old.newer, vec![2]);
+    assert_eq!(old.already_applied, vec![1]);
+    assert!(old.applied.is_empty());
+
+    let incompatible = migration(3, "drop", "ALTER TABLE first_table DROP COLUMN id");
+    migrations::apply(&mut client, &[first, compatible, incompatible])
+        .await
+        .expect("a newer version applies a migration older ones cannot use");
+    for known in [&[first][..], &[first, compatible][..]] {
+        let error = migrations::apply(&mut client, known)
+            .await
+            .expect_err("an older version that does not work with migration 3 stops")
+            .to_string();
+        assert!(error.contains("migration 3"), "{error}");
+        assert!(error.contains("know migration 3 or later"), "{error}");
+    }
+
+    // A row written by a version from before the rule has no value: only versions that know the
+    // migration may run.
+    client
+        .batch_execute(
+            "INSERT INTO schema_migrations (version, name, checksum) VALUES (4, 'unmarked', 'x')",
+        )
+        .await
+        .expect("insert");
+    let all = [first, compatible, incompatible];
+    let error = migrations::apply(&mut client, &all)
+        .await
+        .expect_err("an unmarked newer migration stops startup")
+        .to_string();
+    assert!(error.contains("migration 4"), "{error}");
+}
+
+/// A migration that older versions cannot use is not applied while an instance of such a
+/// version is connected, and is once that instance is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_older_instances_cannot_use_waits_until_they_are_gone() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migration(1, "first", "CREATE TABLE first_table (id integer)");
+    migrations::apply(&mut client, &[first])
+        .await
+        .expect("applies");
+
+    // An instance that knows only migration 1, as it names itself.
+    let url = format!(
+        "{}?application_name=agentgateway-plus-companion%2F1",
+        database.url
+    );
+    let (old, connection) =
+        deadpool_postgres::tokio_postgres::connect(&url, deadpool_postgres::tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+    let connection = tokio::spawn(connection);
+    old.query_one("SELECT 1", &[]).await.expect("connected");
+
+    // Adding a column is fine for it.
+    let compatible = Migration {
+        oldest_compatible: 1,
+        ..migration(2, "add", "ALTER TABLE first_table ADD COLUMN note text")
+    };
+    migrations::apply(&mut client, &[first, compatible])
+        .await
+        .expect("an added column is applied while the older instance runs");
+
+    // Removing the column it reads is not.
+    let breaking = migration(3, "drop", "ALTER TABLE first_table DROP COLUMN id");
+    let error = migrations::apply(&mut client, &[first, compatible, breaking])
+        .await
+        .expect_err("refused while the older instance is connected")
+        .to_string();
+    assert!(error.contains("still connected"), "{error}");
+    assert!(error.contains("up to migration 1"), "{error}");
+
+    drop(old);
+    let _ = connection.await;
+    let applied = poll_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        let pool = database.pool.clone();
+        async move {
+            let mut client = pool.get().await.ok()?;
+            migrations::apply(&mut client, &[first, compatible, breaking])
+                .await
+                .ok()
+        }
+    })
+    .await
+    .expect("applied once the older instance is gone");
+    assert_eq!(applied.applied, vec![3]);
+}
+
+/// A migration that changes a table checks write to gives up waiting for its lock, instead of
+/// holding every write up behind it, and is applied once the lock is free. Writes keep going
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_waiting_for_a_lock_does_not_hold_up_writes() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migration(
+        1,
+        "first",
+        "CREATE TABLE busy (id bigint GENERATED ALWAYS AS IDENTITY, at timestamptz DEFAULT now())",
+    );
+    migrations::apply(&mut client, &[first])
+        .await
+        .expect("applies");
+
+    // A long transaction that has read the table: an ALTER TABLE must wait for it.
+    let reader = database.pool.get().await.expect("connection");
+    reader
+        .batch_execute("BEGIN; SELECT count(*) FROM busy")
+        .await
+        .expect("reader");
+
+    let add = Migration {
+        oldest_compatible: 1,
+        ..migration(2, "add", "ALTER TABLE busy ADD COLUMN note text")
+    };
+    let migrating = {
+        let pool = database.pool.clone();
+        tokio::spawn(async move {
+            let mut client = pool.get().await.expect("connection");
+            migrations::apply(&mut client, &[first, add])
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+
+    // Writes, as checks make them, while the migration keeps trying.
+    let writer = database.pool.get().await.expect("connection");
+    let mut slowest = Duration::ZERO;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let write = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.execute("INSERT INTO busy DEFAULT VALUES", &[]),
+        )
+        .await
+        .expect("a write is never held up for long")
+        .expect("insert");
+        slowest = slowest.max(write.elapsed());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        slowest < Duration::from_millis(500),
+        "a write waited {slowest:?} behind the migration"
+    );
+    assert!(
+        !migrating.is_finished(),
+        "applied while the table was in use"
+    );
+
+    reader.batch_execute("COMMIT").await.expect("commit");
+    let applied = tokio::time::timeout(Duration::from_secs(30), migrating)
+        .await
+        .expect("applied once the lock is free")
+        .expect("task")
+        .expect("applies");
+    assert_eq!(applied.applied, vec![2]);
+}
+
+/// A migration that runs alone builds an index concurrently, outside any transaction; when a
+/// build fails and leaves an invalid index, the next start drops it and builds it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_built_alone_survives_an_interrupted_build() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.expect("connection");
+    let first = migration(1, "first", "CREATE TABLE items (code text)");
+    migrations::apply(&mut client, &[first])
+        .await
+        .expect("applies");
+    database
+        .execute("INSERT INTO items VALUES ('a'), ('a'), ('b')")
+        .await;
+
+    let index = Migration {
+        oldest_compatible: 1,
+        runs: Runs::Alone,
+        ..migration(
+            2,
+            "unique_codes",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_by_code ON items (code)",
+        )
+    };
+    assert!(
+        migrations::check_rules(&index).is_ok(),
+        "the example follows the rules"
+    );
+    let error = migrations::apply(&mut client, &[first, index])
+        .await
+        .expect_err("the duplicate stops the build")
+        .to_string();
+    assert!(
+        error.contains("migration 2 (unique_codes) failed"),
+        "{error}"
+    );
+    let invalid: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_index WHERE NOT indisvalid
+             AND indexrelid = 'items_by_code'::regclass",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(invalid, 1, "the failed build left an invalid index");
+
+    database
+        .execute(
+            "DELETE FROM items WHERE ctid IN (SELECT ctid FROM items WHERE code = 'a' LIMIT 1)",
+        )
+        .await;
+    let applied = migrations::apply(&mut client, &[first, index])
+        .await
+        .expect("built again");
+    assert_eq!(applied.applied, vec![2]);
+    let valid: bool = client
+        .query_one(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = 'items_by_code'::regclass",
+            &[],
+        )
+        .await
+        .expect("index")
+        .get(0);
+    assert!(valid);
 }

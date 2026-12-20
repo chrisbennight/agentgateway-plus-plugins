@@ -10,10 +10,13 @@
 # to publish (see RELEASING.md). `build: !reset null` removes the build instructions, so Compose
 # pulls these images and never replaces them with a local build.
 services:
-  companion:
+  # Both companion instances run the same image.
+  companion-1: &companion
     image: ${AGW_PLUS_COMPANION_IMAGE:?set AGW_PLUS_COMPANION_IMAGE to the companion image, pinned by digest}
     pull_policy: missing
     build: !reset null
+
+  companion-2: *companion
 
   cedar-pdp:
     image: ${AGW_PLUS_CEDAR_PDP_IMAGE:?set AGW_PLUS_CEDAR_PDP_IMAGE to the Cedar policy service image, pinned by digest}

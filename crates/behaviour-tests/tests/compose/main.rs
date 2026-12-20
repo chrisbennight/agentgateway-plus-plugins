@@ -39,6 +39,7 @@ mod policy;
 mod prices;
 mod provider;
 mod realtime;
+mod rolling;
 mod rotation;
 #[allow(dead_code)]
 #[path = "../companion/support.rs"]
@@ -160,6 +161,28 @@ fn edited_prices(from: &str, to: &str) -> String {
 /// services that start only on request (a Compose profile).
 const DOWN: [&str; 5] = ["--profile", "*", "down", "--volumes", "--remove-orphans"];
 
+/// The companion service's instances, as `compose.yaml` names them.
+const COMPANIONS: [&str; 2] = ["companion-1", "companion-2"];
+
+/// The lines of a Compose file, under `services:`, that give every companion service instance
+/// the settings file `settings` instead of the example's.
+fn companion_settings_override(settings: &std::path::Path) -> String {
+    COMPANIONS
+        .iter()
+        .map(|instance| {
+            format!(
+                "  {instance}:\n\
+                 \x20   volumes:\n\
+                 \x20     - type: bind\n\
+                 \x20       source: {}\n\
+                 \x20       target: /etc/companion/companion.toml\n\
+                 \x20       read_only: true\n",
+                settings.display()
+            )
+        })
+        .collect()
+}
+
 /// One Compose project of the stack. Dropping it removes everything it started.
 struct Stack {
     project: String,
@@ -263,7 +286,8 @@ impl Stack {
             // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
             .env("AGW_PLUS_GATEWAY_PORT", "0")
             .env("AGW_PLUS_KEYCLOAK_PORT", "0")
-            .env("AGW_PLUS_ADMIN_PORT", "0");
+            .env("AGW_PLUS_ADMIN_PORT", "0")
+            .env("AGW_PLUS_ADMIN_PORT_2", "0");
         for variable in CLEARED_VARIABLES {
             command.env_remove(variable);
         }
@@ -303,6 +327,61 @@ impl Stack {
             .as_str()
             .unwrap_or_else(|| panic!("the service {service} names an image"))
             .to_owned()
+    }
+
+    /// The metrics of every companion service instance together, read from inside the stack's
+    /// private network: each counter series (`_total`, `_count`, `_sum`, `_bucket`) added up over
+    /// the instances, and each other series the largest value any instance reports. Comment
+    /// lines are left out.
+    fn companion_metrics(&self) -> String {
+        let mut series: Vec<(String, f64)> = Vec::new();
+        for instance in COMPANIONS {
+            let text = self.companion_metrics_of(instance);
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let Some((name, value)) = line.rsplit_once(' ') else {
+                    continue;
+                };
+                let Ok(value) = value.parse::<f64>() else {
+                    continue;
+                };
+                let metric = name.split('{').next().unwrap_or(name);
+                let counter = ["_total", "_count", "_sum", "_bucket"]
+                    .iter()
+                    .any(|suffix| metric.ends_with(suffix));
+                match series.iter_mut().find(|(known, _)| known == name) {
+                    Some((_, total)) if counter => *total += value,
+                    Some((_, largest)) => *largest = largest.max(value),
+                    None => series.push((name.to_owned(), value)),
+                }
+            }
+        }
+        series
+            .iter()
+            .map(|(name, value)| format!("{name} {value}\n"))
+            .collect()
+    }
+
+    /// The metrics of one companion service instance, read from inside the stack's private
+    /// network.
+    fn companion_metrics_of(&self, instance: &str) -> String {
+        self.compose_ok(&[
+            "exec",
+            "-T",
+            "agentgateway",
+            "/probe/busybox",
+            "wget",
+            "-q",
+            "-O",
+            "-",
+            &format!("http://{instance}:9100/metrics"),
+        ])
+    }
+
+    /// The logs of every companion service instance.
+    fn companion_logs(&self) -> String {
+        let mut args = vec!["logs", "--no-color"];
+        args.extend(COMPANIONS);
+        self.compose_ok(&args)
     }
 
     /// The `127.0.0.1:port` address a service's container port is published on.
@@ -1307,7 +1386,7 @@ async fn policy_failures(stack: &Stack, cutoff: i64) -> Vec<String> {
         .collect();
     let mut found = Vec::new();
     for _ in 0..20 {
-        let logs = stack.compose_ok(&["logs", "--no-color", "companion"]);
+        let logs = stack.companion_logs();
         found = ids
             .iter()
             .filter_map(|id| {

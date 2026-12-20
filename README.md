@@ -112,8 +112,8 @@ maintainer.
 
 ## Quick start
 
-You need Git, Docker with Compose, Python 3.9 or later and internet access. Ports 3000, 8080
-and 9200 on `127.0.0.1` must be free. No model account or GPU is needed: the demo uses local
+You need Git, Docker with Compose, Python 3.9 or later and internet access. Ports 3000, 8080,
+9200 and 9201 on `127.0.0.1` must be free. No model account or GPU is needed: the demo uses local
 test models.
 
 **Local demo only.** It uses public demo passwords and plain HTTP, and the Compose project name

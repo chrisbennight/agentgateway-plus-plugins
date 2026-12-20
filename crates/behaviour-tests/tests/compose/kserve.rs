@@ -221,17 +221,7 @@ async fn charged(stack: &Stack, count: usize) {
 
 /// The companion service's metrics, read from inside the gateway's container.
 fn companion_metrics(stack: &Stack) -> String {
-    stack.compose_ok(&[
-        "exec",
-        "-T",
-        "agentgateway",
-        "/probe/busybox",
-        "wget",
-        "-q",
-        "-O",
-        "-",
-        "http://companion:9100/metrics",
-    ])
+    stack.companion_metrics()
 }
 
 /// One sample of a metric with these labels, or 0 if it has none.

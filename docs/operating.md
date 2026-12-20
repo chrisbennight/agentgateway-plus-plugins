@@ -5,10 +5,12 @@ How to run the Docker Compose stack day to day: ports, data, secrets, and applyi
 
 ## Ports and access
 
-Only three ports are published, all on `127.0.0.1`. Use 3000 for model requests, 8080 for
-Keycloak and [9200 for administration](http://127.0.0.1:9200/). To use other ports, set
-`AGW_PLUS_GATEWAY_PORT`, `AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export
-the same variables before running the client examples, which read them from the environment.
+Only four ports are published, all on `127.0.0.1`. Use 3000 for model requests, 8080 for
+Keycloak and [9200 for administration](http://127.0.0.1:9200/). The companion service runs as two
+instances, and 9201 is the second instance's admin interface, the same data, for when the first
+is restarting. To use other ports, set `AGW_PLUS_GATEWAY_PORT`, `AGW_PLUS_KEYCLOAK_PORT`,
+`AGW_PLUS_ADMIN_PORT` and `AGW_PLUS_ADMIN_PORT_2` in `.env`, and export the first three before
+running the client examples, which read them from the environment.
 
 Use a [separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin (edit)
 or Frank (view). For deployed clients, use
@@ -62,6 +64,23 @@ file alone:
 ```sh
 docker compose restart agentgateway
 ```
+
+## Restarting or upgrading the companion service
+
+The stack runs two companion instances, `companion-1` and `companion-2`, and agentgateway sends
+each check to one that answers. Restart or upgrade them one at a time, waiting until each is
+healthy and then about 10 seconds more before the next, and no request is refused:
+
+```sh
+for instance in companion-1 companion-2; do
+  docker compose up --detach --wait --no-deps --force-recreate "$instance"
+  sleep 10
+done
+```
+
+Never restart both at once: while neither answers, every model request is refused. For an upgrade
+with new migrations or settings, follow
+[Restarting and upgrading](../crates/companion/README.md#restarting-and-upgrading) first.
 
 ## Changing access rules
 
