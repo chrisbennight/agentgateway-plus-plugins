@@ -1,8 +1,9 @@
 //! What the admin interface reads and changes in Postgres.
 //!
-//! Every change runs in one transaction that also writes its record to `admin_changes`, with the
-//! admin, the time, and the target before and after the change; so a change is never committed
-//! without its record. Changes to budgets and default budgets take the budget settings' advisory
+//! Every change runs in one transaction, which the caller opens and commits (see
+//! [`super::idempotency`]), and which also writes its record to `admin_changes`, with the actor,
+//! the kind of actor, the interface, the time, and the target before and after the change; so a
+//! change is never committed without its record. Changes to budgets and default budgets take the budget settings' advisory
 //! lock first, so they take turns with each other and with instances writing the settings file's
 //! budgets at startup. A change to an existing budget, default budget, user, or team locks its
 //! row and is made only if it is still at the version the admin read (for budgets), so the record
@@ -65,6 +66,58 @@ impl<E: Into<crate::Error>> From<E> for StoreError {
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+/// Who makes a change, and through which interface, as its record says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Actor {
+    /// `issuer#subject` of the verified token.
+    pub id: String,
+    pub kind: ActorKind,
+    pub interface: Interface,
+    /// The key the change was requested with, if any.
+    pub key: Option<super::idempotency::RequestKey>,
+}
+
+impl Actor {
+    /// A person making a change through the admin API, without an `Idempotency-Key`.
+    pub fn person(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: ActorKind::Person,
+            interface: Interface::Api,
+            key: None,
+        }
+    }
+}
+
+/// What kind of actor made a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorKind {
+    Person,
+}
+
+impl ActorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+        }
+    }
+}
+
+/// The interface a change came through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interface {
+    /// The admin API, with an access token.
+    Api,
+}
+
+impl Interface {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+        }
+    }
+}
 
 /// The owner kind as written in the API and the settings file: `user`, `team`, or
 /// `organization`.
@@ -235,21 +288,18 @@ fn default_from_row(row: &tokio_postgres::Row, zone: &Zone) -> Result<(Value, Bu
     ))
 }
 
-/// Starts a transaction for a budget change: read committed, holding the budget settings' lock.
-async fn budget_transaction(
-    client: &mut deadpool_postgres::Object,
-) -> Result<deadpool_postgres::Transaction<'_>> {
-    let transaction = client.transaction().await?;
+/// Takes the budget settings' lock for the rest of a budget change's transaction.
+async fn lock_budgets(transaction: &Transaction<'_>) -> Result<()> {
     transaction
         .execute("SELECT pg_advisory_xact_lock($1)", &[&SETTINGS_LOCK])
         .await?;
-    Ok(transaction)
+    Ok(())
 }
 
 /// Writes one change record.
 async fn record_change(
     client: &Transaction<'_>,
-    admin: &str,
+    actor: &Actor,
     action: &str,
     target: (&str, &str),
     before: Option<&Value>,
@@ -257,15 +307,19 @@ async fn record_change(
 ) -> Result<()> {
     client
         .execute(
-            "INSERT INTO admin_changes (admin, action, target_kind, target_id, before, after)
-             VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb)",
+            "INSERT INTO admin_changes (admin, action, target_kind, target_id, before, after,
+                                        actor_kind, interface, idempotency_key)
+             VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7, $8, $9)",
             &[
-                &admin,
+                &actor.id,
                 &action,
                 &target.0,
                 &target.1,
                 &before.map(Value::to_string),
                 &after.map(Value::to_string),
+                &actor.kind.name(),
+                &actor.interface.name(),
+                &actor.key.as_ref().map(|key| key.key.as_str()),
             ],
         )
         .await?;
@@ -354,7 +408,7 @@ fn owner_target(kind: OwnerKind) -> &'static str {
 /// them, or `None` if the record existed.
 async fn create_owner_seen_first(
     client: &Transaction<'_>,
-    admin: &str,
+    actor: &Actor,
     kind: OwnerKind,
     owner: &str,
     zone: &Zone,
@@ -377,7 +431,7 @@ async fn create_owner_seen_first(
     let target = owner_target(kind);
     record_change(
         client,
-        admin,
+        actor,
         &format!("{target}.create"),
         (target, owner),
         None,
@@ -395,17 +449,16 @@ async fn create_owner_seen_first(
 /// same periods as the new budget, it is given the new budget's limit instead. Otherwise an owner
 /// that already has a budget with the same periods is refused with a conflict.
 pub async fn create_budget(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     entry: &BudgetEntry,
 ) -> Result<Value> {
     let spec =
         parse_entry(entry, zone, true).map_err(|error| StoreError::Invalid(error.to_string()))?;
     let owner = spec.owner_id.clone().unwrap_or_default();
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
-    let given = create_owner_seen_first(&transaction, admin, spec.owner_kind, &owner, zone).await?;
+    lock_budgets(transaction).await?;
+    let given = create_owner_seen_first(transaction, actor, spec.owner_kind, &owner, zone).await?;
     let row = transaction
         .query_opt(
             ADD_BUDGET_UNLESS_SAME_PERIODS,
@@ -416,8 +469,8 @@ pub async fn create_budget(
         Some(row) => {
             let (after, _, _) = budget_row(&row, zone)?;
             record_change(
-                &transaction,
-                admin,
+                transaction,
+                actor,
                 "budget.create",
                 ("budget", &after["id"].to_string()),
                 None,
@@ -438,10 +491,10 @@ pub async fn create_budget(
                     Value::Null,
                 ));
             };
-            let after = set_limit(&transaction, *id, spec.limit_nanos, zone).await?;
+            let after = set_limit(transaction, *id, spec.limit_nanos, zone).await?;
             record_change(
-                &transaction,
-                admin,
+                transaction,
+                actor,
                 "budget.change",
                 ("budget", &id.to_string()),
                 Some(before),
@@ -451,7 +504,6 @@ pub async fn create_budget(
             after
         }
     };
-    transaction.commit().await?;
     Ok(written)
 }
 
@@ -474,16 +526,15 @@ fn parse_new_limit(text: &str) -> Result<i64> {
 
 /// Changes a budget's limit. Returns the budget as it is now, and whether anything changed.
 pub async fn change_budget(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     id: i64,
     change: &LimitChange,
 ) -> Result<(Value, bool)> {
     let limit = parse_new_limit(&change.limit)?;
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
-    let (before, old_limit, version) = locked_budget(&transaction, id, zone, Lock::Change)
+    lock_budgets(transaction).await?;
+    let (before, old_limit, version) = locked_budget(transaction, id, zone, Lock::Change)
         .await?
         .ok_or(StoreError::NotFound("no budget has this id"))?;
     if version != change.version {
@@ -495,31 +546,29 @@ pub async fn change_budget(
     if old_limit == limit {
         return Ok((before, false));
     }
-    let after = set_limit(&transaction, id, limit, zone).await?;
+    let after = set_limit(transaction, id, limit, zone).await?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "budget.change",
         ("budget", &id.to_string()),
         Some(&before),
         Some(&after),
     )
     .await?;
-    transaction.commit().await?;
     Ok((after, true))
 }
 
 /// Removes a budget and its spending, at the version the admin read.
 pub async fn remove_budget(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     id: i64,
     version: i64,
 ) -> Result<()> {
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
-    let (before, _, current) = locked_budget(&transaction, id, zone, Lock::Remove)
+    lock_budgets(transaction).await?;
+    let (before, _, current) = locked_budget(transaction, id, zone, Lock::Remove)
         .await?
         .ok_or(StoreError::NotFound("no budget has this id"))?;
     if current != version {
@@ -532,15 +581,14 @@ pub async fn remove_budget(
         .execute("DELETE FROM budgets WHERE id = $1", &[&id])
         .await?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "budget.remove",
         ("budget", &id.to_string()),
         Some(&before),
         None,
     )
     .await?;
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -563,16 +611,15 @@ const ADD_DEFAULT_UNLESS_SAME_PERIODS: &str = "INSERT INTO default_budgets (owne
 
 /// Adds a default budget, received by every record of its kind created from then on.
 pub async fn create_default(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     entry: &BudgetEntry,
 ) -> Result<Value> {
     let spec =
         parse_entry(entry, zone, false).map_err(|error| StoreError::Invalid(error.to_string()))?;
     let (length, anchor) = spec.period.custom_parts();
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
+    lock_budgets(transaction).await?;
     let row = transaction
         .query_opt(
             ADD_DEFAULT_UNLESS_SAME_PERIODS,
@@ -593,15 +640,14 @@ pub async fn create_default(
     };
     let (after, _) = default_from_row(&row, zone)?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "default_budget.create",
         ("default_budget", &after["id"].to_string()),
         None,
         Some(&after),
     )
     .await?;
-    transaction.commit().await?;
     Ok(after)
 }
 
@@ -629,16 +675,15 @@ async fn locked_default(
 /// Changes a default budget's limit. Budgets already given to records keep theirs. Returns the
 /// default budget as it is now, and whether anything changed.
 pub async fn change_default(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     id: i64,
     change: &LimitChange,
 ) -> Result<(Value, bool)> {
     let limit = parse_new_limit(&change.limit)?;
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
-    let (before, spec, version) = locked_default(&transaction, id, zone)
+    lock_budgets(transaction).await?;
+    let (before, spec, version) = locked_default(transaction, id, zone)
         .await?
         .ok_or(StoreError::NotFound("no default budget has this id"))?;
     if version != change.version {
@@ -660,30 +705,28 @@ pub async fn change_default(
         .await?;
     let (after, _) = default_from_row(&row, zone)?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "default_budget.change",
         ("default_budget", &id.to_string()),
         Some(&before),
         Some(&after),
     )
     .await?;
-    transaction.commit().await?;
     Ok((after, true))
 }
 
 /// Removes a default budget, at the version the admin read. Budgets already given to records
 /// stay.
 pub async fn remove_default(
-    pool: &Pool,
+    transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     id: i64,
     version: i64,
 ) -> Result<()> {
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
-    let (before, _, current) = locked_default(&transaction, id, zone)
+    lock_budgets(transaction).await?;
+    let (before, _, current) = locked_default(transaction, id, zone)
         .await?
         .ok_or(StoreError::NotFound("no default budget has this id"))?;
     if current != version {
@@ -696,15 +739,14 @@ pub async fn remove_default(
         .execute("DELETE FROM default_budgets WHERE id = $1", &[&id])
         .await?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "default_budget.remove",
         ("default_budget", &id.to_string()),
         Some(&before),
         None,
     )
     .await?;
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -824,8 +866,8 @@ pub async fn record(
 /// Blocks or unblocks a user or team. Returns whether anything changed: blocking a blocked one
 /// changes nothing and records nothing.
 pub async fn set_blocked(
-    pool: &Pool,
-    admin: &str,
+    transaction: &Transaction<'_>,
+    actor: &Actor,
     records: Records,
     id: &str,
     blocked: bool,
@@ -833,8 +875,6 @@ pub async fn set_blocked(
     let target = records
         .target()
         .ok_or_else(|| StoreError::Invalid("organizations cannot be blocked".to_owned()))?;
-    let mut client = pool.get().await?;
-    let transaction = client.transaction().await?;
     // The table name is fixed text chosen above, never request input.
     let table = records.table();
     let row = transaction
@@ -855,15 +895,14 @@ pub async fn set_blocked(
         )
         .await?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         &format!("{target}.{}", if blocked { "block" } else { "unblock" }),
         (target, id),
         Some(&json!({"id": id, "blocked": was})),
         Some(&json!({"id": id, "blocked": blocked})),
     )
     .await?;
-    transaction.commit().await?;
     Ok(true)
 }
 
@@ -1102,14 +1141,17 @@ pub async fn tool_review(pool: &Pool, id: i64) -> Result<Value> {
     Ok(review)
 }
 
-pub async fn decide_tool(pool: &Pool, admin: &str, id: i64, approve: bool) -> Result<Value> {
+pub async fn decide_tool(
+    transaction: &Transaction<'_>,
+    actor: &Actor,
+    id: i64,
+    approve: bool,
+) -> Result<Value> {
     let (action, state) = if approve {
         ("mcp_tool.approve", "approved")
     } else {
         ("mcp_tool.reject", "rejected")
     };
-    let mut client = pool.get().await?;
-    let transaction = client.transaction().await?;
     let row = transaction
         .query_opt(
             "UPDATE mcp_tool_reviews SET state = $2,
@@ -1127,15 +1169,14 @@ pub async fn decide_tool(pool: &Pool, admin: &str, id: i64, approve: bool) -> Re
     let mut before = after.clone();
     before["state"] = json!("pending");
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         action,
         ("mcp_tool", &id.to_string()),
         Some(&before),
         Some(&after),
     )
     .await?;
-    transaction.commit().await?;
     Ok(after)
 }
 
@@ -1159,7 +1200,8 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
         .query(
             "SELECT id, change_id::text,
                     to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    admin, action, target_kind, target_id, before::text, after::text
+                    admin, action, target_kind, target_id, before::text, after::text,
+                    actor_kind, interface, idempotency_key
              FROM admin_changes
              WHERE ($1::text IS NULL OR admin = $1::text)
                AND ($2::text IS NULL OR target_kind = $2::text)
@@ -1188,6 +1230,9 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
                 "target_id": row.try_get::<_, String>(6)?,
                 "before": json_column(row, 7)?,
                 "after": json_column(row, 8)?,
+                "actor_kind": row.try_get::<_, String>(9)?,
+                "interface": row.try_get::<_, String>(10)?,
+                "idempotency_key": row.try_get::<_, Option<String>>(11)?,
             }))
         })
         .collect()
@@ -1343,11 +1388,15 @@ pub fn check_file(file: &BudgetFile) -> Result<(Option<Vec<BudgetSpec>>, Vec<Bud
 /// owner has a budget with the same periods, given the file's limit; budgets the file does not
 /// name are kept. Defaults, if the file has them, replace the stored ones whole. Each change is
 /// recorded like the same change made by hand.
-pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) -> Result<Imported> {
+pub async fn import(
+    transaction: &Transaction<'_>,
+    zone: &Zone,
+    actor: &Actor,
+    file: &BudgetFile,
+) -> Result<Imported> {
     let (defaults, budgets) = check_file(file)?;
     let mut imported = Imported::default();
-    let mut client = pool.get().await?;
-    let transaction = budget_transaction(&mut client).await?;
+    lock_budgets(transaction).await?;
 
     if let Some(defaults) = defaults {
         let rows = transaction
@@ -1366,11 +1415,11 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
             stored.push(spec);
         }
         if stored != defaults {
-            crate::budgets::replace_defaults(&transaction, &defaults).await?;
-            let after = default_budgets_in(&transaction, zone).await?;
+            crate::budgets::replace_defaults(transaction, &defaults).await?;
+            let after = default_budgets_in(transaction, zone).await?;
             record_change(
-                &transaction,
-                admin,
+                transaction,
+                actor,
                 "default_budgets.import",
                 ("default_budget", "all"),
                 Some(&Value::Array(before)),
@@ -1387,7 +1436,7 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
     // finds the owner and adds none. An owner created here gets no default budgets, so the file
     // restores exactly the budgets it lists.
     let created = crate::budgets::create_owners_in_order(
-        &transaction,
+        transaction,
         budgets
             .iter()
             .filter_map(|spec| Some((spec.owner_kind, spec.owner_id.clone()?))),
@@ -1396,8 +1445,8 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
     for (kind, owner) in &created {
         let target = owner_target(*kind);
         record_change(
-            &transaction,
-            admin,
+            transaction,
+            actor,
             &format!("{target}.create"),
             (target, owner),
             None,
@@ -1407,7 +1456,7 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
     }
     for spec in &budgets {
         let owner = spec.owner_id.as_deref().unwrap_or_default();
-        if import_into_existing(&transaction, zone, admin, spec, owner, &mut imported).await? {
+        if import_into_existing(transaction, zone, actor, spec, owner, &mut imported).await? {
             continue;
         }
         let row = transaction
@@ -1420,8 +1469,8 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
             Some(row) => {
                 let (after, _, _) = budget_row(&row, zone)?;
                 record_change(
-                    &transaction,
-                    admin,
+                    transaction,
+                    actor,
                     "budget.import",
                     ("budget", &after["id"].to_string()),
                     None,
@@ -1433,7 +1482,7 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
             // A budget with the same periods appeared since the look above (committed by a
             // request in between): it takes the file's limit instead.
             None => {
-                if !import_into_existing(&transaction, zone, admin, spec, owner, &mut imported)
+                if !import_into_existing(transaction, zone, actor, spec, owner, &mut imported)
                     .await?
                 {
                     return Err(StoreError::Conflict(
@@ -1444,7 +1493,6 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
             }
         }
     }
-    transaction.commit().await?;
     Ok(imported)
 }
 
@@ -1453,7 +1501,7 @@ pub async fn import(pool: &Pool, zone: &Zone, admin: &str, file: &BudgetFile) ->
 async fn import_into_existing(
     transaction: &Transaction<'_>,
     zone: &Zone,
-    admin: &str,
+    actor: &Actor,
     spec: &BudgetSpec,
     owner: &str,
     imported: &mut Imported,
@@ -1493,7 +1541,7 @@ async fn import_into_existing(
     let after = set_limit(transaction, id, spec.limit_nanos, zone).await?;
     record_change(
         transaction,
-        admin,
+        actor,
         "budget.import",
         ("budget", &id.to_string()),
         Some(&before),
@@ -1572,10 +1620,13 @@ pub async fn unpriced_models(pool: &Pool) -> Result<Vec<Value>> {
 }
 
 /// Lifts the refusal of `model`, once agentgateway's configuration gives it a price: every
-/// instance serves it again within about a second (see [`crate::unpriced`]).
-pub async fn lift_unpriced(pool: &Pool, admin: &str, model: &str) -> Result<Value> {
-    let mut client = pool.get().await?;
-    let transaction = client.transaction().await?;
+/// instance serves it again within about a second (see [`crate::unpriced`] and
+/// [`crate::revisions`]).
+pub async fn lift_unpriced(
+    transaction: &Transaction<'_>,
+    actor: &Actor,
+    model: &str,
+) -> Result<Value> {
     let rows = transaction
         .query(
             "DELETE FROM unpriced_models WHERE model = $1
@@ -1592,15 +1643,15 @@ pub async fn lift_unpriced(pool: &Pool, admin: &str, model: &str) -> Result<Valu
         "found_at": found.try_get::<_, String>(0)?,
         "request_id": found.try_get::<_, String>(1)?,
     });
+    crate::revisions::bump(transaction, crate::revisions::Area::UnpricedModels).await?;
     record_change(
-        &transaction,
-        admin,
+        transaction,
+        actor,
         "unpriced_model.lift",
         ("unpriced_model", model),
         Some(&before),
         None,
     )
     .await?;
-    transaction.commit().await?;
     Ok(json!({"model": model, "lifted": true}))
 }

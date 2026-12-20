@@ -98,6 +98,16 @@ pub async fn start(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Started, Error> {
+    start_with_indexes(config, shutdown, crate::migrations::INDEXES).await
+}
+
+/// Like [`start`], building `indexes` after startup instead of the service's own
+/// [`crate::migrations::INDEXES`].
+pub async fn start_with_indexes(
+    config: Config,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    indexes: &'static [crate::migrations::IndexStep],
+) -> Result<Started, Error> {
     for (section, replaced_by) in config.ignored_sections() {
         tracing::warn!(
             section,
@@ -207,7 +217,11 @@ pub async fn start(
             let cancel = client.cancel_token();
             match until_stopped(
                 &stop,
-                crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS),
+                crate::migrations::apply_with_indexes(
+                    &mut client,
+                    crate::migrations::MIGRATIONS,
+                    indexes,
+                ),
             )
             .await
             {
@@ -225,6 +239,14 @@ pub async fn start(
             already_applied = ?applied.already_applied,
             "database migrations are up to date"
         );
+        // Indexes on large tables are built in the background, while the service answers.
+        if !indexes.is_empty() {
+            tokio::spawn(build_indexes(
+                config.database_connection()?,
+                indexes,
+                stop.clone(),
+            ));
+        }
         let written = {
             let mut client = pool.get().await?;
             let cancel = client.cancel_token();
@@ -253,18 +275,16 @@ pub async fn start(
             );
         }
 
-        // Every instance's refusals are read before the first check, and then every second, so
-        // refusals added or lifted at any instance apply here without a restart. The model groups
-        // follow the settings file the same way.
+        // The data held in memory is read before the first check, and again whenever its data
+        // revision moves, so changes made at any instance apply here without a restart. The
+        // model groups follow the settings file, read again every second.
         if let Some(path) = config.source.clone() {
             tokio::spawn(groups.clone().keep_reloaded(path, stopped(stop.clone())));
         }
-        unpriced.refresh(&pool, &metrics).await?;
-        tokio::spawn(unpriced.clone().keep_refreshed(
-            pool.clone(),
-            metrics.clone(),
-            stopped(stop.clone()),
-        ));
+        let (area, reload) = unpriced.reload(&pool, &metrics);
+        let mut watcher = crate::revisions::Watcher::new(pool.clone()).with(area, reload);
+        watcher.poll().await?;
+        tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
         if let Some(settings) = reconciliation {
             let reconciler =
                 crate::reconcile::Reconciler::new(charge_pool.clone(), settings, metrics.clone())?;
@@ -465,6 +485,48 @@ async fn until_stopped<T>(
         biased;
         () = stopped(stop.clone()) => None,
         result = work => Some(result),
+    }
+}
+
+/// Builds the index steps not built yet on a connection of its own (see
+/// [`crate::migrations::build_indexes`]). The service answers meanwhile; a failure is logged and
+/// the step is tried again at the next start. A stop cancels a build in progress.
+async fn build_indexes(
+    config: tokio_postgres::Config,
+    indexes: &'static [crate::migrations::IndexStep],
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let built = async {
+        // A pool of one connection, used once and closed, so the build has the service's
+        // connection settings and no statement time limit, and the lock ends with the session.
+        let pool = crate::db::pool(config, 1)?;
+        let client = pool.get().await?;
+        let cancel = client.cancel_token();
+        let outcome =
+            until_stopped(&stop, crate::migrations::build_indexes(&client, indexes)).await;
+        if outcome.is_none() {
+            cancel_in_postgres(cancel, "an index build").await;
+        }
+        drop(deadpool_postgres::Object::take(client));
+        pool.close();
+        Ok::<_, Error>(outcome)
+    };
+    match built.await {
+        Ok(Some(Ok(built))) if built.left_to_another_instance => {
+            tracing::info!("another instance is building the indexes");
+        }
+        Ok(Some(Ok(built))) => {
+            tracing::info!(built = ?built.built, "indexes are up to date");
+        }
+        Ok(None) => {
+            tracing::info!("stopped while building indexes; they are built at the next start")
+        }
+        Ok(Some(Err(error))) | Err(error) => {
+            tracing::error!(
+                error = %crate::db::describe_any(&error),
+                "could not build an index; it is tried again at the next start"
+            );
+        }
     }
 }
 

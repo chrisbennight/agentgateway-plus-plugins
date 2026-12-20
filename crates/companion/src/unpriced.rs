@@ -7,8 +7,9 @@
 //!
 //! - the model is recorded in the `unpriced_models` table, an error is logged and counted
 //!   (`companion_unpriced_model_reports_total`), and every check refuses the model from then on.
-//!   Each instance reads the whole table every [`REFRESH_EVERY`] and replaces what it held, so a
-//!   refusal added or lifted at any instance applies at all of them within about a second.
+//!   Every change to the table raises its data revision (see [`crate::revisions`]), and each
+//!   instance then reads the whole table again and replaces what it held, so a refusal added or
+//!   lifted at any instance applies at all of them within about a second.
 //! - An administrator lifts the refusal through the admin interface once agentgateway's
 //!   configuration gives the model a price (agentgateway reloads it while running). No restart is
 //!   needed anywhere. A report of a request answered before the price was added can still arrive
@@ -16,16 +17,13 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use deadpool_postgres::Pool;
 
 use crate::Error;
 use crate::check::pipeline::Refusal;
 use crate::metrics::{Metrics, ModelLabels};
-
-/// How often each instance reads the models refused for having no price.
-pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
+use crate::revisions::{Area, Reload};
 
 /// The models refused for having no price, as last read.
 #[derive(Debug, Default)]
@@ -90,18 +88,17 @@ impl Unpriced {
         Ok(())
     }
 
-    /// Reads the refused models every [`REFRESH_EVERY`] until `stop` resolves. A failed read
-    /// keeps the models already known and is logged once until a read succeeds again.
-    pub async fn keep_refreshed(
-        self: Arc<Self>,
-        pool: Pool,
-        metrics: Arc<Metrics>,
-        stop: impl std::future::Future<Output = ()>,
-    ) {
-        crate::db::keep_reading("the models without a price", REFRESH_EVERY, stop, || {
-            self.refresh(&pool, &metrics)
-        })
-        .await;
+    /// How a [`crate::revisions::Watcher`] reads the refused models again when their revision
+    /// moves.
+    pub fn reload(self: &Arc<Self>, pool: &Pool, metrics: &Arc<Metrics>) -> (Area, Reload) {
+        let (unpriced, pool, metrics) = (self.clone(), pool.clone(), metrics.clone());
+        (
+            Area::UnpricedModels,
+            Box::new(move || {
+                let (unpriced, pool, metrics) = (unpriced.clone(), pool.clone(), metrics.clone());
+                Box::pin(async move { unpriced.refresh(&pool, &metrics).await })
+            }),
+        )
     }
 
     /// Records the models that reports showed have no price, so that every instance refuses
@@ -126,8 +123,9 @@ impl Unpriced {
         }
         let models: Vec<&str> = reports.iter().map(|r| r.model.as_str()).collect();
         let request_ids: Vec<&str> = reports.iter().map(|r| r.request_id.as_str()).collect();
-        let client = pool.get().await?;
-        let added: BTreeSet<String> = client
+        let mut client = pool.get().await?;
+        let transaction = client.transaction().await?;
+        let added: BTreeSet<String> = transaction
             .query(
                 "INSERT INTO unpriced_models (model, price_kind, request_id)
                  SELECT DISTINCT ON (model) model, 'tokens', request_id
@@ -141,6 +139,10 @@ impl Unpriced {
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<_, _>>()?;
+        if !added.is_empty() {
+            crate::revisions::bump(&transaction, Area::UnpricedModels).await?;
+        }
+        transaction.commit().await?;
         for model in &added {
             tracing::error!(
                 model,

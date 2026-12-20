@@ -2,43 +2,52 @@
 //! refused for having no price, and a small web page built on it, served on a port of
 //! its own (`admin.listen`).
 //!
-//! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]); [`ROUTES`] lists
-//! every operation and the role it needs. Every API request needs an access token (see
-//! [`auth`]): reading needs the viewer or admin role, and every change needs the admin role.
-//! A request without a valid token is refused with 401, and one whose token grants too little
-//! with 403, before anything in it is read. The web page, its script and style, and the OpenAPI
-//! document hold no data and are served without a token.
+//! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]). [`OPERATIONS`]
+//! lists every operation with its name, method, path, the permission it needs (see
+//! [`operations`]) and its handler; the router is built from it. Every API request needs an
+//! access token (see [`auth`]) whose role holds the operation's permission: the viewer role holds
+//! only the permission to read, and the admin role every permission. A request without a valid
+//! token is refused with 401, and one whose token grants too little with 403, before anything in
+//! it is read. The web page, its script and style, and the OpenAPI document hold no data and are
+//! served without a token.
 //!
-//! Every change is recorded with who made it, when, and the target before and after, in the same
-//! transaction as the change (see [`store`]). Changes to budgets and blocks apply from the next
+//! Every change is recorded with who made it, what kind of actor they are, through which
+//! interface, when, and the target before and after, in the same transaction as the change (see
+//! [`store`]). Every change accepts an `Idempotency-Key`, so a retried request does not apply
+//! twice (see [`idempotency`]). Changes to budgets and blocks apply from the next
 //! check that starts after the API answers, at every instance. Lifted refusals are held in memory by each
 //! instance and read again every second (see [`crate::unpriced`]), so they apply at every instance
 //! within about a second. No change needs
 //! a restart.
 
 pub mod auth;
+pub mod idempotency;
+pub mod operations;
 pub mod store;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodFilter, MethodRouter, get, on};
 use deadpool_postgres::Pool;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio_postgres::Transaction;
 
 use crate::config::{AdminRole, BudgetEntry};
 use crate::http::Readiness;
 use crate::period::Zone;
 use auth::{Admin, Refused, Verifier};
-use store::{Caller, LimitChange, Records, StoreError};
+use idempotency::{Claim, RequestKey};
+use operations::Permission;
+use store::{Actor, Caller, LimitChange, Records, StoreError};
 
 /// Where the API is.
 pub const API: &str = "/api/v1";
@@ -53,41 +62,254 @@ const PAGE: &str = include_str!("ui/index.html");
 const SCRIPT: &str = include_str!("ui/app.js");
 const STYLE: &str = include_str!("ui/app.css");
 
-/// Every API operation: its method, its path below [`API`] in OpenAPI's form, and the role it
-/// needs. Reading needs the viewer role; every change needs the admin role.
-pub const ROUTES: &[(&str, &str, AdminRole)] = &[
-    ("GET", "/me", AdminRole::Viewer),
-    ("GET", "/overview", AdminRole::Viewer),
-    ("GET", "/users", AdminRole::Viewer),
-    ("GET", "/users/{id}", AdminRole::Viewer),
-    ("POST", "/users/{id}/block", AdminRole::Admin),
-    ("POST", "/users/{id}/unblock", AdminRole::Admin),
-    ("GET", "/teams", AdminRole::Viewer),
-    ("GET", "/teams/{id}", AdminRole::Viewer),
-    ("POST", "/teams/{id}/block", AdminRole::Admin),
-    ("POST", "/teams/{id}/unblock", AdminRole::Admin),
-    ("GET", "/organizations", AdminRole::Viewer),
-    ("GET", "/organizations/{id}", AdminRole::Viewer),
-    ("GET", "/budgets", AdminRole::Viewer),
-    ("POST", "/budgets", AdminRole::Admin),
-    ("GET", "/budgets/{id}", AdminRole::Viewer),
-    ("PATCH", "/budgets/{id}", AdminRole::Admin),
-    ("DELETE", "/budgets/{id}", AdminRole::Admin),
-    ("GET", "/default-budgets", AdminRole::Viewer),
-    ("POST", "/default-budgets", AdminRole::Admin),
-    ("PATCH", "/default-budgets/{id}", AdminRole::Admin),
-    ("DELETE", "/default-budgets/{id}", AdminRole::Admin),
-    ("GET", "/requests", AdminRole::Viewer),
-    ("GET", "/decisions", AdminRole::Viewer),
-    ("GET", "/tool-reviews", AdminRole::Viewer),
-    ("GET", "/tool-reviews/{id}", AdminRole::Viewer),
-    ("POST", "/tool-reviews/{id}/approve", AdminRole::Admin),
-    ("POST", "/tool-reviews/{id}/reject", AdminRole::Admin),
-    ("GET", "/unpriced-models", AdminRole::Viewer),
-    ("POST", "/unpriced-models/{model}/lift", AdminRole::Admin),
-    ("GET", "/changes", AdminRole::Viewer),
-    ("GET", "/export", AdminRole::Viewer),
-    ("POST", "/import", AdminRole::Admin),
+/// Turns a `Result` of early answers into the answer.
+macro_rules! answer {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    };
+}
+
+/// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
+/// [`API`] in OpenAPI's form, the permission it needs, and its handler.
+pub struct Operation {
+    pub name: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub permission: Permission,
+    /// The handler, answering requests of the given method.
+    handler: fn(MethodFilter) -> MethodRouter<AdminState>,
+}
+
+/// Every API operation. The router is built from this table, and a test checks that the OpenAPI
+/// document describes exactly these operations with these names and permissions.
+pub const OPERATIONS: &[Operation] = &[
+    Operation {
+        name: "show_me",
+        method: "GET",
+        path: "/me",
+        permission: Permission::Read,
+        handler: |method| on(method, me),
+    },
+    Operation {
+        name: "show_overview",
+        method: "GET",
+        path: "/overview",
+        permission: Permission::Read,
+        handler: |method| on(method, overview),
+    },
+    Operation {
+        name: "list_users",
+        method: "GET",
+        path: "/users",
+        permission: Permission::Read,
+        handler: |method| on(method, list_users),
+    },
+    Operation {
+        name: "show_user",
+        method: "GET",
+        path: "/users/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, show_user),
+    },
+    Operation {
+        name: "block_user",
+        method: "POST",
+        path: "/users/{id}/block",
+        permission: Permission::BlockCallers,
+        handler: |method| on(method, block_user),
+    },
+    Operation {
+        name: "unblock_user",
+        method: "POST",
+        path: "/users/{id}/unblock",
+        permission: Permission::BlockCallers,
+        handler: |method| on(method, unblock_user),
+    },
+    Operation {
+        name: "list_teams",
+        method: "GET",
+        path: "/teams",
+        permission: Permission::Read,
+        handler: |method| on(method, list_teams),
+    },
+    Operation {
+        name: "show_team",
+        method: "GET",
+        path: "/teams/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, show_team),
+    },
+    Operation {
+        name: "block_team",
+        method: "POST",
+        path: "/teams/{id}/block",
+        permission: Permission::BlockCallers,
+        handler: |method| on(method, block_team),
+    },
+    Operation {
+        name: "unblock_team",
+        method: "POST",
+        path: "/teams/{id}/unblock",
+        permission: Permission::BlockCallers,
+        handler: |method| on(method, unblock_team),
+    },
+    Operation {
+        name: "list_organizations",
+        method: "GET",
+        path: "/organizations",
+        permission: Permission::Read,
+        handler: |method| on(method, list_organizations),
+    },
+    Operation {
+        name: "show_organization",
+        method: "GET",
+        path: "/organizations/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, show_organization),
+    },
+    Operation {
+        name: "list_budgets",
+        method: "GET",
+        path: "/budgets",
+        permission: Permission::Read,
+        handler: |method| on(method, list_budgets),
+    },
+    Operation {
+        name: "create_budget",
+        method: "POST",
+        path: "/budgets",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, create_budget),
+    },
+    Operation {
+        name: "show_budget",
+        method: "GET",
+        path: "/budgets/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, show_budget),
+    },
+    Operation {
+        name: "change_budget",
+        method: "PATCH",
+        path: "/budgets/{id}",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, change_budget),
+    },
+    Operation {
+        name: "remove_budget",
+        method: "DELETE",
+        path: "/budgets/{id}",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, remove_budget),
+    },
+    Operation {
+        name: "list_default_budgets",
+        method: "GET",
+        path: "/default-budgets",
+        permission: Permission::Read,
+        handler: |method| on(method, list_defaults),
+    },
+    Operation {
+        name: "create_default_budget",
+        method: "POST",
+        path: "/default-budgets",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, create_default),
+    },
+    Operation {
+        name: "change_default_budget",
+        method: "PATCH",
+        path: "/default-budgets/{id}",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, change_default),
+    },
+    Operation {
+        name: "remove_default_budget",
+        method: "DELETE",
+        path: "/default-budgets/{id}",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, remove_default),
+    },
+    Operation {
+        name: "list_requests",
+        method: "GET",
+        path: "/requests",
+        permission: Permission::Read,
+        handler: |method| on(method, requests),
+    },
+    Operation {
+        name: "list_decisions",
+        method: "GET",
+        path: "/decisions",
+        permission: Permission::Read,
+        handler: |method| on(method, decisions),
+    },
+    Operation {
+        name: "list_tool_reviews",
+        method: "GET",
+        path: "/tool-reviews",
+        permission: Permission::Read,
+        handler: |method| on(method, pending_tools),
+    },
+    Operation {
+        name: "show_tool_review",
+        method: "GET",
+        path: "/tool-reviews/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, tool_review),
+    },
+    Operation {
+        name: "approve_tool_review",
+        method: "POST",
+        path: "/tool-reviews/{id}/approve",
+        permission: Permission::ReviewToolDefinitions,
+        handler: |method| on(method, approve_tool),
+    },
+    Operation {
+        name: "reject_tool_review",
+        method: "POST",
+        path: "/tool-reviews/{id}/reject",
+        permission: Permission::ReviewToolDefinitions,
+        handler: |method| on(method, reject_tool),
+    },
+    Operation {
+        name: "list_unpriced_models",
+        method: "GET",
+        path: "/unpriced-models",
+        permission: Permission::Read,
+        handler: |method| on(method, list_unpriced),
+    },
+    Operation {
+        name: "lift_unpriced_model",
+        method: "POST",
+        path: "/unpriced-models/{model}/lift",
+        permission: Permission::LiftPriceRefusals,
+        handler: |method| on(method, lift_unpriced),
+    },
+    Operation {
+        name: "list_changes",
+        method: "GET",
+        path: "/changes",
+        permission: Permission::Read,
+        handler: |method| on(method, changes),
+    },
+    Operation {
+        name: "export_budgets",
+        method: "GET",
+        path: "/export",
+        permission: Permission::Read,
+        handler: |method| on(method, export),
+    },
+    Operation {
+        name: "import_budgets",
+        method: "POST",
+        path: "/import",
+        permission: Permission::ManageBudgets,
+        handler: |method| on(method, import),
+    },
 ];
 
 /// The largest request body accepted, in bytes: a budget file of the most entries an export
@@ -110,57 +332,30 @@ pub fn pool(config: tokio_postgres::Config) -> Result<Pool, crate::Error> {
     crate::db::pool_with_settings(config, 4, &["statement_timeout=10000"])
 }
 
-/// The role a request needs: reading needs the viewer role, anything else the admin role.
-fn needed(method: &Method) -> AdminRole {
-    if method == Method::GET || method == Method::HEAD {
-        AdminRole::Viewer
-    } else {
-        AdminRole::Admin
-    }
-}
-
 /// Every admin route.
 pub fn router(state: AdminState) -> Router {
-    let path = |rest: &str| format!("{API}{rest}");
-    let api = Router::new()
-        .route(&path("/me"), get(me))
-        .route(&path("/overview"), get(overview))
-        .route(&path("/users"), get(list_users))
-        .route(&path("/users/{id}"), get(show_user))
-        .route(&path("/users/{id}/block"), post(block_user))
-        .route(&path("/users/{id}/unblock"), post(unblock_user))
-        .route(&path("/teams"), get(list_teams))
-        .route(&path("/teams/{id}"), get(show_team))
-        .route(&path("/teams/{id}/block"), post(block_team))
-        .route(&path("/teams/{id}/unblock"), post(unblock_team))
-        .route(&path("/organizations"), get(list_organizations))
-        .route(&path("/organizations/{id}"), get(show_organization))
-        .route(&path("/budgets"), get(list_budgets).post(create_budget))
-        .route(
-            &path("/budgets/{id}"),
-            get(show_budget).patch(change_budget).delete(remove_budget),
-        )
-        .route(
-            &path("/default-budgets"),
-            get(list_defaults).post(create_default),
-        )
-        .route(
-            &path("/default-budgets/{id}"),
-            axum::routing::patch(change_default).delete(remove_default),
-        )
-        .route(&path("/requests"), get(requests))
-        .route(&path("/decisions"), get(decisions))
-        .route(&path("/tool-reviews"), get(pending_tools))
-        .route(&path("/tool-reviews/{id}"), get(tool_review))
-        .route(&path("/tool-reviews/{id}/approve"), post(approve_tool))
-        .route(&path("/tool-reviews/{id}/reject"), post(reject_tool))
-        .route(&path("/unpriced-models"), get(list_unpriced))
-        .route(&path("/unpriced-models/{model}/lift"), post(lift_unpriced))
-        .route(&path("/changes"), get(changes))
-        .route(&path("/export"), get(export))
-        .route(&path("/import"), post(import))
-        // Runs before anything in the request is read, and only for the routes above.
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+    // Each operation checks its own permission before anything in the request is read.
+    let mut by_path: BTreeMap<&str, MethodRouter<AdminState>> = BTreeMap::new();
+    for operation in OPERATIONS {
+        let method = Method::from_bytes(operation.method.as_bytes())
+            .ok()
+            .and_then(|method| MethodFilter::try_from(method).ok())
+            .expect("every operation names a method axum routes");
+        let route = (operation.handler)(method).route_layer(middleware::from_fn_with_state(
+            (state.clone(), operation),
+            authorize,
+        ));
+        let merged = match by_path.remove(operation.path) {
+            Some(earlier) => earlier.merge(route),
+            None => route,
+        };
+        by_path.insert(operation.path, merged);
+    }
+    let api = by_path
+        .into_iter()
+        .fold(Router::new(), |api, (path, route)| {
+            api.route(&format!("{API}{path}"), route)
+        })
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     Router::new()
@@ -197,15 +392,20 @@ async fn common_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Signs the admin in, with the role the request needs, before anything else is read.
-async fn authorize(State(state): State<AdminState>, mut request: Request, next: Next) -> Response {
+/// Signs the admin in, with a role holding the operation's permission, before anything else is
+/// read. For a change, reads its `Idempotency-Key`, if any, and the fingerprint of the request.
+async fn authorize(
+    State((state, operation)): State<(AdminState, &'static Operation)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let authorization = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let admin = match state
         .verifier
-        .admin(authorization, needed(request.method()))
+        .admin(authorization, operation.permission)
         .await
     {
         Ok(admin) => admin,
@@ -218,8 +418,151 @@ async fn authorize(State(state): State<AdminState>, mut request: Request, next: 
             "The service is starting. Try again shortly.",
         );
     }
+    let key = if operation.method == "GET" {
+        None
+    } else {
+        let (key, read) = answer!(request_key(request).await);
+        request = read;
+        key
+    };
+    request.extensions_mut().insert(Actor {
+        key,
+        ..Actor::person(admin.id.clone())
+    });
     request.extensions_mut().insert(admin);
     next.run(request).await
+}
+
+/// A change request's `Idempotency-Key` with the request's fingerprint, if it has a key, and the
+/// request with its body read.
+async fn request_key(request: Request) -> Result<(Option<RequestKey>, Request), Response> {
+    let mut keys = request.headers().get_all(idempotency::HEADER).iter();
+    let Some(key) = keys.next() else {
+        return Ok((None, request));
+    };
+    let key = match key.to_str() {
+        Ok(key) if keys.next().is_none() && idempotency::valid_key(key) => key.to_owned(),
+        _ => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                &format!(
+                    "send one Idempotency-Key of 1 to {} printable ASCII characters without \
+                     spaces",
+                    idempotency::MAX_KEY_BYTES
+                ),
+            ));
+        }
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid",
+            "the request body is too large",
+        ));
+    };
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path(), |path| path.as_str());
+    let fingerprint = idempotency::fingerprint(parts.method.as_str(), path, &bytes);
+    Ok((
+        Some(RequestKey { key, fingerprint }),
+        Request::from_parts(parts, Body::from(bytes)),
+    ))
+}
+
+/// What a change answers: its status and, unless there is nothing to say, a JSON body.
+struct Answer {
+    status: StatusCode,
+    body: Option<Value>,
+}
+
+impl Answer {
+    fn ok(body: Value) -> Self {
+        Self::with(StatusCode::OK, body)
+    }
+
+    fn with(status: StatusCode, body: Value) -> Self {
+        Self {
+            status,
+            body: Some(body),
+        }
+    }
+
+    fn no_content() -> Self {
+        Self {
+            status: StatusCode::NO_CONTENT,
+            body: None,
+        }
+    }
+
+    fn into_response(self) -> Response {
+        match self.body {
+            Some(body) => json_answer(self.status, &body),
+            None => self.status.into_response(),
+        }
+    }
+}
+
+/// Makes a change with `work` in one transaction that also claims the request's
+/// `Idempotency-Key` and stores the answer (see [`idempotency`]). A change that fails is rolled
+/// back, with its key.
+async fn change(
+    state: &AdminState,
+    actor: &Actor,
+    work: impl AsyncFnOnce(&Transaction<'_>) -> Result<Answer, StoreError>,
+) -> Response {
+    let mut client = match state.pool.get().await {
+        Ok(client) => client,
+        Err(cause) => return failed(cause.into()),
+    };
+    let transaction = match client.transaction().await {
+        Ok(transaction) => transaction,
+        Err(cause) => return failed(cause.into()),
+    };
+    if let Some(key) = &actor.key {
+        match idempotency::claim(&transaction, &actor.id, key).await {
+            Ok(Claim::New) => {}
+            Ok(Claim::Answered { status, body }) => {
+                return Answer {
+                    status: StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                    body,
+                }
+                .into_response();
+            }
+            Ok(Claim::Reused) => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "idempotency_key_reused",
+                    "This Idempotency-Key was used for a different request. Use a new key for \
+                     a new change.",
+                );
+            }
+            Err(cause) => return failed(cause),
+        }
+    }
+    let answer = match work(&transaction).await {
+        Ok(answer) => answer,
+        Err(cause) => return failed(cause),
+    };
+    if let Some(key) = &actor.key
+        && let Err(cause) = idempotency::store(
+            &transaction,
+            &actor.id,
+            key,
+            answer.status.as_u16(),
+            answer.body.as_ref(),
+        )
+        .await
+    {
+        return failed(cause);
+    }
+    if let Err(cause) = transaction.commit().await {
+        return failed(cause.into());
+    }
+    answer.into_response()
 }
 
 fn refusal(refused: Refused) -> Response {
@@ -420,16 +763,6 @@ fn id_of(text: &str) -> Result<i64, Response> {
         .map_err(|_| error(StatusCode::NOT_FOUND, "not_found", "no budget has this id"))
 }
 
-/// Turns a `Result` of early answers into the answer.
-macro_rules! answer {
-    ($result:expr) => {
-        match $result {
-            Ok(value) => value,
-            Err(response) => return response,
-        }
-    };
-}
-
 async fn me(axum::Extension(admin): axum::Extension<Admin>) -> Response {
     ok(json!({
         "admin": admin.id,
@@ -480,16 +813,19 @@ async fn show_record(state: &AdminState, records: Records, id: &str) -> Response
 
 async fn set_blocked(
     state: &AdminState,
-    admin: &Admin,
+    actor: &Actor,
     records: Records,
     id: &str,
     blocked: bool,
 ) -> Response {
     let id = answer!(store::checked_id(id).map_err(failed));
-    match store::set_blocked(&state.pool, &admin.id, records, id, blocked).await {
-        Ok(changed) => ok(json!({"id": id, "blocked": blocked, "changed": changed})),
-        Err(error) => failed(error),
-    }
+    change(state, actor, async |transaction| {
+        let changed = store::set_blocked(transaction, actor, records, id, blocked).await?;
+        Ok(Answer::ok(
+            json!({"id": id, "blocked": blocked, "changed": changed}),
+        ))
+    })
+    .await
 }
 
 async fn list_users(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -502,18 +838,18 @@ async fn show_user(State(state): State<AdminState>, Path(id): Path<String>) -> R
 
 async fn block_user(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
 ) -> Response {
-    set_blocked(&state, &admin, Records::Users, &id, true).await
+    set_blocked(&state, &actor, Records::Users, &id, true).await
 }
 
 async fn unblock_user(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
 ) -> Response {
-    set_blocked(&state, &admin, Records::Users, &id, false).await
+    set_blocked(&state, &actor, Records::Users, &id, false).await
 }
 
 async fn list_teams(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -526,18 +862,18 @@ async fn show_team(State(state): State<AdminState>, Path(id): Path<String>) -> R
 
 async fn block_team(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
 ) -> Response {
-    set_blocked(&state, &admin, Records::Teams, &id, true).await
+    set_blocked(&state, &actor, Records::Teams, &id, true).await
 }
 
 async fn unblock_team(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
 ) -> Response {
-    set_blocked(&state, &admin, Records::Teams, &id, false).await
+    set_blocked(&state, &actor, Records::Teams, &id, false).await
 }
 
 async fn list_organizations(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -581,36 +917,37 @@ async fn show_budget(State(state): State<AdminState>, Path(id): Path<String>) ->
 
 async fn create_budget(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     bytes: Bytes,
 ) -> Response {
     let entry: BudgetEntry = answer!(body(&bytes));
-    match store::create_budget(&state.pool, &state.zone, &admin.id, &entry).await {
-        Ok(written) => json_answer(StatusCode::CREATED, &written),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        let written = store::create_budget(transaction, &state.zone, &actor, &entry).await?;
+        Ok(Answer::with(StatusCode::CREATED, written))
+    })
+    .await
 }
 
 async fn change_budget(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
     let id = answer!(id_of(&id));
-    let change: LimitChange = answer!(body(&bytes));
-    match store::change_budget(&state.pool, &state.zone, &admin.id, id, &change).await {
-        Ok((mut written, changed)) => {
-            written["changed"] = changed.into();
-            ok(written)
-        }
-        Err(error) => failed(error),
-    }
+    let limit: LimitChange = answer!(body(&bytes));
+    change(&state, &actor, async |transaction| {
+        let (mut written, changed) =
+            store::change_budget(transaction, &state.zone, &actor, id, &limit).await?;
+        written["changed"] = changed.into();
+        Ok(Answer::ok(written))
+    })
+    .await
 }
 
 async fn remove_budget(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -623,10 +960,11 @@ async fn remove_budget(
             "version is needed: the version of the budget as read",
         );
     };
-    match store::remove_budget(&state.pool, &state.zone, &admin.id, id, version).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        store::remove_budget(transaction, &state.zone, &actor, id, version).await?;
+        Ok(Answer::no_content())
+    })
+    .await
 }
 
 async fn list_defaults(State(state): State<AdminState>) -> Response {
@@ -638,36 +976,37 @@ async fn list_defaults(State(state): State<AdminState>) -> Response {
 
 async fn create_default(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     bytes: Bytes,
 ) -> Response {
     let entry: BudgetEntry = answer!(body(&bytes));
-    match store::create_default(&state.pool, &state.zone, &admin.id, &entry).await {
-        Ok(written) => json_answer(StatusCode::CREATED, &written),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        let written = store::create_default(transaction, &state.zone, &actor, &entry).await?;
+        Ok(Answer::with(StatusCode::CREATED, written))
+    })
+    .await
 }
 
 async fn change_default(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
     let id = answer!(id_of(&id));
-    let change: LimitChange = answer!(body(&bytes));
-    match store::change_default(&state.pool, &state.zone, &admin.id, id, &change).await {
-        Ok((mut written, changed)) => {
-            written["changed"] = changed.into();
-            ok(written)
-        }
-        Err(error) => failed(error),
-    }
+    let limit: LimitChange = answer!(body(&bytes));
+    change(&state, &actor, async |transaction| {
+        let (mut written, changed) =
+            store::change_default(transaction, &state.zone, &actor, id, &limit).await?;
+        written["changed"] = changed.into();
+        Ok(Answer::ok(written))
+    })
+    .await
 }
 
 async fn remove_default(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -680,10 +1019,11 @@ async fn remove_default(
             "version is needed: the version of the default budget as read",
         );
     };
-    match store::remove_default(&state.pool, &state.zone, &admin.id, id, version).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        store::remove_default(transaction, &state.zone, &actor, id, version).await?;
+        Ok(Answer::no_content())
+    })
+    .await
 }
 
 async fn list_unpriced(State(state): State<AdminState>) -> Response {
@@ -695,13 +1035,15 @@ async fn list_unpriced(State(state): State<AdminState>) -> Response {
 
 async fn lift_unpriced(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     Path(model): Path<String>,
 ) -> Response {
-    match store::lift_unpriced(&state.pool, &admin.id, &model).await {
-        Ok(lifted) => ok(lifted),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        Ok(Answer::ok(
+            store::lift_unpriced(transaction, &actor, &model).await?,
+        ))
+    })
+    .await
 }
 
 /// The caller named by `user` or `team`: exactly one of them.
@@ -804,26 +1146,30 @@ async fn tool_review(State(state): State<AdminState>, path: ReviewId) -> Respons
 
 async fn approve_tool(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     path: ReviewId,
 ) -> Response {
     let id = answer!(review_id(path));
-    match store::decide_tool(&state.pool, &admin.id, id, true).await {
-        Ok(review) => ok(review),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        Ok(Answer::ok(
+            store::decide_tool(transaction, &actor, id, true).await?,
+        ))
+    })
+    .await
 }
 
 async fn reject_tool(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     path: ReviewId,
 ) -> Response {
     let id = answer!(review_id(path));
-    match store::decide_tool(&state.pool, &admin.id, id, false).await {
-        Ok(review) => ok(review),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        Ok(Answer::ok(
+            store::decide_tool(transaction, &actor, id, false).await?,
+        ))
+    })
+    .await
 }
 
 async fn changes(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -866,24 +1212,26 @@ async fn export(State(state): State<AdminState>) -> Response {
 
 async fn import(
     State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
+    axum::Extension(actor): axum::Extension<Actor>,
     bytes: Bytes,
 ) -> Response {
     let file: store::BudgetFile = answer!(body(&bytes));
-    match store::import(&state.pool, &state.zone, &admin.id, &file).await {
-        Ok(imported) => ok(json!(imported)),
-        Err(error) => failed(error),
-    }
+    change(&state, &actor, async |transaction| {
+        let imported = store::import(transaction, &state.zone, &actor, &file).await?;
+        Ok(Answer::ok(json!(imported)))
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The OpenAPI document describes exactly the operations in [`ROUTES`], each with the role
-    /// it needs, and nothing else.
+    /// The OpenAPI document describes exactly the operations in [`OPERATIONS`], each with its
+    /// name and the permission it needs, and nothing else. Every change takes an
+    /// `Idempotency-Key`; reading needs only the permission to read, and every change needs more.
     #[test]
-    fn the_openapi_document_lists_every_route_and_its_role() {
+    fn the_openapi_document_lists_every_operation_and_its_permission() {
         let document: Value = serde_json::from_str(OPENAPI).expect("the document is JSON");
         assert_eq!(document["openapi"], "3.1.0");
         let mut described = Vec::new();
@@ -892,32 +1240,57 @@ mod tests {
                 if method == "parameters" {
                     continue;
                 }
-                let role = operation["x-required-role"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("{method} {path} names its role"));
-                described.push((method.to_uppercase(), path.clone(), role.to_owned()));
+                let text = |field: &str| {
+                    operation[field]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{method} {path} has {field}"))
+                        .to_owned()
+                };
+                described.push((
+                    text("operationId"),
+                    method.to_uppercase(),
+                    path.clone(),
+                    text("x-permission"),
+                ));
+                if method != "get" {
+                    let takes_key = operation["parameters"].as_array().is_some_and(|all| {
+                        all.iter().any(|parameter| {
+                            parameter["$ref"] == "#/components/parameters/IdempotencyKey"
+                        })
+                    });
+                    assert!(takes_key, "{method} {path} takes an Idempotency-Key");
+                    assert!(
+                        operation["responses"]["422"].is_object(),
+                        "{method} {path} describes a reused key"
+                    );
+                }
             }
         }
-        let mut listed: Vec<(String, String, String)> = ROUTES
+        let mut listed: Vec<(String, String, String, String)> = OPERATIONS
             .iter()
-            .map(|(method, path, role)| {
+            .map(|operation| {
                 (
-                    (*method).to_owned(),
-                    format!("{API}{path}"),
-                    match role {
-                        AdminRole::Admin => "admin",
-                        AdminRole::Viewer => "viewer",
-                    }
-                    .to_owned(),
+                    operation.name.to_owned(),
+                    operation.method.to_owned(),
+                    format!("{API}{}", operation.path),
+                    operation.permission.name().to_owned(),
                 )
             })
             .collect();
         described.sort();
         listed.sort();
         assert_eq!(described, listed);
-        for (method, _, role) in ROUTES {
-            let method = Method::from_bytes(method.as_bytes()).expect("a method");
-            assert_eq!(needed(&method), *role, "{method}");
+        let mut names: Vec<&str> = OPERATIONS.iter().map(|operation| operation.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), OPERATIONS.len(), "operation names are unique");
+        for operation in OPERATIONS {
+            assert_eq!(
+                operation.method == "GET",
+                operation.permission == Permission::Read,
+                "{}",
+                operation.name
+            );
         }
     }
 }

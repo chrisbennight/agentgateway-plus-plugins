@@ -260,8 +260,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     counts but no cost at all. Such a report makes the companion record the model in
     `unpriced_models`, log an error, and count it in `companion_unpriced_model_reports_total`;
     from then on both checks refuse the model with 403 (`model_not_priced`), for every API. Every
-    instance reads the table every second and replaces what it held, so a refusal added or lifted
-    anywhere applies everywhere within about a second. A cost of zero is a free model's price:
+    change to the table raises its data revision, which every instance reads twice a second, so a
+    refusal added or lifted anywhere applies everywhere within about a second. A cost of zero is a free model's price:
     charged as nothing, never refused.
   - **Lifting a refusal.** An admin gives the model a price in agentgateway's configuration, then
     lifts the refusal through the admin API; no restart (tested in `companion::unpriced`). A
@@ -816,20 +816,23 @@ blocks users and teams, so it is closed to everyone but admins:
   the accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
   minutes or for an unknown key (at most once a minute); when they cannot be had, it refuses with
   503 rather than guess. Only a claim value on the allow list (`sign_in.admin_claims`) grants a
-  role: admin (changes) or viewer (reads only). Every API endpoint refuses a request without a
+  role: admin (every permission) or viewer (only the permission to read). Every API operation
+  names the permission it needs. Every API endpoint refuses a request without a
   valid token with 401, a valid token without a listed claim with 403, and a viewer on every
   changing endpoint with 403 (tested for every endpoint the OpenAPI document lists, against
   Postgres with a fake identity provider, `companion::admin`, and end to end with Keycloak,
   `compose::admin`).
 - **Every change is recorded** in a table next to the audit log, under the same rule (no change,
   no removal of a record younger than six months), in the same transaction as the change, with
-  the admin, the time, and the target before and after. A change is made only at the version of
+  the admin, the kind of actor, the interface, the time, and the target before and after. A
+  change requested with an `Idempotency-Key` applies once however often it is sent. A change is made only at the version of
   the target the admin read, so the record says exactly what it replaced.
 - **Changes apply at once, or within about a second.** Blocked flags are read at every gateway
   check and budgets at every server check, so those changes apply at every instance from the
   first check that starts after the API answers. Lifted refusals are held in memory by each
-  instance and read again every second, so they apply at every instance within about a second; a
-  request checked in that second may still see the previous state.
+  instance and read again when their data revision moves (each instance reads the revisions twice
+  a second), so they apply at every instance within about a second; a request checked in that
+  second may still see the previous state.
 
 ## Open-source and paid features
 
