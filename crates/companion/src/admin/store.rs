@@ -1556,7 +1556,7 @@ pub async fn unpriced_models(pool: &Pool) -> Result<Vec<Value>> {
             "SELECT DISTINCT ON (model) model,
                     to_char(found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     request_id
-             FROM unpriced_models ORDER BY model, found_at",
+             FROM unpriced_models WHERE price_kind = 'tokens' ORDER BY model, found_at",
             &[],
         )
         .await?;

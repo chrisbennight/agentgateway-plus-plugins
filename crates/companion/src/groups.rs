@@ -89,7 +89,10 @@ impl ModelGroups {
     ) {
         let mut ticks = tokio::time::interval(REFRESH_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last = std::fs::read_to_string(&path).ok();
+        // Nothing read yet, so the first read applies the file as it is now, even if it changed
+        // while the service was starting.
+        let mut last: Option<String> = None;
+        let mut failing = false;
         tokio::pin!(stop);
         loop {
             tokio::select! {
@@ -100,7 +103,9 @@ impl ModelGroups {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
-                    if last.take().is_some() {
+                    // Logged once until the file can be read again.
+                    if !failing {
+                        failing = true;
                         tracing::error!(
                             %error,
                             "cannot read the settings file; keeping the model groups held"
@@ -109,16 +114,19 @@ impl ModelGroups {
                     continue;
                 }
             };
+            failing = false;
             if last.as_deref() == Some(text.as_str()) {
                 continue;
             }
             last = Some(text.clone());
             match crate::config::Config::parse(&text).and_then(|config| config.model_routes()) {
                 Ok(routes) => {
-                    tracing::info!(
-                        models = routes.len(),
-                        "model groups read again from the settings file"
-                    );
+                    if *self.current() != Groups::new(routes.clone()) {
+                        tracing::info!(
+                            models = routes.len(),
+                            "model groups read again from the settings file"
+                        );
+                    }
                     self.replace(routes);
                 }
                 Err(error) => tracing::error!(

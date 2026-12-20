@@ -176,9 +176,8 @@ Each keeps a request from getting around the companion service's checks:
 - No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
 - `config.modelCatalog` is the only price list: the companion service charges exactly the cost
   agentgateway reports. Every self-hosted model needs an entry, each with the tiers that replace
-  agentgateway's built-in ones, and every model's rates must make what it is used for cost more
-  than zero. The companion service refuses a model reported with usage but no cost, or at a cost
-  of zero, until an admin lifts the refusal.
+  agentgateway's built-in ones; a model priced at zero is free. The companion service refuses a
+  model reported with token counts but no cost until an admin lifts the refusal.
 
 ## How it is tested
 

@@ -1,7 +1,7 @@
 //! Image generation and edits through the running stack. The companion service charges exactly
 //! the cost agentgateway reports: a reply with token usage is priced at the model's catalog rates
-//! and charged once; a reply without usage (agentgateway has no per-image price) is reported
-//! without a cost and is neither charged nor refused.
+//! and charged once; a reply without usage (agentgateway has no per-image price) is reported at
+//! a cost of zero, charged as nothing, and refuses nothing.
 
 use super::{IdentityProvider, Stack, StatusCode, client, json, post, prices::sql_until};
 
@@ -84,9 +84,9 @@ async fn images_are_charged_the_cost_agentgateway_reports_once() {
     );
     assert_eq!(stack.sql("SELECT image_size, image_quality, image_count FROM audit_log WHERE point='gateway' AND action='generate_image' AND allowed AND model='general-chat' ORDER BY id").trim(),"1024x1024|standard|2\n1024x1024|unlisted|1");
     // The embedding model's replies report token usage, priced at its catalog rates (100 input
-    // tokens at $0.02 per million); the chat model's replies report none, so they cost nothing
-    // agentgateway can report and are not charged.
-    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|2000|cost_report\ngenerate_image|2000|cost_report").await;
+    // tokens at $0.02 per million); the chat model's replies report none, so agentgateway reports
+    // them at a cost of zero, charged as nothing.
+    sql_until(&stack, "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action, c.cost_nanos", "edit_image|0|cost_report\nedit_image|2000|cost_report\ngenerate_image|0|cost_report\ngenerate_image|0|cost_report\ngenerate_image|2000|cost_report").await;
     assert_eq!(stack.sql("SELECT sum(u.spent_nanos) FROM budget_usage u JOIN budgets b ON b.id=u.budget_id WHERE b.owner_kind='team' AND b.owner_id='ml-platform'").trim(),"4000");
     assert_eq!(
         stack.sql("SELECT count(*) FROM unpriced_models").trim(),

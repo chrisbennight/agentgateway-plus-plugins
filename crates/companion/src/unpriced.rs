@@ -77,7 +77,10 @@ impl Unpriced {
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
         let client = pool.get().await?;
         let rows = client
-            .query("SELECT DISTINCT model FROM unpriced_models", &[])
+            .query(
+                "SELECT DISTINCT model FROM unpriced_models WHERE price_kind = 'tokens'",
+                &[],
+            )
             .await?;
         let read = rows
             .iter()

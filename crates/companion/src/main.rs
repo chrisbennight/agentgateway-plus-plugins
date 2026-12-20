@@ -30,6 +30,17 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.ready {
+        // Only the HTTP address is read: the running service keeps its model groups when an edit
+        // to them is not valid, so such an edit must not make the health check fail.
+        return match ready_address(&args.config).and_then(probe_readiness) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("companion: not ready: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match Config::load(&args.config) {
         Ok(config) => config,
         Err(error) => {
@@ -41,15 +52,6 @@ fn main() -> ExitCode {
     if args.check {
         eprintln!("companion: the settings are valid");
         return ExitCode::SUCCESS;
-    }
-    if args.ready {
-        return match probe_readiness(config.listen.http) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("companion: not ready: {error}");
-                ExitCode::FAILURE
-            }
-        };
     }
     let level: tracing::Level = config.log.level.parse().unwrap_or(tracing::Level::INFO);
     tracing_subscriber::fmt()
@@ -75,6 +77,19 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The HTTP address in the settings file at `path`, read without checking the rest of the file.
+fn ready_address(path: &std::path::Path) -> Result<SocketAddr, String> {
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        listen: companion::config::Listen,
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let settings: Settings = toml::from_str(&text)
+        .map_err(|_| "the settings file's [listen] section cannot be read".to_owned())?;
+    Ok(settings.listen.http)
 }
 
 /// Sends `GET /readyz` to the HTTP server at `address` and succeeds on a 200 answer. An address

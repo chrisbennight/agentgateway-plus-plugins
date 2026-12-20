@@ -170,8 +170,8 @@ also needs its route in agentgateway's configuration, which agentgateway reloads
 
 **Upgrading to this version.** Do it in this order:
 
-1. Make sure agentgateway's `modelCatalog` prices every model the price list priced; from now on
-   it is the only price list.
+1. Make sure agentgateway's `modelCatalog` prices every model the price list priced by tokens;
+   from now on it is the only price list (calls it cannot price, such as KServe, are not charged).
 2. Upgrade every instance, one at a time if you like, keeping the settings file as it is,
    `[prices]` and `[realtime]` included: instances still on the previous release read them, so
    they keep their prices while the others are upgraded. This version starts with both, ignores
