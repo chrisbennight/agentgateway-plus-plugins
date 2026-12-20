@@ -82,11 +82,16 @@ pub async fn claim(
     actor: &str,
     key: &RequestKey,
 ) -> Result<Claim, StoreError> {
-    // A key past its time is forgotten, so it can start a new change.
+    // A key past its time is forgotten, so it can start a new change. Rows another change holds
+    // are left for a later change, so a long change never makes this one wait.
     transaction
         .execute(
             "DELETE FROM idempotency_keys
-             WHERE actor = $1 AND created_at < now() - make_interval(hours => $2)",
+             WHERE (actor, key) IN (
+                 SELECT actor, key FROM idempotency_keys
+                 WHERE actor = $1 AND created_at < now() - make_interval(hours => $2)
+                 FOR UPDATE SKIP LOCKED
+             )",
             &[&actor, &KEPT_FOR_HOURS],
         )
         .await?;
