@@ -142,9 +142,8 @@ deployment must give the container more than 20 seconds between the stop signal 
 [`bench/compose.yaml`](bench/compose.yaml) does, or a longer termination grace period
 elsewhere). A
 stop that comes while startup is still waiting, for Postgres or for another instance's
-migration, ends it at once: a migration in progress is cancelled inside Postgres, an instance
-waiting for another's migration stops asking for the lock, and the service exits without taking
-any checks. Until startup is done, the check and cost report
+migration, ends it at once: a migration waiting for the lock is cancelled inside Postgres, and
+the service exits without taking any checks. Until startup is done, the check and cost report
 ports refuse connections, so agentgateway and the collector send to another instance (see
 [Restarting and upgrading](#restarting-and-upgrading)).
 
@@ -645,133 +644,48 @@ accepts them, is what guards against such losses.
 ## Database migrations
 
 Migrations are numbered SQL files in [`src/migrations/`](src/migrations/), built into the
-binary and listed in [`src/migrations.rs`](src/migrations.rs). At startup the service applies
-every migration the database has not seen yet, and records each in `schema_migrations` with a
-SHA-256 checksum of its text and the oldest version it still works with. Running again applies
-nothing. A Postgres advisory lock makes instances that start at the same time take turns, so one
-migrates and the others then find nothing left to do. Startup stops if an applied migration's
-text has changed.
-
-Instances of an old and a new version run against one database during a
-[rolling upgrade](#restarting-and-upgrading), so migrations follow these rules:
-
-- **Each migration says which older versions still work with it** (`oldest_compatible`, named by
-  the highest migration such a version knows). A migration that only adds (a table, a column that
-  may be empty or has a default, an index, a constraint added `NOT VALID`) keeps the value of the
-  migration before it. One that removes or changes something older versions use raises it, and
-  comes in a later release than the change that stopped using it: first add the new form and use
-  it, then, in a later release, remove the old one.
-- **An instance that finds migrations it does not know** (written by a newer version) starts only
-  if every one of them still works with it, and reports them in its startup log
-  (`newer_compatible`). Otherwise it stops with an error naming the version it needs, so it never
-  runs against a schema it cannot use. An unknown migration recorded before this rule existed
-  (with no such value) stops it too.
-- **A migration that older versions cannot work with is not applied while one is connected.**
-  Every connection names the highest migration its instance knows in its `application_name`
-  (`agentgateway-plus-companion/<number>`). An instance that would apply such a migration while an
-  older instance is connected to the same database stops with an error instead; replace the older
-  instances first. This is checked before each attempt at such a migration, as a safeguard rather
-  than a lock: an older instance that connects during the attempt is not seen.
-  Versions from before this rule do not name their migration, so this check cannot see them.
-- **No long locks on the tables checks write.** Migrations in a transaction run with a lock
-  timeout of 100 milliseconds: a schema change that would have to wait for a table in use gives
-  up, instead of making every check's write queue behind it, and is tried again after a pause
-  that grows to 5 seconds. The new instance stays not ready meanwhile, while the old ones keep
-  answering. A change that rewrites or scans a busy table while holding a lock (an index built
-  without `CONCURRENTLY`, as migration 0006 did, a column type change, `SET NOT NULL`, a
-  constraint checked as it is added) is not allowed in new migrations.
-- **Indexes on existing tables are built with `CREATE INDEX CONCURRENTLY IF NOT EXISTS`**, which
-  does not block writes but cannot run in a transaction. Such a migration is marked
-  `Runs::Alone` and is exactly one statement, with an index name no earlier migration used. If a
-  build is interrupted, the next start drops the invalid index it left and builds it again.
-- **No unique indexes built concurrently.** A concurrent unique index starts refusing duplicate
-  values as soon as its build finishes, before the migration is recorded; if startup stops in
-  between, an older version that does not expect the rule can start and have its writes refused.
-  A unique index goes on a new table, created in the same migration, until that is made safe
-  ([issue 159](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/159)).
-
-Each migration is applied by itself, a transactional one in a transaction of its own: a lock a
-statement takes is held until its transaction ends, so a constraint is validated in a later
-migration than the one that adds it `NOT VALID` (validating scans the table, which then does not
-block writes). A column added with a default that must be computed for each row (such as
-`gen_random_uuid()`, as migration 0004 did) rewrites the table under a lock that blocks writes;
-add it without a default, or with a constant one, instead. Nothing checks a migration's SQL
-against these rules: they are for its author and reviewer.
+binary. At startup the service applies, in one transaction, every migration the database has not
+seen yet, and records each in `schema_migrations` with a SHA-256 checksum of its text. Running
+again applies nothing. A Postgres advisory lock makes instances that start at the same time take
+turns; the transaction runs at read committed whatever the database's default, so an instance
+that waited sees what the one before it recorded. A migration that waits more than 5 seconds for
+a lock fails startup instead of holding up the checks' writes; the instance then starts again.
+Startup stops if an applied migration's text has changed, or if the database has a migration this
+version does not know (it was migrated by a newer version).
 
 Plain SQL files are used rather than a migration library because the service needs only a
-handful of migrations, Postgres runs most schema changes inside transactions, and this needs no
+handful of migrations, Postgres runs schema changes inside transactions, and this needs no
 dependency beyond the database client the service already uses.
 
 ## Restarting and upgrading
 
-agentgateway refuses every request whose check cannot be made, so the service must be restarted
-and upgraded without a moment in which no instance answers. Run at least two instances behind
-agentgateway's [check relay](../../examples/agentgateway/README.md#the-check-relay), which sends
-each check to an instance that answers, as the Compose stack does (`companion-1` and
-`companion-2`), and restart or upgrade them **one at a time**:
+agentgateway refuses every request whose check cannot be made. Run at least two instances behind
+agentgateway's [check relay](../../examples/agentgateway/README.md#the-check-relay), as the
+Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 
-1. Restart one instance, or replace it with the new version. A stopping instance stops accepting
-   connections at once and finishes the checks and cost reports it has (see
-   [Stopping](#stopping)); a starting instance accepts check and cost report connections only
-   once it is ready. Meanwhile the other instance answers.
-2. Wait until it is healthy (`/readyz` answers 200; in Compose, the service is `healthy`).
-3. Wait about 10 more seconds: the check relay leaves an instance out for 2 seconds after its
-   connection failed, and uses it again after that.
-4. Go on with the next instance.
+1. **Restart or update one instance at a time.** Wait until it is healthy (`/readyz` answers 200)
+   and about 10 seconds more before the next: the relay leaves out an instance whose connection
+   failed for 2 seconds. In the Compose stack:
 
-In the Compose stack, for example:
+   ```sh
+   for instance in companion-1 companion-2; do
+     docker compose up --detach --wait --no-deps --force-recreate "$instance" || break
+     sleep 10
+   done
+   ```
 
-```sh
-docker compose build companion-1         # an upgrade: build the new version first
-for instance in companion-1 companion-2; do
-  # Stop at once if this instance does not become healthy: the other must keep answering.
-  docker compose up --detach --wait --no-deps --force-recreate "$instance" \
-    || { echo "$instance is not healthy; not touching the others" >&2; break; }
-  sleep 10
-done
-```
+   A rolling restart refuses no request except an upload larger than the relay's retry buffer
+   that lands on the instance being stopped (`compose::rolling::a_rolling_restart_refuses_no_request` tests this under steady traffic).
+2. **Migrations only add tables or columns.** An older instance still running keeps working, and
+   a restarted older instance refuses to start against the newer schema, so finish the roll.
+3. **A release whose migration changes or removes something says "stop all instances" in its
+   release notes**, and is upgraded that way.
 
-If an instance does not become healthy (a migration that fails, for example), stop there and
-find out why before touching the next: the other instance is the only one answering.
+During a roll both versions read the same settings file, so it must be one both accept.
 
-**Moving from a single instance.** A stack from before two instances ran one service named
-`companion`. The first time, agentgateway's configuration changes too (it gains the check
-relay), and agentgateway restarts, which refuses requests while it starts:
-`docker compose up --detach --wait --remove-orphans` replaces the old `companion` container,
-which also frees its admin port, with both instances, and
-`docker compose up --detach --wait --no-deps --force-recreate agentgateway` then restarts
-agentgateway, so it reads the new configuration even if it kept the old file. Every later
-restart or upgrade follows the procedure above.
-
-`compose::rolling` in [`crates/behaviour-tests`](../behaviour-tests/README.md) does this under
-steady traffic, for a restart and for an upgrade to a version with a migration that adds a column
-and one that builds an index on the audit log concurrently, and checks that no request is refused.
-A rolling restart refuses no request except an upload larger than the check relay's retry buffer
-that lands on the instance being stopped (see
-[the check relay](../../examples/agentgateway/README.md#the-check-relay)), and except an MCP
-request through a gateway set up from [`mcp.yaml`](../../examples/agentgateway/mcp.yaml), whose
-tool checks go to one address without the relay.
-
-The first new instance applies the new migrations while the old instances keep answering, which
-the rules in [Database migrations](#database-migrations) make safe. An old instance that restarts
-in the middle starts again if the new migrations still work with it. Two limits:
-
-- **Versions from before these rules.** They refuse to start against any migration they do not
-  know. This version adds no migration of its own, so an older instance can still restart during
-  the upgrade to it. But when upgrading from such a version straight to one that adds
-  migrations, do not restart an instance of the older version once the first new instance has
-  started; finish the upgrade. Instances already running are not affected.
-- **Settings both versions accept.** During the upgrade, both versions read the settings file, so
-  it must be one both accept. A setting the new version adds is written into the file after the
-  upgrade, unless the old version accepts it too; a setting the new version no longer uses is
-  removed after the upgrade, once no old instance needs it. For the version that moves prices out
-  of the companion service: roll every instance to the new version first, which accepts the
-  `[prices]` and `[realtime]` settings for one release and ignores them with a warning naming each,
-  and then remove both sections from `companion.toml`.
-
-Until every instance runs the new version, a request may be checked by either version, so keep
-the roll short. A single agentgateway is still one point that a restart of agentgateway itself
-interrupts; that is outside this procedure.
+The first move from a single `companion` service to two instances changes agentgateway's
+configuration too: run `docker compose up --detach --wait --remove-orphans`, then
+`docker compose up --detach --wait --no-deps --force-recreate agentgateway`.
 
 ## HTTP endpoints
 

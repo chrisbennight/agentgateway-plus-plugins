@@ -1,17 +1,12 @@
-//! Restarting and upgrading the companion service one instance at a time, under steady traffic,
-//! refuses no request (crates/companion/README.md, "Restarting and upgrading").
+//! Restarting the companion service one instance at a time, under steady traffic, refuses no
+//! request (crates/companion/README.md, "Restarting and upgrading").
 //!
-//! Both tests send model requests and model list requests with an API key from several clients
-//! at once for the whole run, and check afterwards that every one was answered, that each was
+//! The test sends model requests and model list requests with an API key from several clients
+//! at once for the whole run, and checks afterwards that every one was answered, that each was
 //! checked exactly once (one gateway audit record each, so the check relay never had an instance
 //! answer a check twice), that every chat was charged once, and that the cost agentgateway
-//! counted equals the cost charged, as the reconciliation compares them, so the relay's own
-//! requests reached neither side. The upgrade test also builds a newer companion image with two
-//! more migrations (a column added in a transaction, and an index on the audit log built
-//! concurrently while checks write to it), rolls the instances to it, and starts an instance of
-//! the older version against the newer schema in between.
+//! counted equals the cost charged, so the relay's own requests reached neither side.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,7 +16,7 @@ use serde_json::json;
 
 use crate::{
     API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
-    provider, repository, shown, write_config,
+    provider, write_config,
 };
 
 /// Clients sending requests at the same time.
@@ -31,12 +26,6 @@ const CLIENTS: usize = 4;
 /// check relay sends checks to an instance again once the 2 seconds it leaves out an instance
 /// whose connection failed have passed (see "Restarting and upgrading").
 const BACK_IN_ROTATION: Duration = Duration::from_secs(10);
-
-/// Audit log rows added before the upgrade. The test's index calls a function that pauses for a
-/// millisecond on every row, so building it takes several seconds and overlaps the checks'
-/// writes, without loading the database the way a large table would: an index built without
-/// `CONCURRENTLY` blocks those writes for all that time, and requests are refused.
-const FILLER_ROWS: u32 = 3_000;
 
 /// Steady traffic through the gateway until stopped.
 struct Traffic {
@@ -285,192 +274,4 @@ async fn a_rolling_restart_refuses_no_request() {
     }
     let outcome = traffic.stop().await;
     assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
-async fn a_rolling_upgrade_with_migrations_refuses_no_request() {
-    crate::assert_compose_runs_the_pinned_agentgateway_image();
-    let mut stack = Stack::new("upgrade");
-    let (gateway, key) = start(&mut stack);
-    let image = build_newer_image(&stack);
-    stack.sql(&format!(
-        "INSERT INTO audit_log (recorded_at, point, allowed, status, reason)
-         SELECT now(), 'server', false, 403, 'filler for the upgrade test'
-         FROM generate_series(1, {FILLER_ROWS})"
-    ));
-    let before = latest_migration(&stack);
-
-    let traffic = Traffic::start(&gateway, &key);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    // The first instance moves to the newer version, which applies its migrations while the
-    // second, older instance keeps answering.
-    step("moving companion-1 to the newer version");
-    roll_to(&mut stack, &image, &COMPANIONS[..1]);
-    wait_until_serving(&stack, COMPANIONS[0]).await;
-    step("companion-1 serves the newer version");
-    assert_eq!(
-        latest_migration(&stack),
-        before + 2,
-        "both new migrations applied"
-    );
-    let index_valid = stack.sql(
-        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'audit_log_upgrade_test'::regclass",
-    );
-    assert_eq!(
-        index_valid.trim(),
-        "t",
-        "the concurrently built index is valid"
-    );
-
-    // An instance of the older version starts against the newer schema, whose new migrations
-    // both say it still works with it.
-    step("restarting companion-2, still the older version");
-    stack.compose_ok(&["restart", COMPANIONS[1]]);
-    wait_until_serving(&stack, COMPANIONS[1]).await;
-    step("companion-2 serves again");
-    let logs = stack.companion_logs();
-    assert!(
-        logs.contains(&format!(
-            "newer_compatible=[{}, {}]",
-            before + 1,
-            before + 2
-        )),
-        "the older instance reports the newer migrations it works with:\n{logs}"
-    );
-
-    // Then the second instance moves to the newer version too.
-    step("moving companion-2 to the newer version");
-    roll_to(&mut stack, &image, &COMPANIONS);
-    wait_until_serving(&stack, COMPANIONS[1]).await;
-    step("companion-2 serves the newer version");
-
-    let outcome = traffic.stop().await;
-    assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
-    let _ = std::process::Command::new("docker")
-        .args(["image", "rm", "--force", &image])
-        .output();
-}
-
-/// The highest migration recorded in the database.
-fn latest_migration(stack: &Stack) -> i32 {
-    stack
-        .sql("SELECT max(version) FROM schema_migrations")
-        .trim()
-        .parse()
-        .expect("a version")
-}
-
-/// Points `instances` at `image` with a Compose file read after `compose.yaml`, and recreates
-/// the last of them with it: Compose stops the old container (waiting for its checks in
-/// progress) and starts the new one.
-fn roll_to(stack: &mut Stack, image: &str, instances: &[&str]) {
-    let services: String = instances
-        .iter()
-        .map(|instance| {
-            format!(
-                "  {instance}:\n    image: {image}\n    pull_policy: never\n    build: !reset null\n"
-            )
-        })
-        .collect();
-    stack.override_file = Some(write_config(
-        &stack.project,
-        &format!("upgrade-{}", instances.len()),
-        &format!("services:\n{services}"),
-    ));
-    let last = instances.last().expect("an instance");
-    stack.compose_ok(&["up", "--detach", "--no-deps", last]);
-}
-
-/// Builds a companion image from a copy of this checkout with two more migrations, and returns
-/// its tag: one adds a column (and the slow function, see [`FILLER_ROWS`]) in a transaction, the
-/// other builds an index on the audit log concurrently, alone. Both say the current version still
-/// works with them.
-fn build_newer_image(stack: &Stack) -> String {
-    let source = repository();
-    let copy = source
-        .join("target/behaviour-tests")
-        .join(format!("{}-newer", stack.project));
-    let _ = std::fs::remove_dir_all(&copy);
-    copy_tree(&source.join("crates"), &copy.join("crates"));
-    for file in ["Cargo.toml", "Cargo.lock"] {
-        std::fs::copy(source.join(file), copy.join(file)).expect("copy the workspace files");
-    }
-    let latest = companion::migrations::MIGRATIONS
-        .last()
-        .expect("migrations")
-        .version;
-    let (column, index) = (latest + 1, latest + 2);
-    let directory = copy.join("crates/companion/src/migrations");
-    write_file_at(
-        &directory.join(format!("{column:04}_upgrade_test_column.sql")),
-        "ALTER TABLE audit_log ADD COLUMN upgrade_test_note text;\n\
-         CREATE FUNCTION upgrade_test_slow(id bigint) RETURNS bigint IMMUTABLE LANGUAGE plpgsql \
-         AS $$ BEGIN PERFORM pg_sleep(0.001); RETURN id; END $$;\n",
-    );
-    write_file_at(
-        &directory.join(format!("{index:04}_upgrade_test_index.sql")),
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_log_upgrade_test \
-         ON audit_log (upgrade_test_slow(id));\n",
-    );
-    let list = copy.join("crates/companion/src/migrations.rs");
-    let text = std::fs::read_to_string(&list).expect("migrations.rs");
-    let start = text
-        .find("pub const MIGRATIONS: &[Migration] = &[")
-        .expect("the migration list");
-    let end = start + text[start..].find("\n];\n").expect("the end of the list");
-    let added = format!(
-        "\n    Migration {{\n        version: {column},\n        name: \"upgrade_test_column\",\n        \
-         sql: include_str!(\"migrations/{column:04}_upgrade_test_column.sql\"),\n        \
-         oldest_compatible: {latest},\n        runs: Runs::InTransaction,\n    }},\n    \
-         Migration {{\n        version: {index},\n        name: \"upgrade_test_index\",\n        \
-         sql: include_str!(\"migrations/{index:04}_upgrade_test_index.sql\"),\n        \
-         oldest_compatible: {latest},\n        runs: Runs::Alone,\n    }},"
-    );
-    let text = format!("{}{added}{}", &text[..end], &text[end..]);
-    write_file_at(&list, &text);
-
-    let tag = format!("agw-plus-companion:{}-newer", stack.project);
-    let output = std::process::Command::new("docker")
-        .args([
-            "build",
-            "--file",
-            "crates/companion/Dockerfile",
-            "--tag",
-            &tag,
-            ".",
-        ])
-        .current_dir(&copy)
-        .output()
-        .expect("docker build runs");
-    assert!(
-        output.status.success(),
-        "building the newer image: {}",
-        shown(&output)
-    );
-    let _ = std::fs::remove_dir_all(&copy);
-    tag
-}
-
-/// Copies the directory `from` to `to`, leaving out build output.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("create a directory");
-    for entry in std::fs::read_dir(from).expect("read a directory") {
-        let entry = entry.expect("a directory entry");
-        let path = entry.path();
-        let target: PathBuf = to.join(entry.file_name());
-        let kind = entry.file_type().expect("a file type");
-        if kind.is_dir() {
-            if entry.file_name() != "target" {
-                copy_tree(&path, &target);
-            }
-        } else if kind.is_file() {
-            std::fs::copy(&path, &target).expect("copy a file");
-        }
-    }
-}
-
-fn write_file_at(path: &Path, text: &str) {
-    std::fs::write(path, text).expect("write a file");
 }

@@ -29,7 +29,7 @@ pub fn pool_with_settings(
 ) -> Result<Pool, Error> {
     let mut config = config;
     config.connect_timeout(CONNECT_TIMEOUT);
-    config.application_name(crate::migrations::application_name());
+    config.application_name("agentgateway-plus-companion");
     // Every commit waits until it is on disk, whatever the database's or the role's default:
     // the audit record must be durable before a check is answered, and a charge before its
     // export is acknowledged. Every transaction runs at read committed, whatever the default:

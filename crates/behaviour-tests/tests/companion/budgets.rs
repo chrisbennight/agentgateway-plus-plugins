@@ -318,7 +318,7 @@ async fn a_stop_while_waiting_for_the_budget_settings_lock_ends_startup() {
             let row = client
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE starts_with(application_name, 'agentgateway-plus-companion/')
+                     WHERE application_name = 'agentgateway-plus-companion'
                        AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
                     &[],
                 )

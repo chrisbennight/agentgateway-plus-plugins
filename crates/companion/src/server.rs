@@ -209,10 +209,7 @@ pub async fn start(
             Some(result) => result?,
         }
         let applied = {
-            // Taken out of the pool, so it closes when dropped: the migration lock is held by the
-            // session, and a stop during the migration must not leave it with a pooled
-            // connection.
-            let mut client = deadpool_postgres::Object::take(pool.get().await?);
+            let mut client = pool.get().await?;
             let cancel = client.cancel_token();
             match until_stopped(
                 &stop,
@@ -232,7 +229,6 @@ pub async fn start(
         tracing::info!(
             applied = ?applied.applied,
             already_applied = ?applied.already_applied,
-            newer_compatible = ?applied.newer,
             "database migrations are up to date"
         );
         let written = {

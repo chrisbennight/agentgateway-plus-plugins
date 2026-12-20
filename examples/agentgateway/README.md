@@ -94,9 +94,7 @@ refuses connections and checks go to the other; a stopping instance stops accept
 at once and finishes the checks it has. agentgateway documents `services` and `workloads` as an
 advanced feature, so the behaviour test `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`
 pins what the deployment relies on, and an agentgateway upgrade checks it again (see
-[Upgrading agentgateway](../../docs/upgrading-agentgateway.md)). Measured on the Compose stack
-with two instances and four clients (about 120 requests a second), the relay added no measurable
-time at the median and under 1.5 milliseconds at the 99th percentile of a request.
+[Upgrading agentgateway](../../docs/upgrading-agentgateway.md)).
 
 ## Things to know
 
