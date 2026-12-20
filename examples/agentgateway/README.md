@@ -232,9 +232,8 @@ valid access token is refused with 403 and reaches no model group route.
 The behaviour test `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`
 takes the check relay's gateway, route, and companion service from this file, with two fake
 companion instances, and checks that stopping and restarting each instance in turn under steady
-traffic refuses no request and checks each request once. The Compose stack tests in
-`crates/behaviour-tests/tests/compose/rolling.rs` do the same with the whole stack, through a
-rolling restart and a rolling upgrade with migrations.
+traffic refuses no request and checks each request once. The Compose stack test
+`rolling::a_rolling_restart_refuses_no_request` does the same with the whole stack.
 
 It was also run by hand on 2026-12-09 next to the example Keycloak image on one Docker network:
 the gateway became ready with no warnings; a real token for alice passed sign-in and was refused

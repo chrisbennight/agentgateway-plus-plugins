@@ -648,9 +648,7 @@ binary. At startup the service applies, in one transaction, every migration the 
 seen yet, and records each in `schema_migrations` with a SHA-256 checksum of its text. Running
 again applies nothing. A Postgres advisory lock makes instances that start at the same time take
 turns; the transaction runs at read committed whatever the database's default, so an instance
-that waited sees what the one before it recorded. A migration that waits more than 5 seconds for
-a lock fails startup instead of holding up the checks' writes; the instance then starts again.
-Startup stops if an applied migration's text has changed, or if the database has a migration this
+that waited sees what the one before it recorded. Startup stops if an applied migration's text has changed, or if the database has a migration this
 version does not know (it was migrated by a newer version).
 
 Plain SQL files are used rather than a migration library because the service needs only a

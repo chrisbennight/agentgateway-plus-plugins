@@ -140,11 +140,7 @@ pub async fn apply(
     // the migrations the lock's previous holder recorded. (At repeatable read the snapshot
     // would be taken by the lock statement itself, before the wait.)
     transaction
-        // A migration that waits more than a few seconds for a table in use fails startup rather
-        // than making every check's write queue behind it; the instance then starts again.
-        .batch_execute(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'",
-        )
+        .batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .await?;
     transaction
         .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
