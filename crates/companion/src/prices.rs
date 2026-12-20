@@ -492,9 +492,10 @@ impl Prices {
                     "agentgateway has no price for this model, so it charged nothing for the \
                      request; the model is refused from now on. Add the missing price (a token \
                      price to both the price list and agentgateway's catalog; a per-request or \
-                     image price to the list only) and restart. If the price list already had \
-                     it, also delete this model and price kind's row from unpriced_models, since \
-                     a restart keeps a refusal recorded under the same list version"
+                     image price to the list only). If the price list already had it, delete \
+                     this model and price kind's row from unpriced_models before restarting, \
+                     since a restart keeps a refusal recorded under the same list version. \
+                     Then restart"
                 );
             } else {
                 tracing::warn!(

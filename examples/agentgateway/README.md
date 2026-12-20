@@ -122,7 +122,7 @@ For MCP sign-in, fetch public signing keys over HTTPS without credentials in the
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name using lowercase letters, digits, dots, or hyphens. Keep the default tool prefixes, one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
 
 The MCP route keeps these settings, which the companion's checks depend on:
 
@@ -161,7 +161,7 @@ Each keeps a request from getting around the companion service's checks:
   image generation and the `input` for speech, as the example does; without them those requests
   are refused with 400.
 - The conditional upload check sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
-  (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol as the fallback, and is
+  (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol and policies (such as `requestTimeout`) as the fallback, and is
   followed by an unconditional fallback check that sends no body.
 - Model listeners use only `ai` backends and a plain `host` backend to the companion: no
   `dynamic` or `internal` backends, named backends or services, `requestMirror`, gateway
