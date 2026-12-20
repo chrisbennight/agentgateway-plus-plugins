@@ -256,7 +256,12 @@ async fn a_change_at_one_instance_applies_at_the_other_within_two_seconds() {
         took < Duration::from_secs(2),
         "the lift reached the other instance after {took:?}"
     );
-    assert!(!refuses_unpriced(first, "model-a").await);
+    // The first instance's own watcher polls on its own schedule, within the same limit.
+    let took = became_true(lifted, async || !refuses_unpriced(first, "model-a").await).await;
+    assert!(
+        took < Duration::from_secs(2),
+        "the lift reached the first instance after {took:?}"
+    );
 }
 
 /// A budget for `owner` with a limit of `limit` dollars a day.

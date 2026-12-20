@@ -14,7 +14,8 @@
 //!   decided again.
 //!
 //! Keys belong to the person or agent that sent them, and are kept for [`KEPT_FOR_HOURS`] hours;
-//! after that the same key starts a new change.
+//! after that the same key starts a new change. Expired keys are deleted when their actor next
+//! makes a change with a key, so a key and its answer can stay stored longer, never used.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

@@ -1799,6 +1799,9 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
           }
         },
         "parameters": [

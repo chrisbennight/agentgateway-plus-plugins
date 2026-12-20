@@ -1260,8 +1260,9 @@ mod tests {
                     });
                     assert!(takes_key, "{method} {path} takes an Idempotency-Key");
                     assert!(
-                        operation["responses"]["422"].is_object(),
-                        "{method} {path} describes a reused key"
+                        operation["responses"]["422"].is_object()
+                            && operation["responses"]["400"].is_object(),
+                        "{method} {path} describes a reused key and an invalid one"
                     );
                 }
             }

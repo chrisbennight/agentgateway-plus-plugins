@@ -809,7 +809,8 @@ answer, from either instance, and changes nothing; one that arrives while the fi
 running waits for it. The same key with a different request is refused with 422
 (`idempotency_key_reused`). A change that is refused (for example with 409 for a stale version)
 stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for
-24 hours (`idempotency_keys`).
+24 hours (`idempotency_keys`); an expired key is deleted when its sender next makes a change
+with a key.
 
 A budget or default budget answer includes its `version`, which counts its changes.
 A change or removal must give the version it read, and is refused with 409 (with the target as it

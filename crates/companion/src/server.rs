@@ -498,9 +498,11 @@ async fn build_indexes(
 ) {
     let built = async {
         // A pool of one connection, used once and closed, so the build has the service's
-        // connection settings and no statement time limit, and the lock ends with the session.
+        // connection settings, and the lock ends with the session.
         let pool = crate::db::pool(config, 1)?;
         let client = pool.get().await?;
+        // A large index can take hours: no time limit from the database URL or role applies.
+        client.batch_execute("SET statement_timeout = 0").await?;
         let cancel = client.cancel_token();
         let outcome =
             until_stopped(&stop, crate::migrations::build_indexes(&client, indexes)).await;

@@ -25,10 +25,11 @@ use crate::check::pipeline::Refusal;
 use crate::metrics::{Metrics, ModelLabels};
 use crate::revisions::{Area, Reload};
 
-/// The models refused for having no price, as last read.
+/// The models refused for having no price, as last read, with the data revision they were read
+/// at.
 #[derive(Debug, Default)]
 pub struct Unpriced {
-    models: RwLock<Arc<BTreeSet<String>>>,
+    models: RwLock<(i64, Arc<BTreeSet<String>>)>,
 }
 
 impl Unpriced {
@@ -54,37 +55,56 @@ impl Unpriced {
         self.models
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
             .clone()
     }
 
-    fn update(&self, metrics: &Metrics, change: impl FnOnce(&mut BTreeSet<String>)) {
+    /// Holds `models`, read at data revision `revision`, unless what is held was read at a
+    /// later revision: two reads finishing out of order never put back an older state.
+    fn install(&self, metrics: &Metrics, revision: i64, models: BTreeSet<String>) {
         let mut held = self
             .models
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut models = (**held).clone();
-        change(&mut models);
+        if revision < held.0 {
+            return;
+        }
         metrics
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
-        *held = Arc::new(models);
+        *held = (revision, Arc::new(models));
     }
 
     /// Reads the models refused for having no price, which any instance may have added or an
-    /// admin lifted, and replaces those held.
+    /// admin lifted, together with their data revision, and replaces those held.
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
-        let client = pool.get().await?;
-        let rows = client
+        let mut client = pool.get().await?;
+        // One snapshot, so the models read are exactly those of the revision read.
+        let transaction = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let revision: i64 = transaction
+            .query_one(
+                "SELECT COALESCE((SELECT revision FROM data_revisions WHERE area = $1), 0)",
+                &[&Area::UnpricedModels.name()],
+            )
+            .await?
+            .try_get(0)?;
+        let rows = transaction
             .query(
                 "SELECT DISTINCT model FROM unpriced_models WHERE price_kind = 'tokens'",
                 &[],
             )
             .await?;
+        transaction.commit().await?;
         let read = rows
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<BTreeSet<String>, _>>()?;
-        self.update(metrics, |models| *models = read);
+        self.install(metrics, revision, read);
         Ok(())
     }
 
@@ -152,9 +172,18 @@ impl Unpriced {
                  without a price\" in the companion README)"
             );
         }
-        self.update(metrics, |held| {
-            held.extend(models.iter().map(|model| (*model).to_owned()));
-        });
+        // This instance refuses the new models at once; reading the table again, rather than
+        // adding them, never puts back a refusal an admin lifted meanwhile.
+        // If that read fails, the records are still durable and the revision has moved, so the
+        // next poll of the revisions reads them.
+        if !added.is_empty()
+            && let Err(error) = self.refresh(pool, metrics).await
+        {
+            tracing::warn!(
+                error = %crate::db::describe_any(&error),
+                "could not read the models without a price again; the next poll will"
+            );
+        }
         Ok(())
     }
 }
@@ -176,14 +205,15 @@ mod tests {
         let unpriced = Unpriced::new();
         let metrics = Metrics::default();
         assert_eq!(unpriced.refusal("model-a"), None);
-        unpriced.update(&metrics, |held| {
-            held.insert("model-a".to_owned());
-        });
+        unpriced.install(&metrics, 1, BTreeSet::from(["model-a".to_owned()]));
         let refusal = unpriced.refusal("model-a").expect("refused");
         assert_eq!(refusal.status, 403);
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");
         assert_eq!(unpriced.refusal("model-b"), None);
-        unpriced.update(&metrics, BTreeSet::clear);
+        // An older read finishing late is ignored.
+        unpriced.install(&metrics, 0, BTreeSet::new());
+        assert!(unpriced.refusal("model-a").is_some());
+        unpriced.install(&metrics, 2, BTreeSet::new());
         assert_eq!(unpriced.refusal("model-a"), None);
     }
 }
