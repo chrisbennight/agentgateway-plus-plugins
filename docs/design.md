@@ -825,7 +825,8 @@ blocks users and teams, so it is closed to everyone but admins:
 - **Every change is recorded** in a table next to the audit log, under the same rule (no change,
   no removal of a record younger than six months), in the same transaction as the change, with
   the admin, the kind of actor, the interface, the time, and the target before and after. A
-  change requested with an `Idempotency-Key` applies once however often it is sent. A change is made only at the version of
+  change requested with an `Idempotency-Key` applies once however often it is sent within 24 hours. A change is made only at
+  the version of
   the target the admin read, so the record says exactly what it replaced.
 - **Changes apply at once, or within about a second.** Blocked flags are read at every gateway
   check and budgets at every server check, so those changes apply at every instance from the

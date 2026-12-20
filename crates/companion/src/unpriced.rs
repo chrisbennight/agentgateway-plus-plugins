@@ -175,11 +175,13 @@ impl Unpriced {
                  without a price\" in the companion README)"
             );
         }
-        // This instance refuses the new models at once; reading the table again, rather than
+        // This instance refuses the reported models at once, including those another instance
+        // recorded first and this one has not read yet; reading the table again, rather than
         // adding them, never puts back a refusal an admin lifted meanwhile.
-        // If that read fails, the records are still durable and the revision has moved, so the
+        // If that read fails, the records are still durable and their revision has moved, so the
         // next poll of the revisions reads them.
-        if !added.is_empty()
+        let held = self.current();
+        if models.iter().any(|model| !held.contains(*model))
             && let Err(error) = self.refresh(pool, metrics).await
         {
             tracing::warn!(
