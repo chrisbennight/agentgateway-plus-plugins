@@ -91,9 +91,9 @@ const TEST_COMPOSE_FILE: &str = "AGW_PLUS_TEST_COMPOSE_FILE";
 /// price one chat costs $1.100007, more than the example's one-dollar team budget, and a single
 /// charged chat uses the budget up.
 const EXAMPLE_CHAT_PRICE: &str =
-    "rates: {input: \"0.15\", output: \"0.60\", perAudioMinute: \"0.006\"}";
+    "general-chat:\n              rates: {input: \"0.15\", output: \"0.60\"}";
 const TEST_CHAT_PRICE: &str =
-    "rates: {input: \"100000\", output: \"1\", perAudioMinute: \"0.006\"}";
+    "general-chat:\n              rates: {input: \"100000\", output: \"1\"}";
 
 /// The example's placeholder API key entry, whose hash belongs to no key. The end-to-end scenario
 /// replaces it with the hash of a key the test makes up, in the team `support`, which has no

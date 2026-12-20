@@ -53,12 +53,10 @@ config:
   # agentgateway reports at these rates. agentgateway reloads this file while running, so a price
   # added or changed here applies to the next request, with no restart anywhere.
   #
-  # Every model's rates must make what it is used for cost more than zero (an embedding model may
-  # leave output at zero, since it has no output tokens): a model reported with usage but no cost,
-  # or at a cost of zero, is refused by the companion service until an admin lifts the refusal (see "Models without a
-  # price" in crates/companion/README.md). A deliberately free model is not supported. KServe
-  # inference calls carry no token counts, so agentgateway cannot price them, and they are not
-  # charged.
+  # A model with no entry, which agentgateway reports with token counts but no cost, is refused by
+  # the companion service until an admin lifts the refusal (see "Models without a price" in
+  # crates/companion/README.md). A model priced at zero is free. KServe inference calls carry no
+  # token counts, so agentgateway cannot price them, and they are not charged.
   #
   # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
   # length, or for a service tier such as priority) with ones that change no rate, so only our
@@ -69,10 +67,7 @@ config:
         custom:
           models:
             general-chat:
-              # The example policies allow transcription on every general model, so it has a
-              # per-minute rate too: a model reported at a cost of zero for one API is refused
-              # for all of them.
-              rates: {input: "0.15", output: "0.60", perAudioMinute: "0.006"}
+              rates: {input: "0.15", output: "0.60"}
               tiers: &no-built-in-tiers
               - {rates: {}}
               - {serviceTier: standard, rates: {}}

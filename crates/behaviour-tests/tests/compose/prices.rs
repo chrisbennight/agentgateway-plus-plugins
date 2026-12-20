@@ -3,8 +3,7 @@
 //! agentgateway's built-in price and is what gets charged; a model with no price raises an alert
 //! and is refused after its first cost report; a price changed in agentgateway's configuration
 //! applies to the next request with no restart anywhere; an admin lifts a refusal through the
-//! admin interface, again with no restart; a model group changed through the admin interface
-//! routes requests at once; every charge links to its request and its audit records; and cost
+//! admin interface, again with no restart; every charge links to its request and its audit records; and cost
 //! reports that are lost or delivered twice raise the reconciliation alert without anything being
 //! charged twice.
 
@@ -19,10 +18,6 @@ use crate::{Stack, post, write_config, write_file};
 
 /// A model agentgateway 1.8.1 has a built-in price for, under the provider `openai`.
 const BUILT_IN_MODEL: &str = "gpt-4o-mini";
-
-/// Another model with a built-in price, in no group until the test adds it through the admin
-/// interface.
-const ADDED_MODEL: &str = "gpt-4o";
 
 /// What one chat with the built-in model costs at this test's first price ($1,000 and $2,000 per
 /// million input and output tokens; the mock model server reports 11 and 7), in nano-dollars, and
@@ -392,10 +387,6 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
     )
     .await;
     assert_eq!(listed["items"][0]["model"], "general-embed", "{listed}");
-    let refusal_request = listed["items"][0]["request_id"]
-        .as_str()
-        .expect("the refusal's request")
-        .to_owned();
 
     // A chat whose cost report is lost: agentgateway's cost metric counts it, the ledger never
     // sees it, and once it should have arrived the reconciliation raises its alert.
@@ -477,10 +468,7 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
         &admin,
         &erin,
         "POST",
-        &format!(
-            "/unpriced-models/{}/lift?request_id={refusal_request}",
-            encoded("general-embed")
-        ),
+        &format!("/unpriced-models/{}/lift", encoded("general-embed")),
         None,
         StatusCode::OK,
     )
@@ -509,53 +497,6 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
         "0",
         "the priced embedding's report refused nothing"
     );
-
-    // A model added to a group through the admin interface routes at once, without a restart.
-    let (status, body) = post(
-        &gateway_address,
-        "/v1/chat/completions",
-        &dave,
-        chat(ADDED_MODEL),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "a model in no group: {body}");
-    assert_eq!(refusal_type(&body), "model_not_found", "{body}");
-    let groups = api(&admin, &erin, "GET", "/model-groups", None, StatusCode::OK).await;
-    let general = groups["items"]
-        .as_array()
-        .expect("groups")
-        .iter()
-        .find(|group| group["name"] == "general")
-        .expect("the general group")
-        .clone();
-    let mut models: Vec<Value> = general["models"].as_array().expect("models").clone();
-    models.push(json!(ADDED_MODEL));
-    let written = api(
-        &admin,
-        &erin,
-        "PUT",
-        "/model-groups/general",
-        Some(json!({"models": models, "version": general["version"]})),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(written["changed"], true, "{written}");
-    let mut routed = false;
-    for _ in 0..20 {
-        let (status, _) = post(
-            &gateway_address,
-            "/v1/chat/completions",
-            &dave,
-            chat(ADDED_MODEL),
-        )
-        .await;
-        if status == StatusCode::OK {
-            routed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(routed, "the added model is routed within seconds");
 
     // Nothing was restarted for any of these changes: agentgateway and the companion service
     // run in the containers, and the processes, they started with.

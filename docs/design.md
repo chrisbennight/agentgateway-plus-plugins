@@ -82,9 +82,9 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
 | Prices | agentgateway's model catalog (`config.modelCatalog` in its configuration, under version control) is the only price list: entries keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`) replace agentgateway's built-in price for each model they name, and give self-hosted models their prices. The companion service charges exactly the cost agentgateway reports and keeps no prices of its own, so there is nothing to keep in step. agentgateway reloads its configuration while running, so a price changes without a restart (tested). |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, model groups and models refused for having no price), on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, models refused for having no price), on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
-| Model groups | Which server group serves each model is data in Postgres, changed through the admin API; every companion instance reads it every second, so a change routes requests within about a second, without a restart (tested). The settings file seeds it at the first start only. |
+| Model groups | Which server group serves each model comes from the companion's settings file; every instance reads the file again every second, so an edit routes requests within about a second, without a restart (tested). An invalid edit is logged and the groups in use stay. |
 | Cedar decisions for MCP tools | The companion service checks each stateless request through `mcpGuardrails`. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each decision. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
 | Policy-filtered model list | The companion service serves `/v1/models` and `/models` through exact-path routes, which take priority over agentgateway's own list (tested), asking the Cedar policy service about every model in one AuthZEN batch request. `/v1/models/{id}` is not served (see [Paths around the checks](#paths-around-the-checks)). |
 
@@ -256,24 +256,17 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     rates for every service tier, which replace the built-in ones and change nothing; keep them on
     every entry (tested on 1.8.1: a reply served at the `priority` tier is charged at the entry's
     rate only with them).
-  - **Models without a price.** agentgateway reports a model it has no price for with its usage
-    but no cost, and one whose rate for what was used is missing (audio without a per-minute rate,
-    for example) at a cost of zero. A report with usage (tokens or seconds of audio above zero)
-    and no cost, or a cost of exactly zero, makes the companion record the model in
+  - **Models without a price.** agentgateway reports a model it has no price for with its token
+    counts but no cost at all. Such a report makes the companion record the model in
     `unpriced_models`, log an error, and count it in `companion_unpriced_model_reports_total`;
-    from then on both checks refuse the model with 403 (`model_not_priced`), for every API. A
-    refusal is keyed by the model name only. Every instance reads the table every second and
-    replaces what it held, so a refusal added or lifted anywhere applies everywhere within about a
-    second. A cost of zero is not a price, so every model's rates must make its cost above zero;
-    a deliberately free model is not supported. A report with no usage and no cost above zero
-    charges nothing and refuses nothing.
+    from then on both checks refuse the model with 403 (`model_not_priced`), for every API. Every
+    instance reads the table every second and replaces what it held, so a refusal added or lifted
+    anywhere applies everywhere within about a second. A cost of zero is a free model's price:
+    charged as nothing, never refused.
   - **Lifting a refusal.** An admin gives the model a price in agentgateway's configuration, then
-    lifts the refusal through the admin API; no restart. A report still queued in the collector
-    from before the lift cannot refuse the model again: while it was refused its requests were
-    refused at the gateway check, so such a report belongs to a request checked before the lift.
-    The lift records the newest audit log record at that moment, a report refuses the model again
-    only if its request's gateway check was recorded after it, and recording and lifting take the
-    same per-model lock (tested in `companion::unpriced`).
+    lifts the refusal through the admin API; no restart (tested in `companion::unpriced`). A
+    report of a request answered before the price was added can refuse the model again; the admin
+    then lifts it again.
   - **Calls agentgateway cannot price** are not charged: KServe inference, which agentgateway
     passes through without reading, and speech or images it reports without usage. Charging them
     is [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156). The
@@ -447,7 +440,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   - **Transcription**: a reply that reports its length (`usage.type: duration`, as `whisper-1`
     does) is priced per minute of audio (`rates.perAudioMinute`); for a model with token rates
     but no minute rate it is reported with a cost of zero rather than none, which the companion
-    treats as no price.
+    charges as nothing; give such a model a per-minute rate to charge its transcriptions.
   - **Realtime** over WebSocket: the upgrade passes through with the model in the query string,
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
@@ -686,8 +679,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   They are charged the cost agentgateway reports (compose::images).
 - **Speech and transcription.** `/v1/audio/speech` and `/v1/audio/transcriptions` require
   sign-in, the `speech` or `transcribe` action at both checks, and remaining budget at the
-  server check. They are charged the cost agentgateway reports; a model reported with usage at a
-  cost of zero is refused after its first call (`compose::audio`).
+  server check. They are charged the cost agentgateway reports, nothing for a cost of zero
+  (`compose::audio`).
 - **Responses (`/v1/responses`).** Both streaming and non-streaming requests require sign-in
   and the Cedar `responses` action at both checks. The server check enforces budgets.
   The companion charges reported usage and records both decisions
@@ -824,9 +817,9 @@ blocks users and teams, so it is closed to everyone but admins:
   the target the admin read, so the record says exactly what it replaced.
 - **Changes apply at once, or within about a second.** Blocked flags are read at every gateway
   check and budgets at every server check, so those changes apply at every instance from the
-  first check that starts after the API answers. Model groups and lifted refusals are held in
-  memory by each instance and read again every second, so they apply at every instance within
-  about a second; a request checked in that second may still see the previous state.
+  first check that starts after the API answers. Lifted refusals are held in memory by each
+  instance and read again every second, so they apply at every instance within about a second; a
+  request checked in that second may still see the previous state.
 
 ## Open-source and paid features
 

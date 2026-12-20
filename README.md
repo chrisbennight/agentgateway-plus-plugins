@@ -66,8 +66,8 @@ server|general-chat|429|budget 2 is used up|
   makes is written to PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.
 - **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers;
-  the API also changes model groups and lifts the refusal of a model without a price, applied
-  within a second, without a restart. Every change is recorded with who made it.
+  the API also lifts the refusal of a model without a price, applied within a second, without a
+  restart. Every change is recorded with who made it.
 - **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budget
   checks and failover. Its calls are not charged yet, because agentgateway cannot price them
   ([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).

@@ -617,9 +617,9 @@ fn usage_additions(
 }
 
 /// The caller, model, and action of each request id in `$1` that the gateway check and a server
-/// check allowed, the audit log id of its gateway allow, and whether it is charged.
+/// check allowed, and whether it is charged.
 pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            a.id, a.action,
+            a.action,
             EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
      FROM audit_log a
      WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
@@ -629,14 +629,12 @@ pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_i
        )";
 
 /// Who made a request, for which model, and what it asked to do (its policy action), as its
-/// gateway allow recorded them, and that record's audit log id.
+/// gateway allow recorded them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestCaller {
     pub owners: Owners,
     pub model: Option<String>,
     pub action: Option<String>,
-    /// The audit log id of the request's gateway allow: a later record means a later check.
-    pub audit_id: i64,
     pub charged: bool,
 }
 
@@ -658,8 +656,7 @@ pub async fn callers_of(
                 org: row.try_get(3)?,
             },
             model: row.try_get(4)?,
-            audit_id: row.try_get(5)?,
-            action: row.try_get(6)?,
+            action: row.try_get(5)?,
             charged: row.try_get("charged")?,
         };
         callers.insert(row.try_get::<_, String>(0)?, caller);

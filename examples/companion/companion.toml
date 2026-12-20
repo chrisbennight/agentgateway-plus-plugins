@@ -20,10 +20,9 @@ http = "0.0.0.0:9100"
 url = "postgres://companion@postgres:5432/companion"
 
 # Two chat groups (one also serves embeddings) and one KServe group, named as in the agentgateway
-# example's routes. Written to the database at the first start only; after that, change groups in
-# the admin interface (below), which applies at every instance within a second, without a restart.
-# A new group also needs its route in agentgateway's configuration, which agentgateway reloads
-# while running.
+# example's routes. Every instance reads this file again when it changes, so an edit here routes
+# requests within a second, without a restart. A new group also needs its route in agentgateway's
+# configuration, which agentgateway reloads while running.
 [model_groups]
 general = ["general-chat", "general-embed"]
 premium = ["frontier-large"]
@@ -38,7 +37,7 @@ timeout_ms = 150
 
 # Prices come only from agentgateway's modelCatalog (examples/agentgateway/config.yaml): the
 # service charges exactly the cost agentgateway reports, and refuses a model agentgateway reports
-# usage for without a cost, or at a cost of zero, until an admin lifts the refusal.
+# token counts for without a cost, until an admin lifts the refusal. A price of zero is free.
 
 # Compare the ledger with agentgateway's cost metric, read from its metrics port on the stack's
 # private network, to find cost reports lost or charged twice on the way: every `interval_seconds`, how much the metric grew; once an interval is
@@ -82,7 +81,7 @@ period = "day"
 limit = "1.00"
 
 # The admin interface: a JSON API and a web page for budgets, users, teams, and organizations
-# (and an API for model groups and refused models), on a port of its own. Admins sign in with separate Keycloak admin tokens, which the
+# (and an API for refused models), on a port of its own. Admins sign in with separate Keycloak admin tokens, which the
 # service verifies against Keycloak's published signing keys. On all interfaces of the container;
 # compose.yaml publishes the port on 127.0.0.1 of the host only.
 [admin]

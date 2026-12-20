@@ -114,8 +114,8 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 17,
-        name: "live_model_groups_and_lifts",
-        sql: include_str!("migrations/0017_live_model_groups_and_lifts.sql"),
+        name: "unpriced_model_lifts",
+        sql: include_str!("migrations/0017_unpriced_model_lifts.sql"),
     },
 ];
 

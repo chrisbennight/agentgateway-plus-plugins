@@ -107,7 +107,7 @@ pub async fn start(
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let unpriced = Arc::new(Unpriced::new());
-    let groups = Arc::new(ModelGroups::default());
+    let groups = Arc::new(ModelGroups::new(config.model_routes()?));
     let reconciliation = config
         .reconciliation
         .as_ref()
@@ -249,43 +249,12 @@ pub async fn start(
             );
         }
 
-        let seeded = {
-            let mut client = pool.get().await?;
-            let cancel = client.cancel_token();
-            match until_stopped(
-                &stop,
-                crate::groups::seed(&mut client, &config.model_groups),
-            )
-            .await
-            {
-                Some(result) => result?,
-                None => {
-                    cancel_in_postgres(cancel, "the model group settings").await;
-                    drop(client);
-                    stopped_during_startup(&pool, "writing the model group settings");
-                    return Ok(());
-                }
-            }
-        };
-        if seeded.written {
-            tracing::info!(
-                groups = config.model_groups.len(),
-                "the settings' model groups are written; from now on the database holds them"
-            );
-        } else if seeded.ignored_differences {
-            tracing::warn!(
-                "the settings' model groups differ from the stored ones and are ignored: they \
-                 apply only at the first start; change model groups in the admin interface"
-            );
+        // Every instance's refusals are read before the first check, and then every second, so
+        // refusals added or lifted at any instance apply here without a restart. The model groups
+        // follow the settings file the same way.
+        if let Some(path) = config.source.clone() {
+            tokio::spawn(groups.clone().keep_reloaded(path, stopped(stop.clone())));
         }
-        // Every instance's refusals and the groups are read before the first check, and then
-        // every second, so changes made at any instance apply here without a restart.
-        groups.refresh(&pool).await?;
-        tokio::spawn(
-            groups
-                .clone()
-                .keep_refreshed(pool.clone(), stopped(stop.clone())),
-        );
         unpriced.refresh(&pool, &metrics).await?;
         tokio::spawn(unpriced.clone().keep_refreshed(
             pool.clone(),

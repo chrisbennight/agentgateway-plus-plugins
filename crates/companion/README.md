@@ -41,8 +41,8 @@ audit_writers = 4             # optional; must be smaller than pool_size
 startup_wait_seconds = 60     # optional: how long to wait for Postgres at startup
 charge_pool_size = 4          # optional: connections of their own for charging cost reports
 
-# Optional: each server group and the models it serves, written to the database at the first
-# start only (see "Model groups" below); after that the admin interface changes them. A model
+# Each server group and the models it serves, read again when this file changes (see "Model
+# groups" below). A model
 # belongs to at most one group. Group names become the value of the x-agw-plus-model-group header,
 # so they are printable ASCII without spaces. Neither group nor model names may hold control
 # characters, quotes, or backslashes.
@@ -160,36 +160,29 @@ service's own stages to break each one.
 
 ### Model groups
 
-Which server group serves each model is data in Postgres (`model_groups` and
-`model_group_models`), changed through the [admin interface](#the-admin-interface) while the
-service runs ([`src/groups.rs`](src/groups.rs)). Each instance holds the groups in memory for its
-checks and its model list, and reads them again every second, keeping what it held if a read
-fails, so a change made at any instance routes requests at every instance within about a second,
-with no restart.
-
-The settings file's `[model_groups]` give the groups of the first start only, as
-`budgets.initial` gives budgets: the first start writes them and sets a marker
-(`model_group_settings_written`); every later start ignores them, and logs a warning when they
-differ from the stored groups. A group's name is the value of the group header its agentgateway
-route matches, so a new group also needs its route in agentgateway's configuration (which
-agentgateway reloads while running); moving a model between existing groups needs nothing there.
+Which server group serves each model comes from the settings file's `[model_groups]`
+([`src/groups.rs`](src/groups.rs)). Each instance reads the file again every second; when it
+has changed, its new groups route requests within about a second, with no restart. An edit that
+is not valid is logged as an error and the groups in use stay. Write the file in place, as for
+agentgateway's file (see [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
+A group's name is the value of the group header its agentgateway route matches, so a new group
+also needs its route in agentgateway's configuration, which agentgateway reloads while running.
 
 **Upgrading to this version.** Do it in this order:
 
 1. Make sure agentgateway's `modelCatalog` prices every model the price list priced; from now on
    it is the only price list.
-2. Upgrade every instance, one at a time if you like, keeping the settings file as it is. Keep
-   `[model_groups]` in it: the first start of this version writes them to the database. Keep
-   `[prices]` and `[realtime]` too: instances still on the previous release read them, so they
-   keep their prices while the others are upgraded. This version starts with both, ignores
+2. Upgrade every instance, one at a time if you like, keeping the settings file as it is,
+   `[prices]` and `[realtime]` included: instances still on the previous release read them, so
+   they keep their prices while the others are upgraded. This version starts with both, ignores
    them, and logs a warning naming each one.
 3. Once every instance runs this version, remove `[prices]` and `[realtime]` from the settings.
    A later release will stop accepting them.
 
-The migration only adds tables and a wider check on `admin_changes`; the `price_version` columns
-are no longer written or read, and are left for a later migration to drop. During the upgrade,
-instances still on the previous release keep refusing a model whose refusal was lifted, and keep
-the model groups of their settings file, until they are replaced.
+The migration only widens the check on `admin_changes` and deletes refusals for a missing price
+per request; the `price_version` columns are no longer written or read, and are left for a later
+migration to drop. During the upgrade, instances still on the previous release keep refusing a
+model whose refusal was lifted until they are replaced.
 
 ### Users, teams, and organizations
 
@@ -536,7 +529,7 @@ frontendPolicies:
 
 - The service charges exactly the cost agentgateway reports, whatever the API (chat,
   embeddings, images, audio, and the rest): it has no prices of its own (see [Prices](#prices)).
-  Only a cost above zero is charged.
+  A cost of zero is a free model's price, charged as nothing.
 - A whole export is charged in one transaction, and the receiver answers only after it commits.
   If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
   a code the collector treats as permanent. Exports compressed with gzip, the collector's default,
@@ -557,13 +550,13 @@ frontendPolicies:
   allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
-- A report with usage but no cost, or a cost of zero, shows that a model has no price (see
+- A report with token counts but no cost at all shows that a model has no price (see
   [Models without a price](#models-without-a-price)). If the service cannot save the refusal, it
   returns `UNAVAILABLE` so the collector retries.
 - **Calls agentgateway cannot price are not charged.** KServe inference calls are passed through
   unchanged, so agentgateway reads no usage and reports no cost; the same holds for speech or
-  image calls it reports without usage. Such a record (no cost, or a cost of zero, and no usage)
-  charges nothing and refuses nothing. Charging them is
+  image calls it reports without usage. Such a record (no cost and no token counts) charges
+  nothing and refuses nothing. Charging them is
   [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156).
 
 ## Prices
@@ -578,48 +571,31 @@ own. agentgateway reloads its configuration file while running when it is writte
 price added or changed there applies to the next request, with no restart anywhere (see
 [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
 
-Every model's rates must make what it is used for cost more than zero (an embedding model may
-leave the output rate at zero, since it has no output tokens). A cost of zero is not a price: a
-deliberately free model is not supported, because its reports look exactly like those of a model
-the catalog has no rate for.
+A model priced at zero, such as a local model, is free: its requests are charged nothing and it
+is served normally.
 
 Models are matched by name alone, whatever their provider, because the checks see the model a
 request names, not the provider agentgateway prices it under.
 
 ### Models without a price
 
-agentgateway reports a model it has no price for with its usage but no cost, and a model whose
-rate for what was used is missing (for example audio without a per-minute rate) at a cost of zero.
-Nothing could be charged for either, so ([`src/unpriced.rs`](src/unpriced.rs)):
+agentgateway reports a model it has no price for with its token counts but no cost at all, so
+nothing can be charged ([`src/unpriced.rs`](src/unpriced.rs)):
 
-- **Refusal.** A report with usage (input or output tokens, or seconds of audio, above zero) and
-  no cost, or a cost of exactly zero, records the model in `unpriced_models`, logs an error
+- **Refusal.** Such a report records the model in `unpriced_models`, logs an error
   (`agentgateway has no price for this model ...`), and adds to
   `companion_unpriced_model_reports_total`. From then on both checks refuse the model with 403
-  (`model_not_priced`), for every API. A refusal is keyed by the model name only. Every instance
-  reads the table every second and replaces what it held, so a refusal added or lifted at any
-  instance applies at all of them within about a second; `companion_unpriced_models` counts the
-  models an instance refuses. A report with neither usage nor a cost above zero (a failed call, or
-  one agentgateway cannot price) charges nothing and refuses nothing, and neither does a cost
-  above zero too small to charge (under a billionth of a dollar). Because the refusal covers every
-  API, price every API a model may be used for: a model allowed to transcribe needs a per-minute
-  rate, or its first transcription stops its chats too.
-- **Lifting a refusal.** Give the model a price above zero in agentgateway's `modelCatalog` and
-  write the file in place; agentgateway reloads it within seconds. Then lift the refusal through
-  the admin interface: `POST /api/v1/unpriced-models/{model}/lift?request_id=...` (admin role;
-  percent-encode the model name, a `/` as `%2F`; `request_id` is the refusal's request as listed,
-  so a refusal found again since is never lifted unseen: that gets 409). Every instance serves the model again within about a second, with
-  no restart. `GET /api/v1/unpriced-models` lists the refused models, with when and for which
+  (`model_not_priced`), for every API. Every instance reads the table every second and replaces
+  what it held, so a refusal added or lifted at any instance applies at all of them within about
+  a second; `companion_unpriced_models` counts the models an instance refuses.
+- **Lifting a refusal.** Give the model a price in agentgateway's `modelCatalog` and write the
+  file in place; agentgateway reloads it within seconds. Then lift the refusal through the admin
+  interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the model
+  name, a `/` as `%2F`). Every instance serves the model again within about a second, with no
+  restart. `GET /api/v1/unpriced-models` lists the refused models, with when and for which
   request each was found. A lift is recorded in `admin_changes` (target kind `unpriced_model`).
-  Lift only once agentgateway has the price: a request answered before it reloaded refuses the
-  model again.
-- **Reports still queued from before the lift.** The collector may deliver a report of a request
-  answered before the model had a price after the refusal is lifted. It cannot refuse the model
-  again: while a model is refused its requests are refused at the gateway check, so such a report
-  belongs to a request checked before the lift. A lift records, in `unpriced_model_lifts`, the
-  newest audit log record at that moment, and a report refuses the model again only if its
-  request's gateway check was recorded after it. Recording a refusal and lifting one take the same
-  per-model lock, so neither can miss the other. Such a late report is logged and counted only.
+  A report of a request answered before the price was added can still arrive afterwards and
+  refuse the model again; lift it again then.
 
 ### Reconciliation
 
@@ -718,7 +694,7 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 ## The admin interface
 
 With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
-users, teams, organizations, model groups, and models refused for having no price on `admin.listen` (127.0.0.1:9200 by default), described in
+users, teams, organizations, and models refused for having no price on `admin.listen` (127.0.0.1:9200 by default), described in
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), and a small
 web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway's admin port
 (15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
@@ -764,25 +740,21 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `GET /tool-reviews` | viewer | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
 | `GET /tool-reviews/{id}` | viewer | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | admin | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
-| `GET /model-groups` | viewer | Every model group with its `version` and the models it serves. |
-| `PUT /model-groups/{name}` | admin | Create a group (`{"models": [...]}`, no `version`; 201) or set the models of one still at the version read (`{"models": [...], "version": 3}`). A listed model that another group serves moves to this group in the same change, so it is never left without a group, if `from` names that group at the version read (`"from": {"general": 7}`); otherwise, or if that group has changed since, the change is refused with 409. The group moved from gets a new version too (`moved_from` names it). Applies at every instance within about a second. |
-| `DELETE /model-groups/{name}?version=3` | admin | Remove a group; its models are then refused (404) until a group serves them. |
 | `GET /unpriced-models` | viewer | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
-| `POST /unpriced-models/{model}/lift?request_id=...` | admin | Lift a model's refusal, named by its `request_id` as listed, once agentgateway's configuration gives it a price. Every instance serves it again within about a second. A refusal found again since gets 409. |
+| `POST /unpriced-models/{model}/lift` | admin | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
 | `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | admin | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
-A budget, default budget, or model group answer includes its `version`, which changes with every change (a model group's versions are never reused, even by a group removed and created again under the same name).
+A budget or default budget answer includes its `version`, which counts its changes.
 A change or removal must give the version it read, and is refused with 409 (with the target as it
 is now) if it has changed since, so each change record says exactly what it replaced.
 
 **Every change is recorded.** Each change is written to `admin_changes` in the same transaction
 as the change itself, so no change is committed without its record: who made it (`issuer#user`),
-when, the action (such as `budget.change`, `user.block`, `model_group.change`, or
-`unpriced_model.lift`), the target, and the target before and
+when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
 after the change as JSON (empty before a creation and after a removal). A request that changes
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
@@ -795,8 +767,8 @@ it never fails the other charges of its batch; a limit change does not make char
 **Changes apply at once.** The gateway check reads the blocked flags of the caller's user and team
 on every request, and the server check reads every budget of the caller on every attempt. So a
 budget or block change applies from the first check that starts after the API has answered, at
-every instance; there is no delay to wait for. Model groups and lifted refusals are held in memory
-and read again every second, so they apply at every instance within about a second. No change
+every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
+every second, so they apply at every instance within about a second. No change
 needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
 change applies from its next server check.
@@ -874,7 +846,7 @@ was recorded under:
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
 | `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including those reported without a cost. Malformed costs are excluded. |
-| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price: usage with no cost or a cost of zero. A report of a request checked before the model's refusal was lifted is counted but refuses nothing. |
+| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price: token counts with no cost. |
 | `companion_unpriced_models` | | Models this instance refuses for having no price. |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
@@ -1190,8 +1162,7 @@ gets 404), the Cedar policy service at `cedar-pdp:8180` loaded with
 [`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. Its
 `budgets.initial` gives the `ml-platform` team (alice and bob in
 [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day, in UTC; it is added at the
-first start, and starting again adds nothing; its `[model_groups]` are written at the first start
-the same way. Its `[admin]` section turns on the admin interface
+first start, and starting again adds nothing. Its `[admin]` section turns on the admin interface
 for Keycloak's tokens: the demo user erin has the admin role and frank the viewer role.
 
 With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no

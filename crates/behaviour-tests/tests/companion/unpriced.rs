@@ -1,7 +1,6 @@
 //! Models refused because agentgateway has no price for them, against Postgres: a report with
-//! usage but no cost refuses the model at every instance; an admin lifts the refusal, and every
-//! instance serves the model again without a restart; and a report still queued from before the
-//! lift cannot refuse the model again, while one of a request checked after the lift can.
+//! token counts but no cost refuses the model at every instance, and once an admin lifts the
+//! refusal every instance serves the model again without a restart.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -14,7 +13,7 @@ use companion::check::pipeline::{BudgetStage, Target, Verdict};
 use companion::ledger::LedgerBudgets;
 use companion::metrics::Metrics;
 use companion::period::Zone;
-use companion::unpriced::{Unpriced, UnpricedReport, lock_models};
+use companion::unpriced::Unpriced;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
 
 use crate::charging::{HOUR, export, id, with_tokens};
@@ -93,15 +92,12 @@ async fn within_seconds(what: &str, mut holds: impl AsyncFnMut() -> bool) {
     panic!("{what} did not happen within five seconds");
 }
 
-/// The whole life of a refusal: a report with usage but no cost refuses the model at the
-/// receiving instance at once and at every other instance within a second; a second delivery adds
-/// nothing. An admin lifts it once agentgateway's configuration gives the model a price, and
-/// every instance serves the model again within a second, without a restart. The report queued
-/// from before the lift is delivered again afterwards and refuses nothing, while a report of a
-/// request checked after the lift, which agentgateway still answered without a price, refuses the
-/// model again.
+/// A report with token counts but no cost refuses the model at the receiving instance at once
+/// and at every other instance within a second; a second delivery adds nothing. An admin lifts
+/// it once agentgateway's configuration gives the model a price, and every instance serves the
+/// model again within a second, without a restart.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_spreads_is_lifted_everywhere_and_a_queued_report_cannot_bring_it_back() {
+async fn a_refusal_spreads_and_a_lift_serves_the_model_again_without_a_restart() {
     let database = Database::migrated().await;
     database
         .execute(&format!(
@@ -169,12 +165,12 @@ async fn a_refusal_spreads_is_lifted_everywhere_and_a_queued_report_cannot_bring
     assert_eq!(refused(&database, &other, "model-b").await, [false; 2]);
 
     // agentgateway's configuration now prices model-a; an admin lifts the refusal.
-    let lifted = lift_unpriced(&database.pool, "admin#erin", "model-a", &id(1))
+    let lifted = lift_unpriced(&database.pool, "admin#erin", "model-a")
         .await
         .expect("lifted");
     assert_eq!(lifted["model"], "model-a");
     assert!(
-        lift_unpriced(&database.pool, "admin#erin", "model-a", &id(1))
+        lift_unpriced(&database.pool, "admin#erin", "model-a")
             .await
             .is_err(),
         "nothing is left to lift"
@@ -206,125 +202,6 @@ async fn a_refusal_spreads_is_lifted_everywhere_and_a_queued_report_cannot_bring
         )
     );
 
-    // The collector delivers the queued report again after the lift: nothing is refused.
-    receiver
-        .export(tonic::Request::new(reports()))
-        .await
-        .expect("acknowledged");
-    let count: i64 = client
-        .query_one("SELECT count(*) FROM unpriced_models", &[])
-        .await
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 0, "the queued report refused the model again");
-    assert_eq!(refused(&database, &receiving, "model-a").await, [false; 2]);
-
-    // A request checked after the lift, still answered without a price, refuses it again.
-    database.execute(&checked(3, "model-a")).await;
-    receiver
-        .export(tonic::Request::new(export(vec![with_tokens(
-            record(Some(&id(3)), None),
-            5,
-            5,
-        )])))
-        .await
-        .expect("acknowledged");
-    assert_eq!(refused(&database, &receiving, "model-a").await, [true; 2]);
-    within_seconds("the other instance refusing model-a again", async || {
-        refused(&database, &other, "model-a").await == [true; 2]
-    })
-    .await;
-    // A lift of the refusal as first read, sent late, does not lift the refusal found since.
-    assert!(matches!(
-        lift_unpriced(&database.pool, "admin#frank", "model-a", &id(1)).await,
-        Err(companion::admin::store::StoreError::Conflict(..))
-    ));
-    assert_eq!(refused(&database, &receiving, "model-a").await, [true; 2]);
     stop.send(()).expect("running");
     refreshing.await.expect("stopped");
-}
-
-/// Recording a refusal and lifting it take the same per-model lock, so a report that was read
-/// before a lift committed cannot insert its refusal after the lift: it waits for the lift, then
-/// sees it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_report_waits_for_a_lift_in_progress_and_then_refuses_nothing() {
-    let database = Database::migrated().await;
-    database
-        .execute(&format!(
-            "{}INSERT INTO unpriced_models (model, request_id) VALUES ('model-a', '{}');",
-            checked(1, "model-a"),
-            id(1)
-        ))
-        .await;
-    let audit_id: i64 = database
-        .pool
-        .get()
-        .await
-        .expect("connection")
-        .query_one(
-            "SELECT id FROM audit_log WHERE request_id = $1 AND point = 'gateway'",
-            &[&id(1)],
-        )
-        .await
-        .expect("the gateway allow")
-        .get(0);
-
-    // A lift in progress: it holds the model's lock and has removed the refusal, but has not yet
-    // recorded the lift or committed.
-    let mut lifting = database.pool.get().await.expect("connection");
-    let lift = lifting.transaction().await.expect("transaction");
-    lock_models(&lift, &["model-a"].into_iter().collect())
-        .await
-        .expect("locked");
-    lift.execute("DELETE FROM unpriced_models WHERE model = 'model-a'", &[])
-        .await
-        .expect("deleted");
-
-    let unpriced = Arc::new(Unpriced::new());
-    let recording = tokio::spawn({
-        let unpriced = unpriced.clone();
-        let pool = database.pool.clone();
-        async move {
-            unpriced
-                .record(
-                    &pool,
-                    &[UnpricedReport {
-                        model: "model-a".to_owned(),
-                        request_id: id(1),
-                        audit_id,
-                    }],
-                    &Metrics::default(),
-                )
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!recording.is_finished(), "the report waits for the lift");
-    lift.execute(
-        "INSERT INTO unpriced_model_lifts (model, last_audit_id)
-         VALUES ('model-a', (SELECT max(id) FROM audit_log))",
-        &[],
-    )
-    .await
-    .expect("lift recorded");
-    lift.commit().await.expect("committed");
-    recording
-        .await
-        .expect("task")
-        .expect("the report is handled");
-    let count: i64 = database
-        .pool
-        .get()
-        .await
-        .expect("connection")
-        .query_one("SELECT count(*) FROM unpriced_models", &[])
-        .await
-        .expect("count")
-        .get(0);
-    assert_eq!(
-        count, 0,
-        "the report refused the model again after the lift"
-    );
-    assert!(unpriced.refusal("model-a").is_none());
 }

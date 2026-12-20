@@ -1547,274 +1547,6 @@ pub async fn overview(pool: &Pool) -> Result<BTreeMap<&'static str, i64>> {
     Ok(counts)
 }
 
-/// A model group as written in the API: its name, version, and models, sorted.
-fn group_json(name: &str, version: i64, models: &[String]) -> Value {
-    json!({"name": name, "version": version, "models": models})
-}
-
-/// Every model group with its version and models, sorted by name, read in `client`.
-async fn read_groups<C: tokio_postgres::GenericClient>(
-    client: &C,
-) -> Result<BTreeMap<String, (i64, Vec<String>)>> {
-    let rows = client
-        .query(
-            "SELECT g.name, g.version, m.model FROM model_groups g
-             LEFT JOIN model_group_models m ON m.group_name = g.name
-             ORDER BY g.name",
-            &[],
-        )
-        .await?;
-    let mut groups: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
-    for row in &rows {
-        let entry = groups
-            .entry(row.try_get(0)?)
-            .or_insert((row.try_get(1)?, Vec::new()));
-        if let Some(model) = row.try_get::<_, Option<String>>(2)? {
-            entry.1.push(model);
-        }
-    }
-    // Sorted here, not by the database, so the order matches the one requests are compared in
-    // whatever the database's collation.
-    for (_, models) in groups.values_mut() {
-        models.sort();
-    }
-    Ok(groups)
-}
-
-/// Every model group, sorted by name.
-pub async fn model_groups(pool: &Pool) -> Result<Vec<Value>> {
-    let client = pool.get().await?;
-    let groups = read_groups(&**client).await?;
-    Ok(groups
-        .iter()
-        .map(|(name, (version, models))| group_json(name, *version, models))
-        .collect())
-}
-
-/// A change to one model group: the models it serves from now on, and the version the admin
-/// read (left out to create the group).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GroupChange {
-    pub models: Vec<String>,
-    pub version: Option<i64>,
-    /// The version read of each other group a listed model moves from. A move from a group not
-    /// named here, or changed since, is refused, so a stale edit cannot take a model from a group
-    /// another admin has just changed.
-    #[serde(default)]
-    pub from: BTreeMap<String, i64>,
-}
-
-/// Sets the models of group `name`, creating it if `change` names no version. A model listed
-/// here that another group serves moves to this group in the same transaction, so it is never
-/// left without a group, if `change.from` names that group at its current version; that group
-/// gets a new version too, and its own change record. Returns the group as it is now, the names of the groups models moved from, and
-/// whether anything changed.
-pub async fn set_model_group(
-    pool: &Pool,
-    admin: &str,
-    name: &str,
-    change: &GroupChange,
-) -> Result<(Value, Vec<String>, bool)> {
-    let invalid = |error: crate::Error| StoreError::Invalid(error.to_string());
-    crate::groups::check_group_name(name, "name").map_err(invalid)?;
-    let mut wanted: Vec<String> = change.models.clone();
-    for model in &wanted {
-        crate::groups::check_model_name(model, "models").map_err(invalid)?;
-    }
-    wanted.sort();
-    if wanted.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(StoreError::Invalid(
-            "models: a model is listed twice".to_owned(),
-        ));
-    }
-    let mut client = pool.get().await?;
-    let transaction = client.transaction().await?;
-    transaction
-        .execute(
-            "SELECT pg_advisory_xact_lock($1)",
-            &[&crate::groups::GROUPS_LOCK],
-        )
-        .await?;
-    let groups = read_groups(&*transaction).await?;
-    let current = groups.get(name);
-    let before = current.map(|(version, models)| group_json(name, *version, models));
-    match (current, change.version) {
-        (Some((version, _)), Some(read)) if *version == read => {}
-        (Some(_), _) => {
-            return Err(StoreError::Conflict(
-                "the group has changed since it was read, or exists already; read it again",
-                before.unwrap_or(Value::Null),
-            ));
-        }
-        (None, None) => {}
-        (None, Some(_)) => return Err(StoreError::NotFound("no model group has this name")),
-    }
-    // The groups that lose a model to this one.
-    let mut losing: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (other, (_, models)) in &groups {
-        if other != name {
-            for model in models {
-                if wanted.binary_search(model).is_ok() {
-                    losing
-                        .entry(other.as_str())
-                        .or_default()
-                        .push(model.clone());
-                }
-            }
-        }
-    }
-    // Every group a listed model is in must be named in `from`, and every group named there must
-    // still be at the version read: a group changed since may no longer hold the model, or hold
-    // it for a reason the admin did not see.
-    for other in losing.keys() {
-        let (current, models) = &groups[*other];
-        if change.from.get(*other) != Some(current) {
-            return Err(StoreError::Conflict(
-                "a listed model is in another group: name that group and the version read in \
-                 `from`, or read it again if it has changed",
-                group_json(other, *current, models),
-            ));
-        }
-    }
-    for (other, read) in &change.from {
-        match groups.get(other) {
-            Some((current, _)) if current == read => {}
-            found => {
-                return Err(StoreError::Conflict(
-                    "a group named in `from` has changed since it was read, or is gone; read \
-                     it again",
-                    found.map_or(Value::Null, |(current, models)| {
-                        group_json(other, *current, models)
-                    }),
-                ));
-            }
-        }
-    }
-    if current.is_some_and(|(_, models)| *models == wanted) {
-        return Ok((before.unwrap_or(Value::Null), Vec::new(), false));
-    }
-    let total: usize = groups
-        .iter()
-        .filter(|(other, _)| other.as_str() != name)
-        .map(|(_, (_, models))| models.len())
-        .sum::<usize>()
-        - losing.values().map(Vec::len).sum::<usize>()
-        + wanted.len();
-    if total > crate::config::MAX_MODELS {
-        return Err(StoreError::Invalid(format!(
-            "at most {} models may be listed in all groups together",
-            crate::config::MAX_MODELS
-        )));
-    }
-    let version: i64 = transaction
-        .query_one(
-            "INSERT INTO model_groups (name) VALUES ($1)
-             ON CONFLICT (name) DO UPDATE SET version = nextval('model_group_versions')
-             RETURNING version",
-            &[&name],
-        )
-        .await?
-        .try_get(0)?;
-    for (other, moved) in &losing {
-        let (old_version, old_models) = &groups[*other];
-        let remaining: Vec<String> = old_models
-            .iter()
-            .filter(|model| !moved.contains(model))
-            .cloned()
-            .collect();
-        let new_version: i64 = transaction
-            .query_one(
-                "UPDATE model_groups SET version = nextval('model_group_versions')
-                 WHERE name = $1 RETURNING version",
-                &[other],
-            )
-            .await?
-            .try_get(0)?;
-        record_change(
-            &transaction,
-            admin,
-            "model_group.change",
-            ("model_group", other),
-            Some(&group_json(other, *old_version, old_models)),
-            Some(&group_json(other, new_version, &remaining)),
-        )
-        .await?;
-    }
-    transaction
-        .execute(
-            "DELETE FROM model_group_models WHERE group_name = $1 OR model = ANY($2::text[])",
-            &[&name, &wanted],
-        )
-        .await?;
-    let groups_column: Vec<&str> = wanted.iter().map(|_| name).collect();
-    transaction
-        .execute(
-            "INSERT INTO model_group_models (model, group_name)
-             SELECT * FROM unnest($1::text[], $2::text[])",
-            &[&wanted, &groups_column],
-        )
-        .await?;
-    let after = group_json(name, version, &wanted);
-    record_change(
-        &transaction,
-        admin,
-        if before.is_some() {
-            "model_group.change"
-        } else {
-            "model_group.create"
-        },
-        ("model_group", name),
-        before.as_ref(),
-        Some(&after),
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok((
-        after,
-        losing.keys().map(|other| (*other).to_owned()).collect(),
-        true,
-    ))
-}
-
-/// Removes model group `name` at the version the admin read; its models are then served by no
-/// group, so they are refused.
-pub async fn remove_model_group(pool: &Pool, admin: &str, name: &str, version: i64) -> Result<()> {
-    let mut client = pool.get().await?;
-    let transaction = client.transaction().await?;
-    transaction
-        .execute(
-            "SELECT pg_advisory_xact_lock($1)",
-            &[&crate::groups::GROUPS_LOCK],
-        )
-        .await?;
-    let groups = read_groups(&*transaction).await?;
-    let (current, models) = groups
-        .get(name)
-        .ok_or(StoreError::NotFound("no model group has this name"))?;
-    let before = group_json(name, *current, models);
-    if *current != version {
-        return Err(StoreError::Conflict(
-            "the group has changed since it was read; read it again",
-            before,
-        ));
-    }
-    transaction
-        .execute("DELETE FROM model_groups WHERE name = $1", &[&name])
-        .await?;
-    record_change(
-        &transaction,
-        admin,
-        "model_group.remove",
-        ("model_group", name),
-        Some(&before),
-        None,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(())
-}
-
 /// Every model refused for having no price, with when and for which request it was found, sorted
 /// by model.
 pub async fn unpriced_models(pool: &Pool) -> Result<Vec<Value>> {
@@ -1839,74 +1571,36 @@ pub async fn unpriced_models(pool: &Pool) -> Result<Vec<Value>> {
         .collect()
 }
 
-/// Lifts the refusal of `model` that the admin read, named by the request it was found for, once
-/// agentgateway's configuration gives the model a price: every instance serves it again within
-/// about a second. A refusal found again since (for another request) is not lifted: the admin
-/// has not seen it. Records the newest audit log record now, so a report still queued from a
-/// request checked before the lift cannot refuse the model again (see [`crate::unpriced`]).
-pub async fn lift_unpriced(
-    pool: &Pool,
-    admin: &str,
-    model: &str,
-    request_id: &str,
-) -> Result<Value> {
+/// Lifts the refusal of `model`, once agentgateway's configuration gives it a price: every
+/// instance serves it again within about a second (see [`crate::unpriced`]).
+pub async fn lift_unpriced(pool: &Pool, admin: &str, model: &str) -> Result<Value> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    crate::unpriced::lock_models(&transaction, &[model].into_iter().collect())
-        .await
-        .map_err(StoreError::Database)?;
-    let current = transaction
+    let rows = transaction
         .query(
-            "SELECT to_char(found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    request_id
-             FROM unpriced_models WHERE model = $1 ORDER BY found_at",
+            "DELETE FROM unpriced_models WHERE model = $1
+             RETURNING to_char(found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                       request_id",
             &[&model],
         )
         .await?;
-    let Some(found) = current.first() else {
+    let Some(found) = rows.first() else {
         return Err(StoreError::NotFound("this model is not refused"));
     };
-    if !current
-        .iter()
-        .any(|row| row.try_get::<_, &str>(1).is_ok_and(|id| id == request_id))
-    {
-        return Err(StoreError::Conflict(
-            "the model's refusal has been found again since it was read; read it again",
-            json!({
-                "model": model,
-                "found_at": found.try_get::<_, String>(0)?,
-                "request_id": found.try_get::<_, String>(1)?,
-            }),
-        ));
-    }
-    transaction
-        .execute("DELETE FROM unpriced_models WHERE model = $1", &[&model])
-        .await?;
     let before = json!({
         "model": model,
         "found_at": found.try_get::<_, String>(0)?,
         "request_id": found.try_get::<_, String>(1)?,
     });
-    let row = transaction
-        .query_one(
-            "INSERT INTO unpriced_model_lifts (model, lifted_at, last_audit_id)
-             VALUES ($1, now(), COALESCE((SELECT max(id) FROM audit_log), 0))
-             ON CONFLICT (model) DO UPDATE
-                 SET lifted_at = excluded.lifted_at, last_audit_id = excluded.last_audit_id
-             RETURNING to_char(lifted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
-            &[&model],
-        )
-        .await?;
-    let after = json!({"model": model, "lifted_at": row.try_get::<_, String>(0)?});
     record_change(
         &transaction,
         admin,
         "unpriced_model.lift",
         ("unpriced_model", model),
         Some(&before),
-        Some(&after),
+        None,
     )
     .await?;
     transaction.commit().await?;
-    Ok(after)
+    Ok(json!({"model": model, "lifted": true}))
 }

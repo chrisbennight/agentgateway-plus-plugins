@@ -39,9 +39,7 @@ pub struct Config {
     #[serde(default)]
     pub sign_in: SignIn,
     /// Each server group and the models it serves: `group = ["model", ...]`. A model belongs to
-    /// at most one group. Written to the database at the first start only; after that the admin
-    /// interface changes the groups (see [`crate::groups`]).
-    #[serde(default)]
+    /// at most one group. Read again whenever the settings file changes (see [`crate::groups`]).
     pub model_groups: BTreeMap<String, Vec<String>>,
     pub policy: Policy,
     #[serde(default)]
@@ -62,6 +60,10 @@ pub struct Config {
     pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
+    /// The file the settings were loaded from, if any: the service reads its model groups again
+    /// when it changes.
+    #[serde(skip)]
+    pub source: Option<std::path::PathBuf>,
 }
 
 /// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
@@ -489,7 +491,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
+        let mut config =
+            Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        config.source = Some(path.to_owned());
+        Ok(config)
     }
 
     /// Parses and checks settings written in TOML.
@@ -736,10 +741,40 @@ impl Config {
         ignored
     }
 
-    /// Each model's server group in the settings' `model_groups`, checked (see
-    /// [`crate::groups::routes_of`]). They seed the database at the first start only.
+    /// Each model's server group, checked: names are non-empty and at most [`MAX_NAME_BYTES`]
+    /// long, without control characters, quotes, or backslashes; group names are also printable
+    /// ASCII without spaces (a group name becomes a header value that routes match exactly); and
+    /// no model is in two groups.
     pub fn model_routes(&self) -> Result<HashMap<String, String>, Error> {
-        crate::groups::routes_of(&self.model_groups, "model_groups")
+        let mut routes = HashMap::new();
+        if self.model_groups.is_empty() {
+            return Err("model_groups lists no group".into());
+        }
+        for (group, models) in &self.model_groups {
+            if !is_plain_name(group) {
+                return Err(format!(
+                    "model_groups: a group name must be 1 to {MAX_NAME_BYTES} printable ASCII \
+                     characters without spaces, quotes, or backslashes"
+                )
+                .into());
+            }
+            for model in models {
+                if !is_model_name(model) {
+                    return Err(format!(
+                        "model_groups: model names must be 1 to {MAX_NAME_BYTES} bytes without \
+                         control characters, quotes, or backslashes"
+                    )
+                    .into());
+                }
+                if routes.insert(model.clone(), group.clone()).is_some() {
+                    return Err("model_groups: a model is listed in two groups, or twice".into());
+                }
+            }
+        }
+        if routes.len() > MAX_MODELS {
+            return Err(format!("model_groups: at most {MAX_MODELS} models may be listed").into());
+        }
+        Ok(routes)
     }
 }
 
@@ -795,7 +830,7 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
 /// writes each of them as an escape of up to six bytes, so leaving them out keeps the policy
 /// service's batch request for every model within its size limit (a behaviour test checks the
 /// largest one).
-pub(crate) fn is_model_name(name: &str) -> bool {
+fn is_model_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && !name
@@ -1147,14 +1182,6 @@ mod tests {
                 .ignored_sections()
                 .is_empty()
         );
-        // Groups are only a first-start seed, so a file may leave them out.
-        let without_groups = MINIMAL.replace(
-            "[model_groups]\n        group-a = [\"model-a\", \"model-b\"]\n        group-k = [\"fraud-detector\"]\n",
-            "",
-        );
-        assert_ne!(without_groups, MINIMAL);
-        let config = Config::parse(&without_groups).expect("valid");
-        assert!(config.model_routes().expect("routes").is_empty());
     }
 
     #[test]

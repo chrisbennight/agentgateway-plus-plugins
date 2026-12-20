@@ -12,14 +12,13 @@
 //!
 //! A record is handled by what it reports:
 //!
-//! - **A cost above zero** is charged.
-//! - **Usage but no cost, or a cost of zero:** input or output tokens, or seconds of audio, above
-//!   zero. agentgateway had no price for the model (a zero cost is not a price), so nothing can
+//! - **A cost**, zero included, is charged: a cost of zero is a free model's valid price.
+//! - **Token counts but no cost at all:** agentgateway had no price for the model, so nothing can
 //!   be charged; the model is refused from then on (see [`crate::unpriced`]), and the tokens are
 //!   still counted in the metrics. If the refusal cannot be saved, the export is answered
 //!   `UNAVAILABLE` so the collector retries.
-//! - **No usage and no cost, or a cost of zero:** a call agentgateway reports no usage for, such
-//!   as a failed call, a model list, or a KServe call (which agentgateway passes through without
+//! - **Neither a cost nor token counts:** a call agentgateway reports no usage for, such as a
+//!   failed call, a model list, or a KServe call (which agentgateway passes through without
 //!   reading). It is not charged and refuses nothing. Pricing calls agentgateway cannot price is
 //!   left to later work.
 
@@ -112,7 +111,7 @@ impl LogsService for Receiver {
             );
         }
         if parsed.reports.is_empty() {
-            self.uncharged(&parsed.unpriced, &parsed.too_small).await?;
+            self.uncharged(&parsed.unpriced).await?;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
@@ -134,7 +133,7 @@ impl LogsService for Receiver {
                 for request in &outcome.requests {
                     self.metrics.count_spending(request);
                 }
-                self.uncharged(&parsed.unpriced, &parsed.too_small).await?;
+                self.uncharged(&parsed.unpriced).await?;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -153,31 +152,22 @@ impl LogsService for Receiver {
 }
 
 impl Receiver {
-    /// Handles the reports that show usage but no cost (or a cost of zero), for requests a server
-    /// check allowed: agentgateway had no price for their models, which are recorded as unpriced
-    /// and refused from then on (see [`Unpriced::record`]); and their tokens are counted under the
+    /// Handles the reports that carry token counts but no cost, for requests a server check
+    /// allowed: agentgateway had no price for their models, which are recorded as unpriced and
+    /// refused from then on (see [`Unpriced::record`]); and their tokens are counted under the
     /// caller and model their gateway allow recorded.
     ///
     /// This runs only once the export's charges are committed. If the callers cannot be found or
     /// the models cannot be recorded, the export is answered `UNAVAILABLE` and sent again; its
     /// charges are then duplicates, and its tokens are counted only once the recording succeeds.
     /// Nothing marks such a report as seen, so a report delivered twice counts its tokens twice.
-    ///
-    /// `too_small` are reports at a cost too small to charge: their tokens are counted, and they
-    /// refuse nothing.
-    async fn uncharged(&self, unpriced: &[Report], too_small: &[Report]) -> Result<(), Status> {
-        if unpriced.is_empty() && too_small.is_empty() {
+    async fn uncharged(&self, reports: &[Report]) -> Result<(), Status> {
+        if reports.is_empty() {
             return Ok(());
         }
-        // Each report, and whether it shows its model has no price.
-        let reports: Vec<(&Report, bool)> = unpriced
-            .iter()
-            .map(|report| (report, true))
-            .chain(too_small.iter().map(|report| (report, false)))
-            .collect();
         let ids: Vec<&str> = reports
             .iter()
-            .map(|(report, _)| report.request_id.as_str())
+            .map(|report| report.request_id.as_str())
             .collect();
         let mut callers = ledger::callers_of(&self.pool, &ids)
             .await
@@ -186,26 +176,22 @@ impl Receiver {
         callers.retain(|_, caller| !caller.charged);
         let matched: Vec<_> = reports
             .iter()
-            .filter_map(|(report, refuses)| {
-                Some((*report, *refuses, callers.get(report.request_id.as_str())?))
-            })
+            .filter_map(|report| Some((report, callers.get(report.request_id.as_str())?)))
             .collect();
-        let refusing: Vec<UnpricedReport> = matched
+        let unpriced: Vec<UnpricedReport> = matched
             .iter()
-            .filter(|(_, refuses, _)| *refuses)
-            .filter_map(|(report, _, caller)| {
+            .filter_map(|(report, caller)| {
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
                     request_id: report.request_id.clone(),
-                    audit_id: caller.audit_id,
                 })
             })
             .collect();
         self.unpriced
-            .record(&self.pool, &refusing, &self.metrics)
+            .record(&self.pool, &unpriced, &self.metrics)
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
-        for (report, _, caller) in matched {
+        for (report, caller) in matched {
             self.metrics.count_tokens(
                 &caller.owners,
                 &caller.model,
@@ -231,19 +217,16 @@ impl Receiver {
 /// The reports of one export, and counts of the records that cannot be charged.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
-    /// The records with a cost above zero, to charge.
+    /// The records with a cost, zero included, to charge.
     pub reports: Vec<Report>,
     pub received: u64,
     /// Records without a request id, for example requests refused at the gateway check.
     pub without_id: u64,
-    /// Records with a request id but no cost to charge: those with usage but no cost (also in
-    /// `unpriced`), and those with neither usage nor a cost above zero.
+    /// Records with a request id but no cost: those with token counts (also in `unpriced`), and
+    /// those without.
     pub without_cost: u64,
-    /// The records with usage but no cost, or a cost of zero: their models have no price.
+    /// The records with token counts but no cost: their models have no price.
     pub unpriced: Vec<Report>,
-    /// The records with usage at a cost above zero too small to charge (below a nano-dollar):
-    /// priced, so they refuse nothing, but their tokens still count in the metrics.
-    pub too_small: Vec<Report>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -266,18 +249,9 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
         let input_tokens = count_attribute(&record.attributes, INPUT_TOKENS_ATTRIBUTE);
         let output_tokens = count_attribute(&record.attributes, OUTPUT_TOKENS_ATTRIBUTE);
-        // Whether the reported cost is above zero before rounding: a cost below a nano-dollar
-        // rounds to nothing in the ledger, yet shows the model has a price.
-        let mut priced = false;
         let cost = match cost_attribute(&record.attributes) {
-            Cost::Text(text) => {
-                priced = text.trim().parse::<f64>().is_ok_and(|cost| cost > 0.0);
-                parse_dollars(text).map(Some)
-            }
-            Cost::Number(text) => {
-                priced = text.parse::<f64>().is_ok_and(|cost| cost > 0.0);
-                parse_dollars(&text).map(Some)
-            }
+            Cost::Text(text) => parse_dollars(text).map(Some),
+            Cost::Number(text) => parse_dollars(&text).map(Some),
             // A cost that is there but cannot be read is a malformed report, not a model
             // without a price: it is refused and counted, and marks no model as unpriced.
             Cost::Unreadable => {
@@ -293,20 +267,14 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
             output_tokens,
         };
         match cost {
-            Ok(Some(cost_nanos)) if cost_nanos > 0 => parsed.reports.push(Report {
+            Ok(Some(cost_nanos)) => parsed.reports.push(Report {
                 cost_nanos,
                 ..report
             }),
-            // No cost, or a cost of zero: a zero cost is not a price. A cost too small to charge
-            // is a price, so it refuses nothing.
-            Ok(_) => {
+            // No cost at all: with token counts, agentgateway had no price for the model.
+            Ok(None) => {
                 parsed.without_cost += 1;
-                let used = input_tokens.is_some_and(|count| count > 0)
-                    || output_tokens.is_some_and(|count| count > 0)
-                    || audio_used(&record.attributes);
-                if used && priced {
-                    parsed.too_small.push(report);
-                } else if used {
+                if input_tokens.is_some() || output_tokens.is_some() {
                     parsed.unpriced.push(report);
                 }
             }
@@ -314,16 +282,6 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
         }
     }
     parsed
-}
-
-/// True if the record reports more than zero seconds of audio.
-fn audio_used(attributes: &[KeyValue]) -> bool {
-    let seconds = match numeric_attribute(attributes, AUDIO_SECONDS_ATTRIBUTE) {
-        Cost::Text(text) => text.parse::<f64>().ok(),
-        Cost::Number(text) => text.parse::<f64>().ok(),
-        Cost::Missing | Cost::Unreadable => None,
-    };
-    seconds.is_some_and(|seconds| seconds > 0.0)
 }
 
 /// A record's cost attribute, as agentgateway may write it.
@@ -487,7 +445,6 @@ mod tests {
                 without_cost: 1,
                 rejected: 1,
                 unpriced: Vec::new(),
-                too_small: Vec::new(),
             }
         );
     }
@@ -520,76 +477,41 @@ mod tests {
         assert!(parsed.unpriced.is_empty());
     }
 
-    /// A cost of zero is not a price. With usage above zero it means agentgateway's catalog has
-    /// no rate for what was used, exactly like a missing cost; without usage nothing was used, so
-    /// nothing is charged and no model is refused.
+    /// A cost of zero is a free model's price: it is charged, as nothing, and refuses nothing.
+    /// Only token counts with no cost at all show a model has no price.
     #[test]
-    fn a_zero_cost_with_usage_is_no_price_and_without_usage_is_nothing() {
-        let transcription = |id: &str, cost: Option<&str>, seconds: any_value::Value| {
-            let mut record = passthrough_record(id, "/v1/audio/transcriptions", 200);
-            record
-                .attributes
-                .extend(super::record(None, cost).attributes);
-            record
-                .attributes
-                .push(attribute(AUDIO_SECONDS_ATTRIBUTE, seconds));
-            record
-        };
-        let tokens = |count: i64| {
-            [
-                (INPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(count)),
-                (OUTPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(count)),
-            ]
-        };
+    fn a_zero_cost_is_free_and_only_a_missing_cost_is_no_price() {
+        let tokens = [
+            (INPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(5)),
+            (OUTPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(5)),
+        ];
+        let mut free_transcription = passthrough_record(C, "/v1/audio/transcriptions", 200);
+        free_transcription
+            .attributes
+            .extend(super::record(None, Some("0")).attributes);
         let parsed = parse_records([
-            used(A, Some("0"), &tokens(5)),
-            used(B, None, &tokens(5)),
-            transcription(C, Some("0.000"), any_value::Value::DoubleValue(12.5)),
+            used(A, Some("0"), &tokens),
+            used(B, None, &tokens),
+            free_transcription,
+            passthrough_record(C, "/v2/models/model-k/infer", 200),
         ]);
-        assert!(parsed.reports.is_empty(), "{parsed:?}");
+        assert_eq!(
+            parsed
+                .reports
+                .iter()
+                .map(|report| (report.request_id.as_str(), report.cost_nanos))
+                .collect::<Vec<_>>(),
+            [(A, 0), (C, 0)]
+        );
         assert_eq!(
             parsed
                 .unpriced
                 .iter()
                 .map(|report| report.request_id.as_str())
                 .collect::<Vec<_>>(),
-            [A, B, C]
+            [B]
         );
-        assert_eq!(parsed.unpriced[0].input_tokens, Some(5));
-        assert_eq!(parsed.without_cost, 3);
-
-        // No usage: a failed or empty call, or one agentgateway passes through without reading.
-        let parsed = parse_records([
-            used(A, Some("0"), &tokens(0)),
-            record(Some(B), Some("0")),
-            transcription(C, Some("0"), any_value::Value::StringValue("0".to_owned())),
-            passthrough_record(C, "/v2/models/model-k/infer", 200),
-            transcription(C, None, any_value::Value::IntValue(0)),
-        ]);
-        assert!(
-            parsed.reports.is_empty() && parsed.unpriced.is_empty(),
-            "{parsed:?}"
-        );
-        assert_eq!(parsed.without_cost, 5);
-    }
-
-    /// A cost above zero but below a nano-dollar rounds to nothing in the ledger, yet it is a
-    /// price: it is not charged and refuses nothing.
-    #[test]
-    fn a_cost_too_small_to_charge_is_still_a_price() {
-        let tokens = [(INPUT_TOKENS_ATTRIBUTE, any_value::Value::IntValue(4))];
-        let mut as_number = used(B, None, &tokens);
-        as_number.attributes.push(attribute(
-            COST_ATTRIBUTE,
-            any_value::Value::DoubleValue(0.000_000_000_4),
-        ));
-        let parsed = parse_records([used(A, Some("0.0000000004"), &tokens), as_number]);
-        assert!(parsed.reports.is_empty(), "{parsed:?}");
-        assert!(parsed.unpriced.is_empty(), "{parsed:?}");
         assert_eq!(parsed.without_cost, 2);
-        // Their tokens still count in the metrics.
-        assert_eq!(parsed.too_small.len(), 2);
-        assert_eq!(parsed.too_small[0].input_tokens, Some(4));
     }
 
     #[test]

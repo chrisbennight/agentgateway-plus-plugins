@@ -673,26 +673,25 @@ fn with(mut record: LogRecord, key: &str, value: any_value::Value) -> LogRecord 
 
 /// agentgateway's catalog is the only source of prices, so every API is charged exactly the cost
 /// agentgateway reports, once however often its record is delivered, to the budgets its server
-/// check read. A call agentgateway reports no usage for (a KServe inference call, which it passes
-/// through without reading) is not charged and refuses nothing. A cost of zero is not a price: a
-/// call with usage reported at zero cost refuses its model, as one reported without a cost does,
-/// and a call with no usage at zero cost charges and refuses nothing.
+/// check read. A cost of zero is a free model's price: it is charged as nothing and refuses
+/// nothing. A call agentgateway reports no usage for (a KServe inference call, which it passes
+/// through without reading) is not charged and refuses nothing. Only token counts with no cost at
+/// all refuse the model.
 #[tokio::test(flavor = "multi_thread")]
-async fn every_api_is_charged_the_reported_cost_and_a_zero_cost_with_usage_is_no_price() {
+async fn every_api_is_charged_the_reported_cost_and_only_a_missing_cost_refuses() {
     let database = Database::migrated().await;
     database
         .execute(&format!(
             "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
                  VALUES ('user', 'alice', 'hour', 1000000000);
-             {}{}{}{}{}{}{}{}",
+             {}{}{}{}{}{}{}",
             checks(1, "voice", "speech", true),
             checks(2, "whisper", "transcribe", true),
             checks(3, "painter", "generate_image", true),
             checks(4, "model-k", "infer", true),
             checks(5, "free-chat", "chat", true),
             checks(6, "free-whisper", "transcribe", true),
-            checks(7, "empty-chat", "chat", true),
-            checks(8, "empty-whisper", "transcribe", true),
+            checks(7, "missing-chat", "chat", true),
         ))
         .await;
     let receiver = Receiver {
@@ -711,20 +710,15 @@ async fn every_api_is_charged_the_reported_cost_and_a_zero_cost_with_usage_is_no
         ),
         with_tokens(record(Some(&id(3)), Some("0.04")), 10, 4000),
         passthrough_record(&id(4), "/v2/models/model-k/infer", 200),
-        // Usage at a cost of zero: no price.
+        // Free models: a cost of zero with usage.
         with_tokens(record(Some(&id(5)), Some("0")), 10, 20),
         with(
             record(Some(&id(6)), Some("0")),
             AUDIO_SECONDS_ATTRIBUTE,
             seconds(12.5),
         ),
-        // A cost of zero and no usage: nothing was used.
-        with_tokens(record(Some(&id(7)), Some("0")), 0, 0),
-        with(
-            record(Some(&id(8)), Some("0")),
-            AUDIO_SECONDS_ATTRIBUTE,
-            seconds(0.0),
-        ),
+        // No price: token counts but no cost.
+        with_tokens(record(Some(&id(7)), None), 10, 20),
     ];
     for delivery in 0..2 {
         receiver
@@ -750,7 +744,9 @@ async fn every_api_is_charged_the_reported_cost_and_a_zero_cost_with_usage_is_no
         [
             reported(1, 3_000_000),
             reported(2, 6_000_000),
-            reported(3, 40_000_000)
+            reported(3, 40_000_000),
+            reported(5, 0),
+            reported(6, 0),
         ]
     );
     assert_eq!(usage(&database).await, [(1, HOUR, 49_000_000)]);
@@ -761,24 +757,22 @@ async fn every_api_is_charged_the_reported_cost_and_a_zero_cost_with_usage_is_no
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(unpriced, ["free-chat", "free-whisper"]);
-    for model in ["free-chat", "free-whisper"] {
-        assert!(receiver.unpriced.refusal(model).is_some(), "{model}");
-    }
+    assert_eq!(unpriced, ["missing-chat"]);
+    assert!(receiver.unpriced.refusal("missing-chat").is_some());
     for model in [
         "voice",
         "whisper",
         "painter",
         "model-k",
-        "empty-chat",
-        "empty-whisper",
+        "free-chat",
+        "free-whisper",
     ] {
         assert!(receiver.unpriced.refusal(model).is_none(), "{model}");
     }
     let metrics = receiver.metrics.encode().expect("metrics");
     for line in [
-        "companion_cost_report_records_total{outcome=\"charged\"} 3",
-        "companion_cost_report_records_total{outcome=\"duplicate\"} 3",
+        "companion_cost_report_records_total{outcome=\"charged\"} 5",
+        "companion_cost_report_records_total{outcome=\"duplicate\"} 5",
         "companion_spend_dollars_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"painter\"} 0.04",
     ] {
         assert!(metrics.contains(line), "{line} missing from\n{metrics}");

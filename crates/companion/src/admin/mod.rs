@@ -1,5 +1,5 @@
-//! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, model groups,
-//! and models refused for having no price, and a small web page built on it, served on a port of
+//! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, and models
+//! refused for having no price, and a small web page built on it, served on a port of
 //! its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]); [`ROUTES`] lists
@@ -11,9 +11,9 @@
 //!
 //! Every change is recorded with who made it, when, and the target before and after, in the same
 //! transaction as the change (see [`store`]). Changes to budgets and blocks apply from the next
-//! check that starts after the API answers, at every instance. Model groups and lifted refusals
-//! are held in memory by each instance and read again every second (see [`crate::groups`] and
-//! [`crate::unpriced`]), so they apply at every instance within about a second. No change needs
+//! check that starts after the API answers, at every instance. Lifted refusals are held in memory by each
+//! instance and read again every second (see [`crate::unpriced`]), so they apply at every instance
+//! within about a second. No change needs
 //! a restart.
 
 pub mod auth;
@@ -83,9 +83,6 @@ pub const ROUTES: &[(&str, &str, AdminRole)] = &[
     ("GET", "/tool-reviews/{id}", AdminRole::Viewer),
     ("POST", "/tool-reviews/{id}/approve", AdminRole::Admin),
     ("POST", "/tool-reviews/{id}/reject", AdminRole::Admin),
-    ("GET", "/model-groups", AdminRole::Viewer),
-    ("PUT", "/model-groups/{name}", AdminRole::Admin),
-    ("DELETE", "/model-groups/{name}", AdminRole::Admin),
     ("GET", "/unpriced-models", AdminRole::Viewer),
     ("POST", "/unpriced-models/{model}/lift", AdminRole::Admin),
     ("GET", "/changes", AdminRole::Viewer),
@@ -157,11 +154,6 @@ pub fn router(state: AdminState) -> Router {
         .route(&path("/tool-reviews/{id}"), get(tool_review))
         .route(&path("/tool-reviews/{id}/approve"), post(approve_tool))
         .route(&path("/tool-reviews/{id}/reject"), post(reject_tool))
-        .route(&path("/model-groups"), get(list_model_groups))
-        .route(
-            &path("/model-groups/{name}"),
-            axum::routing::put(set_model_group).delete(remove_model_group),
-        )
         .route(&path("/unpriced-models"), get(list_unpriced))
         .route(&path("/unpriced-models/{model}/lift"), post(lift_unpriced))
         .route(&path("/changes"), get(changes))
@@ -694,55 +686,6 @@ async fn remove_default(
     }
 }
 
-async fn list_model_groups(State(state): State<AdminState>) -> Response {
-    match store::model_groups(&state.pool).await {
-        Ok(items) => ok(json!({"items": items})),
-        Err(error) => failed(error),
-    }
-}
-
-async fn set_model_group(
-    State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
-    Path(name): Path<String>,
-    bytes: Bytes,
-) -> Response {
-    let change: store::GroupChange = answer!(body(&bytes));
-    let created = change.version.is_none();
-    match store::set_model_group(&state.pool, &admin.id, &name, &change).await {
-        Ok((mut written, moved_from, changed)) => {
-            written["changed"] = changed.into();
-            written["moved_from"] = moved_from.into();
-            if created {
-                json_answer(StatusCode::CREATED, &written)
-            } else {
-                ok(written)
-            }
-        }
-        Err(error) => failed(error),
-    }
-}
-
-async fn remove_model_group(
-    State(state): State<AdminState>,
-    axum::Extension(admin): axum::Extension<Admin>,
-    Path(name): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> Response {
-    let parameters = answer!(query(raw, &["version"]));
-    let Some(version) = answer!(number(&parameters, "version")) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            "version is needed: the version of the model group as read",
-        );
-    };
-    match store::remove_model_group(&state.pool, &admin.id, &name, version).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => failed(error),
-    }
-}
-
 async fn list_unpriced(State(state): State<AdminState>) -> Response {
     match store::unpriced_models(&state.pool).await {
         Ok(items) => ok(json!({"items": items})),
@@ -754,17 +697,8 @@ async fn lift_unpriced(
     State(state): State<AdminState>,
     axum::Extension(admin): axum::Extension<Admin>,
     Path(model): Path<String>,
-    RawQuery(raw): RawQuery,
 ) -> Response {
-    let parameters = answer!(query(raw, &["request_id"]));
-    let Some(request_id) = parameters.get("request_id") else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            "request_id is needed: the request of the refusal as read",
-        );
-    };
-    match store::lift_unpriced(&state.pool, &admin.id, &model, request_id).await {
+    match store::lift_unpriced(&state.pool, &admin.id, &model).await {
         Ok(lifted) => ok(lifted),
         Err(error) => failed(error),
     }

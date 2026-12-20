@@ -1,16 +1,10 @@
 //! Speech and transcription through the running stack. The companion service charges exactly the
-//! cost agentgateway reports. agentgateway cannot price speech (the reply carries no usage), so
-//! speech is not charged and refuses nothing. A transcription is priced per minute of audio by the
-//! catalog's `perAudioMinute` rate; for a model without one, agentgateway reports the audio's
-//! length at a cost of zero, which is no price, so the model is refused after its first call. The
-//! test removes the chat model's per-minute rate from the example catalog to show that.
+//! cost agentgateway reports. agentgateway reports speech at a cost of zero (the reply carries no
+//! usage), so it costs nothing. A transcription is priced per minute of audio by the catalog's
+//! `perAudioMinute` rate; for a model without one, agentgateway reports a cost of zero, which is
+//! charged as nothing and refuses nothing.
 
-use std::time::Duration;
-
-use super::{
-    IdentityProvider, Stack, StatusCode, client, edited_example, json, post, prices::sql_until,
-    write_config,
-};
+use super::{IdentityProvider, Stack, StatusCode, client, json, post, prices::sql_until};
 
 /// A transcription upload of a short WAV file for `model`.
 fn upload(model: &str) -> Vec<u8> {
@@ -40,15 +34,9 @@ async fn transcribe(gateway: &str, token: Option<&str>, model: &str) -> (StatusC
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds the Compose stack"]
-async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused() {
+async fn audio_is_charged_what_agentgateway_reports() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
-    let mut stack = Stack::new("audio");
-    let without_minute_rate = edited_example(
-        "rates: {input: \"0.15\", output: \"0.60\", perAudioMinute: \"0.006\"}",
-        "rates: {input: \"0.15\", output: \"0.60\"}",
-        0,
-    );
-    stack.gateway_config = Some(write_config(&stack.project, "audio", &without_minute_rate));
+    let stack = Stack::new("audio");
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let gateway = stack.published("agentgateway", "3000");
@@ -63,7 +51,7 @@ async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused()
         .await
         .expect("speech refusal");
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-    // Speech: answered, reported without usage at a cost of zero, so neither charged nor refused.
+    // Speech: answered, and reported without usage at a cost of zero.
     for model in ["general-chat", "general-embed"] {
         let (status, body) = post(
             &gateway,
@@ -82,32 +70,23 @@ async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused()
     let (status, body) = transcribe(&gateway, Some(&token), "general-embed").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("Hello"), "{body}");
+    // The chat model has no per-minute rate: agentgateway reports its transcriptions at a cost
+    // of zero, which is charged as nothing, and the model stays in service.
+    for attempt in 0..2 {
+        let (status, body) = transcribe(&gateway, Some(&token), "general-chat").await;
+        assert_eq!(status, StatusCode::OK, "transcription {attempt}: {body}");
+    }
     sql_until(
         &stack,
-        "SELECT a.action, c.cost_nanos, c.price_source FROM charges c JOIN audit_log a \
-         USING (request_id) WHERE a.point = 'gateway' ORDER BY a.action",
-        "transcribe|1200000|cost_report",
+        "SELECT count(*), sum(cost_nanos), count(*) FILTER (WHERE cost_nanos > 0) FROM charges",
+        "5|1200000|1",
     )
     .await;
-    // The chat model has no per-minute rate: its first transcription is answered and reported at
-    // a cost of zero with the audio's length, so it is refused from then on.
-    let (status, body) = transcribe(&gateway, Some(&token), "general-chat").await;
-    assert_eq!(status, StatusCode::OK, "the first transcription: {body}");
-    sql_until(&stack, "SELECT model FROM unpriced_models", "general-chat").await;
-    let mut refused = String::new();
-    for _ in 0..20 {
-        let (status, body) = transcribe(&gateway, Some(&token), "general-chat").await;
-        if status == StatusCode::FORBIDDEN {
-            refused = body;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(refused.contains("model_not_priced"), "{refused}");
-    // Nothing else was charged: speech and the zero-cost transcription cost nothing.
-    assert_eq!(stack.sql("SELECT count(*) FROM charges").trim(), "1");
-    // Each answered request passed a server check: both speech requests and the two answered
-    // transcriptions. The refused transcription reached no server.
+    assert_eq!(
+        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
+        "0"
+    );
+    // Each answered request passed a server check.
     assert_eq!(
         stack
             .sql(
@@ -115,7 +94,7 @@ async fn audio_is_charged_what_agentgateway_reports_and_a_zero_cost_is_refused()
                  AND action IN ('speech', 'transcribe') GROUP BY action ORDER BY action"
             )
             .trim(),
-        "speech|2\ntranscribe|2"
+        "speech|2\ntranscribe|3"
     );
     assert_eq!(
         stack
