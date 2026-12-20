@@ -174,11 +174,20 @@ differ from the stored groups. A group's name is the value of the group header i
 route matches, so a new group also needs its route in agentgateway's configuration (which
 agentgateway reloads while running); moving a model between existing groups needs nothing there.
 
-**Upgrading to this version.** The first start of this version writes the settings file's
-`[model_groups]`, so keep them in the file for that start. Delete `[prices]` and `[realtime]` from
-the settings in the same deploy: the service refuses to start with either, naming it. The
-migration only adds tables and a wider check on `admin_changes`; the `price_version` columns are
-no longer written or read, and are left for a later migration to drop. During an upgrade,
+**Upgrading to this version.** Do it in this order:
+
+1. Make sure agentgateway's `modelCatalog` prices every model the price list priced; from now on
+   it is the only price list.
+2. Upgrade every instance, one at a time if you like, keeping the settings file as it is. Keep
+   `[model_groups]` in it: the first start of this version writes them to the database. Keep
+   `[prices]` and `[realtime]` too: instances still on the previous release read them, so they
+   keep their prices while the others are upgraded. This version starts with both, ignores
+   them, and logs a warning naming each one.
+3. Once every instance runs this version, remove `[prices]` and `[realtime]` from the settings.
+   A later release will stop accepting them.
+
+The migration only adds tables and a wider check on `admin_changes`; the `price_version` columns
+are no longer written or read, and are left for a later migration to drop. During the upgrade,
 instances still on the previous release keep refusing a model whose refusal was lifted, and keep
 the model groups of their settings file, until they are replaced.
 

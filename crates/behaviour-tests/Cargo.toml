@@ -35,6 +35,10 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rsa = { version = "0.10.0", features = ["encoding"] }
 serde_json = "1.0.157"
+# Captures the companion service's startup warnings in a test. Both are already in the lockfile
+# through the companion service.
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # A WebSocket server and client for the realtime tests: the fake realtime server answers the
 # gateway's upgrade, and the tests speak WebSocket to the gateway. Stream and sink helpers for
 # them come from futures-util, already in the lockfile through the gRPC crates.

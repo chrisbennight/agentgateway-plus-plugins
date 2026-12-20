@@ -21,3 +21,4 @@ mod model_list;
 mod policy;
 mod support;
 mod unpriced;
+mod upgrade;

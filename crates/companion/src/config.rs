@@ -46,12 +46,13 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
-    /// Removed: prices come only from agentgateway's `modelCatalog`. Read only to refuse a file
-    /// that still has it, with a message saying what replaced it.
+    /// Removed: prices come only from agentgateway's `modelCatalog`. Accepted and ignored for one
+    /// release, so instances of the previous release, which still read it, keep their prices
+    /// while every instance is upgraded in turn (see [`Config::ignored_sections`]).
     #[serde(default)]
     prices: Option<serde::de::IgnoredAny>,
     /// Removed: the realtime relay could only be charged from the companion's own prices, which
-    /// are gone. Read only to refuse a file that still has it.
+    /// are gone. Accepted and ignored for one release, like `prices`.
     #[serde(default)]
     realtime: Option<serde::de::IgnoredAny>,
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
@@ -573,22 +574,6 @@ impl Config {
                     .into(),
             );
         }
-        if self.prices.is_some() {
-            return Err(
-                "the [prices] setting is removed: prices now come only from \
-                        agentgateway's modelCatalog, and the companion charges the cost \
-                        agentgateway reports; delete [prices] from the settings"
-                    .into(),
-            );
-        }
-        if self.realtime.is_some() {
-            return Err(
-                "the [realtime] setting is removed: the realtime relay is gone until \
-                        agentgateway can price realtime sessions; delete [realtime] from the \
-                        settings"
-                    .into(),
-            );
-        }
         self.model_routes()?;
         if let Policy::Cedar(cedar) = &self.policy {
             cedar.url()?;
@@ -729,6 +714,26 @@ impl Config {
             }
         }
         Ok(url)
+    }
+
+    /// The removed sections the settings still have, each with what replaced it: they are ignored,
+    /// and the service warns at startup. Remove them once every instance runs this release.
+    pub fn ignored_sections(&self) -> Vec<(&'static str, &'static str)> {
+        let mut ignored = Vec::new();
+        if self.prices.is_some() {
+            ignored.push((
+                "prices",
+                "prices now come only from agentgateway's modelCatalog, and the companion \
+                 charges the cost agentgateway reports",
+            ));
+        }
+        if self.realtime.is_some() {
+            ignored.push((
+                "realtime",
+                "the realtime relay is gone until agentgateway can price realtime sessions",
+            ));
+        }
+        ignored
     }
 
     /// Each model's server group in the settings' `model_groups`, checked (see
@@ -1120,23 +1125,28 @@ mod tests {
         assert!(error.contains("at most"), "{error}");
     }
 
-    /// The removed settings fail at startup with a message naming them and what replaced them,
-    /// rather than as an unknown setting.
+    /// For one release the removed sections are accepted and ignored, so a file still holding
+    /// them, as the previous release needs during a rolling upgrade, starts; each is named for
+    /// the startup warning.
     #[test]
-    fn the_removed_price_and_realtime_settings_are_refused_by_name() {
-        let error = Config::parse(&format!(
-            "{MINIMAL}\n[prices]\nfile = \"/etc/prices.toml\"\n"
+    fn the_removed_price_and_realtime_settings_are_ignored_and_named() {
+        let config = Config::parse(&format!(
+            "{MINIMAL}\n[prices]\nfile = \"/etc/prices.toml\"\n\
+             [realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"\n"
         ))
-        .expect_err("refused")
-        .to_string();
-        assert!(error.contains("[prices] setting is removed"), "{error}");
-        assert!(error.contains("modelCatalog"), "{error}");
-        let error = Config::parse(&format!(
-            "{MINIMAL}\n[realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"\n"
-        ))
-        .expect_err("refused")
-        .to_string();
-        assert!(error.contains("[realtime] setting is removed"), "{error}");
+        .expect("accepted");
+        let names: Vec<&str> = config
+            .ignored_sections()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(names, ["prices", "realtime"]);
+        assert!(
+            Config::parse(MINIMAL)
+                .expect("valid")
+                .ignored_sections()
+                .is_empty()
+        );
         // Groups are only a first-start seed, so a file may leave them out.
         let without_groups = MINIMAL.replace(
             "[model_groups]\n        group-a = [\"model-a\", \"model-b\"]\n        group-k = [\"fraud-detector\"]\n",

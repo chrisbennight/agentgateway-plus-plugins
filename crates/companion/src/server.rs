@@ -97,6 +97,13 @@ pub async fn start(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Started, Error> {
+    for (section, replaced_by) in config.ignored_sections() {
+        tracing::warn!(
+            section,
+            "the [{section}] settings section is ignored: {replaced_by}; remove it once every \
+             instance runs this version"
+        );
+    }
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let unpriced = Arc::new(Unpriced::new());

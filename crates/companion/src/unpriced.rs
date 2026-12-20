@@ -66,7 +66,8 @@ pub struct Unpriced {
 
 /// What an instance holds: the refused models, and the ones it is recording itself. Each of
 /// those is kept, and added to every read of the table, until a read that began after its
-/// transaction committed, which is sure to include it. Events are numbered in order by `next`.
+/// transaction ended, which is sure to show whether it was recorded. Events are numbered in
+/// order by `next`.
 #[derive(Debug, Default)]
 struct Held {
     models: Arc<BTreeSet<String>>,
@@ -74,12 +75,13 @@ struct Held {
     next: u64,
 }
 
-/// A refusal this instance is recording: its model, its number, and the number of its commit.
+/// A refusal this instance is recording: its model, its number, and the number of the moment its
+/// transaction ended, once it has.
 #[derive(Debug)]
 struct Recording {
     number: u64,
     model: String,
-    committed: Option<u64>,
+    settled: Option<u64>,
 }
 
 impl Unpriced {
@@ -135,7 +137,7 @@ impl Unpriced {
             held.recording.push(Recording {
                 number,
                 model: (*model).to_owned(),
-                committed: None,
+                settled: None,
             });
             numbers.push(number);
         }
@@ -146,29 +148,25 @@ impl Unpriced {
         numbers
     }
 
-    /// Marks the refusals numbered `numbers` as committed, or forgets them if their transaction
-    /// failed (the next read of the table then drops them, and the export is sent again).
-    fn settle(&self, numbers: &[u64], committed: bool) {
+    /// Marks the refusals numbered `numbers` as settled: their transaction has committed, failed,
+    /// or been abandoned. Any read of the table that begins after this shows whether they were
+    /// recorded, so they are kept only until such a read.
+    fn settle(&self, numbers: &[u64]) {
         if numbers.is_empty() {
             return;
         }
         let mut held = self.held();
         let at = held.next;
         held.next += 1;
-        if committed {
-            for recording in &mut held.recording {
-                if numbers.contains(&recording.number) {
-                    recording.committed = Some(at);
-                }
+        for recording in &mut held.recording {
+            if numbers.contains(&recording.number) {
+                recording.settled = Some(at);
             }
-        } else {
-            held.recording
-                .retain(|recording| !numbers.contains(&recording.number));
         }
     }
 
     /// Reads the models refused for having no price, which any instance may have added or an
-    /// admin lifted, and replaces those held. A refusal this instance is recording, or committed
+    /// admin lifted, and replaces those held. A refusal this instance is recording, or settled
     /// after the read began, may be missing from it, so those are kept too.
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
         let started = self.held().next;
@@ -176,13 +174,20 @@ impl Unpriced {
         let rows = client
             .query("SELECT DISTINCT model FROM unpriced_models", &[])
             .await?;
-        let mut models = rows
+        let models = rows
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<BTreeSet<String>, _>>()?;
+        self.apply_read(models, started, metrics);
+        Ok(())
+    }
+
+    /// Replaces the held models with `models`, read by a read that began at `started`, plus the
+    /// refusals still being recorded or settled since then.
+    fn apply_read(&self, mut models: BTreeSet<String>, started: u64, metrics: &Metrics) {
         let mut held = self.held();
         held.recording
-            .retain(|recording| recording.committed.is_none_or(|at| at >= started));
+            .retain(|recording| recording.settled.is_none_or(|at| at >= started));
         models.extend(
             held.recording
                 .iter()
@@ -192,7 +197,6 @@ impl Unpriced {
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
         held.models = Arc::new(models);
-        Ok(())
     }
 
     /// Reads the refused models every [`REFRESH_EVERY`] until `stop` resolves. A failed read
@@ -287,10 +291,13 @@ impl Unpriced {
         // Held in memory before the commit releases the per-model locks, so a lift that follows
         // and the read after it always come later and clear it. Should the commit fail, the
         // export is sent again, and the next read of the table drops the refusal meanwhile.
-        let numbers = self.add(&refuse.0, metrics);
-        let committed = transaction.commit().await;
-        self.settle(&numbers, committed.is_ok());
-        committed?;
+        // Settled however the commit ends, even if this export is abandoned while it waits.
+        let held = Settling {
+            unpriced: self,
+            numbers: self.add(&refuse.0, metrics),
+        };
+        transaction.commit().await?;
+        drop(held);
         for (model, request_id) in refuse.0.iter().zip(&refuse.1) {
             if added.contains(*model) {
                 tracing::error!(
@@ -313,6 +320,18 @@ impl Unpriced {
     }
 }
 
+/// Settles the refusals it holds when dropped (see [`Unpriced::settle`]).
+struct Settling<'a> {
+    unpriced: &'a Unpriced,
+    numbers: Vec<u64>,
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        self.unpriced.settle(&self.numbers);
+    }
+}
+
 /// A report showing a model has no price: usage but no cost, or a cost of zero. It names the
 /// model and the audit log id of its request's gateway check, and the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,13 +345,43 @@ pub struct UnpricedReport {
 mod tests {
     use super::*;
 
+    /// A refusal being recorded survives a read that may predate it, until a read that began
+    /// after its transaction ended, however it ended: even an abandoned export settles it.
+    #[test]
+    fn a_refusal_being_recorded_is_kept_until_a_later_read() {
+        let unpriced = Unpriced::new();
+        let metrics = Metrics::default();
+        let started = unpriced.held().next;
+        let settling = Settling {
+            unpriced: &unpriced,
+            numbers: unpriced.add(&["model-a"], &metrics),
+        };
+        unpriced.apply_read(BTreeSet::new(), started, &metrics);
+        assert!(
+            unpriced.refusal("model-a").is_some(),
+            "kept while recording"
+        );
+        drop(settling);
+        unpriced.apply_read(BTreeSet::new(), started, &metrics);
+        assert!(
+            unpriced.refusal("model-a").is_some(),
+            "kept by a read that began before it settled"
+        );
+        let later = unpriced.held().next;
+        unpriced.apply_read(BTreeSet::new(), later, &metrics);
+        assert!(
+            unpriced.refusal("model-a").is_none(),
+            "a later read decides, here showing it was never recorded"
+        );
+    }
+
     #[test]
     fn only_models_found_without_a_price_are_refused_and_a_refresh_replaces_them() {
         let unpriced = Unpriced::new();
         let metrics = Metrics::default();
         assert_eq!(unpriced.refusal("model-a"), None);
         let numbers = unpriced.add(&["model-a"], &metrics);
-        unpriced.settle(&numbers, true);
+        unpriced.settle(&numbers);
         let refusal = unpriced.refusal("model-a").expect("refused");
         assert_eq!(refusal.status, 403);
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");

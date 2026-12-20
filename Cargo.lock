@@ -279,6 +279,8 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tonic",
  "tonic-prost",
+ "tracing",
+ "tracing-subscriber",
  "yaml-rust2",
 ]
 
