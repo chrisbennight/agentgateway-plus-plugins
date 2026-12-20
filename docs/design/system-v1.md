@@ -66,7 +66,7 @@ and KServe come from existing tests (`request_types::realtime_keeps_only_the_las
 | Service tier | Not by default | Added field `llm.serviceTier`, filled for `openAI` and `anthropic` provider types only, not for `custom` |
 | Model actually served | `gen_ai.response.model` (for example a dated name) | Report, recorded on the charge for explanation |
 | KServe inference | Passed through; the report has a path and status, no usage | Per-request rate |
-| Realtime (live voice) | Only the last response's usage, in one report when the session closes | Still refused; see risks |
+| Realtime (live voice) | Only the last response's usage, in one report when the session closes | The companion reads every response's usage itself; milestone 15 ([#156](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)) |
 
 ### Which provider route answered
 
@@ -243,10 +243,9 @@ disabled (403, reasons `model_not_registered`, `model_pending_approval`, `model_
 budget stage no longer looks at prices. A server check for a label with no route is allowed; its
 usage becomes unpriced with reason `no_route`.
 
-**Seeding at upgrade (MDL-4):** models in the settings file's groups are imported as approved,
-because they are being served today; models seen in the last 30 days of traffic that are not in
-those groups are imported as pending proposals. Routes are proposed from the server labels each
-model was served by in that time. Prices are seeded as proposals from the pinned agentgateway
+**Seeding a new deployment (MDL-4):** models in the settings file's groups are imported once as
+proposals, with routes from the groups' server labels. There is no upgrade from earlier releases
+to preserve: nothing is in production. Prices are seeded as proposals from the pinned agentgateway
 release's built-in catalog (`catalog/model-catalog.json` at the release tag, checksum pinned in
 `deploy/`) and from the deployment's own `modelCatalog` entries, matched by provider and
 upstream model (PRC-13).
@@ -430,19 +429,20 @@ PostgreSQL. Each also updates the operator documentation it affects.
 | # | Delivers | Automated acceptance tests |
 |---|---|---|
 | 1 | Foundations: concurrent-index migration step; `data_revisions` reloads; operation table with permissions (existing admin and viewer roles mapped onto it); idempotency keys; actor kind and interface on `admin_changes` | A change at one instance applies at the other within 2 s; a repeated key returns the stored answer, a reused key with another request is refused; a stale version is refused; the index step runs once with two instances and does not block checks |
-| 2 | Model registry, groups and routes as data; seeding from settings and 30 days of traffic; refusals for unregistered, pending and disabled models; drift lists (MDL-1 to MDL-5, PA-13) | Each refusal reason reaches the caller; approval makes a model routable without a gateway edit; upgrade from 0.2.1 refuses nothing that was served |
+| 2 | Model registry, groups and routes as data; seeding from the settings file; refusals for unregistered, pending and disabled models; drift lists (MDL-1 to MDL-5, PA-13) | Each refusal reason reaches the caller; approval makes a model routable without a gateway edit |
 | 3 | Price catalog: rate kinds, versions, conditions, history, scheduled versions, prices at a past date, completeness warnings, direct edits by admins (PRC-1 to PRC-6, PRC-10, PRC-12, PA-4, PA-7, FV-2, FV-3, DV-1) | Versions are immutable; a scheduled version lists as scheduled and then applies; a price change applies on both instances without a restart |
 | 4 | Charging from counts; added access-log fields in the example; unpriced events and metric; per-request charges for KServe; removal of price refusals, lift endpoint and cost-based charging (CHG-1, CHG-2, CHG-4, CHG-5, PRC-9, PA-5) | Every rate kind; tiers; the version in effect at T_allow when a change lands mid-request; unpriced usage never refuses and is not charged later; a repeated report charges once |
 | 5 | Reconciliation by counts; system health API (CHG-3, PA-14) | A dropped report raises a shortfall, a duplicated report an excess; a gateway restart is left out |
 | 6 | Proposals and approvals, bulk approval, no self-approval; seeding from the gateway catalog (PRC-8, PRC-13, PA-6, AG-2 through the API) | Proposal not in effect until approved; self-approval refused; approved for a future time lists as scheduled |
 | 7 | OpenRouter source, runs and health (PRC-7, PRC-11, PA-8) | Against a fake listing: changes apply automatically, only to OpenRouter routes; an unreadable listing or dropped route is flagged and the last price kept; a run is not repeated by the second instance |
 | 8 | Roll-ups, retention, spending and CSV operations (SPD-1 to SPD-6, FV-1) | Totals match the ledger exactly at every level and in CSV; late reports land in their period; retention keeps roll-ups intact; a charge shows within 10 s; the 2-second target on the generated data set |
-| 9 | Sign-in, sessions, CSRF, role mappings as data, logout (SGN-1 to SGN-6) | Browser tests: one-click sign-in through Keycloak and the hosted provider; session works on both instances and survives a restart; forged cross-site requests refused; mapping change applies within 2 s; no token in pages, URLs, logs |
+| 9 | Sign-in, sessions, CSRF, role mappings as data, logout (SGN-1 to SGN-6) | Browser tests: one-click sign-in through Keycloak in the CI test stack; session works on both instances and survives a restart; forged cross-site requests refused; mapping change applies within 2 s; no token in pages, URLs, logs |
 | 10 | MCP interface and agent permissions (AGT-1 to AGT-5, AG-1 to AG-4) | An agent with client credentials lists only its tools, reads, proposes, applies a permitted change under its own identity, and is refused everything else; reserved actions are refused even when granted in data |
 | 11 | Dashboard, part 1 after the visual design review: shell, sign-in, Overview, Spending, Budgets, People and teams, My usage; token-paste page removed | Browser tests of PA-1 to PA-3, PA-12, TL-1 to TL-4, FV-1, FV-4, DV-1 to DV-3 with screenshots; automated WCAG 2.2 AA check of each screen; keyboard-only run |
 | 12 | Dashboard, part 2: Models, Prices, Price proposals, Price sources, Unpriced usage | Browser tests of PA-4 to PA-8, PA-13, FV-2, FV-3; WCAG check |
 | 13 | Dashboard, part 3: Audit log, Tool reviews, Change history, Access, System health | Browser tests of PA-9 to PA-11, PA-14, TL-3; WCAG check |
 | 14 | Portability: same release with a second identity provider and settings only; multi-platform images checked (NFR-1 to NFR-5) | Portability test; image platform test |
+| 15 | Live voice: every response in a session charged, budgets enforced during a session, the realtime refusal removed (CHG-6, [#156](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)) | A multi-response session is charged for every response; a session past its budget is stopped; the audit log records the session |
 
 ## 12. Risks and questions for the owner
 
@@ -460,17 +460,13 @@ PostgreSQL. Each also updates the operator documentation it affects.
 - **Audit log growth.** New indexes on a table of hundreds of millions of rows take hours to
   build concurrently; the screens that need them are slower until then.
 
-### Questions
+### Owner decisions on this design
 
-1. **Live voice (realtime).** Keep refusing it in version 1 (recommended: the gateway reports
-   only the last response's usage, at session end), or allow it charged per session with the
-   rest recorded as unpriced?
-2. **Upgrade seeding.** Import the models already served (those in the settings file's groups)
-   as approved, so the upgrade refuses nothing, and only other recently seen models as pending
-   (recommended)? The specification says all seeded models are proposals, which would refuse
-   every model until approved.
-3. **Hosted identity provider for tests.** Which one (for example Auth0, Okta or Entra ID), and
-   who provides the test tenant and its credentials as CI secrets?
-4. **Guard on trusted sources.** Should a trusted list's change that removes a rate, or
-   multiplies or divides one by more than ten, become a proposal instead of applying
-   automatically (recommended, to stop a broken listing from mispricing traffic)?
+1. **Live voice** is built in version 1 so it works, as milestone 15
+   ([#156](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).
+2. **No upgrade path.** Nothing is in production; a new deployment imports its settings file's
+   models as proposals.
+3. **Tests run only in the project's own continuous integration.** Sign-in is tested with Keycloak
+   inside the test stack; no outside identity provider, service or account.
+4. **Trusted price lists apply automatically, with no extra guard.** Every change appears in price
+   history.
