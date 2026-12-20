@@ -254,9 +254,11 @@ jobs:
                 --arg companion "$AGW_PLUS_COMPANION_IMAGE" \
                 --arg cedar "$AGW_PLUS_CEDAR_PDP_IMAGE" \
                 --arg agentgateway "$AGENTGATEWAY_IMAGE" '
-                  .services.companion.image == $companion
+                  .services["companion-1"].image == $companion
+                  and .services["companion-2"].image == $companion
                   and .services["cedar-pdp"].image == $cedar
-                  and .services.companion.build == null
+                  and .services["companion-1"].build == null
+                  and .services["companion-2"].build == null
                   and .services["cedar-pdp"].build == null
                   and .services.agentgateway.image == $agentgateway' > /dev/null \
             || { echo "the stack does not run the images being released" >&2; exit 1; }

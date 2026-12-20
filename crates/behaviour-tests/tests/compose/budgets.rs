@@ -258,12 +258,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         "services:\n\
          \x20 postgres:\n\
          \x20   command: [\"postgres\", \"-c\", \"track_commit_timestamp=on\"]\n\
-         \x20 companion:\n\
-         \x20   volumes:\n\
-         \x20     - type: bind\n\
-         \x20       source: {settings}\n\
-         \x20       target: /etc/companion/companion.toml\n\
-         \x20       read_only: true\n\
+         {companions}\
          \x20 agentgateway-2:\n\
          \x20   image: {image}\n\
          \x20   command: [\"--file\", \"/etc/agentgateway/config.yaml\"]\n\
@@ -287,7 +282,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
          \x20   depends_on:\n\
          \x20     agentgateway:\n\
          \x20       condition: service_healthy\n",
-        settings = settings_path.display(),
+        companions = crate::companion_settings_override(&settings_path),
         gateway = stack
             .gateway_config
             .as_ref()
@@ -522,17 +517,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
 
     // The spending metrics: dollars and tokens by user, team, organization, and model. alice's
     // four chats, and the batch key's two (an API key has no user).
-    let metrics = stack.compose_ok(&[
-        "exec",
-        "-T",
-        "agentgateway",
-        "/probe/busybox",
-        "wget",
-        "-q",
-        "-O",
-        "-",
-        "http://companion:9100/metrics",
-    ]);
+    let metrics = stack.companion_metrics();
     let alice_user = provider.user_id(&alice_token);
     let alice_labels = format!(
         "user=\"{alice_user}\",team=\"ml-platform\",organization=\"acme\",model=\"general-chat\""

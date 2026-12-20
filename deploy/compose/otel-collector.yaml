@@ -20,6 +20,9 @@ receivers:
 # lose them. Records go straight from the receiver to the disk-backed sending queue.
 exporters:
   otlp_grpc:
+    # `companion` is a network alias of both companion service instances. The collector resolves
+    # it to both and sends to one that accepts the connection; an export that fails while an
+    # instance restarts stays in the queue and is sent again (retry_on_failure below).
     endpoint: companion:4317
     # Plain gRPC on the stack's private network.
     tls:

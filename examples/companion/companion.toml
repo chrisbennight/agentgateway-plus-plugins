@@ -18,6 +18,13 @@ http = "0.0.0.0:9100"
 # No password here: set COMPANION_DATABASE_PASSWORD if Postgres needs one (compose.yaml sets it
 # from the environment file).
 url = "postgres://companion@postgres:5432/companion"
+# The stack runs two instances against one Postgres, whose default limit is 100 connections.
+# Each instance opens up to pool_size + 2 x audit_writers + charge_pool_size + 4 for the admin
+# interface + 6 for realtime sessions: 16 + 8 + 4 + 4 + 6 = 38 here, so two instances need 76 and
+# leave room for administration (see "Connections" in crates/companion/README.md).
+pool_size = 16
+audit_writers = 4
+charge_pool_size = 4
 
 # Two chat groups (one also serves embeddings) and one KServe group, named as in the agentgateway
 # example's routes. Every instance reads this file again when it changes, so an edit here routes

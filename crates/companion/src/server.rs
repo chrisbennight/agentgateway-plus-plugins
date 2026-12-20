@@ -90,9 +90,10 @@ pub fn pipeline(
 /// Binds every listener, then starts the service in the background.
 ///
 /// The HTTP server starts first, so health checks answer (and readiness says why it is not ready)
-/// while the service waits for Postgres and applies migrations. The check listener is bound at
-/// once but answers only after migrations: until then the gateway's check timeout refuses
-/// requests.
+/// while the service waits for Postgres and applies migrations. The check and cost report ports
+/// are taken at once but accept connections only once the service is ready: until then a
+/// connection is refused at once, so the gateway's check relay and the collector use another
+/// instance.
 pub async fn start(
     config: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -131,14 +132,17 @@ pub async fn start(
         .as_ref()
         .map(TcpListener::local_addr)
         .transpose()?;
-    let checks_listener = TcpListener::bind(config.listen.checks).await?;
-    let cost_reports_listener = TcpListener::bind(config.listen.cost_reports).await?;
+    // The check and cost report ports are taken now but accept connections only once the
+    // service is ready: until then a connection is refused at once, so agentgateway's check
+    // relay and the collector send to another instance instead of waiting on this one.
+    let checks_socket = reserve(config.listen.checks)?;
+    let cost_reports_socket = reserve(config.listen.cost_reports)?;
     let http = http_listener.local_addr()?;
-    let checks = checks_listener.local_addr()?;
-    let cost_reports = cost_reports_listener.local_addr()?;
+    let checks = checks_socket.local_addr()?;
+    let cost_reports = cost_reports_socket.local_addr()?;
     tracing::info!(address = %http, "HTTP server listening");
-    tracing::info!(address = %checks, "check service listening");
-    tracing::info!(address = %cost_reports, "cost report receiver listening");
+    tracing::info!(address = %checks, "check service will listen once ready");
+    tracing::info!(address = %cost_reports, "cost report receiver will listen once ready");
     if let Some(admin) = admin {
         tracing::info!(address = %admin, "admin interface listening");
     }
@@ -284,6 +288,10 @@ pub async fn start(
             audit: pipeline.audit.clone(),
             metrics: metrics.clone(),
         };
+        let checks_listener = checks_socket.listen(LISTEN_BACKLOG)?;
+        let cost_reports_listener = cost_reports_socket.listen(LISTEN_BACKLOG)?;
+        tracing::info!(address = %checks, "check service listening");
+        tracing::info!(address = %cost_reports, "cost report receiver listening");
         let checks_task = tokio::spawn(
             Server::builder()
                 .add_service(crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook)))
@@ -413,6 +421,23 @@ pub async fn start(
 /// 600 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
 /// platforms commonly allow before killing a process.
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
+
+/// How many connections a port holds before the service accepts them.
+const LISTEN_BACKLOG: u32 = 1024;
+
+/// Takes `address` for the service without accepting connections on it yet. Address reuse is
+/// allowed as for a listener, so a restarted instance can take its port again at once.
+fn reserve(address: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    Ok(socket)
+}
 
 /// A server task's outcome as one result.
 async fn served<E>(task: JoinHandle<Result<(), E>>) -> Result<(), Error>

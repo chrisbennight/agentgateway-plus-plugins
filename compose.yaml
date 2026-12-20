@@ -11,17 +11,20 @@
 # What runs, in start order:
 #   volume-setup          prepares the stack's volumes (see the service); runs once and exits
 #   postgres, cedar-pdp   the companion service's database and the Cedar policy service
-#   companion             the companion service (crates/companion), once both are healthy; its
-#                         settings (examples/companion/companion.toml) give the example team its
-#                         one-dollar budget and turn on the admin interface
+#   companion-1, companion-2
+#                         two instances of the companion service (crates/companion), once both
+#                         are healthy, so one can restart or be upgraded while the other answers;
+#                         their settings (examples/companion/companion.toml) give the example team
+#                         its one-dollar budget and turn on the admin interface
 #   otel-collector        forwards agentgateway's cost reports to the companion service
 #   keycloak, mock-model, mock-model-fallback, kserve-model, kserve-model-fallback
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
-#                         signing keys, and refuses every request while the companion service is
-#                         down
+#                         signing keys, and refuses every request while no companion instance
+#                         can answer
 #
 # Networks: only agentgateway (port 3000), Keycloak (port 8080, for the demo sign-in), and the
-# companion service's admin interface (port 9200) are published, and only on 127.0.0.1.
+# companion service's admin interface (port 9200 on the first instance, 9201 on the second) are
+# published, and only on 127.0.0.1.
 # Everything else is on internal networks with no route out and no published port:
 # `gateway-private` joins agentgateway to the companion service, the collector, and Keycloak;
 # `model-private` joins agentgateway to the model servers only, so a model server cannot reach
@@ -107,7 +110,14 @@ services:
       timeout: 3s
       retries: 30
 
-  companion:
+  # The companion service runs as two instances, so one can restart or be upgraded while the
+  # other answers: agentgateway refuses every request while no instance can answer its checks.
+  # agentgateway sends each check to an instance that answers and tries the other when one
+  # refuses the connection (see the check relay in examples/agentgateway/config.yaml, which names
+  # both instances). Both have the network alias `companion`, which the collector uses to send
+  # cost reports to whichever instance answers. Restart or upgrade them one at a time, waiting
+  # for each to be healthy (crates/companion/README.md, "Restarting and upgrading").
+  companion-1: &companion
     image: agw-plus-companion:local
     pull_policy: build
     build:
@@ -118,12 +128,19 @@ services:
     volumes:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
     # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.
+    # Each instance publishes its own; the second is on port 9201.
     ports:
       - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
-    networks: [companion-private, gateway-private, admin-edge]
+    networks:
+      companion-private: {}
+      gateway-private:
+        aliases: [companion]
+      admin-edge: {}
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.
     stop_grace_period: 30s
+    # Healthy once ready to answer checks, so `docker compose up --wait` and a rolling restart
+    # know when this instance can take traffic.
     healthcheck:
       test: ["CMD", "/usr/local/bin/companion", "--ready"]
       interval: 2s
@@ -134,6 +151,11 @@ services:
         condition: service_healthy
       cedar-pdp:
         condition: service_healthy
+
+  companion-2:
+    <<: *companion
+    ports:
+      - 127.0.0.1:${AGW_PLUS_ADMIN_PORT_2:-9201}:9200
 
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
@@ -150,7 +172,9 @@ services:
     depends_on:
       volume-setup:
         condition: service_completed_successfully
-      companion:
+      companion-1:
+        condition: service_healthy
+      companion-2:
         condition: service_healthy
 
   keycloak:
@@ -248,7 +272,9 @@ services:
         condition: service_completed_successfully
       keycloak:
         condition: service_healthy
-      companion:
+      companion-1:
+        condition: service_healthy
+      companion-2:
         condition: service_healthy
       otel-collector:
         condition: service_healthy
