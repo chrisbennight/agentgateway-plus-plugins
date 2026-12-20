@@ -163,6 +163,9 @@ impl Unpriced {
             crate::revisions::bump(&transaction, Area::UnpricedModels).await?;
         }
         transaction.commit().await?;
+        // The connection goes back to the pool before the read below takes one, so a pool of
+        // one connection is enough.
+        drop(client);
         for model in &added {
             tracing::error!(
                 model,

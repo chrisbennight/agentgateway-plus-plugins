@@ -631,10 +631,19 @@ async fn the_index_step_runs_once_with_two_instances_and_does_not_block_checks()
         1
     );
 
+    // With the step recorded, a later instance does not run it again: the index, removed by
+    // hand, is not built back (a build on this small table takes milliseconds).
     drop((first, second));
+    database
+        .execute("DROP INDEX audit_log_test_by_reason")
+        .await;
     let third = Instance::start(config(&database.url), AUDIT_INDEX).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(count(BUILDING).await, 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        count("SELECT count(*) FROM pg_class WHERE relname = 'audit_log_test_by_reason'").await,
+        0,
+        "the recorded index step ran again"
+    );
     assert_eq!(
         count("SELECT count(*) FROM schema_migrations WHERE version = 9001").await,
         1
