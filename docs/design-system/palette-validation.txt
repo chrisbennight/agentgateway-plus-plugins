@@ -1,0 +1,55 @@
+# Output of the dataviz skill's validate_palette.js for every chart palette in the design system.
+# Commands, in order:
+#   node validate_palette.js "#4447B0,#0E9499,#9F57C2,#6F8A2A,#2C83C4" --mode light --surface "#FFFFFF"
+#   node validate_palette.js "#7E82EA,#18A8A4,#BA7BE8,#93AA45,#4FA3E3" --mode dark --surface "#1A1B33"
+#   node validate_palette.js "#A5A8E0,#8184D0,#6064C0,#4447B0,#33358A,#1F2060" --mode light --surface "#FFFFFF" --ordinal
+#   node validate_palette.js "#4A4E9E,#6266C6,#7E82EA,#A0A3F0,#C3C5F6,#E2E3FB" --mode dark --surface "#1A1B33" --ordinal
+== categorical light
+
+Palette (light, surface #FFFFFF, categorical): 5 slots
+  [PASS] Lightness band         all 5 inside L 0.43–0.78
+  [PASS] Chroma floor           all 5 >= 0.1
+  [PASS] CVD separation         worst adjacent #9F57C2↔#0E9499 ΔE 8.2 (deutan) · tritan 8.9
+  [PASS] Normal-vision floor    worst adjacent #2C83C4↔#6F8A2A ΔE 22.2 (normal)
+  [PASS] Contrast vs surface    all 5 >= 3:1
+
+  → ALL CHECKS PASS  (CVD in the 6–8 floor band is legal ONLY with secondary encoding: direct labels, gaps, or texture)
+  scope: categorical palettes only. For a lone status/text color check text contrast with this script's apca() or contrast(); for a sequential ramp, lightness monotonicity.
+
+EXIT=0
+
+== categorical dark
+
+Palette (dark, surface #1A1B33, categorical): 5 slots
+  [PASS] Lightness band         all 5 inside L 0.48–0.7
+  [PASS] Chroma floor           all 5 >= 0.1
+  [PASS] CVD separation         worst adjacent #BA7BE8↔#18A8A4 ΔE 9.6 (deutan) · tritan 7.2
+  [PASS] Normal-vision floor    worst adjacent #18A8A4↔#7E82EA ΔE 18.5 (normal)
+  [PASS] Contrast vs surface    all 5 >= 3:1
+
+  → ALL CHECKS PASS  (CVD in the 6–8 floor band is legal ONLY with secondary encoding: direct labels, gaps, or texture)
+  scope: categorical palettes only. For a lone status/text color check text contrast with this script's apca() or contrast(); for a sequential ramp, lightness monotonicity.
+
+EXIT=0
+
+== sequential light (ordinal)
+
+Palette (light, surface #FFFFFF, ordinal ramp): 6 slots
+  [PASS] Lightness monotone     steps read light→dark
+  [PASS] Adjacent ΔL            all gaps >= 0.06
+  [PASS] Light-end contrast     #A5A8E0 at 2.26:1 vs surface
+  [PASS] Single hue             hue spread 6°
+
+  → ALL CHECKS PASS  (ordinal: one hue, monotone L, visible step gaps, light end clears surface)
+EXIT=0
+
+== sequential dark (ordinal)
+
+Palette (dark, surface #1A1B33, ordinal ramp): 6 slots
+  [PASS] Lightness monotone     steps read dark→light
+  [PASS] Adjacent ΔL            all gaps >= 0.06
+  [PASS] Light-end contrast     #4A4E9E at 2.30:1 vs surface
+  [PASS] Single hue             hue spread 6°
+
+  → ALL CHECKS PASS  (ordinal: one hue, monotone L, visible step gaps, light end clears surface)
+EXIT=0

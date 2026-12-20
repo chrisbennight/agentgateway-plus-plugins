@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>Sign in: agentgateway-plus-plugins admin (prototype)</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/app.css">
+  <link rel="stylesheet" href="assets/sign-in.css">
+</head>
+<body class="signin-body">
+  <div class="band" aria-hidden="true"></div>
+  <main id="main" class="signin">
+    <img class="signin-seal light-only" src="assets/seal.svg" alt="" width="152" height="152">
+    <img class="signin-seal dark-only" src="assets/seal-dark.svg" alt="" width="152" height="152">
+    <h1>agentgateway-plus-plugins <span>Admin</span></h1>
+    <p class="signin-lead">Spending, prices and access for this gateway.</p>
+    <!-- In the product this is a plain link to the companion's sign-in route,
+         which redirects to the identity provider. There is no form here and no
+         token to paste. The provider's display name is a setting. -->
+    <a class="btn primary signin-btn" href="index.html#/overview" id="signin-link">Sign in with Keycloak</a>
+    <p class="signin-note">You will continue to your organisation's sign-in page. If you are already signed in there, you come straight back.</p>
+    <p class="signin-note proto">Prototype: the button opens the overview with sample data. The provider name ("Keycloak") is an example; each deployment sets its own.</p>
+  </main>
+  <script src="assets/sign-in.js"></script>
+</body>
+</html>

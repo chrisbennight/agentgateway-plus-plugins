@@ -1,0 +1,13 @@
+{
+  "name": "agw-plus-prototype-tools",
+  "private": true,
+  "description": "Screenshot and accessibility checks for the static dashboard prototype. The prototype itself has no dependencies.",
+  "type": "module",
+  "scripts": {
+    "check": "node capture.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.66.1"
+  }
+}

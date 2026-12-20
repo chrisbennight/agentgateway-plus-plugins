@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="t">
+<title id="t">agentgateway-plus-plugins mark: a plug with a keyhole inside a ring</title>
+<circle cx="32" cy="32" r="29" fill="none" stroke="#A9ABF2" stroke-width="4"/>
+<g fill="#A9ABF2" transform="translate(13.5 13) scale(0.58)"><defs><mask id="keyhole-ring-dark"><rect width="64" height="64" fill="#fff"/><circle cx="32" cy="30" r="5" fill="#000"/><path d="M29.6 32.5h4.8l1.6 8.5h-8z" fill="#000"/></mask></defs><rect x="20" y="5" width="6" height="18" rx="3"/><rect x="38" y="5" width="6" height="18" rx="3"/><rect x="29" y="44" width="6" height="15" rx="3"/><path mask="url(#keyhole-ring-dark)" d="M14 23a3 3 0 0 1 3-3h30a3 3 0 0 1 3 3v9a18 16 0 0 1-36 0z"/></g>
+</svg>

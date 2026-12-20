@@ -1,0 +1,708 @@
+{
+  "standard": "WCAG 2.2 AA via axe-core tags wcag2a, wcag2aa, wcag21a, wcag21aa, wcag22aa",
+  "results": [
+    {
+      "screen": "01-sign-in",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "01-sign-in-light.png",
+      "passes": 11,
+      "incomplete": 0,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "02-overview",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "02-overview-light.png",
+      "passes": 22,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "03-spending",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "03-spending-light.png",
+      "passes": 31,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "04-budgets",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "04-budgets-light.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "05-budgets-change-drawer",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "05-budgets-change-drawer-light.png",
+      "passes": 32,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "06-people-teams",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "06-people-teams-light.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "07-people-users",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "07-people-users-light.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "08-team-detail",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "08-team-detail-light.png",
+      "passes": 25,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "09-models",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "09-models-light.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "10-prices",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "10-prices-light.png",
+      "passes": 30,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "11-prices-past-date",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "11-prices-past-date-light.png",
+      "passes": 26,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "12-price-route-timeline",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "12-price-route-timeline-light.png",
+      "passes": 27,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "13-price-proposals",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "13-price-proposals-light.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "14-propose-price-drawer",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "14-propose-price-drawer-light.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "15-price-sources",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "15-price-sources-light.png",
+      "passes": 27,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "16-unpriced-usage",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "16-unpriced-usage-light.png",
+      "passes": 29,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "17-audit-log",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "17-audit-log-light.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "18-audit-request-trail",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "18-audit-request-trail-light.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "19-tool-reviews",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "19-tool-reviews-light.png",
+      "passes": 24,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "20-tool-review-comparison",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "20-tool-review-comparison-light.png",
+      "passes": 23,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "21-change-history",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "21-change-history-light.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "22-access",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "22-access-light.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "23-my-usage-developer",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "23-my-usage-developer-light.png",
+      "passes": 24,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "24-system-health",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "24-system-health-light.png",
+      "passes": 24,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "25-overview-team-lead",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "25-overview-team-lead-light.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "26-team-lead-refused-other-team",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "26-team-lead-refused-other-team-light.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "27-finance-refused-access",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "27-finance-refused-access-light.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "28-confirm-dialog",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "28-confirm-dialog-light.png",
+      "passes": 13,
+      "incomplete": 0,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "29-state-empty",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "29-state-empty-light.png",
+      "passes": 29,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "30-state-loading",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "30-state-loading-light.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "31-state-error",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "31-state-error-light.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "32-plain-fills",
+      "theme": "light",
+      "width": 1440,
+      "screenshot": "32-plain-fills-light.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "33-tablet-overview",
+      "theme": "light",
+      "width": 768,
+      "screenshot": "33-tablet-overview-light.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "34-tablet-prices",
+      "theme": "light",
+      "width": 768,
+      "screenshot": "34-tablet-prices-light.png",
+      "passes": 28,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "01-sign-in",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "01-sign-in-dark.png",
+      "passes": 11,
+      "incomplete": 0,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "02-overview",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "02-overview-dark.png",
+      "passes": 22,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "03-spending",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "03-spending-dark.png",
+      "passes": 31,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "04-budgets",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "04-budgets-dark.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "05-budgets-change-drawer",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "05-budgets-change-drawer-dark.png",
+      "passes": 32,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "06-people-teams",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "06-people-teams-dark.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "07-people-users",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "07-people-users-dark.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "08-team-detail",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "08-team-detail-dark.png",
+      "passes": 25,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "09-models",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "09-models-dark.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "10-prices",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "10-prices-dark.png",
+      "passes": 30,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "11-prices-past-date",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "11-prices-past-date-dark.png",
+      "passes": 26,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "12-price-route-timeline",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "12-price-route-timeline-dark.png",
+      "passes": 27,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "13-price-proposals",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "13-price-proposals-dark.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "14-propose-price-drawer",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "14-propose-price-drawer-dark.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "15-price-sources",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "15-price-sources-dark.png",
+      "passes": 27,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "16-unpriced-usage",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "16-unpriced-usage-dark.png",
+      "passes": 29,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "17-audit-log",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "17-audit-log-dark.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "18-audit-request-trail",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "18-audit-request-trail-dark.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "19-tool-reviews",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "19-tool-reviews-dark.png",
+      "passes": 24,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "20-tool-review-comparison",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "20-tool-review-comparison-dark.png",
+      "passes": 23,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "21-change-history",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "21-change-history-dark.png",
+      "passes": 28,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "22-access",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "22-access-dark.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "23-my-usage-developer",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "23-my-usage-developer-dark.png",
+      "passes": 24,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "24-system-health",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "24-system-health-dark.png",
+      "passes": 24,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "25-overview-team-lead",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "25-overview-team-lead-dark.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "26-team-lead-refused-other-team",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "26-team-lead-refused-other-team-dark.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "27-finance-refused-access",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "27-finance-refused-access-dark.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "28-confirm-dialog",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "28-confirm-dialog-dark.png",
+      "passes": 13,
+      "incomplete": 0,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "29-state-empty",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "29-state-empty-dark.png",
+      "passes": 29,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "30-state-loading",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "30-state-loading-dark.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "31-state-error",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "31-state-error-dark.png",
+      "passes": 26,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "32-plain-fills",
+      "theme": "dark",
+      "width": 1440,
+      "screenshot": "32-plain-fills-dark.png",
+      "passes": 30,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "33-tablet-overview",
+      "theme": "dark",
+      "width": 768,
+      "screenshot": "33-tablet-overview-dark.png",
+      "passes": 22,
+      "incomplete": 1,
+      "violations": [],
+      "errors": []
+    },
+    {
+      "screen": "34-tablet-prices",
+      "theme": "dark",
+      "width": 768,
+      "screenshot": "34-tablet-prices-dark.png",
+      "passes": 28,
+      "incomplete": 2,
+      "violations": [],
+      "errors": []
+    }
+  ],
+  "keyboard": [
+    {
+      "check": "First Tab reaches \"Skip to content\"",
+      "ok": true,
+      "got": "Skip to content"
+    },
+    {
+      "check": "Skip link moves to the main content",
+      "ok": true
+    },
+    {
+      "check": "Enter on \"Change\" opens the drawer with focus in the limit field",
+      "ok": true
+    },
+    {
+      "check": "Escape closes the drawer and returns focus to the button",
+      "ok": true
+    },
+    {
+      "check": "The next 25 Tab stops on the page all show a 2 px focus outline",
+      "ok": true
+    }
+  ]
+}

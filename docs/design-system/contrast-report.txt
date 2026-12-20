@@ -1,0 +1,89 @@
+== WCAG 2.2 contrast (tools/contrast.py tokens.json)
+intaglio    light text             on canvas     #1B1C33 / #F5F6F8  15.41  need 4.5  PASS
+intaglio    light text             on surface    #1B1C33 / #FFFFFF  16.66  need 4.5  PASS
+intaglio    light text             on surface-2  #1B1C33 / #EEEFF4  14.51  need 4.5  PASS
+intaglio    light text-2           on surface    #55586F / #FFFFFF   6.97  need 4.5  PASS
+intaglio    light text-2           on canvas     #55586F / #F5F6F8   6.45  need 4.5  PASS
+intaglio    light text-2           on surface-2  #55586F / #EEEFF4   6.07  need 4.5  PASS
+intaglio    light primary          on surface    #33358A / #FFFFFF  10.41  need 4.5  PASS
+intaglio    light primary          on canvas     #33358A / #F5F6F8   9.63  need 4.5  PASS
+intaglio    light primary          on primary-tint #33358A / #EBEBF3   8.78  need 4.5  PASS
+intaglio    light text             on primary-tint #1B1C33 / #EBEBF3  14.05  need 4.5  PASS
+intaglio    light on-primary       on primary    #FFFFFF / #33358A  10.41  need 4.5  PASS
+intaglio    light on-primary       on primary-hover #FFFFFF / #272973  12.72  need 4.5  PASS
+intaglio    light good             on surface    #1D6B4F / #FFFFFF   6.43  need 4.5  PASS
+intaglio    light good             on good-tint  #1D6B4F / #EAF3F0   5.68  need 4.5  PASS
+intaglio    light warning          on surface    #7A5A00 / #FFFFFF   6.38  need 4.5  PASS
+intaglio    light warning          on warning-tint #7A5A00 / #F6F3E6   5.74  need 4.5  PASS
+intaglio    light critical         on surface    #A1154A / #FFFFFF   7.72  need 4.5  PASS
+intaglio    light critical         on critical-tint #A1154A / #F7E8ED   6.51  need 4.5  PASS
+intaglio    light scheduled        on surface    #8A4B22 / #FFFFFF   6.75  need 4.5  PASS
+intaglio    light scheduled        on scheduled-tint #8A4B22 / #F3EDE9   5.82  need 4.5  PASS
+intaglio    light neutral          on surface    #55586F / #FFFFFF   6.97  need 4.5  PASS
+intaglio    light control-border   on surface    #878AA0 / #FFFFFF   3.40  need 3  PASS
+intaglio    light focus            on surface    #33358A / #FFFFFF  10.41  need 3  PASS
+intaglio    light focus            on canvas     #33358A / #F5F6F8   9.63  need 3  PASS
+intaglio    light good-fill        on surface    #2A8A66 / #FFFFFF   4.26  need 3  PASS
+intaglio    light warning-fill     on surface    #957400 / #FFFFFF   4.40  need 3  PASS
+intaglio    light critical-fill    on surface    #B01E4C / #FFFFFF   6.70  need 3  PASS
+intaglio    light scheduled-fill   on surface    #8A4B22 / #FFFFFF   6.75  need 3  PASS
+intaglio    light neutral-fill     on surface    #878AA0 / #FFFFFF   3.40  need 3  PASS
+intaglio    light primary          on meter-track #33358A / #E4E5F5   8.34  need 3  PASS
+intaglio    light warning-fill     on meter-track #957400 / #E4E5F5   3.52  need 3  PASS
+intaglio    light critical-fill    on meter-track #B01E4C / #E4E5F5   5.36  need 3  PASS
+intaglio    dark  text             on canvas     #ECECF6 / #121326  15.60  need 4.5  PASS
+intaglio    dark  text             on surface    #ECECF6 / #1A1B33  14.33  need 4.5  PASS
+intaglio    dark  text             on surface-2  #ECECF6 / #22243F  12.85  need 4.5  PASS
+intaglio    dark  text-2           on surface    #A3A5BE / #1A1B33   6.95  need 4.5  PASS
+intaglio    dark  text-2           on canvas     #A3A5BE / #121326   7.57  need 4.5  PASS
+intaglio    dark  text-2           on surface-2  #A3A5BE / #22243F   6.24  need 4.5  PASS
+intaglio    dark  primary          on surface    #A9ABF2 / #1A1B33   7.84  need 4.5  PASS
+intaglio    dark  primary          on canvas     #A9ABF2 / #121326   8.54  need 4.5  PASS
+intaglio    dark  primary          on primary-tint #A9ABF2 / #2E2F4E   6.00  need 4.5  PASS
+intaglio    dark  text             on primary-tint #ECECF6 / #2E2F4E  10.96  need 4.5  PASS
+intaglio    dark  on-primary       on primary    #14152A / #A9ABF2   8.37  need 4.5  PASS
+intaglio    dark  on-primary       on primary-hover #14152A / #C3C4F7  10.73  need 4.5  PASS
+intaglio    dark  good             on surface    #6FD3A8 / #1A1B33   9.26  need 4.5  PASS
+intaglio    dark  good             on good-tint  #6FD3A8 / #1F303E   7.45  need 4.5  PASS
+intaglio    dark  warning          on surface    #E8C14E / #1A1B33   9.75  need 4.5  PASS
+intaglio    dark  warning          on warning-tint #E8C14E / #353032   7.51  need 4.5  PASS
+intaglio    dark  critical         on surface    #FF8AAE / #1A1B33   7.61  need 4.5  PASS
+intaglio    dark  critical         on critical-tint #FF8AAE / #382640   6.25  need 4.5  PASS
+intaglio    dark  scheduled        on surface    #E9A470 / #1A1B33   8.02  need 4.5  PASS
+intaglio    dark  scheduled        on scheduled-tint #E9A470 / #372E3C   6.18  need 4.5  PASS
+intaglio    dark  neutral          on surface    #A3A5BE / #1A1B33   6.95  need 4.5  PASS
+intaglio    dark  control-border   on surface    #74779A / #1A1B33   3.88  need 3  PASS
+intaglio    dark  focus            on surface    #A9ABF2 / #1A1B33   7.84  need 3  PASS
+intaglio    dark  focus            on canvas     #A9ABF2 / #121326   8.54  need 3  PASS
+intaglio    dark  good-fill        on surface    #3FAF84 / #1A1B33   6.15  need 3  PASS
+intaglio    dark  warning-fill     on surface    #D9AE2E / #1A1B33   8.05  need 3  PASS
+intaglio    dark  critical-fill    on surface    #F26690 / #1A1B33   5.67  need 3  PASS
+intaglio    dark  scheduled-fill   on surface    #E9A470 / #1A1B33   8.02  need 3  PASS
+intaglio    dark  neutral-fill     on surface    #74779A / #1A1B33   3.88  need 3  PASS
+intaglio    dark  primary          on meter-track #A9ABF2 / #2C2E4D   6.10  need 3  PASS
+intaglio    dark  warning-fill     on meter-track #D9AE2E / #2C2E4D   6.26  need 3  PASS
+intaglio    dark  critical-fill    on meter-track #F26690 / #2C2E4D   4.41  need 3  PASS
+EXIT=0
+
+== Status hue separation (tools/status_hues.py tokens.json)
+intaglio light good       #1D6B4F  L 0.473  C 0.088  hue 164.8
+intaglio light warning    #7A5A00  L 0.488  C 0.100  hue  84.4
+intaglio light scheduled  #8A4B22  L 0.481  C 0.101  hue  51.0
+intaglio light critical   #A1154A  L 0.464  C 0.174  hue   6.1
+intaglio light scheduled       vs critical        #8A4B22 / #A1154A  hue gap  44.9  need 30  PASS
+intaglio light scheduled-fill  vs critical-fill   #8A4B22 / #B01E4C  hue gap  41.7  need 30  PASS
+intaglio light scheduled       vs warning         #8A4B22 / #7A5A00  hue gap  33.4  need 30  PASS
+intaglio light scheduled-fill  vs warning-fill    #8A4B22 / #957400  hue gap  37.7  need 30  PASS
+intaglio light warning         vs critical        #7A5A00 / #A1154A  hue gap  78.3  need 30  PASS
+intaglio light warning-fill    vs critical-fill   #957400 / #B01E4C  hue gap  79.4  need 30  PASS
+intaglio dark  good       #6FD3A8  L 0.794  C 0.114  hue 163.8
+intaglio dark  warning    #E8C14E  L 0.824  C 0.138  hue  90.1
+intaglio dark  scheduled  #E9A470  L 0.774  C 0.106  hue  57.4
+intaglio dark  critical   #FF8AAE  L 0.771  C 0.146  hue   1.5
+intaglio dark  scheduled       vs critical        #E9A470 / #FF8AAE  hue gap  55.9  need 30  PASS
+intaglio dark  scheduled-fill  vs critical-fill   #E9A470 / #F26690  hue gap  53.3  need 30  PASS
+intaglio dark  scheduled       vs warning         #E9A470 / #E8C14E  hue gap  32.7  need 30  PASS
+intaglio dark  scheduled-fill  vs warning-fill    #E9A470 / #D9AE2E  hue gap  31.4  need 30  PASS
+intaglio dark  warning         vs critical        #E8C14E / #FF8AAE  hue gap  88.7  need 30  PASS
+intaglio dark  warning-fill    vs critical-fill   #D9AE2E / #F26690  hue gap  84.7  need 30  PASS
+EXIT=0
