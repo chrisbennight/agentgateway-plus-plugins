@@ -33,6 +33,7 @@ fn change(models: &[&str], version: Option<i64>) -> GroupChange {
     GroupChange {
         models: models.iter().map(|model| (*model).to_owned()).collect(),
         version,
+        from: BTreeMap::new(),
     }
 }
 
@@ -198,15 +199,32 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
     ));
 
     // A new group that takes a model from another one, in one change: the model is never left
-    // without a group.
-    let (written, moved, _) = set_model_group(
-        &database.pool,
-        "admin#erin",
-        "fast",
-        &change(&["chat"], None),
-    )
-    .await
-    .expect("created");
+    // without a group. The move names the group it takes the model from at the version read, so
+    // a move that does not, or names a version since changed, is refused.
+    assert!(matches!(
+        set_model_group(
+            &database.pool,
+            "admin#erin",
+            "fast",
+            &change(&["chat"], None)
+        )
+        .await,
+        Err(StoreError::Conflict(..))
+    ));
+    let read = model_groups(&database.pool).await.expect("read");
+    let general = read.iter().find(|g| g["name"] == "general").expect("group");
+    let general_version = general["version"].as_i64().expect("version");
+    let mut stale = change(&["chat"], None);
+    stale.from.insert("general".to_owned(), general_version - 1);
+    assert!(matches!(
+        set_model_group(&database.pool, "admin#erin", "fast", &stale).await,
+        Err(StoreError::Conflict(..))
+    ));
+    let mut moving = change(&["chat"], None);
+    moving.from.insert("general".to_owned(), general_version);
+    let (written, moved, _) = set_model_group(&database.pool, "admin#erin", "fast", &moving)
+        .await
+        .expect("created");
     assert_eq!(moved, ["general"]);
     let fast_version = written["version"].as_i64().expect("version");
     for routing in &instances {
@@ -226,7 +244,7 @@ async fn group_changes_route_at_every_instance_without_a_restart() {
         &change(&["chat"], None),
     )
     .await
-    .expect("created again");
+    .expect("created again, chat being in no group now");
     assert_ne!(written["version"], fast_version, "{written}");
     assert!(matches!(
         remove_model_group(&database.pool, "admin#erin", "fast", fast_version).await,

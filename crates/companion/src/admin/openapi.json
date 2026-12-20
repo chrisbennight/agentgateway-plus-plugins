@@ -1510,7 +1510,7 @@
         }
       ],
       "put": {
-        "summary": "Create a model group, or set the models of one still at the version read. A model listed here that another group serves moves to this group in the same change. Applies at every instance within about a second; a new group also needs its route in agentgateway's configuration.",
+        "summary": "Create a model group, or set the models of one still at the version read. A model listed here that another group serves moves to this group in the same change, if `from` names that group at the version read. Applies at every instance within about a second; a new group also needs its route in agentgateway's configuration.",
         "x-required-role": "admin",
         "security": [
           {
@@ -1783,7 +1783,9 @@
                 "user",
                 "team",
                 "organization",
-                "mcp_tool"
+                "mcp_tool",
+                "model_group",
+                "unpriced_model"
               ]
             }
           },
@@ -1984,6 +1986,13 @@
           "version": {
             "type": "integer",
             "description": "The version as read; left out to create the group."
+          },
+          "from": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "For each other group a listed model moves from, the version read. A move from a group not named here, or changed since, is refused with 409."
           }
         }
       },
@@ -2359,7 +2368,9 @@
               "user",
               "team",
               "organization",
-              "mcp_tool"
+              "mcp_tool",
+              "model_group",
+              "unpriced_model"
             ]
           },
           "target_id": {

@@ -6,8 +6,8 @@ This project is an LLM gateway made of three parts:
   with its signature verified before use. It handles routing, retries, fallbacks, OAuth token
   checks, API keys, token exchange, pricing, logs, and metrics.
 - **The companion service**, which we write. agentgateway calls it before each request and before
-  each server attempt. It manages users and teams, the audit log, dollar budgets, spend metrics, and
-  pricing for KServe calls.
+  each server attempt. It manages users and teams, model groups, the audit log, dollar budgets
+  (charged the cost agentgateway reports), and spend metrics.
 - **The Cedar policy service**, which we write. It evaluates [Cedar](https://www.cedarpolicy.com/)
   policies. The companion service calls it over AuthZEN (the OpenID Authorization API 1.0), so the
   policy engine can be replaced later without changing the companion service.
@@ -603,8 +603,9 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
 - The request id from the route check reaches every attempt's server check and the request's
   log record after a failover (tested), so the record that carries the request's cost can be
   linked to the audit records of all its attempts. The cost field itself was tested on a
-  single-attempt request, and charging after a failover end to end, for a KServe call that failed
-  over to its fallback group (`compose::kserve`).
+  single-attempt request, and the request id across a failover end to end, for a KServe call
+  that failed over to its fallback group (`compose::kserve`); KServe calls themselves are not
+  charged, since agentgateway reports no cost for them.
 
 The companion service owns the mapping from model to server group. The group header must only
 ever come from the route check, because the group routes match any path under `/v1/` or `/v2/`:

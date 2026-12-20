@@ -1560,7 +1560,7 @@ async fn read_groups<C: tokio_postgres::GenericClient>(
         .query(
             "SELECT g.name, g.version, m.model FROM model_groups g
              LEFT JOIN model_group_models m ON m.group_name = g.name
-             ORDER BY g.name, m.model",
+             ORDER BY g.name",
             &[],
         )
         .await?;
@@ -1572,6 +1572,11 @@ async fn read_groups<C: tokio_postgres::GenericClient>(
         if let Some(model) = row.try_get::<_, Option<String>>(2)? {
             entry.1.push(model);
         }
+    }
+    // Sorted here, not by the database, so the order matches the one requests are compared in
+    // whatever the database's collation.
+    for (_, models) in groups.values_mut() {
+        models.sort();
     }
     Ok(groups)
 }
@@ -1593,12 +1598,17 @@ pub async fn model_groups(pool: &Pool) -> Result<Vec<Value>> {
 pub struct GroupChange {
     pub models: Vec<String>,
     pub version: Option<i64>,
+    /// The version read of each other group a listed model moves from. A move from a group not
+    /// named here, or changed since, is refused, so a stale edit cannot take a model from a group
+    /// another admin has just changed.
+    #[serde(default)]
+    pub from: BTreeMap<String, i64>,
 }
 
 /// Sets the models of group `name`, creating it if `change` names no version. A model listed
 /// here that another group serves moves to this group in the same transaction, so it is never
-/// left without a group; that group's version counts the change too, and it gets its own change
-/// record. Returns the group as it is now, the names of the groups models moved from, and
+/// left without a group, if `change.from` names that group at its current version; that group
+/// gets a new version too, and its own change record. Returns the group as it is now, the names of the groups models moved from, and
 /// whether anything changed.
 pub async fn set_model_group(
     pool: &Pool,
@@ -1655,6 +1665,16 @@ pub async fn set_model_group(
                         .push(model.clone());
                 }
             }
+        }
+    }
+    for other in losing.keys() {
+        let (current, models) = &groups[*other];
+        if change.from.get(*other) != Some(current) {
+            return Err(StoreError::Conflict(
+                "a listed model is in another group: name that group and the version read in \
+                 `from`, or read it again if it has changed",
+                group_json(other, *current, models),
+            ));
         }
     }
     let total: usize = groups

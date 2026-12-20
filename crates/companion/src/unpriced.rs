@@ -26,7 +26,7 @@
 //! charged and refuse nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Error;
@@ -61,11 +61,16 @@ pub async fn lock_models(
 /// The models refused for having no price, as last read.
 #[derive(Debug, Default)]
 pub struct Unpriced {
-    models: RwLock<Arc<BTreeSet<String>>>,
-    /// Counts the refusals this instance has recorded. A read of the table that started before
-    /// one was recorded may not include it, so it does not replace the set (see
-    /// [`Unpriced::refresh`]).
-    recorded: std::sync::atomic::AtomicU64,
+    held: std::sync::Mutex<Held>,
+}
+
+/// What an instance holds: the refused models, and the ones it recorded itself since a read of
+/// the table began, each numbered in the order recorded.
+#[derive(Debug, Default)]
+struct Held {
+    models: Arc<BTreeSet<String>>,
+    recorded: Vec<(u64, String)>,
+    next: u64,
 }
 
 impl Unpriced {
@@ -86,12 +91,15 @@ impl Unpriced {
         })
     }
 
-    fn current(&self) -> Arc<BTreeSet<String>> {
-        // A poisoned lock means a panic while swapping in a new set; the old one is still valid.
-        self.models
-            .read()
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        // A poisoned lock means a panic while changing what is held; it is still a valid state.
+        self.held
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    }
+
+    fn current(&self) -> Arc<BTreeSet<String>> {
+        self.held().models.clone()
     }
 
     #[cfg(test)]
@@ -99,51 +107,48 @@ impl Unpriced {
         metrics
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
-        *self
-            .models
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(models);
+        self.held().models = Arc::new(models);
     }
 
-    /// Adds `added` under the write lock, so two exports adding at once both keep their models.
-    fn add(&self, added: impl IntoIterator<Item = String>, metrics: &Metrics) {
-        let mut held = self
-            .models
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut models = (**held).clone();
-        models.extend(added);
+    /// Adds the models this instance has just recorded, so it refuses them at once.
+    fn add(&self, added: &[&str], metrics: &Metrics) {
+        if added.is_empty() {
+            return;
+        }
+        let mut held = self.held();
+        let mut models = (*held.models).clone();
+        for model in added {
+            models.insert((*model).to_owned());
+            let number = held.next;
+            held.next += 1;
+            held.recorded.push((number, (*model).to_owned()));
+        }
         metrics
             .unpriced_models
             .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
-        *held = Arc::new(models);
-        self.recorded
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        held.models = Arc::new(models);
     }
 
     /// Reads the models refused for having no price, which any instance may have added or an
-    /// admin lifted, and replaces those known. If this instance recorded a refusal while the read
-    /// ran, the read may predate it, so the set is left as it is until the next read.
+    /// admin lifted, and replaces those held. A refusal this instance recorded after the read
+    /// began may be missing from it, so those are kept too; the next read includes them.
     pub async fn refresh(&self, pool: &Pool, metrics: &Metrics) -> Result<(), Error> {
-        let recorded = self.recorded.load(std::sync::atomic::Ordering::SeqCst);
+        let started = self.held().next;
         let client = pool.get().await?;
         let rows = client
             .query("SELECT DISTINCT model FROM unpriced_models", &[])
             .await?;
-        let models = rows
+        let mut models = rows
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<BTreeSet<String>, _>>()?;
-        let mut held = self
-            .models
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.recorded.load(std::sync::atomic::Ordering::SeqCst) == recorded {
-            metrics
-                .unpriced_models
-                .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
-            *held = Arc::new(models);
-        }
+        let mut held = self.held();
+        held.recorded.retain(|(number, _)| *number >= started);
+        models.extend(held.recorded.iter().map(|(_, model)| model.clone()));
+        metrics
+            .unpriced_models
+            .set(i64::try_from(models.len()).unwrap_or(i64::MAX));
+        held.models = Arc::new(models);
         Ok(())
     }
 
@@ -255,7 +260,7 @@ impl Unpriced {
                 );
             }
         }
-        self.add(refuse.0.iter().map(|model| (*model).to_owned()), metrics);
+        self.add(&refuse.0, metrics);
         Ok(())
     }
 }
@@ -278,7 +283,7 @@ mod tests {
         let unpriced = Unpriced::new();
         let metrics = Metrics::default();
         assert_eq!(unpriced.refusal("model-a"), None);
-        unpriced.add(["model-a".to_owned()], &metrics);
+        unpriced.add(&["model-a"], &metrics);
         let refusal = unpriced.refusal("model-a").expect("refused");
         assert_eq!(refusal.status, 403);
         assert_eq!(refusal.body["error"]["type"], "model_not_priced");

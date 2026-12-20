@@ -112,7 +112,7 @@ impl LogsService for Receiver {
             );
         }
         if parsed.reports.is_empty() {
-            self.uncharged(&parsed.unpriced).await?;
+            self.uncharged(&parsed.unpriced, &parsed.too_small).await?;
             return Ok(Response::new(ExportLogsServiceResponse::default()));
         }
         let started = std::time::Instant::now();
@@ -134,7 +134,7 @@ impl LogsService for Receiver {
                 for request in &outcome.requests {
                     self.metrics.count_spending(request);
                 }
-                self.uncharged(&parsed.unpriced).await?;
+                self.uncharged(&parsed.unpriced, &parsed.too_small).await?;
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -162,13 +162,22 @@ impl Receiver {
     /// the models cannot be recorded, the export is answered `UNAVAILABLE` and sent again; its
     /// charges are then duplicates, and its tokens are counted only once the recording succeeds.
     /// Nothing marks such a report as seen, so a report delivered twice counts its tokens twice.
-    async fn uncharged(&self, reports: &[Report]) -> Result<(), Status> {
-        if reports.is_empty() {
+    ///
+    /// `too_small` are reports at a cost too small to charge: their tokens are counted, and they
+    /// refuse nothing.
+    async fn uncharged(&self, unpriced: &[Report], too_small: &[Report]) -> Result<(), Status> {
+        if unpriced.is_empty() && too_small.is_empty() {
             return Ok(());
         }
+        // Each report, and whether it shows its model has no price.
+        let reports: Vec<(&Report, bool)> = unpriced
+            .iter()
+            .map(|report| (report, true))
+            .chain(too_small.iter().map(|report| (report, false)))
+            .collect();
         let ids: Vec<&str> = reports
             .iter()
-            .map(|report| report.request_id.as_str())
+            .map(|(report, _)| report.request_id.as_str())
             .collect();
         let mut callers = ledger::callers_of(&self.pool, &ids)
             .await
@@ -177,11 +186,14 @@ impl Receiver {
         callers.retain(|_, caller| !caller.charged);
         let matched: Vec<_> = reports
             .iter()
-            .filter_map(|report| Some((report, callers.get(report.request_id.as_str())?)))
+            .filter_map(|(report, refuses)| {
+                Some((*report, *refuses, callers.get(report.request_id.as_str())?))
+            })
             .collect();
-        let unpriced: Vec<UnpricedReport> = matched
+        let refusing: Vec<UnpricedReport> = matched
             .iter()
-            .filter_map(|(report, caller)| {
+            .filter(|(_, refuses, _)| *refuses)
+            .filter_map(|(report, _, caller)| {
                 Some(UnpricedReport {
                     model: caller.model.clone()?,
                     request_id: report.request_id.clone(),
@@ -190,10 +202,10 @@ impl Receiver {
             })
             .collect();
         self.unpriced
-            .record(&self.pool, &unpriced, &self.metrics)
+            .record(&self.pool, &refusing, &self.metrics)
             .await
             .map_err(|error| self.retry(reports.len(), "record the models of", &error))?;
-        for (report, caller) in matched {
+        for (report, _, caller) in matched {
             self.metrics.count_tokens(
                 &caller.owners,
                 &caller.model,
@@ -229,6 +241,9 @@ pub struct Parsed {
     pub without_cost: u64,
     /// The records with usage but no cost, or a cost of zero: their models have no price.
     pub unpriced: Vec<Report>,
+    /// The records with usage at a cost above zero too small to charge (below a nano-dollar):
+    /// priced, so they refuse nothing, but their tokens still count in the metrics.
+    pub too_small: Vec<Report>,
     /// Records refused: the request id is not one the gateway check could have handed out, or
     /// the cost is present but not a non-negative decimal (as text or a number) or is above the
     /// per-request ceiling. The rest of the export is still charged.
@@ -289,7 +304,9 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 let used = input_tokens.is_some_and(|count| count > 0)
                     || output_tokens.is_some_and(|count| count > 0)
                     || audio_used(&record.attributes);
-                if used && !priced {
+                if used && priced {
+                    parsed.too_small.push(report);
+                } else if used {
                     parsed.unpriced.push(report);
                 }
             }
@@ -470,6 +487,7 @@ mod tests {
                 without_cost: 1,
                 rejected: 1,
                 unpriced: Vec::new(),
+                too_small: Vec::new(),
             }
         );
     }
@@ -569,6 +587,9 @@ mod tests {
         assert!(parsed.reports.is_empty(), "{parsed:?}");
         assert!(parsed.unpriced.is_empty(), "{parsed:?}");
         assert_eq!(parsed.without_cost, 2);
+        // Their tokens still count in the metrics.
+        assert_eq!(parsed.too_small.len(), 2);
+        assert_eq!(parsed.too_small[0].input_tokens, Some(4));
     }
 
     #[test]
