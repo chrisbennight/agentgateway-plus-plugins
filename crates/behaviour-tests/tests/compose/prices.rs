@@ -415,15 +415,13 @@ async fn prices_come_from_our_list_and_unpriced_or_lost_costs_raise_alerts() {
         "2|2"
     );
 
-    // An administrator adds the embedding model's price to the price list and to agentgateway's
-    // configuration, runs the configuration check again, which writes the
-    // approved copy agentgateway loads, and restarts agentgateway and then the companion service.
-    // The files are rewritten in place, so the containers see the new contents. agentgateway is
-    // restarted rather than left to reload the new copy by itself, which it is not certain to
-    // notice, and a request it then still answered without a price would be refused again.
+    // The test adds the embedding model's price to the price list and to agentgateway's
+    // configuration in place and restarts the two services, to save time; an operator stops both
+    // first instead (docs/operating.md). agentgateway is restarted rather than left to reload the
+    // file by itself, which it is not certain to notice, and a request it then still answered
+    // without a price would be refused again.
     write_file(&stack.project, "prices.toml", &second_prices);
     write_config(&stack.project, "gateway", &gateway_config(true));
-    stack.compose_ok(&["run", "--rm", "gateway-config-check"]);
     for service in ["agentgateway", "companion"] {
         stack.compose_ok(&["restart", service]);
         stack.compose_ok(&[

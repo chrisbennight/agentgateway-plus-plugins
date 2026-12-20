@@ -254,8 +254,6 @@ async fn human_and_service_grants_reach_the_same_approved_tool() {
         .replace("https://identity.example.test", provider.issuer())
         .replace("companion:9000", &check)
         .replace("https://tickets.example.test/mcp", &server.url);
-    let problems = gateway_config_check::check_deployment(&config, &check, &[], Some(&shared), &[]);
-    assert!(problems.is_empty(), "{problems:?}");
     let key = random();
     let gateway = Gateway::start_with_text(
         &config,

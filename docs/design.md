@@ -64,7 +64,8 @@ the other items, such as token exchange and custom prices.
   models regenerated from the main branch, and custom prices. Per-request costs are sent to logs,
   OpenTelemetry, and Prometheus. (Tested: custom prices.)
 - **High availability.** Multiple instances can share one Postgres database. Configuration files
-  reload without a restart. (Tested: reload takes about 3 seconds.)
+  reload without a restart when written in place, if file-change notifications reach the container
+  (see [Operating the stack](operating.md#applying-gateway-changes)). (Tested: reload takes about 3 seconds.)
 - **Signed releases.** Release images are signed with cosign by the project's release workflow.
   (Tested.)
 
@@ -79,7 +80,7 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it; the configuration check refuses a configuration whose prices differ from the list (tested end to end). |
+| Price overrides | Our price list, a TOML file under version control ([`examples/companion/prices.toml`](../examples/companion/prices.toml), format in [`crates/price-list`](../crates/price-list/src/lib.rs)), keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`), replaces agentgateway's built-in price for each model it names. Each entry is copied into agentgateway's configuration as a `config.modelCatalog` entry for that provider and model, so agentgateway's reported cost already includes it. Nothing compares the two: the companion charges the cost agentgateway reports, so a token price that differs from the list is charged at agentgateway's rate without any alert. |
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations, on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | KServe pricing | The companion service charges each successful `/infer` call the model's price per request from our price list (`[inference.<model>] per_request`), using agentgateway's access log record of the call, which carries no cost, as the sign that it finished (tested end to end; see [Budgets](#budgets)). |
@@ -105,9 +106,9 @@ Choose an issuer for each API based on the [audience rules](#token-audiences). C
 
 Only servers that use token exchange need [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693). Impersonation keeps the user as the subject, while delegation also identifies an actor in `act`. The gateway requests a token for one downstream audience and sends no separate actor token. Check how the issuer behaves if a server requires delegation.
 
-Check each issuer's exchange parameters first. If the issuer requires `resource` during exchange, this checked exchange configuration does not work with it. The checker rejects `resources` because it cannot determine the resulting audience. A provider's support for resource indicators at sign-in does not determine its exchange parameters. A [stored key](#credentials-for-mcp-servers) needs no exchange.
+Check each issuer's exchange parameters first. If the issuer requires `resource` during exchange, this exchange configuration does not work with it. Leave `resources` empty, because a resource does not determine the resulting audience. A provider's support for resource indicators at sign-in does not determine its exchange parameters. A [stored key](#credentials-for-mcp-servers) needs no exchange.
 
-For an issuer that accepts `audience`, set the matching endpoint and one downstream `audiences` value in `backendAuth.oauthTokenExchange`. Use an audience outside the gateway's sign-in audiences. Pass `--token-endpoint ISSUER URL` to `gateway-config-check` for each trusted pairing. See [Token exchange destinations](../examples/agentgateway/README.md#token-exchange-destinations).
+For an issuer that accepts `audience`, set the matching endpoint and one downstream `audiences` value in `backendAuth.oauthTokenExchange`. Use an audience outside the gateway's sign-in audiences. See [Token exchange destinations](../examples/agentgateway/README.md#token-exchange-destinations).
 
 An authorization rule can read the token's `typ` header and return true or false. That decision does not forward the full caller token. Send the full token only to the trusted exchange endpoint as the subject of the exchange. Keep the full token out of upstream request headers, transformations, and logs.
 
@@ -135,7 +136,7 @@ Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models an
 
 At startup, the companion rejects overlapping API identifiers. At request time, it rejects tokens that name more than one configured API. A single API audience can appear alongside an unrelated provider audience. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. API keys continue to work for models. MCP sign-in responds with a metadata challenge when a token is missing or targets another API. If the gateway accepts a token naming both MCP and another API, the companion refuses it in the MCP hook before dispatch.
 
-Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, and the configuration integration in #98 must enforce this across routes.
+Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, across every route. Nothing checks this automatically; review each exchange route by hand.
 
 To migrate, configure the issuer to issue separate tokens first. Give the admin client
 only the admin audience and keep the existing model audience on the model client. Remove
@@ -244,30 +245,29 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   (the `custom` provider is looked up as `custom`, `openAI` as `openai`); both checks refuse
   models missing the required rate from a configured list. Reports give the cost as text, such as `"0.025"`, and the charge is
   exactly that cost (tested end to end with a model whose built-in price ours replaces).
-  - **One file, checked against agentgateway.** agentgateway accepts custom prices only in its
+  - **One file, copied into agentgateway by hand.** agentgateway accepts custom prices only in its
     own configuration (`config.modelCatalog`: a catalog written inline, a JSON text, or a JSON
     file it watches; a missing file is silently skipped). The price list is our own TOML file
     instead, because it will also hold prices agentgateway cannot apply (KServe inference), and
-    its token prices are written into the configuration as one inline catalog. The configuration
-    check (`gateway-config-check --prices`) refuses to let agentgateway start unless that
-    catalog holds exactly the list's token prices, naming each entry that differs. Each rate
+    its token prices are written into the configuration as one inline catalog, which must hold
+    exactly the list's token prices; nothing compares them, so keep them equal by hand. Each rate
     given replaces agentgateway's built-in rate; a rate left out keeps the built-in one, so the
     list requires input and output rates. agentgateway also keeps a built-in model's price tiers
     (other rates above a context length or for a service tier such as `priority`; 326 of its
     1,141 built-in models have some) under an entry that sets only rates, so each entry also
     carries tiers with empty rates for every service tier, which replace the built-in ones and
-    change nothing; the check requires them (tested on 1.8.1: a reply served at the `priority`
+    change nothing; keep them on every entry (tested on 1.8.1: a reply served at the `priority`
     tier is charged at our rate only with them).
   - **Price versions.** Each decision records the price file's SHA-256 digest in `price_version`. Locally calculated audio and image charges use the price list in effect when the completion report arrives. Older image approvals without size or quality keep their recorded rate and gateway version. Other charges use the last allowed server version.
-  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. Add the missing rate to the list and restart the companion to lift the refusal. Token prices must also match agentgateway's catalog. A refusal recorded under the current version stays in place until the list changes.
+  - **Reports without prices.** A token-billed model can pass both checks by name even if the serving provider has no configured rate. agentgateway may still apply a built-in price. When a request checked under the current list reports tokens with no cost, the companion records it in `unpriced_models`, logs the error, and increments `companion_unpriced_model_reports_total`. For image calls, the report must also identify a provider with no price, and no applicable per-image table can exist. A late report checked under an older list cannot trigger a refusal. Every instance reads the table every second, and both checks refuse affected requests with 403 (`model_not_priced`). A refusal affects only requests that require that kind of price. To lift a refusal, add the missing rate and restart (see the companion README's price notes). If the list already had the price, the refusal for that model and price kind stays after a restart until its row (`model` and `price_kind`) is deleted from `unpriced_models`; delete it before restarting, since a running instance never drops a refusal it has read.
   - **Before dispatch**, a configured list must cover the required unit. KServe requires a per-request price, transcription requires a per-minute rate, speech requires a per-character rate, and images require either a matching image table entry or token pricing. Other model requests require token pricing. Checks confirm that pricing is available without estimating spend.
   - **Transcription.** Set `per_audio_minute` in each `[tokens.<provider>.<model>]` entry and `rates.perAudioMinute` in agentgateway's `modelCatalog`. Each provider can have a different rate. A successful response with a positive reported cost uses that cost. When the cost is zero or missing, the service needs a reported duration and a rate for `gen_ai.provider.name`. Without a provider match, the service uses a rate only if all entries for the model agree.
   - **Images.** The gateway records size, quality, and count. On success, the companion uses the current image rate or the reported token cost. A report with positive token counts and a cost takes precedence over local pricing. An incomplete report alone cannot disable a model, but a confirmed missing provider price can still block future token-billed image calls.
   - **Speech.** For the `speech` action, the service records the Unicode scalar count and applies the current `[speech.<model>]` character rate on success. Failed calls are free. Missing reports can leave work uncharged. No media path reserves funds.
 
   - **KServe prices** are a table of their own in the same file, `[inference.<model>]
-    per_request = "0.000001"`, in dollars per inference call, which the configuration check does
-    not copy into agentgateway. A model is priced by tokens or per request, never both.
+    per_request = "0.000001"`, in dollars per inference call, which is not copied into
+    agentgateway. A model is priced by tokens or per request, never both.
     agentgateway passes KServe calls through unchanged and reads no token counts, so its access
     log record of the call carries no cost; it does carry the request id, the path (`url.path`),
     and the status answered to the caller (`http.response.status_code`) (tested on 1.8.1). The
@@ -362,10 +362,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   On a normal start, an unset `$NAME`, `${NAME}` or `$1` stops the gateway with "environment
   variable not found", while the lowercase `$schema` in the usual `yaml-language-server` comment
   does not. `--validate-only` is stricter and also fails on `$schema` (both checked by hand on
-  1.8.1). So a configuration check must not run `--validate-only` on a file with that comment,
-  and comments must not name other `$` references. The configuration check refuses every
-  reference but `$schema`, because it reads the file as written and cannot know what a
-  reference becomes (`gateway-config-check` unit tests).
+  1.8.1). So do not run `--validate-only` on a file with that comment, and keep comments free
+  of other `$` references.
 - **The decision cache skips both the decision and the audit record**, so it stays disabled.
 - **Anthropic-format requests sent to the `openAI` provider go upstream as `/v1/responses`**
   (since 1.6) when the provider is configured with `baseUrl` (tested); with only `hostOverride`,
@@ -429,8 +427,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   identity. So
   that check is mandatory, must reject requests on failure (with the default failure mode, a slow
   or unreachable service gets every request refused with 403, signed in or not; tested), and must
-  never be configured with a failure mode that allows them; the configuration check must require it rather than strict
-  mode. The admin port is bound to localhost.
+  never be configured with a failure mode that allows them; sign-in must stay in optional mode
+  rather than strict mode. The admin port is bound to localhost.
 - **Request types beyond chat and embeddings** (tested in `request_types`, behaviour tests, with
   a `custom` provider in the routes form and `policies.ai.routes` naming each path's API type;
   `detect` for images, speech and transcription, which have no API type of their own). Each
@@ -548,9 +546,9 @@ companion service, and the example Cedar policies: `companion::mcp`).
 - **Stateless clients only.** Each request uses MCP 2026-07-28 and carries its own token. The tested route uses `statefulMode: stateless` and the [HTTP transport rule](../examples/agentgateway/mcp-transport.cel). That rule checks the method and request ID before MCP dispatch because some methods bypass the hook or reach it only after the server acts. Supported requests are `server/discover`, `tools/list`, and `tools/call`.
 - **Upstream compatibility.** For a modern client, agentgateway 1.8.1 skips upstream initialization. In the mixed-server test, neither server receives an initialization request, and the legacy-only server refuses discovery and listing. Use only upstreams that handle 2026-07-28 without a handshake. The gateway blocks client fallback to a session.
 - **Failures.** If the companion, policy service, or audit log fails, the hook returns an error. The default `failClosed` setting converts that error into JSON-RPC error -32603.
-- **Cedar is the only place access is decided.** The configuration check refuses
-  agentgateway's own MCP rules (`mcpAuthorization` and `expression` processors), and no
-  telemetry expression may read tool arguments or results. The companion service records the
+- **Cedar is the only place access is decided.** Do not configure agentgateway's own MCP rules
+  (`mcpAuthorization` and `expression` processors), and no telemetry expression may read tool
+  arguments or results. The companion service records the
   caller, server, tool, and decision, never arguments or results.
 
 
@@ -565,11 +563,10 @@ end in `companion::mcp`, which runs one server of each kind):
 - **Stored key** for an external server that accepts only a bearer token or API key: the
   target's `backendAuth.key` reads it from a file, which the deployment mounts from its secret
   store. agentgateway removes the caller's token before forwarding, sends the key only to that
-  server, and never logs it. The configuration check refuses a key written into the file (whose
-  approved copy any local user can read) or computed from the request, and refuses a target
-  sent a stored key unless it is reached over HTTPS (`https://` or `backendTLS`) without
-  skipping certificate checks.
-- **Never forward the caller's token.** agentgateway removes the token before forwarding. The configuration checker rejects `backendAuth.passthrough`, token retention, and expressions that copy the entire `jwt` object or its raw token. The exceptions are the fixed companion identity metadata and the verified exchange subject. The credential check allows the companion's fixed `claims` and `tokenType` expressions and requires a remote processor at the companion address. The checker accepts MCP settings only on a dedicated listener. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations) explains the issuer, endpoint, and audience checks.
+  server, and never logs it. Never write a key into the configuration file (which any local
+  user can read) or compute it from the request, and send a stored key only to a target reached
+  over HTTPS (`https://` or `backendTLS`) without skipping certificate checks.
+- **Never forward the caller's token.** agentgateway removes the token before forwarding. Do not configure `backendAuth.passthrough`, token retention, or expressions that copy the entire `jwt` object or its raw token. The exceptions are the fixed companion identity metadata and the verified exchange subject. Put MCP settings only on a dedicated listener. The [configuration guide](../examples/agentgateway/README.md#token-exchange-destinations) explains the issuer, endpoint, and audience settings.
 
 A server with a stored key cannot tell callers apart, so Cedar decides every call to it as to any
 server (refusing any call no policy permits), and the audit log records the caller of each call.
@@ -646,8 +643,8 @@ noisy. Moving the check to the listener costs nothing measurable.
 **Limits.**
 
 - **Request body limits.** With multipart authorization enabled, `maxRequestBytes` must match the single gateway body limit, at most 16 MiB. The gateway holds the body before choosing a route only up to
-  `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB, and the
-  configuration check requires it to be written out). A larger body is left out of
+  `frontendPolicies.http.maxBufferSize` (2 MiB by default; the example sets 16 MiB and writes it
+  out). A larger body is left out of
   `request.body` in CEL, which marks the body as too large. The gateway refuses oversized
   uploads without forwarding a partial body. The tests for oversized JSON requests check for 413 before dispatch
   (`model_groups::bodies_over_the_buffer_limit_are_refused_with_413`,
@@ -745,34 +742,33 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   check (same tests). Serving it would take a prefix route to the companion service and a
   single-model variant of the model list; the list already tells a client which models it may
   use, so this is left until a client needs it.
-- **MCP and agent-to-agent (A2A).** The model listener refuses both protocols. The dedicated MCP listener accepts only the checked route. Cedar controls tool access through the companion service. The checker rejects agentgateway's own MCP authorization rules and expression processors. Logging, tracing, and metrics expressions must never read tool arguments, results, or request and response bodies.
-- **Backends other than checked model servers.** On the model listener the configuration check allows only `ai`
+- **MCP and agent-to-agent (A2A).** The model listener refuses both protocols. The dedicated MCP listener accepts only its one route. Cedar controls tool access through the companion service. Do not configure agentgateway's own MCP authorization rules or expression processors. Logging, tracing, and metrics expressions must never read tool arguments, results, or request and response bodies.
+- **Backends other than checked model servers.** On the model listener, configure only `ai`
   backends whose every server has a server check, and a plain `host` backend only to the
-  companion service. It refuses dynamic backends (whose target comes from the request; advisory
+  companion service. Do not configure dynamic backends (whose target comes from the request; advisory
   GHSA-8qfj-9cv9-8898 let such a route reach loopback addresses in 1.7.0), the `internal` backend
   that serves agentgateway's admin interface, named backends and services, `requestMirror` (a
   copy of each request to an unchecked backend), TCP and TLS gateways, separate `listeners`, and
-  the sections that add any of these, such as `tcpRoutes`, `llm`, `backends`, and `ui`
-  (`gateway-config-check` unit tests).
+  the sections that add any of these, such as `tcpRoutes`, `llm`, `backends`, and `ui`. Nothing
+  checks this; it is a rule for reviewing configuration changes.
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
   service reserves WebSocket for its [realtime relay](../crates/companion/README.md#realtime-sessions). Other paths refuse upgrades with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
-- **Unsafe settings.** The configuration check refuses a missing body size limit
+- **Unsafe settings.** Never configure a missing body size limit
   (`frontendPolicies.http.maxBufferSize`) or a gateway check model entry other than the one that
   marks a body over it, a server check whose model entry is not agentgateway's own reading of
   the model (`llm.requestModel`, or the KServe path), a failure mode that allows requests, a
   decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
   default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
   `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity
-  metadata that does not come from agentgateway's own verification (`gateway-config-check` unit
-  tests; `compose::the_configuration_check_refuses_each_forbidden_setting_by_name`). The Compose
-  stack runs the check before agentgateway starts and never starts the gateway with a refused file
-  (`compose::` stack test).
+  metadata that does not come from agentgateway's own verification. Nothing checks these
+  settings; review every configuration change against them. A left-out `failureMode` refuses
+  requests (`ext_authz_failure::` behaviour tests).
 - **agentgateway's admin interface** (port 15000), which has no sign-in and can change keys,
-  budgets, and models. It listens on the container's loopback address only, the configuration
-  check refuses any other address, the port is not published, and a model server on the gateway's
+  budgets, and models. It listens on the container's loopback address only, the port is not
+  published, and a model server on the gateway's
   network cannot reach it (`compose::` stack test). If it is ever exposed, put sign-in in front of
   it.
 
@@ -800,12 +796,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   done. Every request still needs a verified token with an admin or viewer claim: a request
   without one from another container gets 401 (`compose::admin` stack test). Keep the admin
   port off networks shared with anything not trusted to try tokens against it.
-- **Changing the configuration agentgateway loads without the check.** In the Compose stack,
-  agentgateway loads only a copy of its configuration file that the configuration check approved,
-  from a volume it mounts read-only (see `compose.yaml`), so an edit to the file on the host
-  reaches it only through the check. Anyone who can write to that volume, which needs Docker
-  access on the host, can still change what agentgateway loads; so can a deployment that mounts
-  the file agentgateway loads directly.
+- **Changing the configuration agentgateway loads.** agentgateway loads its configuration file
+  directly, mounted read-only, and may reload it when it is written in place (if file-change
+  notifications reach the container), so an edit can take effect before anyone restarts it. Anyone who can write that file on the host can change what
+  agentgateway enforces, so keep it under version control and review every change.
 - **The demo identity provider** (Keycloak, published on 127.0.0.1 for the demo sign-in) is not a
   path to a model, but its admin console can change which roles and teams a user's token claims.
   Its demo administrator password must be replaced outside local testing.

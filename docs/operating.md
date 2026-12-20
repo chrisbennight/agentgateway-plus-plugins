@@ -39,21 +39,29 @@ companion prices those requests locally.
 
 ## Applying gateway changes
 
-The [configuration checker](../crates/gateway-config-check/src/lib.rs) checks access settings and
-the [price list](../examples/companion/prices.toml). The gateway loads only the copy it approves.
-When you change providers, update the
-[trusted token endpoints](../examples/agentgateway/README.md#token-exchange-destinations) in the
-Compose checker command before restarting. To apply a gateway edit, run both commands together so
-a failed check prevents the restart.
+agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so
+review every change against the
+[rules for editing it](../examples/agentgateway/README.md#rules-for-editing-this-file): every route
+keeps the companion's checks, and a failed check refuses the request. Keep the token prices in the
+gateway file equal to the [price list](../examples/companion/prices.toml) by hand: nothing compares
+them, and the companion charges the cost agentgateway reports.
+
+agentgateway watches the file and can reload it within seconds when it is written in place, so a
+half-finished edit saved to the mounted file can take effect at once. Prepare the change in another
+file and copy it over in one step. Whether the reload happens depends on file-change notifications
+reaching the container, which some setups (Colima's default mounts, for example) do not deliver,
+and an editor that replaces the file instead of writing it leaves the container on the old file.
+To be sure an edit is in use, restart agentgateway after copying it. That is enough only when
+the edit leaves prices, model groups and every other companion setting unchanged. Any change that
+touches them (a price, a model or group added, renamed or removed) needs the whole stack stopped,
+the files edited, and the stack started again, because the companion reads them only when it
+starts; see [the companion's price notes](../crates/companion/README.md#prices). That is an
+outage: every model request is refused while the companion is down. For an edit to agentgateway's
+file alone:
 
 ```sh
-docker compose run --rm gateway-config-check &&
-  docker compose restart agentgateway
+docker compose restart agentgateway
 ```
-
-A failed check removes the approved copy. A running gateway keeps its previous configuration, but
-cannot restart until a check succeeds. Restarting alone skips validation and loads the last
-approved copy if present.
 
 ## Changing access rules
 

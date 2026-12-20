@@ -6,14 +6,14 @@
 # Each token price replaces agentgateway's built-in price for that provider and model. It reaches
 # agentgateway as a `config.modelCatalog` entry in examples/agentgateway/config.yaml, which must
 # hold exactly the token prices below (each with tiers that replace agentgateway's built-in price
-# tiers, so only these rates apply): the configuration check refuses to let agentgateway start
-# otherwise, and names each entry that differs. The companion service reads this file too
+# tiers, so only these rates apply). The companion service reads this file too
 # (examples/companion/companion.toml, `[prices]`): it records the file's version with every
 # decision and charge, charges the prices per request of KServe inference calls itself, and
 # refuses models missing the required kind of price from the first request.
 #
-# To change a price: edit this file and the agentgateway configuration's `modelCatalog`, then
-# stop and start the stack, so the check runs and the companion service reads the new version.
+# To change a price: stop the stack first, then edit this file and the agentgateway
+# configuration's `modelCatalog`, then start it again. agentgateway may reload its file while it
+# runs, so an edit made while the stack runs could be charged under the old price version.
 
 [tokens.custom.general-chat]
 input = "0.15"

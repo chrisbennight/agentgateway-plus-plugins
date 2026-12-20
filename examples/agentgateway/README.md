@@ -116,62 +116,69 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` without rewriting either path. Keep the admin interface private.
 
-To check the example, copy [companion.toml](../companion/companion.toml) to `companion-mcp.toml` in the repository root. Uncomment the three lines from `# mcp_resource` through `# issuer` under `[sign_in]`. This enables the MCP URL and its example issuer without changing the model or admin audiences.
+Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients rely on its 401 challenge to find the sign-in metadata, and `optional` mode would skip it. Run the companion with a copy of [companion.toml](../companion/companion.toml) in which the three lines from `# mcp_resource` through `# issuer` under `[sign_in]` are uncommented. This enables the MCP URL and its example issuer without changing the model or admin audiences. List each model audience other than the model resource under the matching issuer in `sign_in.issuers`, and set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
 
-```sh
-cargo run --locked -p gateway-config-check -- \
-  --companion-config companion-mcp.toml --internal-mcp-target docs \
-  --token-endpoint https://identity.example.test https://identity.example.test/token \
-  --output approved-mcp.yaml examples/agentgateway/mcp.yaml
-```
-
-Run the companion with that same TOML file. Pass the same `--companion-config` flag when checking the model gateway so exchanges on either listener exclude all three APIs and their issuer-specific aliases. Start the MCP gateway only with the approved copy after a successful check.
-
-When checking both listeners, list each model audience other than the model resource under the matching issuer in `sign_in.issuers`. Set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
-
-For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Other local users can read the approved configuration. The checker refuses `client_secret`, `client_assertion` and `actor_token` in `additionalParams` before publishing the file. This exchange profile uses no separate actor token. The pinned gateway accepts expressions in `additionalParams` and has no file source for an actor token there.
+For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Targets default to external. Pass `--internal-mcp-target NAME` once for each trusted internal server allowed to use HTTP for exchanged tokens. External servers and any server receiving a stored key require verified HTTPS. Give each target a unique name using lowercase letters, digits, dots, or hyphens. Keep the default tool prefixes. The checker supports one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, one route with the exact paths above, the [stateless transport rule](mcp-transport.cel), and the companion as its only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
 
-Clients must use protocol `2026-07-28` without sessions. The example advertises that version in the protected resource metadata. Omit `config.session.key` or set it to `disabled` on the dedicated listener. The pinned gateway does not initialize older upstream servers that require sessions on this route. Use Streamable HTTP servers that accept stateless discovery and calls. The `cedar_decides_every_mcp_tool_call_through_the_companion` integration test runs the checked example against a local test issuer and two local servers. It verifies exchange and stored-key delivery, approvals, Cedar decisions, refusal when the companion stops, and matching admin history.
+The MCP route keeps these settings, which the companion's checks depend on:
 
-## How it is checked
+- No `mcpAuthorization`, and no route policies other than `mcpAuthentication`, the transport rule and `mcpGuardrails`.
+- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt` and the `tokenType` expression, sends `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
+- `mcpAuthentication.audiences` holds only the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`; it sets no `provider` or `clientId`, and `resourceMetadata.authorizationServers` names only the issuer.
+- The backend uses `statefulMode: stateless`, and each target has exactly one `backendAuth`: a token exchange or a stored key read from a file.
 
-The configuration check in [`crates/gateway-config-check`](../../crates/gateway-config-check/src/lib.rs)
-reads this file without the network or the secret file, and refuses settings that would weaken the
-checks: a missing gateway or server check, a check that does not call the companion service's
-check address (`companion:9000` unless `--companion-check HOST:PORT` gives another), a failure mode
-other than `deny`, a decision cache, no `jwtAuth` or one not in `optional` mode or not reading
-`Authorization: Bearer`, an `apiKey` not in `optional` mode or not reading a header of its own, no
-written-out `frontendPolicies.http.maxBufferSize` or a gateway check model entry other than the one
-that marks a body over it, an admin address
-that is not loopback, MCP or A2A settings on model listeners,
-agentgateway's own MCP access rules and any logging, tracing, or metrics expression that reads an
-MCP tool call's arguments or result (or the request or response body), environment
-references such as `${NAME}`, which agentgateway would replace before reading the file, and
-forwarding the caller's own token (`backendAuth.passthrough`), or a stored key not read from a
-file (or sent to an MCP server without verified HTTPS). Given our price list (`--prices FILE`), it also
-refuses a `config.modelCatalog` that does not hold exactly the list's token prices, naming each
-entry that differs, so the prices agentgateway charges are the list's. The Compose stack
-([`compose.yaml`](../../compose.yaml)) runs it before agentgateway, which does not start if it
-fails. Given `--output FILE`, the check writes the bytes it read, unchanged, to `FILE` once every
-rule passes (to a temporary file first, then renamed into place, so a reader never sees part of
-it), and removes any earlier copy there before it starts checking, so a refused file leaves no
-copy at all. Runs that write the same `FILE` take turns (each holds a lock on `.NAME.lock` next to
-it for the whole run), so an approval cannot land after a later refusal. Writing a copy is
-supported on Unix only. The stack writes that copy into a volume and agentgateway loads it, mounted read-only,
-instead of this file: an edit to this file made while the stack runs reaches agentgateway only
-once the check has run again and passed it, as described in
-[Operating the stack](../../docs/operating.md#applying-gateway-changes). Run it by hand with
+Clients must use protocol `2026-07-28` without sessions. The example advertises that version in the protected resource metadata. Omit `config.session.key` or set it to `disabled` on the dedicated listener. The pinned gateway does not initialize older upstream servers that require sessions on this route. Use Streamable HTTP servers that accept stateless discovery and calls. The `cedar_decides_every_mcp_tool_call_through_the_companion` integration test runs the example against a local test issuer and two local servers. It verifies exchange and stored-key delivery, approvals, Cedar decisions, refusal when the companion stops, and matching admin history.
 
-```sh
-cargo run -p gateway-config-check -- \
-  --token-endpoint http://keycloak:8080/realms/agw-plus \
-    http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token \
-  --prices examples/companion/prices.toml examples/agentgateway/config.yaml
-```
+## Rules for editing this file
+
+Nothing checks this file before agentgateway loads it, so review every edit against these rules.
+Each keeps a request from getting around the companion service's checks:
+
+- Every gateway and model server keeps its check, sent to the companion service's check address
+  (`companion:9000`), with no decision cache, `failureMode` left out or set to `deny`, and an
+  explicit `requestTimeout` so a slow companion gets the request refused quickly.
+- `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
+  `optional` mode and reads a header of its own.
+- `frontendPolicies.http.maxBufferSize` stays written out, so the gateway check sees each body it
+  needs.
+- The admin address stays on loopback.
+- Model listeners carry no MCP or A2A settings, and no logging, tracing, or metrics expression
+  reads a tool call's arguments or result, or a request or response body.
+- The caller's own token is never forwarded (`backendAuth.passthrough`), and a stored key is read
+  from a file and sent to an MCP server only over verified HTTPS.
+- Each check's `context` is exactly `{check: gateway}` on a gateway check or `{server: <label>}`
+  on a server check; otherwise a server check can be taken for a gateway check, which skips
+  budgets.
+- Check metadata holds only the model entry and `agw-plus-token`, `agw-plus-token-type` and
+  `agw-plus-key`, taken from agentgateway's own verification. The gateway check's model entry is
+  the `bodyTooLarge` expression; a server check's is `llm.requestModel` (or the KServe path), never
+  the routed group header.
+- The gateway check's model entry also passes the image options (`size`, `quality`, `n`) for
+  image generation and the `input` for speech, as the example does; without them those requests
+  are refused with 400.
+- The conditional upload check applies only to signed-in callers (`jwt != null || apiKey != null`)
+  sending a `multipart/form-data` body to `/v1/audio/transcriptions` or `/v1/images/edits`, as the
+  example's condition does; anonymous uploads must not reach the companion with their raw body.
+  It sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
+  (at most 16 MiB), `packAsBytes: true` and `allowPartialMessage: false`, uses the same protocol and policies (such as `requestTimeout`) as the fallback, and is
+  followed by an unconditional fallback check that sends no body.
+- Model listeners use only `ai` backends and a plain `host` backend to the companion: no
+  `dynamic` or `internal` backends, named backends or services, `requestMirror`, gateway
+  `listeners`, TCP or TLS protocols, or top-level sections other than `config`,
+  `frontendPolicies`, `gateways` and `routes`.
+- `preserveToken` stays off on every `jwtAuth` and on `mcpAuthentication`.
+- The model gateway's `jwtAuth.audiences` is written out, non-empty, and limited to the companion's
+  `model_resource` and its issuer aliases, so the gateway refuses exchanged tokens.
+- No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
+- `config.modelCatalog` holds exactly the price list's token prices, each with the tiers that
+  replace agentgateway's built-in ones. Nothing compares them: the companion service charges the
+  cost agentgateway reports.
+
+## How it is tested
 
 The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_requests` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) starts the pinned image with
@@ -189,14 +196,12 @@ key got 401.
 
 ## Token exchange destinations
 
-For each issuer that uses token exchange, pass `--token-endpoint ISSUER URL` to the checker. Copy the exact issuer and token endpoint from the provider's discovery document. Store this public pair in your deployment settings, separate from the gateway file, because the gateway and companion settings alone do not establish which endpoint an issuer trusts. The checker runs offline, so startup does not depend on discovery. Compose supplies the example pair. If you change providers, update the checker command in Compose and the corresponding gateway settings together. Omit this option when no route exchanges tokens.
+Send each exchange to the issuer's exact token endpoint, copied from the provider's discovery document. The endpoint must be the right one for every issuer whose tokens can reach the route: for a top-level route shared by several gateways, every issuer of every gateway; for a route local to one gateway, that gateway's issuers. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network.
 
-Each exchange must match the approved endpoint for every issuer that can serve the route. Shared routes check all gateways, while local routes check their own gateway. Issuer paths may contain percent escapes. Use the approved host, port, and exact path. Set `host` to an HTTPS origin, or use `host:port` with `policies.backendTLS`. Custom certificate roots are allowed, as long as certificate and hostname verification stay enabled. The local example uses HTTP on its private network. The checker only verifies direct destinations and cannot resolve service or backend references.
+Use only `backendTLS`, `http`, and `tcp` connection policies on an exchange: a policy that rewrites the request, adds another authentication step, or routes through a tunnel changes where the caller's token goes. If you set `backendTLS.hostname` or `subjectAltNames`, each name must match the endpoint host.
 
-Use only `backendTLS`, `http`, and `tcp` connection policies on an exchange. The checker cannot verify a direct exchange if a policy rewrites the request, adds another authentication step, or routes through a tunnel. If you set `backendTLS.hostname` or `subjectAltNames`, each name must match the approved endpoint host. The checker does not support `spiffe` because it has no mapping from an approved host to a workload identity.
+Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer, and outside the companion's admin URL and its issuer-specific admin audiences (`admin.resource` and `audiences` under `admin.issuers`): a token issued for one of those would satisfy the admin interface's audience check. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides and `grant_type` out of `additionalParams`. Other provider parameters can stay.
 
-Set `subjectToken.source.expression` to `jwt.rawToken.unredacted()`, and request a single upstream audience outside the sign-in audiences of every gateway that trusts the same issuer. Because a resource URI alone cannot establish which audience a provider will issue, leave `resources` empty and keep subject and target overrides out of `additionalParams`. Other provider parameters can stay. The checker validates the request, while the provider controls the issued token.
+Route-level `jwtAuth` can stay if it preserves the verified identity for exchange: each of its providers uses an issuer the gateway's sign-in also accepts, sets a non-empty `audiences` list that excludes the exchange target, is not in `permissive` mode, and does not override where the token is read from. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. Use full token access only for the exchange subject and the companion's identity metadata.
 
-Route-level `jwtAuth` can stay if it preserves the verified identity for exchange. Leave `preserveToken` off, and read individual claims such as `jwt.sub`. The checker inspects known expression fields for the pinned gateway version and reserves full token access for the verified exchange subject and fixed companion identity metadata. This text check does not evaluate expressions or prove what arbitrary code will do.
-
-For optional sign-in, use `jwt != null` or `null != jwt`. For a fixed claim, use a name like `jwt['team-id']` or `jwt['https://example.org/team']`. The checker rejects computed and escaped keys because it cannot verify their names without evaluating them.
+For optional sign-in, use `jwt != null` or `null != jwt`. For a fixed claim, use a name like `jwt['team-id']` or `jwt['https://example.org/team']`.

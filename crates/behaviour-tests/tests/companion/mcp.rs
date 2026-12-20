@@ -7,7 +7,7 @@ mod tls;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TOKEN_PATH, TokenIssuer};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use companion::admin::store::{decide_tool, pending_tools};
 use companion::mcp::REFUSED;
@@ -136,14 +136,6 @@ impl Slice {
             .replace("http://docs:8080/mcp", &docs.url_from_gateway())
             .replace("https://tickets.example.test/mcp", &tls.url);
         let tickets_key = random_hex();
-        let problems = gateway_config_check::check_deployment(
-            &config,
-            &check,
-            &[(issuer.issuer(), format!("{}{TOKEN_PATH}", issuer.issuer()))],
-            Some(&sign_in),
-            &["docs".to_owned()],
-        );
-        assert!(problems.is_empty(), "{problems:?}");
         let gateway = Gateway::start_with_text(
             &config,
             &[

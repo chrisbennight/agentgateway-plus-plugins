@@ -33,8 +33,8 @@ kind = "cedar"
 url = "http://cedar-pdp:8180"
 timeout_ms = 150
 
-# Our price list (examples/companion/prices.toml, mounted here by compose.yaml): the file
-# agentgateway's prices are checked against. Its version is recorded with every decision in the
+# Our price list (examples/companion/prices.toml, mounted here by compose.yaml), whose token
+# prices agentgateway's configuration must repeat by hand; nothing compares them. Its version is recorded with every decision in the
 # audit log and every charge, and the service charges KServe inference calls the list's price
 # per request. Both checks refuse models missing the required rate from the first request.
 # Remove the old strict setting when upgrading.

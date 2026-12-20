@@ -46,7 +46,6 @@ tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-
 tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "gzip"] }
 
 [dev-dependencies]
-gateway-config-check = { path = "../gateway-config-check" }
 # The test server presents a fresh certificate. Only its public certificate goes to the gateway.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -60,8 +59,7 @@ hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"
 # SHA-256, to write test API keys in the hashed form agentgateway accepts. Already in the lockfile
 # through the RSA and token crates.
 sha2 = "0.11.3"
-# Reads compose.yaml, to compare its agentgateway image with deploy/agentgateway.image. Already in
-# the lockfile through the configuration check.
+# Reads compose.yaml, to compare its agentgateway image with deploy/agentgateway.image.
 yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [lints]

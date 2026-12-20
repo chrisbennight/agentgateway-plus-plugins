@@ -1,5 +1,5 @@
 //! The project's own price list: a TOML file kept under version control, read by the companion
-//! service and by the agentgateway configuration check.
+//! service.
 //!
 //! ```toml
 //! # US dollars per million tokens, written as decimal text, keyed by provider and model name.
@@ -16,10 +16,11 @@
 //! **Token and audio prices** (`[tokens.<provider>.<model>]`) are prices agentgateway applies. The provider
 //! is the name agentgateway looks prices up under: `custom` for a `custom` provider, `openai` for
 //! `openAI`, and so on. Each entry must be copied into the agentgateway configuration as a
-//! `config.modelCatalog` entry for that provider and model; the configuration check
-//! (`crates/gateway-config-check`) refuses a configuration whose `modelCatalog` does not hold
-//! exactly these entries. agentgateway then reports costs at these prices, so the cost it reports
-//! and its cost metric already use them.
+//! `config.modelCatalog` entry for that provider and model, so the cost agentgateway reports and
+//! its cost metric use the same prices. Nothing checks the copy, and the companion service
+//! charges the cost agentgateway reports, so a copied price that differs is charged as copied.
+//! The catalog spells the rates `input`, `output`, `cacheRead`, `cacheWrite`, `reasoning`, and
+//! `perAudioMinute`.
 //!
 //! An entry must give `input` and `output` (write `"0"` for a model that has no output tokens,
 //! such as an embedding model). `cache_read`, `cache_write`, and `reasoning` are optional, and so
@@ -43,8 +44,8 @@
 //! or for a service tier such as `priority`; 326 of the 1,141 built-in models in 1.8.1 have
 //! some) unless the entry replaces them. So each entry in agentgateway's configuration also
 //! carries one tier with empty rates for any service tier and one for each of
-//! [`SERVICE_TIERS`], which replace the built-in tiers and change no rate; the configuration
-//! check requires them. The price list itself has no tiers: a model is charged its list rates
+//! [`SERVICE_TIERS`], which replace the built-in tiers and change no rate. The price list itself
+//! has no tiers: a model is charged its list rates
 //! whatever the context length or service tier.
 //!
 //! **Images** use dollars per image. For example, in a table named
@@ -61,8 +62,8 @@
 //!
 //! **Prices per request** (`[inference.<model>]`) are for KServe inference calls, which carry no
 //! token counts, so agentgateway reports no cost for them. The companion service charges these
-//! itself, once for every inference call a model server answered successfully. The configuration
-//! check does not copy them into agentgateway.
+//! itself, once for every inference call a model server answered successfully. They are not
+//! copied into agentgateway.
 //!
 //! ```toml
 //! # US dollars per inference call, written as decimal text.
@@ -220,25 +221,6 @@ impl RateKind {
             Self::Reasoning => "reasoning",
             Self::AudioMinute => "per_audio_minute",
         }
-    }
-
-    /// The name of the same rate in agentgateway's `modelCatalog` (`rates`).
-    pub fn catalog_name(self) -> &'static str {
-        match self {
-            Self::Input => "input",
-            Self::Output => "output",
-            Self::CacheRead => "cacheRead",
-            Self::CacheWrite => "cacheWrite",
-            Self::Reasoning => "reasoning",
-            Self::AudioMinute => "perAudioMinute",
-        }
-    }
-
-    /// The kind whose agentgateway name is `name`.
-    pub fn from_catalog_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.catalog_name() == name)
     }
 }
 
@@ -790,7 +772,7 @@ mod tests {
             list.models().collect::<Vec<_>>(),
             ["fraud-detector", "general-chat", "gpt-4.1"]
         );
-        // Token prices alone are what the configuration check copies into agentgateway.
+        // Token prices alone are what agentgateway's configuration copies.
         assert_eq!(list.tokens().len(), 2);
     }
 
@@ -853,15 +835,5 @@ mod tests {
                 .to_string();
             assert!(error.contains(expected), "{text}: {error}");
         }
-    }
-
-    #[test]
-    fn catalog_names_match_agentgateways() {
-        assert_eq!(RateKind::CacheRead.catalog_name(), "cacheRead");
-        assert_eq!(
-            RateKind::from_catalog_name("cacheWrite"),
-            Some(RateKind::CacheWrite)
-        );
-        assert_eq!(RateKind::from_catalog_name("cache_write"), None);
     }
 }

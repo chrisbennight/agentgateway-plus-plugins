@@ -413,7 +413,6 @@ mcpGuardrails:
 
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
-The configuration checker accepts the [dedicated MCP listener](../../examples/agentgateway/mcp.yaml) when it uses the companion's Cedar policy.
 
 ### Review MCP tool definitions
 
@@ -548,25 +547,26 @@ format is described in [`crates/price-list`](../price-list/src/lib.rs)) holds to
 by provider and model name, and prices per request of KServe models (`[inference.<model>]
 per_request = "..."`, in dollars per inference call). agentgateway applies the token prices: each
 entry is copied into its configuration's `config.modelCatalog`, with tiers that replace
-agentgateway's built-in price tiers so only our rates apply, and the configuration check refuses
-a configuration whose prices or tiers differ. The service charges the prices per request itself
+agentgateway's built-in price tiers so only our rates apply. Nothing checks the copy, and the
+service charges the cost agentgateway reports, so keep the two equal by hand. The service charges the prices per request itself
 (see [Cost reports](#cost-reports)). The service reads the file named by `[prices] file` at
 startup ([`src/prices.rs`](src/prices.rs)):
 
 - **Version.** When a price list is configured, every audit record and charge identifies it by the file's SHA-256 digest (`price_version`).
 - **Missing prices.** For standard token-billed calls, a report with token counts and no cost identifies an unpriced model. Image calls also require evidence of a provider mismatch, as described below. The companion writes the model, request, and price version to `unpriced_models`, logs an error, increments `companion_unpriced_model_reports_total`, and refuses later calls with 403 (`model_not_priced`) at both checks. Every instance reads the table once a second. Only requests checked under the current price list can trigger a refusal. A report from an earlier list is logged and counted without blocking the model.
 - **Each refusal applies to a single price kind** (`unpriced_models.price_kind`). The service records `tokens` when token counts arrive without a cost, and `per_request` when a successful KServe call has no per-request rate. Images use a separate `images` refusal when the report identifies a provider with no applicable rate.
-- **Lifting a refusal.** Add the model's price to the price list and restart the service. A
+- **Lifting a refusal.** Stop agentgateway and the companion (Postgres keeps running), add the model's price, and start them again, as for any
+  price change (below), so agentgateway and the companion start on the same prices. A
   token-priced model goes in both the price list (`[tokens.<provider>.<model>]`) and agentgateway's
-  `modelCatalog`, and the configuration check must pass; a KServe model priced per request goes
-  in the price list only (`[inference.<model>]`), because the configuration check refuses a
-  `modelCatalog` entry the list does not have as a token price. At startup the service removes
+  `modelCatalog`; a KServe model priced per request goes in the price list only
+  (`[inference.<model>]`). At startup the service removes
   from `unpriced_models` every refusal whose kind of price the list now gives the model, if it
   was recorded under an earlier version of the list, and logs them. A refusal recorded under the version in force
   stays: that list already named the model, yet agentgateway had no price for it (for example,
-  the list names it under another provider than agentgateway looks it up under). Deleting a model's
-  rows (`DELETE FROM unpriced_models WHERE model = '...'`) also lifts its refusals, once each instance has
-  restarted; until then the instances that had read it keep refusing it.
+  the catalog in agentgateway's file is missing the entry, or names it under another provider).
+  After fixing the catalog, the refusal for that model and price kind stays after a restart until its row (`model` and `price_kind`) is deleted from `unpriced_models`. Delete only that row, so the model's other refusals
+  stay, and delete it before restarting: a running instance never drops a refusal it has read. Each instance stops refusing it once restarted; until then the instances that had read it
+  keep refusing it.
 - **Images** use `generate_image` for `/v1/images/generations` and `edit_image` for multipart `/v1/images/edits`. Add both actions to the Cedar schema on upgrade. In the price list, `[images.general-chat."1024x1024"]` with `standard = "0.04"` charges four cents per image. An image table requires an exact match for size and quality, with omitted values defaulting to `auto`. The gateway records these options and the requested count (default one). On success, the service applies the current rate to all requested images. Within one export, a reported cost with positive token counts takes precedence. If a custom exporter omits those counts, the local image rate still applies and the gateway cost can appear as a reconciliation shortfall. Without an image table, the model needs token prices. A positive cost is enough even without token counts, while a zero cost requires positive token counts. An incomplete report leaves the request uncharged. Only a report identifying an unpriced provider under the current list can disable later token-billed image requests. Across exports, the first committed charge stands.
 - **Speech** at `/v1/audio/speech` uses `per_character = "0.000015"` in `[speech.<model>]` for character-billed models. The service multiplies the recorded Unicode scalar count by the rate in effect when a successful report arrives.
 - **Transcription** at `/v1/audio/transcriptions` requires a multipart upload with one `model` field. Set `per_audio_minute` in each token entry for that model and `perAudioMinute` in the gateway catalog. Providers can have different rates. A positive reported cost takes precedence. When the cost is zero or missing, the service uses `gen_ai.usage.audio_seconds` and the current rate for `gen_ai.provider.name`. Without a matching provider, all listed rates for the model must agree. Missing duration or ambiguous pricing leaves the report uncharged and logs an error. Both audio paths refuse missing rates even without a price list. Local calculations must fit in a signed 64-bit count of nanodollars. The $10,000 ceiling applies only to raw provider costs. Failed requests are free, and duplicates cannot add a second charge.
@@ -578,8 +578,7 @@ startup ([`src/prices.rs`](src/prices.rs)):
   still checks reports for missing costs.
 - Models are matched by name alone, whatever their provider, because the checks see the model a
   request names, not the provider agentgateway prices it under.
-- To change prices: edit the price list and agentgateway's `modelCatalog`, then stop and start
-  the stack, so the configuration check runs and every instance reads the new version.
+- To change prices: stop the stack first, then edit the price list and agentgateway's `modelCatalog`, then start it again. agentgateway may reload its file while running, so an edit made while the stack runs could charge the new rate under the companion's old price version. The same applies to adding, renaming or removing a model or group.
 
 **Reconciliation** ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the

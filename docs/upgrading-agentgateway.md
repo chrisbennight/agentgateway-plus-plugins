@@ -59,8 +59,7 @@ Run each command from the repository root. `NEW` is the release tag being consid
    Look for:
    - "Breaking changes" and "Other behavior changes": compare each with the behaviours the design
      relies on ([design](design.md#agentgateway-behaviours-the-design-must-account-for) and
-     [what the behaviour tests cover](../crates/behaviour-tests/README.md#what-is-tested)) and the
-     rules of the [configuration check](../crates/gateway-config-check/src/lib.rs).
+     [what the behaviour tests cover](../crates/behaviour-tests/README.md#what-is-tested)).
    - Settings that restore the old behaviour (for example, 1.8.0 added
      `AGENTGATEWAY_BEDROCK_RUNTIME_CONVERSE=true` and documented the old
      `config.standardAttributes.user` expression). Where the project depends on the old
@@ -124,9 +123,6 @@ Run each command from the repository root. `NEW` is the release tag being consid
        --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
    ```
 
-   These include the configuration check refusing each forbidden setting by name, and agentgateway
-   refusing to start when the check fails.
-
    Then start the workflow `key-rotation.yml` by hand on the upgrade branch (Actions, "Weekly
    Keycloak key rotation test", Run workflow). It checks, in about half an hour, that the new
    release still picks up a signing key rotated at Keycloak without a restart.
@@ -140,26 +136,13 @@ Run each command from the repository root. `NEW` is the release tag being consid
    cargo test -p behaviour-tests --locked --test behaviour examples::
    ```
 
-   The configuration check must still accept the example:
-
-   ```sh
-   cargo run --locked -p gateway-config-check -- \
-     --token-endpoint http://keycloak:8080/realms/agw-plus \
-       http://keycloak:8080/realms/agw-plus/protocol/openid-connect/token \
-     examples/agentgateway/config.yaml
-   ```
-
 8. **Merge** only when every CI job passes on the pull request, including the release age, the
    signature check, the behaviour tests, and the end-to-end tests. Add a dated entry to
    [Upgrade record](#upgrade-record) and update the [watch list](#watch-list).
 
 ## What protects against a changed default
 
-- The [configuration check](../crates/gateway-config-check/src/lib.rs) refuses, by the setting's
-  path, any configuration that weakens the checks; its unit tests change each forbidden setting
-  and assert the refusal names it, and the end-to-end tests check a selection of them through the
-  Compose stack (the full list is in the unit tests).
-- Where the check accepts a setting being left out, it relies on agentgateway's default, and a
+- Where a configuration leaves a setting out, it relies on agentgateway's default, and a
   behaviour test pins that default: a left-out `failureMode` refuses requests
   (`ext_authz_failure::`), and a left-out `config.adminAddr` keeps the admin interface on the
   loopback address (`defaults::admin_interface_left_unset_listens_on_loopback_only`).
@@ -171,7 +154,7 @@ Upstream changes that would change this design. Check each on every upgrade.
 
 | What | Where | State on 2026-12-10 | What to do when it changes |
 |---|---|---|---|
-| Token introspection (RFC 7662), for opaque access tokens | [agentgateway pull request 3064](https://github.com/agentgateway/agentgateway/pull/3064) | Open | Sign-in only accepts JWT access tokens today. Once released, decide whether to support opaque tokens; the companion service's token type check and the configuration check would need to know the new setting. |
+| Token introspection (RFC 7662), for opaque access tokens | [agentgateway pull request 3064](https://github.com/agentgateway/agentgateway/pull/3064) | Open | Sign-in only accepts JWT access tokens today. Once released, decide whether to support opaque tokens; the companion service's token type check would need to know the new setting. |
 | Budget storage keyed by the key id instead of its hash | [agentgateway pull request 4284](https://github.com/agentgateway/agentgateway/pull/4284) | Merged on 2026-12-04, after 1.8.1, so expected in the next release | The project does not use agentgateway's budgets (the companion service keeps its own ledger), so no change is expected; confirm the release notes agree. |
 | One budget shared across several keys | [agentgateway pull request 4314](https://github.com/agentgateway/agentgateway/pull/4314) | Closed without merging | Its absence is one reason the companion service keeps its own ledger (see the design). If a successor lands, revisit that decision. |
 | A software bill of materials for the images, so vulnerability scanners can see their dependencies | [agentgateway issue 4287](https://github.com/agentgateway/agentgateway/issues/4287) | Open | Once images carry one, add an image scan to CI. |
