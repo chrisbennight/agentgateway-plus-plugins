@@ -19,7 +19,7 @@
   const link = (target,text) => `<a href="#/${esc(target)}">${esc(text)}</a>`;
   const person = (owner,id) => link('people/'+owner+'/'+encode(id),id);
   const reset = b => b.resets_at ? date(b.resets_at) : '—';
-  const period = b => b.length || b.period;
+  const period = b => b.length ? b.length+' from '+b.start : b.period;
   const reportPath = params => '/spending?' + new URLSearchParams(params);
 
   function requests(items) {
@@ -49,9 +49,18 @@
       item(prices.items.length,'proposals','Pending price proposals');
       item(tools.items.length,'reviews','Pending tool reviews');
       item(health.price_sources.some(s=>s.standing==='failing'),'sources','Failing price sources');
-      item(health.instances.some(i=>i.reconciliation?.alert),'health','Missing usage reports');
+      item(health.instances.some(i=>i.reconciliation?.alert),'health','Usage report discrepancy');
     }
     return me.roles.some(r=>read.includes(r)) ? `<section class="panel section-gap"><div class="panel-head"><h2>Needs attention</h2></div>${alerts.length ? '<ul>'+alerts.join('')+'</ul>' : '<p>No outstanding items.</p>'}</section>` : '';
+  }
+
+  function certificate(cost,requests,models,label) {
+    const figure = (name,value,note) => `<div><p class="figure-label">${name}</p><p class="figure ${value.length>10?'sm':'md'}">${value}</p><p class="figure-note">${note}</p></div>`;
+    return `<section class="certificate" aria-label="Spending summary">
+      ${figure('Spent this month',money(cost),'Through the latest usage report')}
+      ${figure('Requests',count(requests),'With recorded usage this month')}
+      ${figure('Models',count(models),label)}
+    </section>`;
   }
 
   register({path:'overview', title:'Overview', icon:'layout-dashboard', group:'Spending', roles:spending,
@@ -66,12 +75,24 @@
         return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?by='+dimension,'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
       }
       return pageHeader('Overview','This month so far') +
-        `<section class="panel"><div class="panel-head"><h2>Monthly spending</h2></div><strong class="total">${money(models.reduce((sum,m)=>sum+Number(m.cost),0))}</strong> · ${count(models.reduce((n,m)=>n+m.requests,0))} requests</section>
-        <div class="grid cols-2 section-gap">${panel(people,by)}${panel(models,'model')}</div>` + alerts;
+        certificate(models.reduce((sum,m)=>sum+Number(m.cost),0),
+          models.reduce((n,m)=>n+m.requests,0),models.filter(m=>m.model).length,'Used this month') +
+        `<div class="grid cols-2 section-gap">${panel(people,by)}${panel(models,'model')}</div>` + alerts;
     }});
 
+  async function charged(query) {
+    const page = await api('/spending/requests?' + query);
+    const next = new URLSearchParams(query);
+    next.set('before',page.next_before);
+    return pageHeader('Charged requests',`${date(query.get('from'))} to ${date(query.get('to'))} (exclusive)`) +
+      table('Usage behind this figure',['Started','User','Team','Model','Request','Cost'],
+        page.items.map(r=>[date(r.started_at),esc(r.user),esc(r.team),esc(r.model),esc(r.request_id),amount(r.cost)])) +
+      (page.next_before ? link('spending/requests?'+next,'Older requests') : '');
+  }
+
   register({path:'spending',title:'Spending',icon:'chart-column',group:'Spending',roles:spending,
-    async render({query}) {
+    async render({query,parts}) {
+      if (parts[0]==='requests') return charged(query);
       const calendar = await api('/spending/months');
       const months = calendar.items.map(m=>m.from.slice(0,7));
       const month = query.get('month') || months[0];
@@ -84,25 +105,47 @@
       if (range.to) params.to = range.to;
       const filters = dimensions.filter(d=>query.has(d));
       for (const d of filters) params[d] = query.get(d);
-      const rows = await all(reportPath({...params,limit:500}));
+      // Finer intervals may cover only the retained part of the selected month.
+      // Use the measured bounds for the label, continuation pages and CSV alike.
+      const page = {...params,limit:100};
+      if (query.has('after')) {
+        page.after = query.get('after');
+        page.from = query.get('from');
+        page.to = query.get('to');
+      }
+      const first = await api(reportPath(page));
+      params.from = first.from;
+      params.to = first.to;
+      const next = new URLSearchParams({...params,month,after:first.next_after});
+      const csv = values => '/api/v1/spending/export?'+esc(new URLSearchParams(values));
       const controls = `<form class="filters" id="report">
         ${select('month','Month',months,month)}${select('period','Intervals',['month','week','day','hour'],period)}
         ${select('by','Group by',dimensions,by)}
         <button class="btn primary">Apply</button>${link('spending','Clear filters')}</form>`;
       const drill = r => {
-        if (r[by]==null) return 'Unknown';
-        const next = new URLSearchParams(query);
-        next.set(by,r[by]);
-        next.set('by',by==='model'?'route':'model');
-        return link('spending?'+next,r[by]);
+        if (!r.period_end) return 'Unavailable';
+        const from = Date.parse(first.from)>Date.parse(r.period_start)?first.from:r.period_start;
+        const to = Date.parse(first.to)<Date.parse(r.period_end)?first.to:r.period_end;
+        if (Date.parse(to)<=Date.parse(first.detail_from)) return 'Details expired';
+        const partial = Date.parse(from)<Date.parse(first.detail_from);
+        const selected = new URLSearchParams({from:partial?first.detail_from:from,to});
+        for (const d of filters) selected.set(d,params[d]);
+        if (r[by]==null) selected.set('missing',by);
+        else selected.set(by,r[by]);
+        return link('spending/requests?'+selected,partial?'Retained requests':'Requests');
       };
-      const html = pageHeader('Spending',`${date(range.from)} to ${range.to? date(range.to)+' (exclusive)' : 'now'} · ${esc(calendar.time_zone)}`,
-        `<a class="btn" download href="/api/v1/spending/export?${esc(new URLSearchParams(params))}">Export CSV</a>`) +
+      const html = pageHeader('Spending',`${date(first.from)} to ${date(first.to)} (exclusive) · ${esc(calendar.time_zone)}`,
+        `<a class="btn" download href="${csv(params)}">Export CSV</a>` +
+        (first.next_after || page.after ? `<a class="btn" download href="${csv({...page,...params})}">Export page</a>` : '')) +
         controls + filters.map(d=>`<p>${title(d)} · ${esc(params[d])}</p>`).join('') +
-        table('Spending by '+by,['Period start',title(by),'Requests','Cost'],rows.map(r=>[date(r.period_start),drill(r),count(r.requests),amount(r.cost)]));
+        `<p>Report total · ${amount(first.totals.cost)} · ${count(first.totals.requests)} requests</p>` +
+        table('Spending by '+by,['Period start',title(by),'Requests','Cost','Details'],
+          first.items.map(r=>[date(r.period_start),esc(r[by]??'Unknown'),count(r.requests),amount(r.cost),drill(r)])) +
+        (first.next_after ? link('spending?'+next,'Next page') : '');
       return {html, bind(root) {
         $('#report',root).onsubmit = event=>{
           event.preventDefault();
+          for (const key of ['after','from','to']) query.delete(key);
           for (const [key,value] of new FormData(event.currentTarget)) query.set(key,value);
           location.hash = '/spending?'+query;
         };
@@ -176,8 +219,26 @@
       const actions = (full(me)?'<a class="btn" download href="/api/v1/export">Export JSON</a>':'')+
         (editable?'<button class="btn" id="import">Import</button><button class="btn" id="new-default">New default</button><button class="btn primary" id="new-budget">New budget</button>':'');
       const html = pageHeader('Budgets','Closest to the limit first. Warnings begin at 80%.',actions)+
+        `<div class="filters" id="budget-filter"><label class="field">Owner ID<input class="input" type="search"></label>
+          ${select('owner','Owner',['all',...owners])}${select('period','Period',['all','hour','day','week','month','custom'])}
+          ${select('usage','Usage',['all','near limit','used up'])}</div>` +
         budgetTable(items,editable) + (full(me)?budgetTable(defaults,editable,true):memberTable(team));
       return {html,bind(root) {
+        const filters = $('#budget-filter',root);
+        filters.oninput = ()=>{
+          const term = $('input',filters).value.toLowerCase();
+          const [owner,unit,usage] = [...filters.querySelectorAll('select')].map(s=>s.value);
+          const panel = $('[aria-label="Current budgets"]',root);
+          let shown = 0;
+          panel.querySelectorAll('tbody tr').forEach((row,i)=>{
+            const b = items[i];
+            row.hidden = !b.owner_id.toLowerCase().includes(term) ||
+              (owner!=='all' && owner!==b.owner) || (unit!=='all' && unit!==b.period) ||
+              (usage==='used up' && !b.used_up) || (usage==='near limit' && percent(b)<80);
+            if (!row.hidden) shown++;
+          });
+          $('.sub',panel).textContent = count(shown)+' of '+count(items.length);
+        };
         if (!editable) return;
         $('#new-budget',root).onclick = ()=>addBudget(false);
         $('#new-default',root).onclick = ()=>addBudget(true);
@@ -254,8 +315,9 @@
       const [report,budgets,recent,models] = await Promise.all([
         api('/my/spending?period=month'),all('/my/budgets'),api('/my/requests'),api('/my/models')
       ]);
-      return pageHeader('My usage',`${amount(report.totals.cost)} spent this month · ${count(report.totals.requests)} requests`,
+      return pageHeader('My usage','This month so far',
         '<a class="btn" download href="/api/v1/my/spending/export?period=month&by=model">Export CSV</a>') +
+        certificate(report.totals.cost,report.totals.requests,models.data.length,'Available to you now') +
         budgetTable(budgets,false) + requests(recent.items) +
         table('Available models',['Model','Group','Current prices'],models.data.map(m=>[esc(m.id),esc(m.owned_by),prices(m.prices)]));
     }});

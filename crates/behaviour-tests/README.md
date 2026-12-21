@@ -486,7 +486,7 @@ The tests that start containers build every image of the stack, so they are igno
 normal run and have their own CI job:
 
 ```sh
-npm ci --prefix prototype/tools --ignore-scripts
+npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts
 cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
     --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
 ```

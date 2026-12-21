@@ -8,7 +8,7 @@
   let generation = 0;
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name, cls = 'icon') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
-  const money = (n, digits = Number(n) > 0 && Number(n) < 0.01 ? 9 : 2) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  const money = (n, digits = Number(n) > 0 && Number(n) < 0.01 ? 9 : 2) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: Math.min(2, digits), maximumFractionDigits: digits })}`;
   const count = (n) => Number(n).toLocaleString('en-US');
   // Shaped status lamps. The shape and the word carry the meaning; colour
   // repeats it. Copper "scheduled" is a calendar with a clock, crimson

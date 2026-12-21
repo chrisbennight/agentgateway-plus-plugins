@@ -634,6 +634,12 @@ fn dollars(nanos: i64) -> String {
 
 fn row_json(report: &Report, row: &Row, zone: &Zone) -> Value {
     let mut item = json!({"period_start": zone.show(row.period_start)});
+    // Calendar boundaries belong to the deployment's time zone. The browser
+    // cannot assume that a day is 24 hours, even within a single report.
+    let level = Period::from_parts(report.level, None, None).expect("a report level");
+    if let Ok(end) = level.end(row.period_start, zone) {
+        item["period_end"] = zone.show(end).into();
+    }
     for (dimension, value) in report.by.iter().zip(&row.values) {
         item[dimension.name()] = value.clone();
     }
@@ -754,6 +760,7 @@ async fn answer_report(
         "from": if report.from % MICROS == 0 { state.zone.show(report.from / MICROS) } else { parameters["from"].clone() },
         "to": parameters.get("to").cloned().unwrap_or_else(|| state.zone.show(report.to / MICROS)),
         "time_zone": state.zone.name(),
+        "detail_from": state.zone.show(super::now() - i64::from(state.retention.detail_days) * 86400),
         "by": report.by.iter().map(|dimension| dimension.name()).collect::<Vec<_>>(),
         "items": rows.iter().map(|row| row_json(&report, row, &state.zone)).collect::<Vec<_>>(),
         "totals": totals,
