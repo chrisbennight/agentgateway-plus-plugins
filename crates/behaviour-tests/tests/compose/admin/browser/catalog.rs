@@ -58,6 +58,13 @@ async fn add_rate(page: &Browser, stack: &Stack, provider: &IdentityProvider) {
     page.wait_for("current character rate", "return [...document.querySelectorAll('dialog[open] input')].some(input=>input.value==='0.001')",json!([])).await;
     page.type_into("//textarea[@id='evidence']", "Revised supplier quote")
         .await;
+    page.type_into("//input[@id='f-url']", "https://example.org/pricing")
+        .await;
+    page.script(
+        "document.querySelector('#f-read_at').value='2026-01-01T12:00';",
+        json!([]),
+    )
+    .await;
     page.type_into("//input[@id='f-amount-0']", "2.50").await;
     save(page).await;
     page.screen("admin-manual-proposal", "proposals", "Price proposals")
@@ -66,7 +73,9 @@ async fn add_rate(page: &Browser, stack: &Stack, provider: &IdentityProvider) {
         .await;
     page.contains("Revised supplier quote").await;
     page.contains("Another administrator").await;
-    page.contains("changed").await;
+    page.contains("2026-01-01 12:00:00 UTC").await;
+    page.find("//tr[td[text()='changed'] and td[text()='$2.50']]")
+        .await;
     let (status, _) = post(&gateway, "/v1/audio/speech", &dave, speech).await;
     assert_eq!(status, StatusCode::OK);
     sql_until(
@@ -175,16 +184,24 @@ pub(super) async fn check(page: &Browser, stack: &Stack, provider: &IdentityProv
     // both application and failure without contacting a provider.
     stack.sql("INSERT INTO price_sources(name,kind,provider,url,interval_seconds,next_run_at,last_failure_at,last_error)
        VALUES ('demo-list','openrouter','openrouter','https://example.org/list',3600,now()+interval '1 hour',now(),'Listing unavailable');
+       INSERT INTO provider_routes(model,server_label,upstream_provider,upstream_model)
+       VALUES ('general-chat','demo-router','openrouter','demo-chat');
+       INSERT INTO price_versions(route_id,effective_at,saved_at,set_by,set_by_kind,source_kind,source_url,source_read_at)
+       SELECT id,now()-interval '59 minutes',now()-interval '1 hour','demo-list','source','provider_list','https://example.org/list',now()-interval '1 hour'
+       FROM provider_routes WHERE model='general-chat' AND server_label='demo-router';
+       INSERT INTO price_rates(version_id,rate_kind,rate)
+       SELECT p.id,'input_text',1 FROM provider_routes r JOIN price_versions p ON p.route_id=r.id WHERE r.server_label='demo-router';
+       UPDATE data_revisions SET revision=revision+1 WHERE area='prices';
        INSERT INTO price_source_runs(source,scheduled_for,started_at,finished_at,status,url,changed)
        SELECT 'demo-list',now()-interval '1 hour',now()-interval '1 hour',now()-interval '1 hour','succeeded','https://example.org/list',
        jsonb_build_array(jsonb_build_object('route_id',r.id,'model',r.model,'server_label',r.server_label,'price_version_id',p.id))
-       FROM provider_routes r JOIN price_versions p ON p.route_id=r.id WHERE r.model='general-chat' AND r.server_label='general-primary';
+       FROM provider_routes r JOIN price_versions p ON p.route_id=r.id WHERE r.model='general-chat' AND r.server_label='demo-router';
        INSERT INTO price_source_runs(source,scheduled_for,finished_at,status,url,error)
        VALUES ('demo-list',now(),now(),'failed','https://example.org/list','Listing unavailable')");
     page.screen("admin-sources", "sources", "Price sources")
         .await;
     page.contains("Listing unavailable").await;
-    page.contains("general-primary · version").await;
+    page.contains("demo-router · version").await;
 
     let admin = stack.published("companion-1", "9200");
     let erin = provider.admin_token("erin").await;
@@ -212,6 +229,14 @@ pub(super) async fn check(page: &Browser, stack: &Stack, provider: &IdentityProv
     page.screen("admin-models", "models", "Models").await;
     page.contains("pending").await;
     page.contains("per million tokens").await;
+    page.click("//tr[contains(.,'demo-model')]//button[text()='Edit model']")
+        .await;
+    page.click("//select[@id='group']/option[@value='premium']")
+        .await;
+    save(page).await;
+    page.contains("Registry").await;
+    page.find("//tr[contains(.,'demo-model') and contains(.,'premium')]")
+        .await;
     page.click("//tr[contains(.,'demo-model')]//button[text()='Approve']")
         .await;
     save(page).await;

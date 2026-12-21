@@ -659,7 +659,7 @@ rates. An admin can register a model, add its routes and approve it there. For a
 unpriced route, **Price proposals** can import the built-in prices. Open a proposal to compare
 rates and inspect its evidence before approving, scheduling or rejecting it.
 
-**Prices** shows current rates and scheduled changes. Choose a local date and time to see past
+**Prices** shows current rates and scheduled changes. Choose a date and time in UTC to see past
 prices or select a route for its history. Admins can use **Propose price** there to send a
 change and its evidence for review. **Price sources** shows automatic changes and failed
 updates. Finance viewers can read both pages. To add a missing rate, an admin can follow

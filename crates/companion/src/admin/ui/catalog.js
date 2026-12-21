@@ -8,7 +8,7 @@
   const admin = me => me.roles.includes('admin');
   const post = (path, body) => api(path, {method: 'POST', body});
   const words = text => esc(text?.replaceAll('_', ' '));
-  const time = text => text ? esc(new Date(text).toLocaleString()) : '—';
+  const time = text => text ? new Date(text).toISOString().slice(0,19).replace('T',' ') + ' UTC' : '—';
   const route = r => `${r.model} · ${r.server_label}`;
   const history = id => '/provider-routes/' + encodeURIComponent(id) + '/prices';
   const link = (id, label) => `<a href="#/prices/${encodeURIComponent(id)}">${esc(label)}</a>`;
@@ -18,8 +18,9 @@
   const field = (name, label, value = '', attrs = 'required') =>
     `<div class="field"><label for="f-${name}">${esc(label)}</label>
       <input id="f-${name}" class="input" name="${name}" value="${esc(value)}" ${attrs}></div>`;
-  const schedule = field('effective_at', 'Start at local time (optional)', '', 'type="datetime-local"');
-  const start = data => data.get('effective_at') ? {effective_at:new Date(data.get('effective_at')).toISOString()} : {};
+  const schedule = field('effective_at', 'Start time in UTC (optional)', '', 'type="datetime-local"');
+  const utc = input => new Date(input + 'Z').toISOString();
+  const start = data => data.get('effective_at') ? {effective_at:utc(data.get('effective_at'))} : {};
   const option = (name, label, selected) =>
     `<option value="${esc(name)}" ${name === selected ? 'selected' : ''}>${esc(label)}</option>`;
   const tags = {approved:'good', pending:'pending', scheduled:'scheduled', in_effect:'good',
@@ -49,33 +50,39 @@
             '<br>' + status('warning', w.usage_kind ? 'Missing ' + w.usage_kind : w.reason.replaceAll('_',' '))).join(''),
           r ? stack(link(r.id,r.server_label),esc(r.upstream_provider) + ' · ' + esc(r.upstream_model)) : '—',
           r ? rates(r.price) : '—',
-          ...(editable ? [button('route-'+i,'Add route') + (m.status === 'approved' ? '' : button('approve-'+i,'Approve',true))] : [])
+          ...(editable ? [button('change-'+i,'Edit model') + button('route-'+i,'Add route') + (m.status === 'approved' ? '' : button('approve-'+i,'Approve',true))] : [])
         ]))) +
       table('Model groups', ['Group','Description'], groups.map(g => [esc(g.name),esc(g.description)])) +
       table('Requested but unregistered (latest 500)', ['Model','Requests','Last seen', ...(editable ? ['Actions'] : [])],
         unknown.map((u,i) => [esc(u.model),esc(u.requests),time(u.last_seen), ...(editable ? [button('register-'+i,'Register')] : [])])) +
       table('Missing routes (latest 500)', ['Model','Server label','Last seen'], missing.map(u => [esc(u.model),esc(u.server_label),time(u.last_seen)]));
-    function addModel(name = '') {
-      dialog('Add model', field('name','Model',name) +
+    function modelForm(name = '', model) {
+      dialog(model ? 'Edit ' + name : 'Add model', (model ? '' : field('name','Model',name)) +
         `<div class="field"><label for="group">Model group</label><select class="input" name="group" id="group" required>
-        ${groups.map(g => option(g.name,g.name)).join('')}</select></div>
+        ${groups.map(g => option(g.name,g.name,model?.group)).join('')}</select></div>
         <fieldset><legend>Expected usage for price warnings</legend>${kinds.map(k =>
-          `<label><input type="checkbox" name="kind" value="${esc(k.name)}"> ${words(k.name)}</label><br>`).join('')}</fieldset>`,
-        'Register', async data => {
-          await post('/models',{name:data.get('name'), group:data.get('group'), usage_kinds:data.getAll('kind')});
+          `<label><input type="checkbox" name="kind" value="${esc(k.name)}" ${model?.usage_kinds.includes(k.name) ? 'checked' : ''}> ${words(k.name)}</label><br>`).join('')}</fieldset>`,
+        model ? 'Save model' : 'Register', async data => {
+          const fields = {group:data.get('group'), usage_kinds:data.getAll('kind')};
+          if (model) {
+            await api('/models/' + encodeURIComponent(name),{method:'PATCH',body:{...fields,version:model.version}});
+            return 'Model saved.';
+          }
+          await post('/models',{name:data.get('name'),...fields});
           return 'Model registered. Review its routes and prices before approval.';
         });
     }
     return {html, bind(main) {
       for (const control of main.querySelectorAll('[data-action]')) control.onclick = () => {
         const [action,i] = control.dataset.action.split('-');
-        if (action === 'model') return addModel();
-        if (action === 'register') return addModel(unknown[i].model);
+        if (action === 'model') return modelForm();
+        if (action === 'register') return modelForm(unknown[i].model);
         if (action === 'group') return dialog('Add group', field('name','Group name') +
           field('description','Description','',''), 'Add group', async data => {
             await post('/model-groups',Object.fromEntries(data));
           });
         const m = models[i];
+        if (action === 'change') return modelForm(m.name,m);
         const path = '/models/' + encodeURIComponent(m.name);
         if (action === 'approve') return dialog('Approve ' + m.name,
           `<p>Allow requests for this model in ${esc(m.group)}?</p>`, 'Approve', async () => {
@@ -113,7 +120,8 @@
     const extra = !index || (missing && !original.some(rate => rate.kind === missing && !condition(rate)));
     const evidence = '<div class="field"><label for="evidence">Evidence for the reviewer</label>' +
       '<textarea class="input" id="evidence" name="evidence" required></textarea></div>' +
-      field('url','Source address (optional)','','type="url"');
+      field('url','Pricing page URL (optional)','','type="url"') +
+      field('read_at','Page read at UTC (required with URL)','','type="datetime-local"');
     const modal = dialog((propose ? 'Propose price for ' : 'Set price for ') + route(r),
       (propose ? '<p>Another reviewer must approve the complete set of rates.</p>' + evidence :
         '<p>Save a complete set of rates. Leave the start blank to apply it in a few seconds. Existing future changes still apply as scheduled.</p>') +
@@ -129,6 +137,15 @@
           if (data.get('quality-'+i)) c.image_quality = data.get('quality-'+i);
           values.push({kind:data.get('kind-'+i), rate:data.get('amount-'+i), condition:c});
         }
+        const source = {kind:'person'};
+        if (propose && (data.get('url') || data.get('read_at'))) {
+          if (!data.get('url') || !data.get('read_at')) throw new Error('Give both the pricing page URL and its read time.');
+          source.kind = 'pricing_page';
+          source.url = data.get('url');
+          source.read_at = utc(data.get('read_at'));
+          const digest = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data.get('evidence')));
+          source.evidence_sha256 = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
+        }
         // A scheduled price can take effect during editing without changing the
         // last saved ID. Check both, then let the server enforce based_on atomically.
         const fresh = await api(history(r.route_id));
@@ -137,8 +154,7 @@
         }
         const body = {based_on:lastSaved(r), rates:values, ...start(data)};
         if (propose) {
-          await post('/price-proposals',{...body,route_id:r.route_id,evidence:data.get('evidence'),
-            source:{kind:'person',url:data.get('url') || null}});
+          await post('/price-proposals',{...body,route_id:r.route_id,evidence:data.get('evidence'),source});
           return 'Submitted for review. Open Price proposals to see the changes.';
         }
         const saved = await post(history(r.route_id),body);
@@ -187,17 +203,21 @@
     if (parts.length) return routePage(parts[0],me,query);
     const at = query.get('at');
     const [routes, scheduled] = await Promise.all([
-      all('/prices' + (at ? '?at=' + encodeURIComponent(new Date(at).toISOString()) : '')), all('/scheduled-prices')
+      all('/prices' + (at ? '?at=' + encodeURIComponent(utc(at)) : '')), all('/scheduled-prices')
     ]);
-    const html = pageHeader('Prices', 'Select a route to see all versions. Times are local.') +
-      `<form class="filters">${field('at','Price at local time',at,'type="datetime-local" required')}
+    const html = pageHeader('Prices', 'Select a route to see all versions. Times are UTC.') +
+      `<form class="filters">${field('at','Price at UTC time',at,'type="datetime-local" required')}
         <button class="btn primary">Show prices</button><a class="btn" href="#/prices">Now</a></form>` +
-      table(at ? 'Prices at ' + time(at) : 'Current prices', ['Route','Provider','Rates (USD)','Source / set by','Effective from'],
+      table(at ? 'Prices at ' + time(utc(at)) : 'Current prices', ['Route','Provider','Rates (USD)','Source / set by','Effective from'],
         routes.map(r => [link(r.route_id,route(r)),stack(esc(r.upstream_provider),esc(r.upstream_model)),
           rates(r.price),by(r.price),time(r.price?.effective_at)])) +
       table('Scheduled changes', ['Route','Status','Starts','Rates (USD)','Source / set by'],
         scheduled.map(v => [link(v.route_id,route(v)),badge(v.standing),time(v.effective_at),rates(v),by(v)]));
     return {html, bind(main) {
+      if (!at) $('a[href="#/prices"]',main).onclick = event => {
+        event.preventDefault();
+        window.dashboard.refresh();
+      };
       $('form',main).onsubmit = event => {
         event.preventDefault();
         location.hash = '#/prices?' + new URLSearchParams(new FormData(event.currentTarget));
@@ -232,6 +252,9 @@
         dialog(control.textContent + ' ' + route(p), approving ?
           '<p>Leave blank to use the proposed start.</p>' + schedule : '<p>This proposal will no longer be pending.</p>',
           control.textContent, async data => {
+            if (approving && (await api(path)).current?.id !== p.current?.id) {
+              throw new Error('The current price changed. Reload this proposal to compare the latest rates.');
+            }
             await post(path + '/' + action,{version:p.version,...start(data)});
             return approving ? 'Proposal approved.' : 'Proposal rejected.';
           });
@@ -280,7 +303,9 @@
     const before = query.get('before');
     const [sources,runs,routes] = await Promise.all([all('/price-sources'),
       api('/price-source-runs' + (before ? '?before=' + encodeURIComponent(before) : '')),all('/prices')]);
-    const links = list => list.map(r => link(r.route_id,route(r))).join('<br>') || '—';
+    const live = new Set(routes.map(r => r.route_id));
+    const links = list => list.map(r => live.has(r.route_id) ? link(r.route_id,route(r)) :
+      esc(route(r)) + ' (removed)').join('<br>') || '—';
     return pageHeader('Price sources','Trusted lists apply changes automatically. Review each update below.') +
       table('Trusted lists',['Source','Status','Provider routes','Last success','Last failure','Next run'],
         sources.map(s => [stack(esc(s.name),esc(s.url)),badge(s.standing),
