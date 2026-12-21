@@ -10,7 +10,7 @@
   const dimensions = [...owners, 'model','route','group'];
   const encode = encodeURIComponent;
   const date = value => `<time>${esc(value?.replace('T',' '))}</time>`;
-  const amount = value => value == null ? '—' : money(value, Math.max(2,String(value).split('.')[1]?.length || 0));
+  const amount = value => value == null ? '—' : '<span class="num">' + money(value, Math.max(2,String(value).split('.')[1]?.length || 0)) + '</span>';
   const percent = b => +b.limit ? 100 * b.spent / b.limit : 100;
   const used = b => `${meterFluid(percent(b))} ${percent(b).toFixed(1)}%${b.used_up ? ' ' + status('critical','Used up') : percent(b)>=80 ? ' '+status('warning','Near limit') : ''}`;
   const title = text => text[0].toUpperCase()+text.slice(1);
@@ -61,7 +61,7 @@
         ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,limit:500}))), attention(me)
       ]);
       function panel(items,dimension) {
-        const rows = items.map(r=>({name:r[dimension] || 'Unknown',value:+r.cost, sub:count(r.requests)+' requests'}))
+        const rows = items.map(r=>({name:r[dimension] || 'Unknown',value:+r.cost, sub:count(r.requests)+(r.requests===1?' request':' requests')}))
           .sort((a,b)=>b.value-a.value).slice(0,8);
         return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?by='+dimension,'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
       }
@@ -115,7 +115,7 @@
       ['Owner','Period','Limit','Spent','Left','Used','Resets'];
     if (editable) columns.push('Actions');
     return table(name,columns,items.map((b,i)=>{
-      const row = [defaults ? title(b.owner) : `${title(b.owner)} · ${esc(b.owner_id)}`,esc(period(b)),amount(b.limit)];
+      const row = [defaults ? title(b.owner) : `${title(b.owner)} · ${esc(b.owner_id)} <span class="muted">#${esc(b.id)}</span>`,esc(period(b)),amount(b.limit)];
       if (!defaults) row.push(amount(b.spent),amount(b.remaining),used(b),reset(b));
       if (editable) row.push(`<button class="btn sm" data-edit="${i}">Edit</button> <button class="btn sm danger" data-remove="${i}">Remove</button>`);
       return row;

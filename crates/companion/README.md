@@ -1113,7 +1113,10 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /spending/requests` | `read_spending` | The charged requests behind a figure (use `missing=route,user` for a group with neither route nor user), newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
-| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and their own budgets with spending. |
+| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
+| `GET /my/models` | `read_own_usage` | The signed-in person's policy-filtered model list and current prices. |
+| `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
+| `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
@@ -1189,19 +1192,32 @@ waited for; a default budget that request gave it, with the same periods as the 
 the file's limit. Each change is recorded like the same change made by hand. A file with an
 error, or with two budgets of one owner and period, is refused whole.
 
-**The web page.** `/` serves a page (static HTML, a script, and a style sheet built into the
-binary, loading nothing from elsewhere) that calls the API above with a token the admin pastes.
-It keeps the token in memory only, so reloading the page signs out. It lists and searches users,
-teams, and organizations and blocks or unblocks them; lists budgets with their spending, the
-start of the current period, and when it resets, and changes, removes, or adds them (also as
-defaults), a page at a time with a "More" button; shows a caller's requests, the audit log
-decisions of a request or of a user's or team's latest requests, and the record of changes; and
-exports and imports budget files. A viewer sees no
-buttons that change anything (and the API refuses them anyway). The page, its script and style,
-and the OpenAPI document hold no data and are served without a token. Every answer carries a
-content security policy that allows only this address, so the page can load nothing else and
-cannot be framed. An end-to-end test drives the page in a headless browser against the
-Compose stack, as an admin and as a viewer, and checks that it requests nothing from elsewhere.
+### Dashboard
+
+Open `/` or `/dashboard` at the public admin address. Set up [browser sign-in](#browser-sign-in)
+first. The dashboard uses the shared session and loads its scripts, fonts, icons and styles
+from this address. Sign out ends the session at both instances.
+
+- Overview shows this month's totals and warnings. Spending lets you choose a retained month
+  in the deployment time zone, change how totals are grouped, follow a value to its breakdown
+  and download the filtered report as CSV. Finer intervals need their own retained totals.
+- Budgets shows those closest to a limit first. Administrators can change limits and manage
+  defaults, export settings as JSON or import a budget file. People and teams links spending,
+  requests and refusals to a caller. Blocking takes effect on the next request.
+- Team leads see their teams and members observed in retained activity. A warning shows
+  when a personal budget reaches 80% without disclosing the limit or individual spending
+  outside those teams.
+- My usage shows the signed-in person's spending, recent decisions, applicable budgets and
+  models visible to the model listing policy with current route prices. Supply the same
+  team, organization and policy role claims on the dashboard ID token as on model access
+  tokens. An identity provider that omits those claims cannot show the same policy view.
+- Audit log searches decisions, counts refusals by day and opens a request's checks in
+  order. Times are UTC. Team leads see only their own teams.
+- Administrators and viewers can inspect the change history, tool definitions, access and
+  health. Administrators can approve or reject a pending definition, add or remove a role
+  mapping and change an agent's permission sets. Treat tool definitions as untrusted text.
+- System health shows the companion instances, report delays, reconciliation results,
+  spending rollup lag and job status. A missing comparison does not confirm delivery.
 
 ### Spending
 
@@ -1242,7 +1258,11 @@ completed on the server ([`src/admin/session.rs`](src/admin/session.rs)). Regist
 at the provider as a confidential client with the redirect address `<public_url>/auth/callback`
 and, if the provider asks for one, the address after signing out `<public_url>/auth/signed-out`;
 its ID tokens must carry the user claim (`sign_in.claims.user`) and the claims the role mappings
-read. Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
+read. By default the companion requests only `openid`. If the provider needs another scope
+to include those claims, set `additional_scopes = ["profile"]` (or the scopes the provider
+requires) under `[admin.browser_sign_in]`. This changes only browser sign-in.
+
+Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
 without it. The provider's addresses are read from `<issuer>/.well-known/openid-configuration`
 at each sign-in, and its ID tokens are verified with the keys of its `admin.issuers` entry, so
 the provider must be listed there too; plain http is allowed only when that entry sets
@@ -1254,8 +1274,7 @@ the provider must be listed there too; plain http is allowed only when that entr
   tokens with its client secret, verifies the ID token (issuer, audience, signature, nonce and
   expiry), keeps only its claims, and drops the access and refresh tokens unread. A sign-in page
   ("Sign in with `display_name`") appears only after signing out, when the provider cannot be
-  reached, and when a sign-in fails. `/dashboard` is, for now, a page saying who is signed in with
-  which role, and a Sign out button.
+  reached, and when a sign-in fails. The [dashboard](#dashboard) shows the pages available to the signed-in person's roles.
 - **Sessions.** The browser gets only a cookie, `__Host-agwp_session`: 256 random bits,
   `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`. The `sessions` table keeps its SHA-256 digest,
   never the value, so both instances share sessions and they survive restarts. A session ends

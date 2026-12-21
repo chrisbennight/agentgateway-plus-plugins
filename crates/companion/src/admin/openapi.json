@@ -5289,7 +5289,7 @@
     },
     "/api/v1/my/budgets": {
       "get": {
-        "summary": "The personal, team and organization budgets applying to the signed-in person",
+        "summary": "Current spending against the personal, team and organization budgets applying to the signed-in person",
         "operationId": "list_my_budgets",
         "x-permission": "read_own_usage",
         "security": [

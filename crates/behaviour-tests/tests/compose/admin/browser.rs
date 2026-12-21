@@ -456,9 +456,30 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         assert_eq!(status, StatusCode::OK, "{who}'s first chat: {body}");
     }
 
+    // The overview uses completed spending roll-ups. Wait until both real requests are visible.
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(250),
+        || async {
+            let summary = api(
+                &admin,
+                &erin,
+                "GET",
+                "/spending?period=month",
+                None,
+                StatusCode::OK,
+            )
+            .await;
+            (summary["totals"]["requests"] == 2).then_some(())
+        },
+    )
+    .await
+    .expect("the gateway requests reached the monthly report");
     let page = Browser::open(&driver, "erin").await;
     page.screen("overview", "overview", "Overview").await;
     page.contains("Spending by team").await;
+    page.contains("general-chat").await;
+    page.contains("ml-platform").await;
     page.contains("Spending by model").await;
     page.keyboard_to("spending").await;
     page.heading("Spending").await;
@@ -640,6 +661,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let page = Browser::open(&driver, "bob").await;
     page.screen("lead-overview", "overview", "Overview").await;
     page.contains("Spending by member").await;
+    page.contains(&alice_id).await;
     page.contains("Spending by model").await;
     page.screen("lead-budgets", "budgets", "Budgets").await;
     page.contains("Near or at a limit").await;
