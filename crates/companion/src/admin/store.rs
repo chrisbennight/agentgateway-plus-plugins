@@ -76,6 +76,8 @@ pub struct Actor {
     pub interface: Interface,
     /// The key the change was requested with, if any.
     pub key: Option<super::idempotency::RequestKey>,
+    /// The MCP tool call the change was made by, if any (see [`super::mcp`]).
+    pub call: Option<super::mcp::Call>,
 }
 
 impl Actor {
@@ -86,6 +88,7 @@ impl Actor {
             kind: ActorKind::Person,
             interface: Interface::Api,
             key: None,
+            call: None,
         }
     }
 
@@ -96,6 +99,7 @@ impl Actor {
             kind: ActorKind::Settings,
             interface: Interface::Settings,
             key: None,
+            call: None,
         }
     }
 }
@@ -104,6 +108,8 @@ impl Actor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorKind {
     Person,
+    /// A program with the permission sets granted to it (see [`super::agents`]).
+    Agent,
     /// The settings file.
     Settings,
 }
@@ -112,6 +118,7 @@ impl ActorKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Person => "person",
+            Self::Agent => "agent",
             Self::Settings => "settings",
         }
     }
@@ -126,6 +133,8 @@ pub enum Interface {
     Settings,
     /// The admin interface in a browser, with a session from browser sign-in.
     Dashboard,
+    /// The MCP interface, with an access token (see [`super::mcp`]).
+    Mcp,
 }
 
 impl Interface {
@@ -134,6 +143,7 @@ impl Interface {
             Self::Api => "api",
             Self::Settings => "settings",
             Self::Dashboard => "dashboard",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -327,8 +337,8 @@ pub(crate) async fn record_change(
     client
         .execute(
             "INSERT INTO admin_changes (admin, action, target_kind, target_id, before, after,
-                                        actor_kind, interface, idempotency_key)
-             VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7, $8, $9)",
+                                        actor_kind, interface, idempotency_key, mcp_call)
+             VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7, $8, $9, $10)",
             &[
                 &actor.id,
                 &action,
@@ -339,6 +349,7 @@ pub(crate) async fn record_change(
                 &actor.kind.name(),
                 &actor.interface.name(),
                 &actor.key.as_ref().map(|key| key.key.as_str()),
+                &actor.call.as_ref().map(|call| call.id.as_str()),
             ],
         )
         .await?;
@@ -1220,7 +1231,7 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
             "SELECT id, change_id::text,
                     to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     admin, action, target_kind, target_id, before::text, after::text,
-                    actor_kind, interface, idempotency_key
+                    actor_kind, interface, idempotency_key, mcp_call
              FROM admin_changes
              WHERE ($1::text IS NULL OR admin = $1::text)
                AND ($2::text IS NULL OR target_kind = $2::text)
@@ -1252,6 +1263,7 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
                 "actor_kind": row.try_get::<_, String>(9)?,
                 "interface": row.try_get::<_, String>(10)?,
                 "idempotency_key": row.try_get::<_, Option<String>>(11)?,
+                "mcp_call": row.try_get::<_, Option<String>>(12)?,
             }))
         })
         .collect()

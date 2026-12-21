@@ -20,8 +20,10 @@
 //! [`crate::revisions`]), so they apply at every instance within about a second. No change needs
 //! a restart.
 
+pub mod agents;
 pub mod auth;
 pub mod idempotency;
+pub mod mcp;
 pub mod operations;
 pub mod roles;
 pub mod session;
@@ -48,6 +50,7 @@ use crate::http::Readiness;
 use crate::period::Zone;
 use auth::{Admin, Refused, Verifier};
 use idempotency::{Claim, RequestKey};
+use mcp::Delegated;
 use operations::Permission;
 use store::{Actor, Caller, Interface, LimitChange, Records, StoreError};
 
@@ -207,7 +210,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_budget",
         method: "DELETE",
         path: "/budgets/{id}",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, remove_budget),
     },
     Operation {
@@ -235,7 +238,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_default_budget",
         method: "DELETE",
         path: "/default-budgets/{id}",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, remove_default),
     },
     Operation {
@@ -319,7 +322,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_model_group",
         method: "DELETE",
         path: "/model-groups/{name}",
-        permission: Permission::ManageModels,
+        permission: Permission::RemoveModels,
         handler: |method| on(method, registry::remove_group_handler),
     },
     Operation {
@@ -375,7 +378,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_provider_route",
         method: "DELETE",
         path: "/provider-routes/{id}",
-        permission: Permission::ManageModels,
+        permission: Permission::RemoveModels,
         handler: |method| on(method, registry::remove_route_handler),
     },
     Operation {
@@ -431,7 +434,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "list_role_mappings",
         method: "GET",
         path: "/role-mappings",
-        permission: Permission::Read,
+        permission: Permission::ReadAccess,
         handler: |method| on(method, list_role_mappings),
     },
     Operation {
@@ -447,6 +450,20 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/role-mappings/{id}",
         permission: Permission::ManageRoleMappings,
         handler: |method| on(method, remove_role_mapping),
+    },
+    Operation {
+        name: "list_agents",
+        method: "GET",
+        path: "/agents",
+        permission: Permission::ReadAccess,
+        handler: |method| on(method, list_agents),
+    },
+    Operation {
+        name: "change_agent",
+        method: "PATCH",
+        path: "/agents/{id}",
+        permission: Permission::ManageAgents,
+        handler: |method| on(method, change_agent),
     },
     Operation {
         name: "list_changes",
@@ -466,7 +483,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "import_budgets",
         method: "POST",
         path: "/import",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, import),
     },
 ];
@@ -485,6 +502,9 @@ pub struct AdminState {
     pub readiness: Arc<Readiness>,
     /// Browser sign-in, if configured (see [`session`]).
     pub sign_in: Option<Arc<session::SignIn>>,
+    /// The admin API's public URL (`admin.resource`): the audience its tokens carry, and the
+    /// resource the MCP interface's protected resource metadata names.
+    pub resource: String,
     /// The price catalog as this instance holds it (see [`crate::prices`]).
     pub prices: Arc<crate::prices::PriceCatalog>,
 }
@@ -514,19 +534,37 @@ pub fn router(state: AdminState) -> Router {
         };
         by_path.insert(operation.path, merged);
     }
-    let api = by_path
+    let api: Router = by_path
         .into_iter()
         .fold(Router::new(), |api, (path, route)| {
             api.route(&format!("{API}{path}"), route)
         })
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state.clone());
+    // The MCP interface runs each tool call through the API's own routes.
+    let mcp = Router::new()
+        .route(
+            mcp::PATH,
+            axum::routing::post(mcp::serve)
+                .get(mcp::not_allowed)
+                .delete(mcp::not_allowed),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(mcp::McpState {
+            admin: state.clone(),
+            api: api.clone(),
+        });
     let mut router = Router::new()
         .route("/", get(page))
         .route("/ui/app.js", get(script))
         .route("/ui/app.css", get(style))
         .route(OPENAPI_PATH, get(openapi))
-        .merge(api);
+        .route(
+            mcp::METADATA_PATH,
+            get(mcp::metadata).with_state(state.clone()),
+        )
+        .merge(api)
+        .merge(mcp);
     if state.sign_in.is_some() {
         router = router.merge(
             Router::new()
@@ -566,16 +604,18 @@ async fn common_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Signs the admin in, with a role holding the operation's permission, before anything else is
+/// Signs the admin or agent in, holding the operation's permission, before anything else is
 /// read: with the bearer token of the `Authorization` header if there is one, or else with the
-/// browser session its cookie names. A change made with a session must also come from a page of
-/// the admin interface (see [`session::change_allowed`]). For a change, reads its
-/// `Idempotency-Key`, if any, and the fingerprint of the request.
+/// browser session its cookie names. A request an MCP tool call makes carries its caller, already
+/// signed in (see [`mcp::Delegated`]), and is checked the same way. A change made with a session
+/// must also come from a page of the admin interface (see [`session::change_allowed`]). For a
+/// change, reads its `Idempotency-Key`, if any, and the fingerprint of the request.
 async fn authorize(
     State((state, operation)): State<(AdminState, &'static Operation)>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let delegated = request.extensions_mut().remove::<Delegated>();
     let authorization = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -584,7 +624,9 @@ async fn authorize(
         .sign_in
         .as_ref()
         .filter(|_| authorization.is_none() && session::cookie_value(request.headers()).is_some());
-    let (admin, interface) = if let Some(sign_in) = browser {
+    let (admin, interface, call) = if let Some(Delegated { admin, call }) = delegated {
+        (admin, Interface::Mcp, Some(call))
+    } else if let Some(sign_in) = browser {
         if !state.readiness.is_migrated() {
             return starting();
         }
@@ -607,19 +649,18 @@ async fn authorize(
             .verifier
             .admin_with(session.admin, &session.claims, operation.permission)
         {
-            Ok(admin) => (admin, Interface::Dashboard),
+            Ok(admin) => (admin, Interface::Dashboard, None),
             Err(refused) => return refusal(refused),
         }
     } else {
-        match state
-            .verifier
-            .admin(authorization, operation.permission)
-            .await
-        {
-            Ok(admin) => (admin, Interface::Api),
-            Err(refused) => return refusal(refused),
+        match signed_in(&state, authorization).await {
+            Ok(admin) => (admin, Interface::Api, None),
+            Err(response) => return response,
         }
     };
+    if !admin.permits(operation.permission) {
+        return forbidden(&admin, operation.permission);
+    }
     if !state.readiness.is_migrated() {
         return starting();
     }
@@ -633,10 +674,66 @@ async fn authorize(
     request.extensions_mut().insert(Actor {
         key,
         interface,
+        kind: admin.kind(),
+        call,
         ..Actor::person(admin.id.clone())
     });
     request.extensions_mut().insert(admin);
     next.run(request).await
+}
+
+/// The admin or agent the bearer token of an `Authorization` header value signs in, whatever
+/// they may do. An agent is recorded on its first request and its permission sets are read (see
+/// [`agents::sign_in`]). A token without a valid signature is refused with 401, and one no role
+/// mapping matches with 403.
+async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Admin, Response> {
+    let verified = state
+        .verifier
+        .bearer(authorization)
+        .await
+        .map_err(refusal)?;
+    let role = state
+        .verifier
+        .role_of(&verified.claims)
+        .map_err(refusal)?
+        .ok_or_else(|| refusal(Refused::Forbidden))?;
+    if role != AdminRole::Agent {
+        return Ok(Admin {
+            id: verified.id,
+            role,
+            granted: Vec::new(),
+        });
+    }
+    if !state.readiness.is_migrated() {
+        return Err(starting());
+    }
+    agents::sign_in(&state.pool, verified, state.verifier.user_claim())
+        .await
+        .map_err(failed)
+}
+
+/// The refusal of an operation needing `permission` to `admin`, who does not hold it.
+fn forbidden(admin: &Admin, permission: Permission) -> Response {
+    let message = match admin.role {
+        AdminRole::Agent if permission.reserved_for_people() => format!(
+            "This needs the permission {}, which is never available to agents: approving MCP \
+             tool definitions, changing role mappings and changing agents' permissions stay with \
+             people.",
+            permission.name()
+        ),
+        AdminRole::Agent if Permission::AGENT_SETS.contains(&permission) => format!(
+            "This needs the permission {}, which this agent's permission sets do not include. A \
+             platform admin can grant it.",
+            permission.name()
+        ),
+        AdminRole::Agent => format!(
+            "This needs the permission {}, which is not among the permission sets agents may \
+             hold.",
+            permission.name()
+        ),
+        _ => return refusal(Refused::Forbidden),
+    };
+    error(StatusCode::FORBIDDEN, "forbidden", &message)
 }
 
 fn starting() -> Response {
@@ -761,6 +858,21 @@ async fn change(
         Ok(answer) => answer,
         Err(cause) => return failed(cause),
     };
+    // A change an MCP tool call made is recorded with the call in the same transaction, so the
+    // call's record and the change's link to it are committed together.
+    if let Some(call) = &actor.call
+        && let Err(cause) = mcp::record_in(
+            &transaction,
+            call,
+            &actor.id,
+            actor.kind.name(),
+            answer.status,
+            None,
+        )
+        .await
+    {
+        return failed(StoreError::Database(cause));
+    }
     if let Some(key) = &actor.key
         && let Err(cause) = idempotency::store(
             &transaction,
@@ -982,11 +1094,46 @@ fn role_name(role: AdminRole) -> &'static str {
     match role {
         AdminRole::Admin => "admin",
         AdminRole::Viewer => "viewer",
+        AdminRole::Agent => "agent",
     }
 }
 
 async fn me(axum::Extension(admin): axum::Extension<Admin>) -> Response {
-    ok(json!({"admin": admin.id, "role": role_name(admin.role)}))
+    let mut body = json!({"admin": admin.id, "role": role_name(admin.role)});
+    if admin.role == AdminRole::Agent {
+        let held: Vec<&str> = Permission::ALL
+            .into_iter()
+            .filter(|permission| admin.permits(*permission))
+            .map(Permission::name)
+            .collect();
+        body["permissions"] = held.into();
+    }
+    ok(body)
+}
+
+async fn list_agents(State(state): State<AdminState>) -> Response {
+    match agents::list(&state.pool).await {
+        Ok(items) => ok(json!({"items": items})),
+        Err(error) => failed(error),
+    }
+}
+
+async fn change_agent(
+    State(state): State<AdminState>,
+    axum::Extension(actor): axum::Extension<Actor>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return error(StatusCode::NOT_FOUND, "not_found", "no agent has this id");
+    };
+    let sets: agents::SetsChange = answer!(body(&bytes));
+    change(&state, &actor, async |transaction| {
+        let (mut written, changed) = agents::change(transaction, &actor, id, &sets).await?;
+        written["changed"] = changed.into();
+        Ok(Answer::ok(written))
+    })
+    .await
 }
 
 async fn list_role_mappings(State(state): State<AdminState>) -> Response {
@@ -1552,7 +1699,10 @@ mod tests {
         for operation in OPERATIONS {
             assert_eq!(
                 operation.method == "GET",
-                operation.permission == Permission::Read,
+                matches!(
+                    operation.permission,
+                    Permission::Read | Permission::ReadAccess
+                ),
                 "{}",
                 operation.name
             );

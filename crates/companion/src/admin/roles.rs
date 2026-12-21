@@ -100,6 +100,7 @@ fn role_from(text: String) -> Result<AdminRole, Error> {
     match text.as_str() {
         "admin" => Ok(AdminRole::Admin),
         "viewer" => Ok(AdminRole::Viewer),
+        "agent" => Ok(AdminRole::Agent),
         _ => Err(format!("unknown role {text:?} in role_mappings").into()),
     }
 }
@@ -108,6 +109,7 @@ fn role_name(role: AdminRole) -> &'static str {
     match role {
         AdminRole::Admin => "admin",
         AdminRole::Viewer => "viewer",
+        AdminRole::Agent => "agent",
     }
 }
 

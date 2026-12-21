@@ -73,6 +73,10 @@
         {
           "name": "gateway-viewer",
           "description": "Grants the viewer role (read only) in the companion service's admin interface."
+        },
+        {
+          "name": "gateway-agent",
+          "description": "Marks a token as an agent's in the companion service's admin API and MCP interface: it holds the permission sets granted to it there."
         }
       ]
     }
@@ -443,6 +447,29 @@
       "serviceAccountsEnabled": false,
       "defaultClientScopes": [],
       "optionalClientScopes": []
+    },
+    {
+      "clientId": "agw-plus-demo-agent",
+      "name": "Demo agent (client credentials, demo only, not for production)",
+      "description": "A program that uses the companion service's MCP interface as itself: it gets access tokens with the client credentials grant and its own client secret. Its service account holds the gateway-agent role.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "demo-agent-secret-change-me",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": true,
+      "attributes": {
+        "access.token.header.type.rfc9068": "true"
+      },
+      "defaultClientScopes": [
+        "agw-plus-identity",
+        "agw-plus-admin-audience"
+      ],
+      "optionalClientScopes": []
     }
   ],
   "users": [
@@ -507,6 +534,12 @@
       "lastName": "Demo",
       "clientRoles": {"agw-plus-gateway": ["gateway-viewer"]},
       "credentials": [{"type": "password", "value": "frank-demo-password", "temporary": false}]
+    },
+    {
+      "username": "service-account-agw-plus-demo-agent",
+      "enabled": true,
+      "serviceAccountClientId": "agw-plus-demo-agent",
+      "clientRoles": {"agw-plus-gateway": ["gateway-agent"]}
     }
   ]
 }

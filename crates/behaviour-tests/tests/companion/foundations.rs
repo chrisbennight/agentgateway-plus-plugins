@@ -67,7 +67,7 @@ impl Instance {
         }
     }
 
-    fn admin(&self) -> String {
+    pub(crate) fn admin(&self) -> String {
         format!(
             "http://127.0.0.1:{}",
             self.started.admin.expect("an admin interface").port()

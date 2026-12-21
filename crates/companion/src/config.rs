@@ -481,6 +481,9 @@ pub enum AdminRole {
     Viewer,
     /// May read and make changes.
     Admin,
+    /// An agent: a program whose permissions are the permission sets a platform admin grants it
+    /// (see [`crate::admin::agents`]), never the actions reserved for people.
+    Agent,
 }
 
 /// Top-level claim names shared across issuers. API key metadata uses the same names except for the user.
@@ -1428,7 +1431,8 @@ mod tests {
             .expect("valid");
         let admin = config.admin.expect("the example has an admin interface");
         assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
-        assert_eq!(config.sign_in.admin_claims.len(), 2);
+        assert_eq!(config.sign_in.admin_claims.len(), 3);
+        assert_eq!(config.sign_in.admin_claims[2].role, AdminRole::Agent);
     }
 
     #[test]

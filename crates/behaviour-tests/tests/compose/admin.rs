@@ -7,8 +7,8 @@ pub(crate) mod browser;
 
 use std::time::Duration;
 
-use companion::admin::operations::Permission;
 use companion::admin::{API, OPERATIONS};
+use companion::config::AdminRole;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -176,7 +176,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
             );
         }
         let (status, answer) = send(&admin, method, &path, Some(&frank), body.clone()).await;
-        if operation.permission != Permission::Read {
+        if !AdminRole::Viewer.permits(operation.permission) {
             assert_eq!(
                 status,
                 StatusCode::FORBIDDEN,
