@@ -4023,6 +4023,142 @@
         ]
       }
     },
+    "/api/v1/price-sources": {
+      "get": {
+        "summary": "The trusted price sources, each with its settings and health: when it last succeeded and failed, and its last finished run",
+        "operationId": "list_price_sources",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The sources, by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/TrustedPriceSource"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/price-source-runs": {
+      "get": {
+        "summary": "The trusted price sources' runs, newest first",
+        "operationId": "list_price_source_runs",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "description": "Only this source's runs.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Only runs whose id is smaller, for the next page.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The runs, and the id to give as `before` for the next page, if there may be one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "next_before"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/PriceSourceRun"
+                      }
+                    },
+                    "next_before": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/price-proposal-imports": {
       "post": {
         "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
@@ -6033,6 +6169,341 @@
                 }
               }
             }
+          }
+        }
+      },
+      "PriceSourceRun": {
+        "type": "object",
+        "required": [
+          "id",
+          "source",
+          "scheduled_for",
+          "started_at",
+          "finished_at",
+          "status",
+          "url",
+          "read_at",
+          "listing_sha256",
+          "models_listed",
+          "changed",
+          "unchanged",
+          "not_mapped",
+          "dropped",
+          "error"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string",
+            "description": "The source's name."
+          },
+          "scheduled_for": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The due time the run was claimed for; one run per due time, by one instance."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty while the run is under way.",
+            "format": "date-time"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "abandoned"
+            ],
+            "description": "`failed`: the listing could not be read, had an entry for one of the source's routes whose prices cannot be read, or its prices could not be saved in time; nothing was applied. `abandoned`: the run did not finish within its lease and another took it over, or the source was removed from the settings."
+          },
+          "url": {
+            "type": "string",
+            "description": "The listing's address."
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the listing was read.",
+            "format": "date-time"
+          },
+          "listing_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 digest of the listing as read."
+          },
+          "models_listed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How many models the listing had."
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "route_id",
+                "model",
+                "server_label",
+                "upstream_model"
+              ],
+              "properties": {
+                "route_id": {
+                  "type": "integer"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "server_label": {
+                  "type": "string"
+                },
+                "upstream_model": {
+                  "type": "string"
+                },
+                "price_version_id": {
+                  "type": "integer",
+                  "description": "In `changed`: the version saved."
+                },
+                "evidence": {
+                  "type": "string",
+                  "description": "In `changed`: the listing entry's id and prices as JSON text, whose SHA-256 digest the version records. Untrusted text."
+                },
+                "reason": {
+                  "enum": [
+                    "no_fixed_price"
+                  ],
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "In `not_mapped`, when the rest was applied: the entry's fields with a price the mapping does not know, a discount, or `overrides[i]` for a conditional price whose condition it does not know; none of them is applied."
+                }
+              }
+            },
+            "description": "The routes given a new price version."
+          },
+          "unchanged": {
+            "type": "integer",
+            "description": "How many listed routes already had the listed price."
+          },
+          "not_mapped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "route_id",
+                "model",
+                "server_label",
+                "upstream_model"
+              ],
+              "properties": {
+                "route_id": {
+                  "type": "integer"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "server_label": {
+                  "type": "string"
+                },
+                "upstream_model": {
+                  "type": "string"
+                },
+                "price_version_id": {
+                  "type": "integer",
+                  "description": "In `changed`: the version saved."
+                },
+                "evidence": {
+                  "type": "string",
+                  "description": "In `changed`: the listing entry's id and prices as JSON text, whose SHA-256 digest the version records. Untrusted text."
+                },
+                "reason": {
+                  "enum": [
+                    "no_fixed_price"
+                  ],
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "In `not_mapped`, when the rest was applied: the entry's fields with a price the mapping does not know, a discount, or `overrides[i]` for a conditional price whose condition it does not know; none of them is applied."
+                }
+              }
+            },
+            "description": "Listed routes whose prices could not be applied in full."
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "route_id",
+                "model",
+                "server_label",
+                "upstream_model"
+              ],
+              "properties": {
+                "route_id": {
+                  "type": "integer"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "server_label": {
+                  "type": "string"
+                },
+                "upstream_model": {
+                  "type": "string"
+                },
+                "price_version_id": {
+                  "type": "integer",
+                  "description": "In `changed`: the version saved."
+                },
+                "evidence": {
+                  "type": "string",
+                  "description": "In `changed`: the listing entry's id and prices as JSON text, whose SHA-256 digest the version records. Untrusted text."
+                },
+                "reason": {
+                  "enum": [
+                    "no_fixed_price"
+                  ],
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "In `not_mapped`, when the rest was applied: the entry's fields with a price the mapping does not know, a discount, or `overrides[i]` for a conditional price whose condition it does not know; none of them is applied."
+                }
+              }
+            },
+            "description": "Routes of approved models the listing no longer has. They keep their last price."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the run failed or was abandoned."
+          }
+        }
+      },
+      "TrustedPriceSource": {
+        "type": "object",
+        "required": [
+          "name",
+          "active",
+          "kind",
+          "provider",
+          "url",
+          "interval_seconds",
+          "next_run_at",
+          "running",
+          "last_success_at",
+          "last_failure_at",
+          "last_error",
+          "routes",
+          "standing",
+          "last_run"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name the settings give it, recorded as `set_by` of each version it saves."
+          },
+          "active": {
+            "type": "boolean",
+            "description": "Whether the settings name it. An inactive source is kept with its runs but not run."
+          },
+          "kind": {
+            "enum": [
+              "openrouter"
+            ]
+          },
+          "provider": {
+            "type": "string",
+            "description": "The upstream provider whose routes it prices, and no other."
+          },
+          "url": {
+            "type": "string"
+          },
+          "interval_seconds": {
+            "type": "integer"
+          },
+          "next_run_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next run is due; while a run is under way, when its lease ends."
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a run last read and applied the list with every served route listed."
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last failed run failed."
+          },
+          "routes": {
+            "type": "integer",
+            "description": "How many provider routes of its provider there are."
+          },
+          "standing": {
+            "enum": [
+              "ok",
+              "failing",
+              "routes_dropped",
+              "not_run_yet",
+              "inactive"
+            ],
+            "description": "`inactive` if the settings no longer name it; otherwise from its last finished run: `failing` if it failed, `routes_dropped` if it no longer lists a route of an approved model."
+          },
+          "last_run": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PriceSourceRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its last finished run."
           }
         }
       }

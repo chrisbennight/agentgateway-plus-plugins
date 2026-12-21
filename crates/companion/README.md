@@ -102,6 +102,11 @@ settle_seconds = 60           # optional: how long a report may take; also how l
 horizon_seconds = 86400       # optional: how far back the comparison adds up; at least 2 × settle + 2 intervals
 tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
 
+[price_sources.openrouter]    # optional; none by default; see "Trusted price sources" below
+kind = "openrouter"           # OpenRouter's model listing, for routes whose upstream provider is openrouter
+url = "https://openrouter.ai/api/v1/models"  # optional: this by default
+interval_seconds = 3600       # optional: how often to read it, 1 to 604800; hourly by default
+
 [admin]                       # optional: the admin interface; left out, there is none
 resource = "https://admin.example"
 listen = "127.0.0.1:9200"     # optional; this machine only by default
@@ -741,6 +746,66 @@ again adds nothing for routes already priced or with a pending proposal. Upstrea
 in the registry are lowercase letters, digits, `_` and `-`, so the list's providers with a dot in
 their name (`aws.bedrock`, `gcp.gemini`, ...) are not matched.
 
+### Trusted price sources
+
+A trusted price source is an upstream provider's published price list, read on a schedule, whose
+prices are saved as new versions of that provider's routes without review
+([`src/sources.rs`](src/sources.rs), [`src/admin/sources.rs`](src/admin/sources.rs)). This
+release has one kind: **OpenRouter's model listing** (`GET /api/v1/models`, public, no credential),
+trusted only for provider routes whose upstream provider is `openrouter`. Its prices never set the
+price of the same model from its maker or another vendor; a trigger in the database refuses a
+version a source saved for a route of another provider. Each source is named in the settings
+(`[price_sources.<name>]`, see [Settings](#settings)); a deployment without one reads nothing.
+
+- **Schedule.** Every instance looks for due runs every second. A run is claimed in the
+  database, so each due time is run by exactly one instance. A run that does not finish within
+  five minutes (an instance that stopped mid-run) is taken over by the next claim and recorded as
+  `abandoned`; anything the stopped run had not saved is not applied. A new source runs at once.
+- **Mapping.** A route's entry is the one whose `id` is the route's upstream model name. The
+  listing gives US dollars per token, stored per million tokens: `prompt` → `input_text`,
+  `completion` → `output`, `input_cache_read` → `cache_read`, `input_cache_write` → `cache_write`,
+  `internal_reasoning` → `reasoning`, `audio` → `input_audio`, `audio_output` → `output_audio`,
+  `image_output` → `output_image`; and per unit: `request` → `requests`, `web_search` →
+  `web_searches`. `prompt` and `completion` must be given. Every known field given is applied,
+  zero included (free), except a zero `internal_reasoning`: OpenRouter writes that for models
+  that bill reasoning tokens as output, and a zero reasoning rate would make them free. Each
+  `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates for
+  `{"min_input_tokens": n + 1}` (OpenRouter applies it above `n`), mapped like the base prices;
+  an entry that prices a kind already priced above the same threshold is not applied. Fields with a price the
+  mapping does not know (such as `image`, per input image, and 1-hour cache writes), a discount,
+  and overrides with any other condition (such as a time window) are listed in the run's
+  `not_mapped` and never applied. An entry with no price of its own (`-1`, as routers such as
+  `openrouter/auto` list) applies nothing to its route.
+- **Applying.** Every version a run saves takes effect at one time: two seconds after the run
+  starts saving, plus a quarter of a second for each of the source's routes, so a run with many
+  changes commits before they apply. When a route's mapped rates differ from its version in
+  effect at that time (a version scheduled for later is not compared), a new version is saved.
+  Each has `set_by` the source's
+  name, actor kind `source`, source kind `provider_list`, the listing's address, when it was read,
+  and the SHA-256 digest of the entry's `id` and `pricing` (whose text the run keeps). It is in the
+  change history under the source, through the interface `source_job`, and supersedes the route's
+  pending proposals like any new version. Everything a run applies is saved in one transaction
+  with its record, with the source's routes locked first; a run that would take so long that its
+  first prices could apply before it commits applies nothing and fails. A price saved or approved by hand for such a route is replaced by the next run
+  when it differs from the listing.
+- **Failures.** A listing that cannot be reached, answers other than 2xx (redirects are not
+  followed), takes over a minute, is over 64 MiB, is not a JSON object with a `data` array, or
+  has an entry for one of the source's routes whose prices, base or long-prompt, cannot be read
+  fails the run, naming those routes, and nothing is applied. A route of an approved model that the listing no longer has is flagged as
+  dropped. Either way, routes keep their last price.
+- **Health.** `GET /api/v1/price-sources` shows each source with when it last succeeded (read
+  and applied its list with every served route listed) and failed, its last error, how many
+  routes of its provider there are, its last finished run, and its standing: `inactive` when the
+  settings no longer name it (an instance starting without it retires it, and its run under way
+  is abandoned), `failing` when that run failed, `routes_dropped` when it no longer lists a route
+  of an approved model, `not_run_yet`, or `ok`. `GET /api/v1/price-source-runs` lists every run,
+  newest first, with what it read, the versions it saved (`changed`), how many routes were
+  `unchanged`, what it could not map, and the routes dropped. Every instance exports
+  `companion_price_source_last_success_timestamp` for each active source from the database (zero
+  until it first succeeds).
+- The listing gives one price per model: OpenRouter's top provider's at the time it is read. A
+  model whose price follows a time window has the window's price of the moment each run reads it.
+
 ### Usage without a price
 
 Usage that has no route, no price in effect, or no rate for its part is served like any other
@@ -970,6 +1035,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /scheduled-prices` | `read` | Price versions whose effective time has not come yet, soonest first. |
 | `GET /provider-routes/{id}/prices` | `read` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
+| `GET /price-sources` | `read` | The [trusted price sources](#trusted-price-sources), each with its settings, health and last finished run. |
+| `GET /price-source-runs` | `read` | The sources' runs, newest first, with what each read, the versions it saved, what it could not map and the routes it dropped; filter by `source`, page with `before` and `limit`. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
 | `GET /role-mappings` | `read_access` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
 | `POST /role-mappings` | `manage_role_mappings` | Add one: `{"issuer": "https://issuer.example", "claim": "roles", "value": "gateway-admin", "role": "admin"}`. The same mapping twice is refused with 409. |
@@ -1267,6 +1334,7 @@ was recorded under:
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
 | `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
+| `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
@@ -1283,7 +1351,8 @@ the cost of the parts that were priced (zero when none was). Each request is cou
 instance that charged it, however often its report is delivered.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` usage records, failed exports,
-and `companion_unpriced_usage_total`.
+`companion_unpriced_usage_total`, and a `companion_price_source_last_success_timestamp` older
+than a few of the source's intervals.
 
 ## Container image
 
