@@ -7643,6 +7643,10 @@
         ],
         "description": "The totals of one period and one combination of the dimensions in `by`, each of which is named as a field (`user`, `team`, `organization`, `model`, `route`, `group`), null where the requests had none.",
         "properties": {
+          "period_end": {
+            "type": "string",
+            "description": "Exclusive end of this calendar interval, before clipping to the requested report."
+          },
           "period_start": {
             "type": "string",
             "description": "The start of the period, in RFC 3339 with the budgets' time zone's offset."
@@ -7721,6 +7725,10 @@
           "totals"
         ],
         "properties": {
+          "detail_from": {
+            "type": "string",
+            "description": "Earliest retained individual request time for drill-down."
+          },
           "period": {
             "enum": [
               "hour",

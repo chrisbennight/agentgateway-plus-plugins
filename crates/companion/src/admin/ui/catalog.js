@@ -2,7 +2,7 @@
 // that the person saw until they confirm an action.
 (() => {
   "use strict";
-  const {register, api, all, $, esc, status, pageHeader, table, dialog} = window.dashboard;
+  const {register, api, all, $, esc, status, pageHeader, table, dialog, notify} = window.dashboard;
   const readers = ['admin', 'viewer'];
   const finance = [...readers, 'finance_viewer'];
   const admin = me => me.roles.includes('admin');
@@ -31,13 +31,13 @@
     stack(`${words(r.kind)} · $${esc(r.rate)} ${unit(r.unit ? r : kinds.find(k => k.name === r.kind))}`, condition(r))).join('') : status('warning','No price');
   const source = s => stack(words(s.kind), [esc(s.url), s.read_at && time(s.read_at), esc(s.evidence_sha256)].filter(Boolean).join('<br>'));
   const by = price => price ? source(price.source) + stack(esc(price.set_by),
-    price.approved_by ? 'Approved by ' + esc(price.approved_by) : words(price.set_by_kind)) : '—';
+    words(price.set_by_kind) + (price.approved_by ? ' · Approved by ' + esc(price.approved_by) : '')) : '—';
   const page = (path, title, icon, roles, render) =>
     register({path, title, icon, group:'Prices and models', roles, render});
 
   page('models', 'Models', 'boxes', readers, async ({me}) => {
     const [models, groups, unknown, missing, kinds] = await Promise.all([
-      all('/models'), all('/model-groups'), all('/unregistered-models'), all('/unrouted-labels'), all('/rate-kinds')
+      all('/models'), all('/model-groups'), all('/unregistered-models?limit=500'), all('/unrouted-labels?limit=500'), all('/rate-kinds')
     ]);
     const editable = admin(me);
     const actions = editable ? button('group','Add group') + button('model','Add model',true) : '';
@@ -52,9 +52,9 @@
           ...(editable ? [button('route-'+i,'Add route') + (m.status === 'approved' ? '' : button('approve-'+i,'Approve',true))] : [])
         ]))) +
       table('Model groups', ['Group','Description'], groups.map(g => [esc(g.name),esc(g.description)])) +
-      table('Requested but unregistered', ['Model','Requests','Last seen', ...(editable ? ['Actions'] : [])],
+      table('Requested but unregistered (latest 500)', ['Model','Requests','Last seen', ...(editable ? ['Actions'] : [])],
         unknown.map((u,i) => [esc(u.model),esc(u.requests),time(u.last_seen), ...(editable ? [button('register-'+i,'Register')] : [])])) +
-      table('Missing routes', ['Model','Server label','Last seen'], missing.map(u => [esc(u.model),esc(u.server_label),time(u.last_seen)]));
+      table('Missing routes (latest 500)', ['Model','Server label','Last seen'], missing.map(u => [esc(u.model),esc(u.server_label),time(u.last_seen)]));
     function addModel(name = '') {
       dialog('Add model', field('name','Model',name) +
         `<div class="field"><label for="group">Model group</label><select class="input" name="group" id="group" required>
@@ -89,7 +89,11 @@
     }};
   });
 
-  function editPrice(r, base, kinds, missing) {
+  const activePrice = r => r.versions.find(v => v.standing === 'in_effect');
+  const lastSaved = r => Math.max(0, ...r.versions.map(v => v.id)) || null;
+
+  function editPrice(r, kinds, missing, propose) {
+    const base = activePrice(r);
     const original = base?.rates || [];
     const editor = (i, rate = {}) => {
       const c = rate.condition || {};
@@ -107,10 +111,14 @@
     };
     let index = original.length;
     const extra = !index || (missing && !original.some(rate => rate.kind === missing && !condition(rate)));
-    const modal = dialog('Set price for ' + route(r),
-      '<p>Save a complete set of rates. Leave the start blank to apply it in a few seconds. Existing future changes still apply as scheduled.</p>' +
+    const evidence = '<div class="field"><label for="evidence">Evidence for the reviewer</label>' +
+      '<textarea class="input" id="evidence" name="evidence" required></textarea></div>' +
+      field('url','Source address (optional)','','type="url"');
+    const modal = dialog((propose ? 'Propose price for ' : 'Set price for ') + route(r),
+      (propose ? '<p>Another reviewer must approve the complete set of rates.</p>' + evidence :
+        '<p>Save a complete set of rates. Leave the start blank to apply it in a few seconds. Existing future changes still apply as scheduled.</p>') +
       original.map((rate,i) => editor(i,rate)).join('') + (extra ? editor(index++,{kind:missing}) : '') +
-      button('add','Add rate') + schedule, 'Save price', async data => {
+      button('add','Add rate') + schedule, propose ? 'Submit proposal' : 'Save price', async data => {
         const values = [];
         for (let i = 0; i < index; i++) {
           if (!data.has('kind-'+i)) continue;
@@ -121,8 +129,19 @@
           if (data.get('quality-'+i)) c.image_quality = data.get('quality-'+i);
           values.push({kind:data.get('kind-'+i), rate:data.get('amount-'+i), condition:c});
         }
-        const latest = Math.max(0,...r.versions.map(v => v.id)) || null;
-        const saved = await post(history(r.route_id), {based_on:latest, rates:values, ...start(data)});
+        // A scheduled price can take effect during editing without changing the
+        // last saved ID. Check both, then let the server enforce based_on atomically.
+        const fresh = await api(history(r.route_id));
+        if (activePrice(fresh)?.id !== base?.id || lastSaved(fresh) !== lastSaved(r)) {
+          throw new Error('This price changed. Reopen the editor to use the latest rates.');
+        }
+        const body = {based_on:lastSaved(r), rates:values, ...start(data)};
+        if (propose) {
+          await post('/price-proposals',{...body,route_id:r.route_id,evidence:data.get('evidence'),
+            source:{kind:'person',url:data.get('url') || null}});
+          return 'Submitted for review. Open Price proposals to see the changes.';
+        }
+        const saved = await post(history(r.route_id),body);
         // Route history comes from a local catalog. Allow both instances two revision
         // checks (500 ms each) before the dialog refreshes the page.
         await new Promise(resolve => setTimeout(resolve,1000));
@@ -144,13 +163,23 @@
   async function routePage(id, me, query) {
     const r = await api(history(id));
     const kinds = admin(me) ? await all('/rate-kinds') : [];
-    const current = r.versions.find(v => v.standing === 'in_effect');
+    const current = activePrice(r);
     const html = pageHeader(route(r), esc(r.upstream_provider) + ' · ' + esc(r.upstream_model),
-      admin(me) ? button('edit', current ? 'Edit price' : 'Add price',true) : '', '<a href="#/prices">Prices</a>') +
+      admin(me) ? button('propose','Propose price') + button('edit', current ? 'Edit price' : 'Add price',true) : '', '<a href="#/prices">Prices</a>') +
       table('Price history', ['Version','Status','Effective from','Rates (USD)','Source / set by'],
         r.versions.map(v => [esc(v.id),badge(v.standing),time(v.effective_at),rates(v),by(v)]));
     return {html, bind(main) {
-      if (admin(me)) $('[data-action=edit]',main).onclick = () => editPrice(r,current,kinds,query.get('kind'));
+      for (const control of main.querySelectorAll('[data-action]')) control.onclick = async () => {
+        control.disabled = true;
+        try {
+          const fresh = await api(history(id));
+          if (control.isConnected && !$('#dialog').open) {
+            editPrice(fresh,kinds,query.get('kind'),control.dataset.action === 'propose');
+          }
+        } catch (error) {
+          if (control.isConnected) notify(error.message);
+        } finally { control.disabled = false; }
+      };
     }};
   }
 
@@ -186,7 +215,7 @@
     const [p,kinds] = await Promise.all([api(path),all('/rate-kinds')]);
     const amount = value => value == null ? '—' : '$' + esc(value);
     const actions = canDecide(me,p) ? button('reject','Reject') + button('approve','Approve',true) : '';
-    const html = pageHeader(route(p), badge(p.status) + ' Proposed by ' + esc(p.proposed_by) + ' on ' + time(p.proposed_at),
+    const html = pageHeader(route(p), badge(p.status) + ' Proposed by ' + esc(p.proposed_by) + ' (' + words(p.proposed_by_kind) + ')' + ' on ' + time(p.proposed_at),
       actions, '<a href="#/proposals">Price proposals</a>') +
       `<section class="panel catalog-evidence"><h2>Source and evidence</h2>${source(p.source)}
       <p>${esc(p.evidence || 'No additional evidence.')}</p>
@@ -220,7 +249,7 @@
         proposals.map((p,i) => [
           (canDecide(me,p) ? `<input type="checkbox" aria-label="Select proposal ${esc(p.id)} for ${esc(route(p))}" value="${i}"> ` : '') +
           `<a href="#/proposals/${p.id}">${esc(route(p))}</a>`,
-          stack(esc(p.proposed_by),time(p.proposed_at)),source(p.source),
+          stack(esc(p.proposed_by) + ' (' + words(p.proposed_by_kind) + ')',time(p.proposed_at)),source(p.source),
           p.effective_at ? time(p.effective_at) : 'After approval',rates(p,kinds)
         ]));
     return {html,bind(main) {
@@ -266,15 +295,36 @@
 
   page('unpriced','Unpriced usage','circle-dollar-sign',readers,async ({me,query}) => {
     const cursor = query.get('cursor');
-    const entries = await api('/unpriced-usage' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''));
-    return pageHeader('Unpriced usage','Add missing rates for future requests. Earlier records stay unpriced.') +
-      table('Usage events',['Route','Usage','Quantity','Reason','Recorded','Action'],
+    const [entries,routes,calendar] = await Promise.all([
+      api('/unpriced-usage' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : '')),
+      all('/prices'), all('/spending/months')
+    ]);
+    const live = new Map(routes.map(r => [r.route_id,r]));
+    const action = (id,kind) => live.has(id) ?
+      `<a href="#/prices/${id}?kind=${encodeURIComponent(kind)}">${admin(me) ? 'Set price' : 'View price'}</a>` :
+      '<a href="#/models">Check routes</a>';
+    const month = calendar.find(m => m.from === query.get('from')) || calendar[0];
+    const params = new URLSearchParams({period:'month',by:'model,route',usage:true,from:month.from,limit:500});
+    if (month.to) params.set('to',month.to);
+    const totals = await all('/spending?' + params);
+    const html = pageHeader('Unpriced usage','Add missing rates for future requests. Earlier records stay unpriced.') +
+      table('Recent events',['Route','Usage','Quantity','Reason','Recorded','Action'],
         entries.items.map(e => [
           stack(esc(e.model || 'Unknown model'),esc(e.server_label)),words(e.usage_kind),esc(e.quantity),
-          words(e.reason),time(e.recorded_at),e.route_id ?
-            `<a href="#/prices/${e.route_id}?kind=${encodeURIComponent(e.usage_kind)}">${admin(me) ? 'Set price' : 'View price'}</a>` :
-            '<a href="#/models">Check routes</a>'
+          words(e.reason),time(e.recorded_at),action(e.route_id,e.usage_kind)
         ])) +
-      (entries.next_cursor ? `<a class="btn" href="#/unpriced?cursor=${encodeURIComponent(entries.next_cursor)}">Older events</a>` : '');
+      (entries.next_cursor ? `<a class="btn" href="#/unpriced?cursor=${encodeURIComponent(entries.next_cursor)}">Older events</a>` : '') +
+      `<div class="field section-gap"><label for="month">Month for usage totals</label><select id="month" class="input">
+      ${calendar.map(m => option(m.from,m.from.slice(0,7),month.from)).join('')}</select></div>` +
+      table('Unpriced quantities by month',['Month','Route','Usage','Quantity','Action'],
+        totals.flatMap(row => Object.entries(row.unpriced).map(([kind,quantity]) => [
+          esc(row.period_start.slice(0,7)),stack(esc(row.model),esc(live.get(row.route)?.server_label || row.route)),
+          words(kind),esc(quantity),action(row.route,kind)
+        ])));
+    return {html,bind(main) {
+      $('#month',main).onchange = event => {
+        location.hash = '#/unpriced?from=' + encodeURIComponent(event.target.value);
+      };
+    }};
   });
 })();

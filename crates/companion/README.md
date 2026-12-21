@@ -660,10 +660,12 @@ unpriced route, **Price proposals** can import the built-in prices. Open a propo
 rates and inspect its evidence before approving, scheduling or rejecting it.
 
 **Prices** shows current rates and scheduled changes. Choose a local date and time to see past
-prices or select a route for its history. **Price sources** shows automatic changes and failed
+prices or select a route for its history. Admins can use **Propose price** there to send a
+change and its evidence for review. **Price sources** shows automatic changes and failed
 updates. Finance viewers can read both pages. To add a missing rate, an admin can follow
 **Set price** from **Unpriced usage**. Save the complete set of rates for the route. Earlier
-requests stay unpriced.
+requests stay unpriced. Choose a month to see unpriced quantities by route and usage kind
+even after the detailed events expire.
 
 ### The price catalog
 

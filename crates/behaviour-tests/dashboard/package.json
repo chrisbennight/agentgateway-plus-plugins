@@ -1,0 +1,8 @@
+{
+  "name": "agw-dashboard-browser-tests",
+  "private": true,
+  "description": "Accessibility checks for the Selenium dashboard tests",
+  "devDependencies": {
+    "axe-core": "4.14.1"
+  }
+}

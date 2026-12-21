@@ -37,6 +37,12 @@ async fn add_rate(page: &Browser, stack: &Stack, provider: &IdentityProvider) {
     page.click("//a[text()='Set price']").await;
     page.contains("Price history").await;
     page.click("//button[text()='Edit price']").await;
+    page.wait_for(
+        "price editor",
+        "return !!document.querySelector('dialog[open] [data-rate]')",
+        json!([]),
+    )
+    .await;
     page.capture("admin-add-rate").await;
     page.type_into(
         "//dialog//fieldset[last()]//input[starts-with(@name,'amount-')]",
@@ -46,6 +52,21 @@ async fn add_rate(page: &Browser, stack: &Stack, provider: &IdentityProvider) {
     save(page).await;
     page.contains("$0.001").await;
     tokio::time::sleep(Duration::from_secs(4)).await;
+    // Stay on the same page while the scheduled price starts. The editor must
+    // include the new rate when preparing another change.
+    page.click("//button[text()='Propose price']").await;
+    page.wait_for("current character rate", "return [...document.querySelectorAll('dialog[open] input')].some(input=>input.value==='0.001')",json!([])).await;
+    page.type_into("//textarea[@id='evidence']", "Revised supplier quote")
+        .await;
+    page.type_into("//input[@id='f-amount-0']", "2.50").await;
+    save(page).await;
+    page.screen("admin-manual-proposal", "proposals", "Price proposals")
+        .await;
+    page.click("//a[text()='general-chat · general-primary']")
+        .await;
+    page.contains("Revised supplier quote").await;
+    page.contains("Another administrator").await;
+    page.contains("changed").await;
     let (status, _) = post(&gateway, "/v1/audio/speech", &dave, speech).await;
     assert_eq!(status, StatusCode::OK);
     sql_until(
@@ -66,6 +87,12 @@ async fn prices(page: &Browser) {
     page.heading("general-chat · general-primary").await;
     page.capture("admin-route").await;
     page.click("//button[text()='Edit price']").await;
+    page.wait_for(
+        "price editor",
+        "return !!document.querySelector('dialog[open] [data-rate]')",
+        json!([]),
+    )
+    .await;
     page.script(
         "document.querySelector('#f-effective_at').value='2099-01-01T12:00'; \
          document.querySelector('#f-amount-0').value='9.99';",
@@ -105,7 +132,14 @@ pub(super) async fn finance(page: &Browser) {
     .await;
     page.click("//button[text()='Show prices']").await;
     page.contains("2001").await;
-    page.contains("No price").await;
+    page.wait_for(
+        "the primary chat route had no price in 2001",
+        "return [...document.querySelectorAll('main tbody tr')].some(row => \
+         row.cells[0].innerText==='general-chat · general-primary' && \
+         row.cells[2].innerText.includes('No price'));",
+        json!([]),
+    )
+    .await;
     page.capture("finance-past-prices").await;
 }
 
@@ -130,6 +164,7 @@ async fn proposals(page: &Browser) {
         page.click(action).await;
         save(page).await;
         page.contains(expected).await;
+        page.capture(&format!("admin-{expected}")).await;
         page.click("//main//a[text()='Price proposals']").await;
         page.heading("Price proposals").await;
     }
@@ -186,6 +221,8 @@ pub(super) async fn check(page: &Browser, stack: &Stack, provider: &IdentityProv
         "approved",
     )
     .await;
+    page.contains("Registry").await;
+    page.capture("admin-approved-model").await;
     proposals(page).await;
     add_rate(page, stack, provider).await;
     prices(page).await;

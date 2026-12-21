@@ -31,3 +31,4 @@ __pycache__/
 
 # Tooling for the dashboard prototype checks
 /prototype/tools/node_modules/
+/crates/behaviour-tests/dashboard/node_modules/
