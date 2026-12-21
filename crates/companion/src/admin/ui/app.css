@@ -592,3 +592,8 @@ dialog .actions { display: flex; flex-wrap: wrap; gap: var(--sp-8); justify-cont
 .table-wrap:focus-visible { outline-offset: -3px; }
 .total { font-family: var(--font-serif); font-size: var(--fs-40); font-variant-numeric: tabular-nums; }
 .hbar-list .name { white-space: normal; overflow-wrap: anywhere; }
+
+.catalog-evidence { overflow-wrap: anywhere; white-space: pre-wrap; }
+[data-rate] { border: 1px solid var(--control-border); border-radius: var(--radius-panel); min-width: 0; }
+[data-rate] .field { margin-bottom: var(--sp-8); }
+[data-rate] summary { cursor: pointer; min-height: 32px; }

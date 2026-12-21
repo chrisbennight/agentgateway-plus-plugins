@@ -1254,6 +1254,7 @@ async fn asset(Path(name): Path<String>) -> Response {
         "seal-dark.svg" => ("image/svg+xml", include_bytes!("ui/seal-dark.svg")),
         "seal.svg" => ("image/svg+xml", include_bytes!("ui/seal.svg")),
         "accounts.js" => ("text/javascript", include_bytes!("ui/accounts.js")),
+        "catalog.js" => ("text/javascript", include_bytes!("ui/catalog.js")),
         _ => return not_found().await,
     };
     ([(header::CONTENT_TYPE, kind)], bytes).into_response()
