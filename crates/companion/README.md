@@ -702,8 +702,10 @@ proposal is never in effect; only its approval saves it as a price version.
 **Importing agentgateway's price lists (new deployments).** `POST /api/v1/price-proposal-imports`
 (`propose_prices`) makes a proposal for every provider route with no price and no pending
 proposal, from the entries for the route's upstream provider and upstream model. As agentgateway
-does, the deployment's entry is laid over the built-in one rate by rate: its rates replace the
-built-in rates of the same kind and condition, and the others are kept.
+does, the deployment's entry is laid over the built-in one: its base rates replace the built-in
+ones field by field, keeping those it does not give, and its tiers for a service tier replace
+every built-in tier for that service tier (a tier with no rates leaves those requests at the base
+rates). A tier whose condition cannot be read skips the route as `unreadable_rates`.
 
 - the deployment's own entries, if given as `{"deployment_catalog": {"providers": ...}}`: the
   `inline` part of a `modelCatalog` in agentgateway's configuration, as JSON (for example
@@ -919,8 +921,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `lift_price_refusals`, `review_tool_definitions`,
-  `manage_role_mappings`, `manage_agents`). No operation needs `propose_prices` or
-  `approve_prices` yet; they are there so agents can be granted them.
+  `manage_role_mappings`, `manage_agents`).
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
   any change): 403. Both are decided before anything else in the request is read.

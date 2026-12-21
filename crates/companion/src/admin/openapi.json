@@ -3621,7 +3621,7 @@
       ],
       "patch": {
         "summary": "Grant an agent permission sets, replacing those it holds, if it is still at the version read; applies from its next request",
-        "description": "The sets an agent may hold: `read`, `propose_prices`, `manage_budgets`, `manage_models`, `approve_prices`, `block_callers`. Approving MCP tool definitions, changing role mappings and changing agents' permissions are never available to agents.",
+        "description": "The sets an agent may hold, each named after the permission it grants: any permission except `manage_role_mappings` and `manage_agents`. Changing role mappings and changing agents' permissions are never available to agents.",
         "operationId": "change_agent",
         "x-permission": "manage_agents",
         "security": [
@@ -3659,11 +3659,18 @@
                     "items": {
                       "enum": [
                         "read",
+                        "read_access",
                         "propose_prices",
                         "manage_budgets",
+                        "remove_budgets",
                         "manage_models",
+                        "remove_models",
+                        "approve_models",
                         "approve_prices",
-                        "block_callers"
+                        "block_callers",
+                        "lift_price_refusals",
+                        "review_tool_definitions",
+                        "set_prices"
                       ]
                     }
                   }
@@ -4140,7 +4147,7 @@
     },
     "/api/v1/price-proposal-imports": {
       "post": {
-        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one rate by rate as agentgateway does. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
+        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
         "operationId": "import_price_proposals",
         "x-permission": "propose_prices",
         "security": [

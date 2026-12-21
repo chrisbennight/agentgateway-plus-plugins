@@ -1684,6 +1684,20 @@ async fn import(
 mod tests {
     use super::*;
 
+    /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
+    /// the service grants, so schema-checking clients can grant every one.
+    #[test]
+    fn the_openapi_document_offers_every_agent_permission_set() {
+        let document: Value = serde_json::from_str(OPENAPI).expect("the document is JSON");
+        let offered = &document["paths"]["/api/v1/agents/{id}"]["patch"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["permission_sets"]["items"]["enum"];
+        let granted: Vec<&str> = operations::Permission::AGENT_SETS
+            .iter()
+            .map(|permission| permission.name())
+            .collect();
+        assert_eq!(*offered, json!(granted));
+    }
+
     /// The OpenAPI document describes exactly the operations in [`OPERATIONS`], each with its
     /// name and the permission it needs, and nothing else. Every change takes an
     /// `Idempotency-Key`; reading needs only the permission to read, and every change needs more.

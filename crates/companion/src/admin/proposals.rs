@@ -589,30 +589,51 @@ fn rates_of(rates: &Value, condition: &Value, into: &mut BTreeMap<(String, Strin
 }
 
 /// The price several agentgateway entries for one model give together, each laid over the ones
-/// before it rate by rate, as agentgateway lays a deployment's entry over its built-in one: base
-/// rates for every request, and each tier's rates under the tier's service tier and, for
-/// `contextOver: n`, at least n + 1 input tokens. None if they have no rate this service knows.
-fn merged_rates(entries: &[&Value]) -> Option<Vec<NewRate>> {
+/// before it as agentgateway lays a deployment's entry over its built-in one: base rates field by
+/// field, and tiers by service tier, an entry's tiers for a service tier replacing every earlier
+/// tier for it. Base rates apply to every request, and each tier's rates under its service tier
+/// and, for `contextOver: n`, at least n + 1 input tokens. `Ok(None)` if they give no rate this
+/// service knows; an error if a tier's condition is unreadable, since leaving it out would apply
+/// the tier's rates to more requests.
+fn merged_rates(entries: &[&Value]) -> std::result::Result<Option<Vec<NewRate>>, ()> {
     let mut found = BTreeMap::new();
+    let mut tiers: Vec<&Value> = Vec::new();
     for entry in entries {
-        add_entry(entry, &mut found);
+        rates_of(&entry["rates"], &json!({}), &mut found);
+        let given: Vec<&Value> = match &entry["tiers"] {
+            Value::Null => Vec::new(),
+            Value::Array(given) => given.iter().collect(),
+            _ => return Err(()),
+        };
+        tiers.retain(|tier| {
+            given
+                .iter()
+                .all(|other| other["serviceTier"] != tier["serviceTier"])
+        });
+        tiers.extend(given);
     }
-    (!found.is_empty()).then(|| found.into_values().collect())
-}
-
-/// Adds one entry's base and tier rates to `found`.
-fn add_entry(entry: &Value, found: &mut BTreeMap<(String, String), NewRate>) {
-    rates_of(&entry["rates"], &json!({}), found);
-    for tier in entry["tiers"].as_array().into_iter().flatten() {
+    for tier in tiers {
         let mut condition = serde_json::Map::new();
-        if let Some(service_tier) = tier["serviceTier"].as_str() {
-            condition.insert("service_tier".to_owned(), service_tier.into());
+        match &tier["serviceTier"] {
+            Value::Null => {}
+            Value::String(service_tier) => {
+                condition.insert("service_tier".to_owned(), service_tier.as_str().into());
+            }
+            _ => return Err(()),
         }
-        if let Some(over) = tier["contextOver"].as_i64().filter(|over| *over > 0) {
-            condition.insert("min_input_tokens".to_owned(), (over + 1).into());
+        match &tier["contextOver"] {
+            Value::Null => {}
+            over => match over.as_i64() {
+                Some(over) if over > 0 => {
+                    condition.insert("min_input_tokens".to_owned(), (over + 1).into());
+                }
+                Some(0) => {}
+                _ => return Err(()),
+            },
         }
-        rates_of(&tier["rates"], &Value::Object(condition), found);
+        rates_of(&tier["rates"], &Value::Object(condition), &mut found);
     }
+    Ok((!found.is_empty()).then(|| found.into_values().collect()))
 }
 
 /// What to import from: the deployment's own `modelCatalog` entries, in agentgateway's format.
@@ -697,9 +718,16 @@ pub async fn import(
             skipped.push(skip("not_in_catalog"));
             continue;
         }
-        let Some(rates) = merged_rates(&entries) else {
-            skipped.push(skip("no_rates"));
-            continue;
+        let rates = match merged_rates(&entries) {
+            Ok(Some(rates)) => rates,
+            Ok(None) => {
+                skipped.push(skip("no_rates"));
+                continue;
+            }
+            Err(()) => {
+                skipped.push(skip("unreadable_rates"));
+                continue;
+            }
         };
         let Ok(rates) = checked_rates(&rates) else {
             skipped.push(skip("unreadable_rates"));
@@ -1018,13 +1046,13 @@ mod tests {
         );
         let catalog = built_in().expect("readable");
         let entry = catalog.entry("openai", "gpt-4o-mini").expect("an entry");
-        let rates = merged_rates(&[entry]).expect("rates");
+        let rates = merged_rates(&[entry]).expect("readable").expect("rates");
         let checked = checked_rates(&rates).expect("valid rates");
         assert!(checked.0.contains(&"input_text".to_owned()));
         // Every entry's rates are valid rates.
         for provider in catalog.providers.values() {
             for entry in provider.models.values() {
-                if let Some(rates) = merged_rates(&[entry]) {
+                if let Some(rates) = merged_rates(&[entry]).expect("readable") {
                     checked_rates(&rates).expect("valid rates");
                 }
             }
@@ -1042,7 +1070,8 @@ mod tests {
                 {"contextOver": 200000, "rates": {"input": 0.3}},
             ],
         });
-        let rates = checked_rates(&merged_rates(&[&entry]).expect("rates")).expect("valid");
+        let rates = checked_rates(&merged_rates(&[&entry]).expect("readable").expect("rates"))
+            .expect("valid");
         let found: Vec<(String, String, String)> = rates
             .0
             .into_iter()
@@ -1064,18 +1093,42 @@ mod tests {
                 expected("output", "{}", "0.6"),
             ]
         );
-        assert!(merged_rates(&[&json!({"rates": {"perPage": "1"}})]).is_none());
+        assert!(matches!(
+            merged_rates(&[&json!({"rates": {"perPage": "1"}})]),
+            Ok(None)
+        ));
+        // A condition that cannot be read is refused, not left out.
+        for tier in [
+            json!({"contextOver": "200000", "rates": {"input": "5"}}),
+            json!({"serviceTier": 1, "rates": {"input": "5"}}),
+        ] {
+            let entry = json!({"rates": {"input": "1"}, "tiers": [tier]});
+            assert!(merged_rates(&[&entry]).is_err(), "{entry}");
+        }
     }
 
     #[test]
     fn a_deployment_entry_is_laid_over_the_built_in_one() {
         let built_in = json!({
             "rates": {"input": "1", "output": "2"},
-            "tiers": [{"serviceTier": "priority", "rates": {"input": "3"}}],
+            "tiers": [
+                {"serviceTier": "priority", "rates": {"input": "3"}},
+                {"serviceTier": "flex", "rates": {"input": "0.5", "output": "1"}},
+                {"serviceTier": "flex", "contextOver": 1000, "rates": {"input": "0.7"}},
+            ],
         });
-        let deployment = json!({"rates": {"input": "0.5"}});
-        let rates =
-            checked_rates(&merged_rates(&[&built_in, &deployment]).expect("rates")).expect("valid");
+        // A tier for flex with no rates replaces both built-in flex tiers: flex requests pay the
+        // base rates.
+        let deployment = json!({
+            "rates": {"input": "0.5"},
+            "tiers": [{"serviceTier": "flex", "rates": {}}],
+        });
+        let rates = checked_rates(
+            &merged_rates(&[&built_in, &deployment])
+                .expect("readable")
+                .expect("rates"),
+        )
+        .expect("valid");
         let found: Vec<(String, String, String)> = rates
             .0
             .into_iter()

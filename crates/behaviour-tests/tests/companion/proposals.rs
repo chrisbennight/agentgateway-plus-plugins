@@ -743,17 +743,19 @@ async fn the_gateway_price_lists_are_imported_as_proposals() {
     }
     assert_eq!(house["source"]["url"], Value::Null);
     assert_eq!(shadowed["source"]["url"], built_in["source"]["url"]);
-    // The deployment's entry is laid over the built-in one rate by rate: its rates replace the
-    // built-in ones, and the built-in rates it does not give are kept.
+    // The deployment's entry is laid over the built-in one as agentgateway does: its base rates
+    // replace the built-in ones field by field, keeping the built-in rates it does not give, and
+    // its priority tier replaces the built-in priority tier whole.
     let shadowed_rates = shadowed["rates"].as_array().expect("rates");
     for kept in [
         json!({"kind": "input_text", "condition": {"service_tier": "priority"}, "rate": "4"}),
         json!({"kind": "input_text", "condition": {}, "rate": "2"}),
+        json!({"kind": "output", "condition": {}, "rate": "8"}),
         json!({"kind": "cache_read", "condition": {}, "rate": "1.25"}),
-        json!({"kind": "output", "condition": {"service_tier": "priority"}, "rate": "17"}),
     ] {
         assert!(shadowed_rates.contains(&kept), "{kept} in {shadowed}");
     }
+    assert_eq!(shadowed_rates.len(), 4, "{shadowed}");
 
     // Imported again: nothing new.
     let (status, again) = deployment
