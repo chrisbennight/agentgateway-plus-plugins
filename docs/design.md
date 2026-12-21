@@ -707,7 +707,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   backend), TCP and TLS gateways, separate `listeners`, and the sections that add any of these,
   such as `tcpRoutes`, `llm`, `backends`, and `ui`. Nothing checks this; it is a rule for
   reviewing configuration changes.
-- **The check relay.** The one other gateway, `checks`, listens on `127.0.0.1:9001` inside
+- **The check relay.** The gateway `checks`, listens on `127.0.0.1:9001` inside
   agentgateway's container, so no caller and no other container can reach it, and carries only
   the route that sends checks to the companion service's instances (see
   [the check relay](../examples/agentgateway/README.md#the-check-relay)). It has no sign-in or
@@ -716,6 +716,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   the access log export, so they never reach the companion service as cost reports
   (`compose::rolling`; behaviour test
   `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`).
+- **Optional voice backend.** Only when live voice is enabled, bind a private gateway to the
+  companion-only interface. Permit only the realtime route to one configured TLS backend.
+  No public route may reach that gateway. See [live voice](../crates/companion/README.md#live-voice).
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
   service refuses upgrades outside the dedicated live voice path with 400

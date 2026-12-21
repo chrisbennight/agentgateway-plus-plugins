@@ -281,7 +281,7 @@ impl CheckInput {
         } else {
             None
         };
-        let service_tier = if point == Point::Gateway {
+        let service_tier = if point == Point::Gateway && path != "/v1/realtime" {
             match field(MODEL_ENTRY, "service_tier").and_then(|value| value.kind.as_ref()) {
                 Some(Kind::StringValue(tier))
                     if !tier.is_empty()

@@ -159,6 +159,16 @@ impl Slice {
             url: format!("http://{}", policy.address),
             ..cedar.clone()
         });
+        // In live voice deployments the socket may reach a different instance from the checks.
+        let relay = if settings.live_voice.is_some() {
+            let instance = companion::server::start(settings.clone(), std::future::pending())
+                .await
+                .expect("voice relay");
+            crate::support::wait_until_ready(&instance).await;
+            Some(instance.http.port())
+        } else {
+            None
+        };
         let (stop_companion, stopped) = oneshot::channel::<()>();
         let started = companion::server::start(settings, async {
             let _ = stopped.await;
@@ -215,7 +225,7 @@ impl Slice {
                     {"path": {"exact": "/v2/health/live"}},
                     {"path": {"exact": "/v2/health/ready"}},
                 ],
-                "backends": [{"host": address_from_gateway(started.http.port())}],
+                "backends": [{"host": address_from_gateway(relay.unwrap_or(started.http.port()))}],
             }, {
                 "name": CHAT_GROUP,
                 "matches": [{

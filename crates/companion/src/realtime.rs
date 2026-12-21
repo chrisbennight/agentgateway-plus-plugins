@@ -489,17 +489,26 @@ fn usage(session: &str, response: &Value) -> Option<Report> {
     let input = &counts["input_token_details"];
     let output = &counts["output_token_details"];
     // The ledger splits out cached tokens before pricing each remaining input modality.
-    let uncached = |kind: &str| {
+    let total_input = count(&counts["input_tokens"])?;
+    let cache_read = optional(&input["cached_tokens"])?;
+    // When the breakdown is missing, a modality cannot have more uncached tokens than
+    // the whole input has. Never charge that overlap again at the audio or image rate.
+    let mut remaining = (total_input - cache_read.unwrap_or_default()).max(0);
+    let mut uncached = |kind: &str| {
         let total = optional(&input[kind])?;
         let cached = optional(&input["cached_tokens_details"][kind])?.unwrap_or_default();
-        Some(total.map(|total| (total - cached).max(0)))
+        Some(total.map(|total| {
+            let quantity = (total - cached).clamp(0, remaining);
+            remaining -= quantity;
+            quantity
+        }))
     };
     Some(Report {
         request_id,
         usage: Usage {
-            input_tokens: Some(count(&counts["input_tokens"])?),
+            input_tokens: Some(total_input),
             output_tokens: Some(count(&counts["output_tokens"])?),
-            cache_read: optional(&input["cached_tokens"])?,
+            cache_read,
             input_audio: uncached("audio_tokens")?,
             input_image: uncached("image_tokens")?,
             output_audio: optional(&output["audio_tokens"])?,
@@ -526,7 +535,7 @@ mod tests {
 
     #[test]
     fn audio_already_in_the_cache_is_only_charged_as_cached_input() {
-        let response = json!({"id":"response", "usage":{
+        let mut response = json!({"id":"response", "usage":{
             "input_tokens":20, "output_tokens":15,
             "input_token_details":{"cached_tokens":8,"audio_tokens":12,"cached_tokens_details":{"audio_tokens":6}},
             "output_token_details":{"audio_tokens":10}
@@ -535,5 +544,14 @@ mod tests {
         assert_eq!(report.usage.input_audio, Some(6));
         assert_eq!(report.usage.cache_read, Some(8));
         assert_eq!(report.usage.output_audio, Some(10));
+        response["usage"]["input_tokens"] = json!(12);
+        response["usage"]["input_token_details"]["cached_tokens_details"] = Value::Null;
+        assert_eq!(
+            usage("session", &response)
+                .expect("aggregate cache")
+                .usage
+                .input_audio,
+            Some(4)
+        );
     }
 }
