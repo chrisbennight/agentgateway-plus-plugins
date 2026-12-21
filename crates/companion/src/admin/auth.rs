@@ -74,12 +74,46 @@ const MAX_KEYS: usize = 100;
 /// The longest token accepted, in bytes.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
-/// A signed-in admin.
+/// A signed-in admin or agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admin {
     /// `issuer#user`, as recorded with each change.
     pub id: String,
     pub role: AdminRole,
+    /// For an agent, the permissions its data grants it now (see [`super::agents`]); empty for a
+    /// person.
+    pub granted: Vec<Permission>,
+}
+
+impl Admin {
+    /// Whether this admin or agent holds `permission`. An agent holds what its data grants among
+    /// the agent permission sets, and never an action reserved for people, whatever the data
+    /// says.
+    pub fn permits(&self, permission: Permission) -> bool {
+        match self.role {
+            AdminRole::Agent => {
+                !permission.reserved_for_people()
+                    && Permission::AGENT_SETS.contains(&permission)
+                    && self.granted.contains(&permission)
+            }
+            role => role.permits(permission),
+        }
+    }
+
+    /// What kind of actor this is, as change records say.
+    pub fn kind(&self) -> super::store::ActorKind {
+        match self.role {
+            AdminRole::Agent => super::store::ActorKind::Agent,
+            _ => super::store::ActorKind::Person,
+        }
+    }
+}
+
+/// A verified access token: its claims, and the `issuer#user` it names.
+#[derive(Clone, Debug)]
+pub struct Verified {
+    pub claims: Map<String, Value>,
+    pub id: String,
 }
 
 /// Why a request to the admin interface is refused.
@@ -186,12 +220,8 @@ impl Verifier {
         })
     }
 
-    /// The admin an `Authorization` header value signs in, if their role holds `needed`.
-    pub async fn admin(
-        &self,
-        authorization: Option<&str>,
-        needed: Permission,
-    ) -> Result<Admin, Refused> {
+    /// Verifies the bearer token of an `Authorization` header value.
+    pub async fn bearer(&self, authorization: Option<&str>) -> Result<Verified, Refused> {
         let token = authorization
             .and_then(|value| {
                 let (scheme, token) = value.split_once(' ')?;
@@ -204,8 +234,20 @@ impl Verifier {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Refused::Unauthenticated("the token is too long"));
         }
-        let (claims, admin) = self.verify(token).await?;
-        self.admin_with(admin, &claims, needed)
+        let (claims, id) = self.verify(token).await?;
+        Ok(Verified { claims, id })
+    }
+
+    /// The role the current role mappings grant to verified `claims`, if any.
+    pub fn role_of(&self, claims: &Map<String, Value>) -> Result<Option<AdminRole>, Refused> {
+        self.roles.role_of(claims).map_err(|_| Refused::Unavailable)
+    }
+
+    /// Every issuer of `admin.issuers`, in order of name.
+    pub fn issuers(&self) -> Vec<&str> {
+        let mut issuers: Vec<&str> = self.issuers.keys().map(String::as_str).collect();
+        issuers.sort_unstable();
+        issuers
     }
 
     /// Whether `issuer` is one of `admin.issuers`, whose tokens this interface accepts.
@@ -214,7 +256,8 @@ impl Verifier {
     }
 
     /// The admin `id` with verified `claims` is, if the role the current mappings grant holds
-    /// `needed`.
+    /// `needed`. An agent holds nothing here: its permissions are data (see
+    /// [`super::agents::sign_in`]).
     pub fn admin_with(
         &self,
         id: String,
@@ -229,7 +272,11 @@ impl Verifier {
         if !role.permits(needed) {
             return Err(Refused::Forbidden);
         }
-        Ok(Admin { id, role })
+        Ok(Admin {
+            id,
+            role,
+            granted: Vec::new(),
+        })
     }
 
     /// Verifies an ID token from browser sign-in: issued by `issuer`, for the client

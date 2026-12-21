@@ -134,9 +134,11 @@ impl Answer {
     }
 }
 
-/// An MCP client session with the gateway.
+/// An MCP client session with the gateway, or with another MCP endpoint (see [`McpClient::at`]).
 pub struct McpClient<'a> {
-    gateway: &'a Gateway,
+    client: reqwest::Client,
+    endpoint: String,
+    _gateway: std::marker::PhantomData<&'a Gateway>,
     token: Option<String>,
     /// The session id the gateway handed out, once initialized.
     pub session: Option<String>,
@@ -147,8 +149,19 @@ pub struct McpClient<'a> {
 impl<'a> McpClient<'a> {
     /// A client that sends `token` as a bearer token, if given.
     pub fn new(gateway: &'a Gateway, token: Option<&str>) -> Self {
+        Self::at(
+            gateway.client().clone(),
+            gateway.url(GATEWAY_MCP_PATH),
+            token,
+        )
+    }
+
+    /// A client of the MCP endpoint at `endpoint`, sending `token` as a bearer token, if given.
+    pub fn at(client: reqwest::Client, endpoint: String, token: Option<&str>) -> Self {
         Self {
-            gateway,
+            client,
+            endpoint,
+            _gateway: std::marker::PhantomData,
             token: token.map(str::to_owned),
             session: None,
             next_id: 1,
@@ -246,10 +259,7 @@ impl<'a> McpClient<'a> {
 
     /// Ends the session with `DELETE`, returning the status.
     pub async fn delete(&self) -> StatusCode {
-        let mut request = self
-            .gateway
-            .client()
-            .delete(self.gateway.url(GATEWAY_MCP_PATH));
+        let mut request = self.client.delete(&self.endpoint);
         request = self.with_credentials(request);
         request
             .send()
@@ -262,9 +272,8 @@ impl<'a> McpClient<'a> {
     /// an event stream.
     pub async fn post(&self, message: &Value) -> Answer {
         let mut request = self
-            .gateway
-            .client()
-            .post(self.gateway.url(GATEWAY_MCP_PATH))
+            .client
+            .post(&self.endpoint)
             .header("accept", "application/json, text/event-stream")
             .json(message);
         if self.stateless {

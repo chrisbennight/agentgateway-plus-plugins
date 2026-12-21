@@ -25,6 +25,7 @@
 //! exact images it is about to publish instead of images built from this checkout.
 
 mod admin;
+mod agents;
 mod audio;
 mod budgets;
 mod images;

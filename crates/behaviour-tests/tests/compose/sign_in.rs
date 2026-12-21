@@ -375,8 +375,8 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     assert_eq!(status, StatusCode::OK, "{stored}");
     assert_eq!(
         stored["items"].as_array().expect("mappings").len(),
-        2,
-        "{stored}"
+        3,
+        "the example's admin, viewer and agent mappings: {stored}"
     );
     for (origin, token) in [
         (Some(PUBLIC), None),

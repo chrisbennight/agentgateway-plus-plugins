@@ -23,6 +23,12 @@ serves programs while the first instance restarts. See
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).
 The local scripts use the password grant only as a demo shortcut.
 
+AI agents administer the gateway through the MCP interface at `http://127.0.0.1:9200/mcp`, signed
+in with their own client credentials, with the permission sets an admin grants them. The stack's
+Keycloak has a [demo agent](../examples/keycloak/README.md#demo-agent); to register another and
+grant it permissions, see
+[Agents and the MCP interface](../crates/companion/README.md#agents-and-the-mcp-interface).
+
 ## Data and secrets
 
 PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volume. The collector

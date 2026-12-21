@@ -310,12 +310,15 @@ impl AdminAccess {
         Self { allowed }
     }
 
-    /// The highest role any listed claim value grants to a token with these verified `claims`:
-    /// the entry's issuer must equal the token's `iss`, and its claim must hold the entry's value
-    /// as its text or as one entry of its list. `None` when no entry matches.
+    /// The role listed claim values grant to a token with these verified `claims`: the entry's
+    /// issuer must equal the token's `iss`, and its claim must hold the entry's value as its text
+    /// or as one entry of its list. A token any matching entry marks as an agent's is an agent,
+    /// whatever else matches, so a mapping meant for people never widens an agent's reach.
+    /// Otherwise the highest role matched. `None` when no entry matches.
     pub fn role_of(&self, claims: &Map<String, Value>) -> Option<AdminRole> {
         let issuer = text(claims, "iss")?;
-        self.allowed
+        let matched: Vec<AdminRole> = self
+            .allowed
             .iter()
             .filter(|entry| entry.issuer == issuer)
             .filter(|entry| match claims.get(&entry.claim) {
@@ -326,7 +329,11 @@ impl AdminAccess {
                 _ => false,
             })
             .map(|entry| entry.role)
-            .max()
+            .collect();
+        if matched.contains(&AdminRole::Agent) {
+            return Some(AdminRole::Agent);
+        }
+        matched.into_iter().max()
     }
 }
 
@@ -665,6 +672,7 @@ mod tests {
                 entry("https://issuer", "roles", "gateway-admin", AdminRole::Admin),
                 entry("https://issuer", "groups", "auditors", AdminRole::Viewer),
                 entry("https://other", "roles", "everything", AdminRole::Admin),
+                entry("https://issuer", "roles", "gateway-agent", AdminRole::Agent),
             ],
             ..SignIn::default()
         })
@@ -693,6 +701,15 @@ mod tests {
             role(json!({"iss": "https://issuer", "groups": "auditors",
                         "roles": ["gateway-admin"]})),
             Some(AdminRole::Admin)
+        );
+        // A token marked as an agent's is an agent, even when a mapping for people matches too.
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "roles": ["gateway-agent"]})),
+            Some(AdminRole::Agent)
+        );
+        assert_eq!(
+            role(json!({"iss": "https://issuer", "roles": ["gateway-admin", "gateway-agent"]})),
+            Some(AdminRole::Agent)
         );
         for none in [
             // Another issuer's value, or the value under another claim.
