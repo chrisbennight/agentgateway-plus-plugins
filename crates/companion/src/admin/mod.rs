@@ -23,6 +23,8 @@
 pub mod auth;
 pub mod idempotency;
 pub mod operations;
+pub mod roles;
+pub mod session;
 pub mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -47,7 +49,7 @@ use crate::period::Zone;
 use auth::{Admin, Refused, Verifier};
 use idempotency::{Claim, RequestKey};
 use operations::Permission;
-use store::{Actor, Caller, LimitChange, Records, StoreError};
+use store::{Actor, Caller, Interface, LimitChange, Records, StoreError};
 
 /// Where the API is.
 pub const API: &str = "/api/v1";
@@ -290,6 +292,27 @@ pub const OPERATIONS: &[Operation] = &[
         handler: |method| on(method, lift_unpriced),
     },
     Operation {
+        name: "list_role_mappings",
+        method: "GET",
+        path: "/role-mappings",
+        permission: Permission::Read,
+        handler: |method| on(method, list_role_mappings),
+    },
+    Operation {
+        name: "create_role_mapping",
+        method: "POST",
+        path: "/role-mappings",
+        permission: Permission::ManageRoleMappings,
+        handler: |method| on(method, create_role_mapping),
+    },
+    Operation {
+        name: "remove_role_mapping",
+        method: "DELETE",
+        path: "/role-mappings/{id}",
+        permission: Permission::ManageRoleMappings,
+        handler: |method| on(method, remove_role_mapping),
+    },
+    Operation {
         name: "list_changes",
         method: "GET",
         path: "/changes",
@@ -324,6 +347,8 @@ pub struct AdminState {
     pub verifier: Arc<Verifier>,
     pub zone: Zone,
     pub readiness: Arc<Readiness>,
+    /// Browser sign-in, if configured (see [`session`]).
+    pub sign_in: Option<Arc<session::SignIn>>,
 }
 
 /// The pool the admin interface uses: a few connections of its own, with a time limit on every
@@ -357,19 +382,32 @@ pub fn router(state: AdminState) -> Router {
             api.route(&format!("{API}{path}"), route)
         })
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state);
-    Router::new()
+        .with_state(state.clone());
+    let mut router = Router::new()
         .route("/", get(page))
         .route("/ui/app.js", get(script))
         .route("/ui/app.css", get(style))
         .route(OPENAPI_PATH, get(openapi))
-        .merge(api)
+        .merge(api);
+    if state.sign_in.is_some() {
+        router = router.merge(
+            Router::new()
+                .route(session::HOME_PATH, get(session::home))
+                .route(session::LOGIN_PATH, get(session::login))
+                .route(session::CALLBACK_PATH, get(session::callback))
+                .route(session::LOGOUT_PATH, axum::routing::post(session::logout))
+                .route(session::SIGNED_OUT_PATH, get(session::signed_out))
+                .with_state(state),
+        );
+    }
+    router
         .fallback(not_found)
         .layer(middleware::from_fn(common_headers))
 }
 
 /// Headers on every answer: nothing is cached, nothing is sniffed, and the page cannot be framed
-/// or load anything from elsewhere.
+/// or load anything from elsewhere. The sign-in pages set policies of their own, which let their
+/// forms reach the identity provider and name their origin (see [`session`]).
 async fn common_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -378,22 +416,23 @@ async fn common_headers(request: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
              img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ),
-    );
+        ));
     response
 }
 
 /// Signs the admin in, with a role holding the operation's permission, before anything else is
-/// read. For a change, reads its `Idempotency-Key`, if any, and the fingerprint of the request.
+/// read: with the bearer token of the `Authorization` header if there is one, or else with the
+/// browser session its cookie names. A change made with a session must also come from a page of
+/// the admin interface (see [`session::change_allowed`]). For a change, reads its
+/// `Idempotency-Key`, if any, and the fingerprint of the request.
 async fn authorize(
     State((state, operation)): State<(AdminState, &'static Operation)>,
     mut request: Request,
@@ -403,20 +442,48 @@ async fn authorize(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
-    let admin = match state
-        .verifier
-        .admin(authorization, operation.permission)
-        .await
-    {
-        Ok(admin) => admin,
-        Err(refused) => return refusal(refused),
+    let browser = state
+        .sign_in
+        .as_ref()
+        .filter(|_| authorization.is_none() && session::cookie_value(request.headers()).is_some());
+    let (admin, interface) = if let Some(sign_in) = browser {
+        if !state.readiness.is_migrated() {
+            return starting();
+        }
+        let session = match session::find(&state.pool, sign_in, request.headers()).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return refusal(Refused::Unauthenticated("no valid session")),
+            Err(cause) => return failed(StoreError::Database(cause)),
+        };
+        if operation.method != "GET"
+            && !session::change_allowed(sign_in, &session, request.headers())
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "csrf",
+                "A change made with a browser session must come from a page of the admin \
+                 interface, with the session's CSRF token.",
+            );
+        }
+        match state
+            .verifier
+            .admin_with(session.admin, &session.claims, operation.permission)
+        {
+            Ok(admin) => (admin, Interface::Dashboard),
+            Err(refused) => return refusal(refused),
+        }
+    } else {
+        match state
+            .verifier
+            .admin(authorization, operation.permission)
+            .await
+        {
+            Ok(admin) => (admin, Interface::Api),
+            Err(refused) => return refusal(refused),
+        }
     };
     if !state.readiness.is_migrated() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "The service is starting. Try again shortly.",
-        );
+        return starting();
     }
     let key = if operation.method == "GET" {
         None
@@ -427,10 +494,19 @@ async fn authorize(
     };
     request.extensions_mut().insert(Actor {
         key,
+        interface,
         ..Actor::person(admin.id.clone())
     });
     request.extensions_mut().insert(admin);
     next.run(request).await
+}
+
+fn starting() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "The service is starting. Try again shortly.",
+    )
 }
 
 /// A change request's `Idempotency-Key` with the request's fingerprint, if it has a key, and the
@@ -763,14 +839,57 @@ fn id_of(text: &str) -> Result<i64, Response> {
         .map_err(|_| error(StatusCode::NOT_FOUND, "not_found", "no budget has this id"))
 }
 
+/// A role's name, as the API writes it.
+fn role_name(role: AdminRole) -> &'static str {
+    match role {
+        AdminRole::Admin => "admin",
+        AdminRole::Viewer => "viewer",
+    }
+}
+
 async fn me(axum::Extension(admin): axum::Extension<Admin>) -> Response {
-    ok(json!({
-        "admin": admin.id,
-        "role": match admin.role {
-            AdminRole::Admin => "admin",
-            AdminRole::Viewer => "viewer",
-        },
-    }))
+    ok(json!({"admin": admin.id, "role": role_name(admin.role)}))
+}
+
+async fn list_role_mappings(State(state): State<AdminState>) -> Response {
+    match roles::list(&state.pool).await {
+        Ok(items) => ok(json!({"items": items})),
+        Err(error) => failed(error),
+    }
+}
+
+async fn create_role_mapping(
+    State(state): State<AdminState>,
+    axum::Extension(actor): axum::Extension<Actor>,
+    bytes: Bytes,
+) -> Response {
+    let new: roles::NewMapping = answer!(body(&bytes));
+    change(&state, &actor, async |transaction| {
+        Ok(Answer::with(
+            StatusCode::CREATED,
+            roles::create(transaction, &actor, new).await?,
+        ))
+    })
+    .await
+}
+
+async fn remove_role_mapping(
+    State(state): State<AdminState>,
+    axum::Extension(actor): axum::Extension<Actor>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no role mapping has this id",
+        );
+    };
+    change(&state, &actor, async |transaction| {
+        roles::remove(transaction, &actor, id).await?;
+        Ok(Answer::no_content())
+    })
+    .await
 }
 
 async fn overview(State(state): State<AdminState>) -> Response {

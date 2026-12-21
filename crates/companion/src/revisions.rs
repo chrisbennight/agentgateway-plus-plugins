@@ -26,6 +26,8 @@ pub const POLL_EVERY: Duration = Duration::from_millis(500);
 pub enum Area {
     /// The models refused because agentgateway has no price for them (see [`crate::unpriced`]).
     UnpricedModels,
+    /// Which claims grant which admin interface role (see [`crate::admin::roles`]).
+    RoleMappings,
 }
 
 impl Area {
@@ -33,6 +35,7 @@ impl Area {
     pub fn name(self) -> &'static str {
         match self {
             Self::UnpricedModels => "unpriced_models",
+            Self::RoleMappings => "role_mappings",
         }
     }
 }

@@ -20,16 +20,19 @@ pub enum Permission {
     LiftPriceRefusals,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
+    /// Add and remove role mappings: which identity-provider claims grant which role.
+    ManageRoleMappings,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
         Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
+        Self::ManageRoleMappings,
     ];
 
     /// The permission's name, as the OpenAPI document gives it in `x-permission`.
@@ -40,6 +43,7 @@ impl Permission {
             Self::BlockCallers => "block_callers",
             Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
+            Self::ManageRoleMappings => "manage_role_mappings",
         }
     }
 }

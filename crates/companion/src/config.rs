@@ -18,6 +18,10 @@ use crate::Error;
 /// The environment variable holding the database password, if Postgres needs one.
 pub const DATABASE_PASSWORD_ENV: &str = "COMPANION_DATABASE_PASSWORD";
 
+/// The environment variable holding the client secret of browser sign-in
+/// (`admin.browser_sign_in`). It is never read from the settings file.
+pub const SIGN_IN_CLIENT_SECRET_ENV: &str = "COMPANION_SIGN_IN_CLIENT_SECRET";
+
 /// The token types accepted from an issuer that is not configured otherwise: access tokens
 /// (RFC 9068).
 pub const DEFAULT_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
@@ -79,6 +83,131 @@ pub struct AdminSettings {
     pub listen: SocketAddr,
     /// The issuers whose access tokens are accepted.
     pub issuers: Vec<AdminIssuer>,
+    /// Signing people in through a browser with the identity provider (OpenID Connect). Left
+    /// out, only access tokens sign in.
+    pub browser_sign_in: Option<BrowserSignIn>,
+}
+
+/// Signing people in through a browser: the companion sends the browser to the identity
+/// provider and completes the sign-in itself, giving the browser only a session cookie (see
+/// [`crate::admin::session`]). The client secret comes from [`SIGN_IN_CLIENT_SECRET_ENV`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSignIn {
+    /// The one address people open the admin interface at, such as
+    /// `https://gateway-admin.example.com`: the identity provider returns browsers to
+    /// `<public_url>/auth/callback`, and a change made with a session must come from a page of
+    /// this address.
+    pub public_url: String,
+    /// The identity provider, exactly as in its tokens' `iss` claim. Its settings are read from
+    /// `<issuer>/.well-known/openid-configuration`. It must also be in `admin.issuers`, whose
+    /// published keys verify its ID tokens.
+    pub issuer: String,
+    /// The companion's client at the identity provider.
+    pub client_id: String,
+    /// The provider's name as people know it, shown on the sign-in page as "Sign in with ...".
+    pub display_name: String,
+    /// A session ends after this many minutes without use.
+    #[serde(default = "default_idle_minutes")]
+    pub idle_minutes: u32,
+    /// A session ends this many hours after it began, however much it is used.
+    #[serde(default = "default_max_hours")]
+    pub max_hours: u32,
+}
+
+fn default_idle_minutes() -> u32 {
+    30
+}
+
+fn default_max_hours() -> u32 {
+    12
+}
+
+/// The longest a session may last, in hours: thirty days.
+const MAX_SESSION_HOURS: u32 = 30 * 24;
+
+impl BrowserSignIn {
+    /// The origin of [`Self::public_url`], such as `https://gateway-admin.example.com`, as
+    /// browsers send it in the `Origin` header.
+    pub fn public_origin(&self) -> String {
+        reqwest::Url::parse(&self.public_url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default()
+    }
+
+    /// Where the identity provider returns browsers.
+    pub fn callback_url(&self) -> String {
+        format!("{}/auth/callback", self.public_origin())
+    }
+
+    fn check(&self, admin: &AdminSettings) -> Result<(), Error> {
+        let public = reqwest::Url::parse(&self.public_url)
+            .map_err(|_| "admin.browser_sign_in.public_url is not a valid URL")?;
+        if !matches!(public.scheme(), "http" | "https")
+            || public.host_str().is_none_or(str::is_empty)
+            || !public.username().is_empty()
+            || public.password().is_some()
+            || public.path() != "/"
+            || public.query().is_some()
+            || public.fragment().is_some()
+        {
+            return Err(
+                "admin.browser_sign_in.public_url must be an http or https address with a host \
+                 and nothing after it, such as https://gateway-admin.example.com"
+                    .into(),
+            );
+        }
+        let Some(issuer) = admin
+            .issuers
+            .iter()
+            .find(|issuer| issuer.issuer == self.issuer)
+        else {
+            return Err(
+                "admin.browser_sign_in.issuer is not in admin.issuers, whose published keys \
+                 verify its ID tokens"
+                    .into(),
+            );
+        };
+        let url = reqwest::Url::parse(&self.issuer)
+            .map_err(|_| "admin.browser_sign_in.issuer is not a valid URL")?;
+        if url.scheme() == "http" && !issuer.allow_insecure_http_for_demo {
+            return Err(
+                "admin.browser_sign_in.issuer must be an https:// URL; plain http is allowed only \
+                 when its admin.issuers entry sets allow_insecure_http_for_demo"
+                    .into(),
+            );
+        }
+        if self.client_id.trim().is_empty() || self.display_name.trim().is_empty() {
+            return Err(
+                "admin.browser_sign_in: client_id and display_name must not be empty".into(),
+            );
+        }
+        if self.display_name.chars().count() > 100 {
+            return Err("admin.browser_sign_in.display_name must be at most 100 characters".into());
+        }
+        if self.idle_minutes == 0 || self.max_hours == 0 || self.max_hours > MAX_SESSION_HOURS {
+            return Err(format!(
+                "admin.browser_sign_in: idle_minutes must be at least 1, and max_hours from 1 to \
+                 {MAX_SESSION_HOURS}"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The client secret, from [`SIGN_IN_CLIENT_SECRET_ENV`].
+    pub fn client_secret() -> Result<String, Error> {
+        match std::env::var(SIGN_IN_CLIENT_SECRET_ENV) {
+            Ok(secret) if !secret.is_empty() => Ok(secret),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Err(format!(
+                "admin.browser_sign_in needs the client secret in {SIGN_IN_CLIENT_SECRET_ENV}"
+            )
+            .into()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{SIGN_IN_CLIENT_SECRET_ENV} is not valid text").into())
+            }
+        }
+    }
 }
 
 fn default_admin_listen() -> SocketAddr {
@@ -693,6 +822,9 @@ impl Config {
                 .into());
             }
         }
+        if let Some(sign_in) = &admin.browser_sign_in {
+            sign_in.check(admin)?;
+        }
         Ok(())
     }
 
@@ -1042,6 +1174,73 @@ mod tests {
         );
         let error = Config::parse(&no_issuers).expect_err("empty issuer list");
         assert!(error.to_string().contains("admin.issuers lists no issuer"));
+    }
+
+    #[test]
+    fn browser_sign_in_names_its_address_its_provider_and_session_lifetimes() {
+        let admin = |issuer: &str, sign_in: &str| {
+            format!(
+                "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://models'\n[admin]\n\
+                 resource = 'https://admin'\n[[admin.issuers]]\n{issuer}\n\
+                 [admin.browser_sign_in]\n{sign_in}\n"
+            )
+        };
+        let issuer = "issuer = \"https://issuer\"\njwks_url = \"https://issuer/keys\"";
+        let valid = "public_url = \"https://admin.example.test\"\nissuer = \"https://issuer\"\n\
+                     client_id = \"dashboard\"\ndisplay_name = \"Example ID\"";
+        let config = Config::parse(&admin(issuer, valid)).expect("valid");
+        let sign_in = config
+            .admin
+            .expect("admin")
+            .browser_sign_in
+            .expect("browser sign-in");
+        assert_eq!((sign_in.idle_minutes, sign_in.max_hours), (30, 12));
+        assert_eq!(sign_in.public_origin(), "https://admin.example.test");
+        assert_eq!(
+            sign_in.callback_url(),
+            "https://admin.example.test/auth/callback"
+        );
+        let longer = format!("{valid}\nidle_minutes = 5\nmax_hours = 24");
+        let config = Config::parse(&admin(issuer, &longer)).expect("valid");
+        let sign_in = config.admin.expect("admin").browser_sign_in.expect("set");
+        assert_eq!((sign_in.idle_minutes, sign_in.max_hours), (5, 24));
+        // A plain http provider only with its issuer's demo opt-in.
+        let http_issuer = "issuer = \"http://issuer\"\njwks_url = \"http://issuer/keys\"\n\
+                           allow_insecure_http_for_demo = true";
+        let http = valid.replace("https://issuer", "http://issuer");
+        assert!(Config::parse(&admin(http_issuer, &http)).is_ok());
+        assert!(
+            Config::parse(&admin(
+                &http_issuer.replace("allow_insecure_http_for_demo = true", ""),
+                &http
+            ))
+            .is_err()
+        );
+        for broken in [
+            valid.replace(
+                "https://admin.example.test",
+                "https://admin.example.test/sub",
+            ),
+            valid.replace(
+                "https://admin.example.test",
+                "https://admin.example.test/?a=b",
+            ),
+            valid.replace("https://admin.example.test", "ftp://admin.example.test"),
+            valid.replace("https://admin.example.test", "not a url"),
+            valid.replace("issuer = \"https://issuer\"", "issuer = \"https://other\""),
+            valid.replace("\"dashboard\"", "\" \""),
+            valid.replace("\"Example ID\"", "\"\""),
+            valid.replace("\"Example ID\"", &format!("\"{}\"", "x".repeat(101))),
+            format!("{valid}\nidle_minutes = 0"),
+            format!("{valid}\nmax_hours = 0"),
+            format!("{valid}\nmax_hours = 721"),
+            format!("{valid}\nclient_secret = \"FakeSecret123\""),
+        ] {
+            let error = Config::parse(&admin(issuer, &broken))
+                .expect_err(&broken)
+                .to_string();
+            assert!(!error.contains("FakeSecret123"), "{error}");
+        }
     }
 
     #[test]

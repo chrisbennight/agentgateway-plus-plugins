@@ -12,8 +12,13 @@ is restarting. To use other ports, set `AGW_PLUS_GATEWAY_PORT`, `AGW_PLUS_KEYCLO
 `AGW_PLUS_ADMIN_PORT` and `AGW_PLUS_ADMIN_PORT_2` in `.env`, and export the first three before
 running the client examples, which read them from the environment.
 
-Use a [separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin (edit)
-or Frank (view). For deployed clients, use
+Sign in to the admin interface in a browser at
+[http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
+back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
+the name the containers use, so add `127.0.0.1 keycloak` to your machine's hosts file once for
+your browser to reach it. See
+[Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs use a
+[separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin or Frank. For deployed clients, use
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).
 The local scripts use the password grant only as a demo shortcut.
 
@@ -23,6 +28,9 @@ PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volum
 uses `collector-queue` for pending reports. `docker compose down -v` deletes both. Keycloak keeps
 no volume: recreating its container, for example after changing its port, resets the demo realm
 and loses any edits made in its console.
+
+Signed-in browser sessions are kept in PostgreSQL too, so they survive restarts of either
+companion instance; `docker compose down -v` ends them.
 
 Keep real credentials out of the checkout. Replace demo credentials and configure encrypted
 connections before using real accounts.

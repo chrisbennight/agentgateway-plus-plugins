@@ -23,8 +23,8 @@
 //! organization records when first seen and to refuse blocked callers.
 //!
 //! [`AdminAccess`] decides which role in the admin interface a verified token grants: only a
-//! claim value listed in `sign_in.admin_claims` for the token's issuer grants one, so by default
-//! no token does, and an API key never does.
+//! claim value listed in the role mappings (see [`crate::admin::roles`]) for the token's issuer
+//! grants one, so by default no token does, and an API key never does.
 
 use std::collections::HashMap;
 
@@ -294,7 +294,7 @@ impl IdentityStage for SignInRule {
     }
 }
 
-/// Which role in the admin interface a verified token grants, from `sign_in.admin_claims`.
+/// Which role in the admin interface a verified token grants, from the role mappings.
 #[derive(Clone, Debug, Default)]
 pub struct AdminAccess {
     allowed: Vec<AdminClaim>,
@@ -302,9 +302,12 @@ pub struct AdminAccess {
 
 impl AdminAccess {
     pub fn new(settings: &SignIn) -> Self {
-        Self {
-            allowed: settings.admin_claims.clone(),
-        }
+        Self::from_entries(settings.admin_claims.clone())
+    }
+
+    /// Access granted by these role mappings.
+    pub fn from_entries(allowed: Vec<AdminClaim>) -> Self {
+        Self { allowed }
     }
 
     /// The highest role any listed claim value grants to a token with these verified `claims`:

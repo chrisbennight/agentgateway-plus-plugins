@@ -148,7 +148,9 @@ docker compose exec -T postgres psql -U companion -d companion -At -c "
   WHERE point = 'server' OR NOT allowed ORDER BY id"
 ```
 
-The admin web page is at <http://127.0.0.1:9200/>. Stop the demo and delete its data with
+The admin web page is at <http://127.0.0.1:9200/>; to sign in there in a browser with Keycloak
+instead, open <http://127.0.0.1:9200/dashboard> after adding `127.0.0.1 keycloak` to your hosts
+file (see [docs/operating.md](docs/operating.md#ports-and-access)). Stop the demo and delete its data with
 `docker compose down -v`. To build the images from source instead, leave out the two `export`
 lines and run `docker compose up --wait`.
 

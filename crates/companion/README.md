@@ -113,6 +113,15 @@ jwks_url = "https://issuer.example/keys"   # its published signing keys; https o
 # audiences = ["admin-id"]                 # optional additional admin identifiers
 # allow_insecure_http_for_demo = true      # DEMO ONLY: permits an http:// jwks_url (see below)
 
+[admin.browser_sign_in]       # optional: people sign in in a browser (see "Browser sign-in" below)
+public_url = "https://gateway-admin.example"   # the one address people open the admin interface at
+issuer = "https://issuer.example"   # the identity provider; must also be in admin.issuers
+client_id = "gateway-admin"   # the companion's client at the identity provider
+display_name = "Example ID"   # shown on the sign-in page as "Sign in with Example ID"
+idle_minutes = 30             # optional: a session ends after this long without use
+max_hours = 12                # optional: and this long after signing in, at most 720
+# The client secret is read from COMPANION_SIGN_IN_CLIENT_SECRET, never from this file.
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
@@ -689,7 +698,7 @@ first.
 ## Data held in memory
 
 Each instance holds some data in memory so that checks never wait for the database for it: the
-models refused for having no price. The `data_revisions` table has one row per area of such
+models refused for having no price, and the admin interface's role mappings. The `data_revisions` table has one row per area of such
 data, with a number that every transaction changing the area raises. Every instance reads that
 table every half second (one small query) and reads an area again when its number has moved, so
 a change made through any instance applies at every instance within about a second, with no
@@ -751,12 +760,13 @@ itself.
 
 **Signing in.**
 
-The admin API requires `Authorization: Bearer <token>`, and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claims listed in `sign_in.admin_claims` grant a role. An **admin** can read and change settings, and a **viewer** can only read.
+The admin API requires `Authorization: Bearer <token>` (or a browser session, see [Browser
+sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read.
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
   OpenAPI document (`x-permission`). The viewer role holds only `read`; the admin role holds every
   permission (`read`, `manage_budgets`, `block_callers`, `lift_price_refusals`,
-  `review_tool_definitions`).
+  `review_tool_definitions`, `manage_role_mappings`).
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role does not hold the operation's permission (a viewer on any change): 403. Both are
   decided before anything else in the request is read.
@@ -795,6 +805,9 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
 | `GET /unpriced-models` | `read` | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
 | `POST /unpriced-models/{model}/lift` | `lift_price_refusals` | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
+| `GET /role-mappings` | `read` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
+| `POST /role-mappings` | `manage_role_mappings` | Add one: `{"issuer": "https://issuer.example", "claim": "roles", "value": "gateway-admin", "role": "admin"}`. The same mapping twice is refused with 409. |
+| `DELETE /role-mappings/{id}` | `manage_role_mappings` | Remove one. |
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | `manage_budgets` | Import a budget file (see below). |
@@ -819,7 +832,7 @@ is now) if it has changed since, so each change record says exactly what it repl
 **Every change is recorded.** Each change is written to `admin_changes` in the same transaction
 as the change itself, so no change is committed without its record: who made it (`issuer#user`),
 what kind of actor they are (`person` for every change through the admin API), the interface
-(`api`), the `Idempotency-Key` it was requested with, if any, when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
+(`api` with a token, `dashboard` with a browser session), the `Idempotency-Key` it was requested with, if any, when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
 after the change as JSON (empty before a creation and after a removal). A request that changes
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
@@ -834,7 +847,7 @@ on every request, and the server check reads every budget of the caller on every
 budget or block change applies from the first check that starts after the API has answered, at
 every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
 when their data revision moves (see [Data held in memory](#data-held-in-memory)), so they apply
-at every instance within about a second. No change
+at every instance within about a second; so do role mapping changes. No change
 needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
 change applies from its next server check.
@@ -880,6 +893,56 @@ and the OpenAPI document hold no data and are served without a token. Every answ
 content security policy that allows only this address, so the page can load nothing else and
 cannot be framed. An end-to-end test drives the page in a headless browser against the
 Compose stack, as an admin and as a viewer, and checks that it requests nothing from elsewhere.
+
+### Browser sign-in
+
+With `[admin.browser_sign_in]`, people sign in to the admin interface in a browser with the
+deployment's identity provider, using OpenID Connect's authorization code flow with PKCE,
+completed on the server ([`src/admin/session.rs`](src/admin/session.rs)). Register the companion
+at the provider as a confidential client with the redirect address `<public_url>/auth/callback`
+and, if the provider asks for one, the address after signing out `<public_url>/auth/signed-out`;
+its ID tokens must carry the user claim (`sign_in.claims.user`) and the claims the role mappings
+read. Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
+without it. The provider's addresses are read from `<issuer>/.well-known/openid-configuration`
+at each sign-in, and its ID tokens are verified with the keys of its `admin.issuers` entry, so
+the provider must be listed there too; plain http is allowed only when that entry sets
+`allow_insecure_http_for_demo`.
+
+- **Signing in.** Opening `/dashboard` without a session sends the browser straight to the
+  provider; a person already signed in there comes back without typing anything. The sign-in
+  starts at either instance and may finish at the other. The companion exchanges the code for
+  tokens with its client secret, verifies the ID token (issuer, audience, signature, nonce and
+  expiry), keeps only its claims, and drops the access and refresh tokens unread. A sign-in page
+  ("Sign in with `display_name`") appears only after signing out, when the provider cannot be
+  reached, and when a sign-in fails. `/dashboard` is, for now, a page saying who is signed in with
+  which role, and a Sign out button.
+- **Sessions.** The browser gets only a cookie, `__Host-agwp_session`: 256 random bits,
+  `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`. The `sessions` table keeps its SHA-256 digest,
+  never the value, so both instances share sessions and they survive restarts. A session ends
+  after `idle_minutes` without use or `max_hours` after signing in. Roles are worked out on every
+  request from the session's claims and the current role mappings, so a mapping change applies
+  to people already signed in within about a second. A person whose claims change at the
+  provider keeps the old ones until the session ends.
+- **The API with a session.** Every operation in the table above also accepts the session
+  cookie. A change made with it must carry the session's CSRF token in the `X-CSRF-Token` header
+  (the page holds it) and an `Origin` equal to `public_url`; otherwise it is refused with 403
+  (`csrf`). Requests with a bearer token do not use the cookie and need neither. Changes made
+  with a session are recorded with the interface `dashboard`.
+- **Signing out** (the Sign out button, `POST /auth/logout`) deletes the session, so it ends at
+  both instances, clears the cookie, and sends the browser to the provider's sign-out
+  (`end_session_endpoint`), which returns it to the sign-in page.
+- No token from the provider is put in a page, an address or the log; secure cookies need the
+  browser to see the address as secure, so use https (or `localhost`/`127.0.0.1` for a demo).
+
+### Role mappings
+
+Which claim values grant which role are data, in the `role_mappings` table: an issuer, a claim
+name, a value (the claim's text, or one entry of its list), and a role (`admin` or `viewer`). The
+settings' `sign_in.admin_claims` are written there at the first start with an admin interface;
+after that the settings' list is ignored (the log says so at startup), and the role mappings are
+changed through `/api/v1/role-mappings`, recorded like every other change. Every instance applies
+a change within about a second. Removing the last admin mapping leaves no one able to change
+mappings through the API; add one back with SQL if that happens.
 
 **Looking up requests** by caller and by request id uses three indexes on the audit log: one
 on the request id of every record, and one each on the user and the team of gateway check
