@@ -8,7 +8,7 @@
   let generation = 0;
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name, cls = 'icon') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
-  const money = (n, digits = 2) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  const money = (n, digits = Number(n) > 0 && Number(n) < 0.01 ? 9 : 2) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
   const count = (n) => Number(n).toLocaleString('en-US');
   // Shaped status lamps. The shape and the word carry the meaning; colour
   // repeats it. Copper "scheduled" is a calendar with a clock, crimson
@@ -89,7 +89,7 @@
   // Columns are labels. Cells contain markup, so escape all values from the API.
   function table(title, columns, rows, empty = 'No records yet.') {
     return `<section class="panel flush section-gap" aria-label="${esc(title)}">
-      <div class="panel-head"><h2>${esc(title)}</h2><span class="sub">${count(rows.length)} records</span></div>
+      <div class="panel-head"><h2>${esc(title)}</h2><span class="sub">${count(rows.length)} record${rows.length===1?'':'s'}</span></div>
       ${rows.length ? `<div class="table-wrap" role="region" tabindex="0" aria-label="${esc(title)} table">
       <table class="data"><thead><tr>${columns.map(c => `<th scope="col">${esc(c)}</th>`).join('')}</tr></thead>
       <tbody>${rows.map(row => `<tr>${row.map((cell,i) => i ? `<td>${cell}</td>` : `<th scope="row">${cell}</th>`).join('')}</tr>`).join('')}</tbody>

@@ -1,4 +1,4 @@
-/* Intaglio design system: the dashboard prototype's only style sheet.
+/* Intaglio design system: shared dashboard styles.
    Token values match docs/design-system/tokens.json, which the contrast and
    hue checks read. Change both together. */
 
@@ -560,7 +560,7 @@ table.prices th[scope="row"] { min-width: 230px; }
 .hbar-list li.has-sub { min-height: 44px; }
 @media (max-width: 960px) { .app { background: none; } }
 [hidden] { display: none !important; }
-.hbar-list li { grid-template-columns: minmax(0, 38%) minmax(0, 1fr) 6.5em; }
+.hbar-list li { grid-template-columns: minmax(0, 38%) minmax(0, 1fr) max-content; }
 .hbar-list .num { text-align: right; }
 table.data th[scope="row"]:has(.swatch) { white-space: nowrap; }
 .signin-body { min-height: 100vh; display: flex; flex-direction: column; }
@@ -590,3 +590,5 @@ dialog::backdrop { background-color: rgb(10 15 25 / 45%); }
 dialog form { display: grid; gap: var(--sp-16); }
 dialog .actions { display: flex; flex-wrap: wrap; gap: var(--sp-8); justify-content: flex-end; }
 .table-wrap:focus-visible { outline-offset: -3px; }
+.total { font-family: var(--font-serif); font-size: var(--fs-40); font-variant-numeric: tabular-nums; }
+.hbar-list .name { white-space: normal; overflow-wrap: anywhere; }
