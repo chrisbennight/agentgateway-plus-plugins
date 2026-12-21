@@ -170,10 +170,12 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         "create_budget|201"
     );
 
-    // Reserved actions stay refused when the database grants them.
+    // Reserved actions, and every permission outside the agent sets, stay refused when the
+    // database grants them.
     stack.sql(
         "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions, \
-         manage_role_mappings, manage_agents}'",
+         manage_role_mappings, manage_agents, approve_models, read_access, remove_budgets, \
+         remove_models, lift_price_refusals}'",
     );
     let listed = one.list_tools().await.tool_names();
     assert_eq!(
@@ -182,6 +184,10 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     );
     for (tool, arguments) in [
         ("approve_tool_review", json!({"id": 1})),
+        (
+            "approve_model",
+            json!({"name": "model-a", "body": {"version": 1}}),
+        ),
         (
             "create_role_mapping",
             json!({"body": {"issuer": provider.issuer(), "claim": "roles",

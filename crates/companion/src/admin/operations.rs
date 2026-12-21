@@ -1,7 +1,8 @@
 //! Permissions, and what each role and agent holds.
 //!
 //! Every admin API operation declares one [`Permission`] (see [`super::OPERATIONS`]). A role is a
-//! set of permissions: the viewer role holds only [`Permission::Read`], and the admin role holds
+//! set of permissions: the viewer role holds only [`Permission::Read`] and
+//! [`Permission::ReadAccess`], and the admin role holds
 //! every permission. An agent holds the permission sets a platform admin granted it, stored as
 //! data (see [`super::agents`]); each set is named after the one permission it grants. A request
 //! is allowed when its role or agent holds the operation's permission.
@@ -16,17 +17,22 @@ use crate::config::AdminRole;
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry,
-    /// role mappings, agents and the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry and
+    /// the change history.
     Read,
+    /// Read who has access: the role mappings and the agents with their permission sets.
+    ReadAccess,
     /// Submit price proposals. No operation needs it yet: price proposals arrive in a later
     /// release.
     ProposePrices,
-    /// Create, change, remove and import budgets and default budgets.
+    /// Create and change budgets and default budgets.
     ManageBudgets,
-    /// Propose models, change them and their provider routes, and add, change and remove model
-    /// groups.
+    /// Remove budgets and default budgets, and import budgets (an import replaces them).
+    RemoveBudgets,
+    /// Propose models, change them, add provider routes, and add and change model groups.
     ManageModels,
+    /// Remove provider routes and model groups.
+    RemoveModels,
     /// Approve models so they are served, and disable them.
     ApproveModels,
     /// Approve or reject others' price proposals. No operation needs it yet.
@@ -45,11 +51,14 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Read,
+        Self::ReadAccess,
         Self::ProposePrices,
         Self::ManageBudgets,
+        Self::RemoveBudgets,
         Self::ManageModels,
+        Self::RemoveModels,
         Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
@@ -78,9 +87,12 @@ impl Permission {
     pub fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::ReadAccess => "read_access",
             Self::ProposePrices => "propose_prices",
             Self::ManageBudgets => "manage_budgets",
+            Self::RemoveBudgets => "remove_budgets",
             Self::ManageModels => "manage_models",
+            Self::RemoveModels => "remove_models",
             Self::ApproveModels => "approve_models",
             Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
@@ -118,7 +130,7 @@ impl AdminRole {
     pub fn permits(self, permission: Permission) -> bool {
         match self {
             Self::Admin => true,
-            Self::Viewer => permission == Permission::Read,
+            Self::Viewer => matches!(permission, Permission::Read | Permission::ReadAccess),
             Self::Agent => false,
         }
     }
@@ -134,7 +146,7 @@ mod tests {
             assert!(AdminRole::Admin.permits(permission), "{permission:?}");
             assert_eq!(
                 AdminRole::Viewer.permits(permission),
-                permission == Permission::Read,
+                matches!(permission, Permission::Read | Permission::ReadAccess),
                 "{permission:?}"
             );
             assert!(!AdminRole::Agent.permits(permission), "{permission:?}");

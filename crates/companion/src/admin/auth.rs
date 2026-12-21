@@ -86,12 +86,15 @@ pub struct Admin {
 }
 
 impl Admin {
-    /// Whether this admin or agent holds `permission`. An agent holds what its data grants, but
-    /// never an action reserved for people, whatever the data says.
+    /// Whether this admin or agent holds `permission`. An agent holds what its data grants among
+    /// the agent permission sets, and never an action reserved for people, whatever the data
+    /// says.
     pub fn permits(&self, permission: Permission) -> bool {
         match self.role {
             AdminRole::Agent => {
-                !permission.reserved_for_people() && self.granted.contains(&permission)
+                !permission.reserved_for_people()
+                    && Permission::AGENT_SETS.contains(&permission)
+                    && self.granted.contains(&permission)
             }
             role => role.permits(permission),
         }

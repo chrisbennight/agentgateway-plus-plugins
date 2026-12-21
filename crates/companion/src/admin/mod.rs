@@ -209,7 +209,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_budget",
         method: "DELETE",
         path: "/budgets/{id}",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, remove_budget),
     },
     Operation {
@@ -237,7 +237,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_default_budget",
         method: "DELETE",
         path: "/default-budgets/{id}",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, remove_default),
     },
     Operation {
@@ -321,7 +321,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_model_group",
         method: "DELETE",
         path: "/model-groups/{name}",
-        permission: Permission::ManageModels,
+        permission: Permission::RemoveModels,
         handler: |method| on(method, registry::remove_group_handler),
     },
     Operation {
@@ -377,7 +377,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "remove_provider_route",
         method: "DELETE",
         path: "/provider-routes/{id}",
-        permission: Permission::ManageModels,
+        permission: Permission::RemoveModels,
         handler: |method| on(method, registry::remove_route_handler),
     },
     Operation {
@@ -398,7 +398,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "list_role_mappings",
         method: "GET",
         path: "/role-mappings",
-        permission: Permission::Read,
+        permission: Permission::ReadAccess,
         handler: |method| on(method, list_role_mappings),
     },
     Operation {
@@ -419,7 +419,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "list_agents",
         method: "GET",
         path: "/agents",
-        permission: Permission::Read,
+        permission: Permission::ReadAccess,
         handler: |method| on(method, list_agents),
     },
     Operation {
@@ -447,7 +447,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "import_budgets",
         method: "POST",
         path: "/import",
-        permission: Permission::ManageBudgets,
+        permission: Permission::RemoveBudgets,
         handler: |method| on(method, import),
     },
 ];
@@ -1661,7 +1661,10 @@ mod tests {
         for operation in OPERATIONS {
             assert_eq!(
                 operation.method == "GET",
-                operation.permission == Permission::Read,
+                matches!(
+                    operation.permission,
+                    Permission::Read | Permission::ReadAccess
+                ),
                 "{}",
                 operation.name
             );

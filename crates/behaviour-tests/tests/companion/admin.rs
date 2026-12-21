@@ -11,6 +11,7 @@ use companion::admin::operations::Permission;
 use companion::admin::{API, OPERATIONS};
 use companion::callers::record_caller;
 use companion::check::identity::{Caller, CallerKind};
+use companion::config::AdminRole;
 use companion::ledger::{Owners, budgets_for};
 use companion::period::Zone;
 use reqwest::StatusCode;
@@ -238,12 +239,13 @@ async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
         let (status, answer, _) = admin
             .send(method, path, Some(&viewer_token), body.clone())
             .await;
-        match permission {
-            Permission::Read => assert!(
+        if AdminRole::Viewer.permits(*permission) {
+            assert!(
                 ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
                 "the viewer may {method} {path}: {status} {answer}"
-            ),
-            _ => assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}"),
+            );
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
         }
         let (status, answer, _) = admin.send(method, path, Some(&admin_token), body).await;
         assert!(

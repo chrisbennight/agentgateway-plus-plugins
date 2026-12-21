@@ -368,9 +368,11 @@ pub async fn serve(State(state): State<McpState>, request: Request<Body>) -> Res
             "send one JSON-RPC message per request; batches are not supported",
         ));
     };
-    let Some(method) = fields.get("method").and_then(Value::as_str) else {
+    let method = match fields.get("method") {
+        Some(Value::String(method)) => method.as_str(),
+        Some(_) => return answer(failure(Value::Null, -32600, "method must be text")),
         // A response to a request this server never sends.
-        return StatusCode::ACCEPTED.into_response();
+        None => return StatusCode::ACCEPTED.into_response(),
     };
     if fields.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return answer(failure(Value::Null, -32600, "jsonrpc must be \"2.0\""));
@@ -436,6 +438,10 @@ fn listed(admin: &Admin) -> Vec<Value> {
 /// `tools/call`: runs the tool's operation through the API's router on behalf of `admin`, and
 /// records the call, also when it names no tool or its arguments do not fit.
 async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Value {
+    let found = params["name"]
+        .as_str()
+        .and_then(|name| tools().iter().find(|tool| tool.operation.name == name));
+    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let call = match call_id() {
         Ok(call_id) => Call {
             id: call_id,
@@ -443,19 +449,17 @@ async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Val
                 .as_str()
                 .unwrap_or_default()
                 .chars()
+                .filter(|character| *character != '\0')
                 .take(MAX_RECORDED_TOOL_CHARACTERS)
                 .collect(),
-            arguments: params.get("arguments").cloned().unwrap_or(json!({})),
+            arguments: recorded_arguments(found, &arguments),
         },
         Err(error) => {
             tracing::warn!(%error, "MCP interface: cannot make a call id");
             return failure(id, -32603, "the call could not be made; try again");
         }
     };
-    let found = params["name"]
-        .as_str()
-        .and_then(|name| tools().iter().find(|tool| tool.operation.name == name));
-    let prepared = match (found, &call.arguments) {
+    let prepared = match (found, &arguments) {
         (None, _) => Err((
             StatusCode::NOT_FOUND,
             "unknown_tool",
@@ -488,7 +492,15 @@ async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Val
     };
     let status = response.status();
     let Ok(body) = axum::body::to_bytes(response.into_body(), MAX_ANSWER_BYTES).await else {
-        return failure(id, -32603, "the operation's answer could not be read");
+        let recorded = record(&state.admin, &call, admin, status, Some("answer_too_large")).await;
+        if let Err(error) = recorded {
+            return unrecorded(id, &error);
+        }
+        return failure(
+            id,
+            -32603,
+            "the operation's answer is too large to return; ask for a smaller page",
+        );
     };
     let answered: Value = if body.is_empty() {
         json!({})
@@ -526,13 +538,48 @@ fn unrecorded(id: Value, error: &crate::Error) -> Value {
 }
 
 /// The API request that runs `tool` with `arguments`, or why the arguments do not fit it.
+/// Whether `tool` takes an argument named `name`.
+fn takes(tool: &Tool, name: &str) -> bool {
+    tool.path_parameters.iter().any(|known| known == name)
+        || tool.query_parameters.iter().any(|known| known == name)
+        || (tool.takes_body && name == BODY_ARGUMENT)
+        || (tool.operation.method != "GET" && name == KEY_ARGUMENT)
+}
+
+/// The arguments a call's record keeps: only those its tool takes, so a value sent by mistake
+/// under another name (a credential, say) is not kept, and none for a call naming no tool. NUL
+/// characters, which the database cannot store, are replaced.
+fn recorded_arguments(tool: Option<&Tool>, arguments: &Value) -> Value {
+    let (Some(tool), Value::Object(arguments)) = (tool, arguments) else {
+        return json!({});
+    };
+    let kept: Map<String, Value> = arguments
+        .iter()
+        .filter(|(name, _)| takes(tool, name))
+        .map(|(name, value)| (name.clone(), without_nul(value)))
+        .collect();
+    Value::Object(kept)
+}
+
+/// `value` with every NUL character in its text replaced by U+FFFD.
+fn without_nul(value: &Value) -> Value {
+    let clean = |text: &str| text.replace('\0', "\u{fffd}");
+    match value {
+        Value::String(text) => Value::String(clean(text)),
+        Value::Array(items) => Value::Array(items.iter().map(without_nul).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (clean(name), without_nul(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn request(tool: &Tool, arguments: &Map<String, Value>) -> Result<Request<Body>, String> {
     for name in arguments.keys() {
-        let known = tool.path_parameters.contains(name)
-            || tool.query_parameters.contains(name)
-            || (tool.takes_body && name == BODY_ARGUMENT)
-            || (tool.operation.method != "GET" && name == KEY_ARGUMENT);
-        if !known {
+        if !takes(tool, name) {
             return Err(format!("unknown argument {name:?}"));
         }
     }
@@ -800,6 +847,26 @@ mod tests {
     }
 
     #[test]
+    fn records_keep_only_the_arguments_a_tool_takes_without_nul() {
+        let tool = tools()
+            .iter()
+            .find(|tool| tool.operation.name == "change_budget")
+            .expect("a tool");
+        let sent = json!({
+            "id": 7,
+            "body": {"name\0": "a\0b"},
+            "idempotency_key": "k-1",
+            "authorization": "Bearer secret",
+        });
+        assert_eq!(
+            recorded_arguments(Some(tool), &sent),
+            json!({"id": 7, "body": {"name\u{fffd}": "a\u{fffd}b"}, "idempotency_key": "k-1"})
+        );
+        assert_eq!(recorded_arguments(None, &sent), json!({}));
+        assert_eq!(recorded_arguments(Some(tool), &json!("text")), json!({}));
+    }
+
+    #[test]
     fn the_tool_list_follows_the_permissions() {
         let names = |admin: &Admin| -> Vec<String> {
             listed(admin)
@@ -815,11 +882,31 @@ mod tests {
         assert_eq!(names(&admin(AdminRole::Admin, &[])).len(), OPERATIONS.len());
         let reader = names(&admin(AdminRole::Agent, &[Permission::Read]));
         let viewer = names(&admin(AdminRole::Viewer, &[]));
-        assert_eq!(reader, viewer);
+        let access = ["list_role_mappings", "list_agents"];
+        assert!(
+            access
+                .iter()
+                .all(|name| viewer.iter().any(|seen| seen == name))
+        );
+        let viewer_without_access: Vec<String> = viewer
+            .into_iter()
+            .filter(|name| !access.contains(&name.as_str()))
+            .collect();
+        assert_eq!(reader, viewer_without_access);
         assert!(reader.iter().any(|name| name == "list_budgets"));
         assert!(!reader.iter().any(|name| name == "create_budget"));
         let everything = names(&admin(AdminRole::Agent, &Permission::ALL));
-        for reserved in ["approve_tool_review", "create_role_mapping", "change_agent"] {
+        for reserved in [
+            "approve_tool_review",
+            "create_role_mapping",
+            "change_agent",
+            "approve_model",
+            "list_role_mappings",
+            "remove_budget",
+            "import_budgets",
+            "remove_provider_route",
+            "lift_unpriced_model",
+        ] {
             assert!(
                 !everything.iter().any(|name| name == reserved),
                 "{reserved}"

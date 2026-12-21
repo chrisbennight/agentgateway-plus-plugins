@@ -82,12 +82,13 @@ pub async fn sign_in(
     })
 }
 
-/// The permissions the permission sets `names` grant. Names this release does not know (written
-/// by a newer one) grant nothing.
+/// The permissions the permission sets `names` grant. Only the agent permission sets grant
+/// anything: any other name, whether written by a newer release or by hand, grants nothing.
 fn granted(names: &[String]) -> Vec<Permission> {
     names
         .iter()
         .filter_map(|name| Permission::named(name))
+        .filter(|permission| Permission::AGENT_SETS.contains(permission))
         .collect()
 }
 
@@ -129,8 +130,9 @@ fn checked_sets(names: &[String]) -> Result<Vec<&'static str>, StoreError> {
             Some(permission) if Permission::AGENT_SETS.contains(&permission) => {}
             Some(permission) if permission.reserved_for_people() => {
                 return Err(StoreError::Invalid(format!(
-                    "{name} is never available to agents: approving MCP tool definitions, \
-                     changing role mappings and changing agents' permissions stay with people"
+                    "{name} is never available to agents: approving models and MCP tool \
+                     definitions, changing role mappings and changing agents' permissions stay \
+                     with people"
                 )));
             }
             _ => {

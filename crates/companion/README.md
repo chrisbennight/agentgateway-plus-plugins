@@ -800,10 +800,11 @@ The admin API requires `Authorization: Bearer <token>` (or a browser session, se
 sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
-  OpenAPI document (`x-permission`). The viewer role holds only `read`; the admin role holds every
-  permission (`read`, `propose_prices`, `manage_budgets`, `manage_models`, `approve_models`,
-  `approve_prices`, `block_callers`, `lift_price_refusals`, `review_tool_definitions`,
-  `manage_role_mappings`, `manage_agents`). No operation needs `propose_prices` or
+  OpenAPI document (`x-permission`). The viewer role holds only `read` and `read_access`; the
+  admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
+  `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
+  `block_callers`, `lift_price_refusals`, `review_tool_definitions`, `manage_role_mappings`,
+  `manage_agents`). No operation needs `propose_prices` or
   `approve_prices` yet; they are there so agents can be granted them.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
@@ -833,9 +834,10 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
 | `GET /budgets/{id}` | `read` | One budget with its spending. |
 | `PATCH /budgets/{id}` | `manage_budgets` | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
-| `DELETE /budgets/{id}?version=1` | `manage_budgets` | Remove a budget and its spending. |
+| `DELETE /budgets/{id}?version=1` | `remove_budgets` | Remove a budget and its spending. |
 | `GET /default-budgets` | `read` | The budgets every new user, team, or organization receives. |
-| `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | `manage_budgets` | Add, change, or remove one; records created from then on receive the defaults as they are then. |
+| `POST /default-budgets`, `PATCH /default-budgets/{id}` | `manage_budgets` | Add or change one; records created from then on receive the defaults as they are then. |
+| `DELETE /default-budgets/{id}` | `remove_budgets` | Remove one; records created from then on no longer receive it. |
 | `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
 | `GET /decisions?request_id=` | `read` | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
@@ -845,23 +847,24 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /unpriced-models/{model}/lift` | `lift_price_refusals` | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
-| `PATCH /model-groups/{name}`, `DELETE /model-groups/{name}?version=1` | `manage_models` | Change a group's description (`{"version": 1, "description": "..."}`), or remove a group with no models. |
+| `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |
+| `DELETE /model-groups/{name}?version=1` | `remove_models` | Remove a group with no models. |
 | `GET /models` | `read` | Models with their status, group, expected usage kinds, who proposed them, and their provider routes, by name; filter by `status`, page with `after` and `limit`. |
 | `GET /models/{name}` | `read` | One model. Names are percent-encoded (`/` as `%2F`). |
 | `POST /models` | `manage_models` | Propose a model in an existing group: `{"name": "model-c", "group": "group-a", "usage_kinds": ["input_text", "output"]}`. It is refused at the gateway until approved. |
 | `PATCH /models/{name}` | `manage_models` | Move a model to another group, or change its usage kinds: `{"version": 2, "group": "group-b"}`. |
 | `POST /models/{name}/approve`, `/disable` | `approve_models` | Approve a model, so every instance serves it within about a second, or disable it: `{"version": 1}`. |
 | `POST /models/{name}/routes` | `manage_models` | Add a provider route: `{"server_label": "general-primary", "upstream_provider": "openai", "upstream_model": "gpt-4o"}` (the upstream model defaults to the model's name). |
-| `DELETE /provider-routes/{id}?version=1` | `manage_models` | Remove a provider route. |
+| `DELETE /provider-routes/{id}?version=1` | `remove_models` | Remove a provider route. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
-| `GET /role-mappings` | `read` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
+| `GET /role-mappings` | `read_access` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
 | `POST /role-mappings` | `manage_role_mappings` | Add one: `{"issuer": "https://issuer.example", "claim": "roles", "value": "gateway-admin", "role": "admin"}`. The same mapping twice is refused with 409. |
 | `DELETE /role-mappings/{id}` | `manage_role_mappings` | Remove one. |
-| `GET /agents` | `read` | The agents that have signed in, with the permission sets granted to each (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). |
+| `GET /agents` | `read_access` | The agents that have signed in, with the permission sets granted to each (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). |
 | `PATCH /agents/{id}` | `manage_agents` | Replace an agent's permission sets: `{"version": 1, "permission_sets": ["read", "manage_budgets"]}`. A stale version is refused with 409, a set agents may not hold with 400. Applies from the agent's next request. |
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
-| `POST /import` | `manage_budgets` | Import a budget file (see below). |
+| `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
 
@@ -1053,16 +1056,20 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 
 | Set | Lets the agent | New agents |
 |---|---|---|
-| `read` | Read every record the admin API shows: budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, role mappings, agents and the change history | Yes |
+| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry and the change history | Yes |
 | `propose_prices` | Submit price proposals (no operation needs it yet) | Yes |
-| `manage_budgets` | Create, change, remove and import budgets and default budgets | No |
-| `manage_models` | Propose models, change them and their provider routes, and add, change and remove model groups | No |
+| `manage_budgets` | Create and change budgets and default budgets | No |
+| `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
 | `approve_prices` | Approve or reject others' price proposals (no operation needs it yet) | No |
 | `block_callers` | Block and unblock users and teams | No |
 
-Approving models (`approve_models`), approving MCP tool definitions (`review_tool_definitions`),
-changing role mappings (`manage_role_mappings`) and changing agents' permission sets
-(`manage_agents`) are never available to agents. The service refuses them to every agent in code,
+An agent holds only these sets. Every other permission stays with people: reading who has
+access (`read_access`), removing or importing budgets (`remove_budgets`), removing provider
+routes and model groups (`remove_models`), and lifting price refusals (`lift_price_refusals`); a
+name outside these sets in an agent's row grants nothing. Approving models (`approve_models`),
+approving MCP tool definitions (`review_tool_definitions`), changing role mappings
+(`manage_role_mappings`) and changing agents' permission sets (`manage_agents`) are never
+available to agents. The service refuses them to every agent in code,
 even if the `agents` table is edited to grant them, and the API refuses to grant them, so an agent
 can never widen its own reach, approve the tools agents call, or decide which models are served. An agent may also call the admin API directly with the
 same token and the same permissions.

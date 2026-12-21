@@ -349,11 +349,13 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         json!(["read", "manage_budgets"])
     );
 
-    // Reserved actions are refused even when the data grants them.
+    // Reserved actions, and every permission outside the agent sets, are refused even when the
+    // data grants them.
     pair.database
         .execute(
             "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions,
-                 manage_role_mappings, manage_agents}'",
+                 manage_role_mappings, manage_agents, approve_models, read_access,
+                 remove_budgets, remove_models, lift_price_refusals}'",
         )
         .await;
     let listed = tool_names(&first.list_tools().await);
@@ -364,6 +366,10 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     for (tool, arguments) in [
         ("approve_tool_review", json!({"id": 1})),
         ("reject_tool_review", json!({"id": 1})),
+        (
+            "approve_model",
+            json!({"name": "model-a", "body": {"version": 1}}),
+        ),
         (
             "create_role_mapping",
             json!({"body": {"issuer": pair.issuer.issuer(), "claim": "roles",
@@ -378,6 +384,20 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         let message = refused(&mut second, tool, arguments, "forbidden").await;
         assert!(
             message.contains("never available to agents"),
+            "{tool}: {message}"
+        );
+    }
+    for (tool, arguments) in [
+        ("list_role_mappings", json!({})),
+        ("list_agents", json!({})),
+        ("remove_budget", json!({"id": 1, "version": 1})),
+        ("import_budgets", json!({"body": {}})),
+        ("remove_provider_route", json!({"id": 1, "version": 1})),
+        ("lift_unpriced_model", json!({"model": "model-a"})),
+    ] {
+        let message = refused(&mut second, tool, arguments, "forbidden").await;
+        assert!(
+            message.contains("not among the permission sets agents may hold"),
             "{tool}: {message}"
         );
     }
