@@ -122,8 +122,8 @@ test models.
 
 **Local demo only.** It uses public demo passwords and plain HTTP, and the Compose project name
 `agw-plus`; use a separate Docker environment if you already have a project with that name. The
-example approves all pending models and removes any zero-dollar hourly budget Alice has,
-including one you set yourself.
+example approves pending models imported from settings. It removes any zero-dollar hourly
+budget Alice has, including one you set yourself.
 
 ```sh
 git clone --branch v1.0.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
