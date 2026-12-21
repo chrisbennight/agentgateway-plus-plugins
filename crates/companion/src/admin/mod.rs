@@ -760,6 +760,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/", get(page))
         .route("/ui/app.js", get(script))
         .route("/ui/app.css", get(style))
+        .route("/ui/{*name}", get(asset))
         .route(OPENAPI_PATH, get(openapi))
         .route(
             mcp::METADATA_PATH,
@@ -801,7 +802,7 @@ async fn common_headers(request: Request, next: Next) -> Response {
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-             img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+             img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ));
     response
 }
@@ -1195,6 +1196,40 @@ async fn script() -> Response {
 
 async fn style() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE).into_response()
+}
+
+/// Only the files built into the binary are public.
+async fn asset(Path(name): Path<String>) -> Response {
+    let (kind, bytes): (&str, &[u8]) = match name.as_str() {
+        "favicon.svg" => ("image/svg+xml", include_bytes!("ui/favicon.svg")),
+        "fonts/ibm-plex-sans-latin-400-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-400-normal.woff2"),
+        ),
+        "fonts/ibm-plex-sans-latin-500-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-500-normal.woff2"),
+        ),
+        "fonts/ibm-plex-sans-latin-600-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-600-normal.woff2"),
+        ),
+        "fonts/source-serif-4-latin-opsz-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/source-serif-4-latin-opsz-normal.woff2"),
+        ),
+        "guilloche-band-dark.svg" => (
+            "image/svg+xml",
+            include_bytes!("ui/guilloche-band-dark.svg"),
+        ),
+        "guilloche-band.svg" => ("image/svg+xml", include_bytes!("ui/guilloche-band.svg")),
+        "icons.js" => ("text/javascript", include_bytes!("ui/icons.js")),
+        "seal-dark.svg" => ("image/svg+xml", include_bytes!("ui/seal-dark.svg")),
+        "seal.svg" => ("image/svg+xml", include_bytes!("ui/seal.svg")),
+        "accounts.js" => ("text/javascript", include_bytes!("ui/accounts.js")),
+        _ => return not_found().await,
+    };
+    ([(header::CONTENT_TYPE, kind)], bytes).into_response()
 }
 
 async fn openapi() -> Response {
