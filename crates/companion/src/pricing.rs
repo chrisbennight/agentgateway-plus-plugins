@@ -53,6 +53,8 @@ const RATE_DECIMALS: u32 = 12;
 pub struct Counts {
     /// Input tokens, including cache reads and writes, audio and images.
     pub input_tokens: Option<i64>,
+    /// Uncached input tokens with no reliable split between text, audio and images.
+    pub unsplit_input: i64,
     pub cache_read: Option<i64>,
     pub cache_write: Option<i64>,
     pub input_audio: Option<i64>,
@@ -89,7 +91,7 @@ pub enum Reason {
     NoPrice,
     /// The price has no rate for the usage kind that matches the request.
     NoRate,
-    /// The counts contradict each other, so the part's quantity is negative.
+    /// Counts conflict or do not establish the split between input rates.
     InconsistentCounts,
 }
 
@@ -251,8 +253,7 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
 /// Usage kinds with their quantities, in thousandths.
 type Parts = Vec<(&'static str, i128)>;
 
-/// The parts of `counts` that do not overlap, in thousandths, and the parts whose remainder is
-/// negative, with how far below zero they are.
+/// The non-overlapping parts of `counts` and any negative or ambiguous remainders, in thousandths.
 fn split(counts: &Counts, reasoning_apart: bool) -> (Parts, Parts) {
     let whole = |count: Option<i64>| i128::from(count.unwrap_or(0)) * MILLIS;
     let reasoning = if reasoning_apart {
@@ -260,7 +261,9 @@ fn split(counts: &Counts, reasoning_apart: bool) -> (Parts, Parts) {
     } else {
         0
     };
+    let unsplit = whole(Some(counts.unsplit_input));
     let input_text = whole(counts.input_tokens)
+        - unsplit
         - whole(counts.cache_read)
         - whole(counts.cache_write)
         - whole(counts.input_audio)
@@ -291,11 +294,14 @@ fn split(counts: &Counts, reasoning_apart: bool) -> (Parts, Parts) {
             },
         ),
     ];
-    let inconsistent = parts
+    let mut inconsistent: Parts = parts
         .iter()
         .filter(|(_, quantity)| *quantity < 0)
         .map(|(kind, quantity)| (*kind, -quantity))
         .collect();
+    if unsplit > 0 {
+        inconsistent.push(("input_text", unsplit));
+    }
     parts.retain(|(_, quantity)| *quantity > 0);
     (parts, inconsistent)
 }

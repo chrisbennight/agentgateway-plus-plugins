@@ -359,6 +359,8 @@ pub fn used_up(budget: &BudgetState, now: i64, zone: &Zone) -> Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: Option<i64>,
+    /// Uncached input tokens with no reliable split between text, audio and images.
+    pub unsplit_input: i64,
     pub cache_read: Option<i64>,
     pub cache_write: Option<i64>,
     pub input_audio: Option<i64>,
@@ -582,6 +584,7 @@ pub async fn charge(
         let requested_tier: Option<String> = row.try_get(9)?;
         let counts = pricing::Counts {
             input_tokens: usage.input_tokens,
+            unsplit_input: usage.unsplit_input,
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
             input_audio: usage.input_audio,

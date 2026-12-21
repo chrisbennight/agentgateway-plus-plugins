@@ -175,7 +175,10 @@ session because there is no reliable count to charge.
 
 Each `response.done` is priced at the version in effect when the session was allowed. The
 response ID prevents repeat charges within the session. Unknown rates produce unpriced
-usage as usual. The gateway's end-of-session log cannot charge the session again. The
+usage as usual. If a mixed input has cached tokens without a full breakdown, the ledger
+charges only the quantities that can be assigned to a rate with certainty. It records the
+uncertain input remainder as unpriced (`input_text`, `inconsistent_counts`).
+The gateway's end-of-session log cannot charge the session again. The
 gateway counter comparison excludes relay responses because the gateway does not count
 them individually.
 
@@ -441,10 +444,12 @@ end, run a job such as this once a day, with a longer interval to keep records l
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
+DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 ```
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
+The same applies to the live voice handoffs in `realtime_sessions`.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
 the request id. Live voice appends a colon and the digest of the response ID to the session
@@ -1291,7 +1296,11 @@ completed on the server ([`src/admin/session.rs`](src/admin/session.rs)). Regist
 at the provider as a confidential client with the redirect address `<public_url>/auth/callback`
 and, if the provider asks for one, the address after signing out `<public_url>/auth/signed-out`;
 its ID tokens must carry the user claim (`sign_in.claims.user`) and the claims the role mappings
-read. Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
+read. By default the companion requests only `openid`. If the provider needs another scope
+to include those claims, set `additional_scopes = ["profile"]` (or the scopes the provider
+requires) under `[admin.browser_sign_in]`. This changes only browser sign-in.
+
+Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
 without it. The provider's addresses are read from `<issuer>/.well-known/openid-configuration`
 at each sign-in, and its ID tokens are verified with the keys of its `admin.issuers` entry, so
 the provider must be listed there too; plain http is allowed only when that entry sets

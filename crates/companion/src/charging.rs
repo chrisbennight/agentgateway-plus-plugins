@@ -260,6 +260,7 @@ fn usage(attributes: &[KeyValue]) -> Option<Usage> {
     };
     Some(Usage {
         input_tokens: count(INPUT_TOKENS_ATTRIBUTE)?,
+        unsplit_input: 0,
         cache_read: count(CACHE_READ_ATTRIBUTE)?,
         cache_write: count(CACHE_WRITE_ATTRIBUTE)?,
         input_audio: count(INPUT_AUDIO_ATTRIBUTE)?,
@@ -425,6 +426,7 @@ mod tests {
                 request_id: A.to_owned(),
                 usage: Usage {
                     input_tokens: Some(1_000),
+                    unsplit_input: 0,
                     cache_read: Some(300),
                     cache_write: Some(40),
                     input_audio: Some(7),

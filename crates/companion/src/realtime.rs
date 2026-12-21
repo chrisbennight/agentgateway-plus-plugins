@@ -491,26 +491,48 @@ fn usage(session: &str, response: &Value) -> Option<Report> {
     // The ledger splits out cached tokens before pricing each remaining input modality.
     let total_input = count(&counts["input_tokens"])?;
     let cache_read = optional(&input["cached_tokens"])?;
-    // When the breakdown is missing, a modality cannot have more uncached tokens than
-    // the whole input has. Never charge that overlap again at the audio or image rate.
-    let mut remaining = (total_input - cache_read.unwrap_or_default()).max(0);
-    let mut uncached = |kind: &str| {
-        let total = optional(&input[kind])?;
-        let cached = optional(&input["cached_tokens_details"][kind])?.unwrap_or_default();
-        Some(total.map(|total| {
-            let quantity = (total - cached).clamp(0, remaining);
-            remaining -= quantity;
-            quantity
-        }))
-    };
+    // Without a complete cache breakdown, an unknown cached token could belong
+    // to any unspecified input kind. Price only the guaranteed uncached minimum
+    // for each kind. The ledger records the ambiguous remainder as unpriced.
+    let audio = optional(&input["audio_tokens"])?;
+    let image = optional(&input["image_tokens"])?;
+    let text = total_input
+        .checked_sub(audio.unwrap_or_default())?
+        .checked_sub(image.unwrap_or_default())?;
+    let totals = [text, audio.unwrap_or_default(), image.unwrap_or_default()];
+    let details = &input["cached_tokens_details"];
+    let cached = [
+        optional(&details["text_tokens"])?,
+        optional(&details["audio_tokens"])?,
+        optional(&details["image_tokens"])?,
+    ];
+    let mut unknown = cache_read.unwrap_or_default();
+    if unknown > total_input {
+        return None;
+    }
+    for (total, known) in totals.into_iter().zip(cached) {
+        let n = known.unwrap_or_default();
+        if n > total || n > unknown {
+            return None;
+        }
+        unknown -= n;
+    }
+    let uncached = std::array::from_fn(|i| (totals[i] - cached[i].unwrap_or(unknown)).max(0));
+    let [text_count, audio_count, image_count] = uncached;
+    let unsplit_input =
+        total_input - cache_read.unwrap_or_default() - text_count - audio_count - image_count;
+    if unsplit_input < 0 {
+        return None;
+    }
     Some(Report {
         request_id,
         usage: Usage {
             input_tokens: Some(total_input),
             output_tokens: Some(count(&counts["output_tokens"])?),
             cache_read,
-            input_audio: uncached("audio_tokens")?,
-            input_image: uncached("image_tokens")?,
+            unsplit_input,
+            input_audio: audio.map(|_| audio_count),
+            input_image: image.map(|_| image_count),
             output_audio: optional(&output["audio_tokens"])?,
             served_model: response["model"].as_str().map(str::to_owned),
             status: Some(
@@ -544,8 +566,11 @@ mod tests {
         assert_eq!(report.usage.input_audio, Some(6));
         assert_eq!(report.usage.cache_read, Some(8));
         assert_eq!(report.usage.output_audio, Some(10));
-        response["usage"]["input_tokens"] = json!(12);
         response["usage"]["input_token_details"]["cached_tokens_details"] = Value::Null;
+        let mixed = usage("session", &response).expect("mixed input with aggregate cache");
+        assert_eq!(mixed.usage.input_audio, Some(4));
+        assert_eq!(mixed.usage.unsplit_input, 8);
+        response["usage"]["input_tokens"] = json!(12);
         assert_eq!(
             usage("session", &response)
                 .expect("aggregate cache")
