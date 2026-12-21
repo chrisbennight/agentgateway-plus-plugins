@@ -17,6 +17,7 @@
 //! - [`otlp::OtlpLogsReceiver`] stores OpenTelemetry log records sent to it.
 //! - [`postgres::Postgres`] runs the official Postgres image for tests that need a database.
 //! - [`metrics`] reads the gateway's Prometheus metrics.
+//! - [`usage_server`] answers every model API with the full usage its real counterpart reports.
 //!
 //! Each fake listens on all interfaces on a port chosen by the operating system, records every
 //! request it receives, and stops when it is dropped.
@@ -34,6 +35,7 @@ pub mod network;
 pub mod otlp;
 pub mod postgres;
 pub mod recording;
+pub mod usage_server;
 pub mod wait;
 
 /// The error type used throughout the harness. Failures are reported to a person reading test

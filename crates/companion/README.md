@@ -5,8 +5,8 @@ The service agentgateway calls before each request and before each server attemp
 
 - a gRPC `ext_authz` service for the gateway check and the server check, running one request
   pipeline that the outcomes plug into (see [The check pipeline](#the-check-pipeline));
-- a receiver for agentgateway's cost reports, which charges each request once (see
-  [Cost reports](#cost-reports));
+- a receiver for agentgateway's usage reports, which charges each request once from its usage
+  counts and the companion's own prices (see [Usage reports](#usage-reports));
 - its Postgres schema and migrations, applied at startup;
 - the model list, showing each caller only the models the policies let them use (see
   [The model list](#the-model-list));
@@ -95,7 +95,7 @@ length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
 start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
 limit = "2.00"
 
-[reconciliation]              # optional; see "Reconciliation" below
+[reconciliation]              # optional, and best left unset for now; see "Reconciliation" below
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
 interval_seconds = 15         # optional: how often to compare
 settle_seconds = 60           # optional: how long a report may take; also how long a difference must last
@@ -524,7 +524,7 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   names the one that resets last. Every charge counts toward every budget the check read, and each
   budget resets on its own schedule.
 - **Check first, charge after.** Nothing is reserved and the budget check uses recorded spending: the cost is
-  charged when agentgateway's cost report arrives (see [Cost reports](#cost-reports)). A caller can
+  charged when agentgateway's usage report arrives (see [Usage reports](#usage-reports)). A caller can
   therefore go over a limit by the cost of their requests not yet charged when it ran out.
 - **Periods start in one time zone.** `budgets.time_zone` (an IANA name, UTC by default) decides
   where hours, days, weeks, and months start, so a daily budget in `Europe/Berlin` resets at
@@ -572,65 +572,86 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   settings written at every start, so it counts as written. To load budgets from a file after the
   first start, import a budget file through the admin interface.
 
-## Cost reports
+## Usage reports
 
 The receiver is an OpenTelemetry (OTLP) log receiver over gRPC ([`src/charging.rs`](src/charging.rs))
 for agentgateway's access log records, which reach it through an OpenTelemetry Collector with a
 disk-backed queue and unlimited retries (agentgateway itself does not resend a failed export).
-Each record carries the request's cost (`agw.ai.usage.cost.total`, as text such as `"0.025"`) and
-the request id (`agw_plus.request_id`, copied by the access log from `x-agw-plus-request-id`):
+Each record carries the request id (`agw_plus.request_id`, copied by the access log from
+`x-agw-plus-request-id`) and the usage counts agentgateway reports. Three of the counts are not
+written by default, so the access log adds them:
 
 ```yaml
 frontendPolicies:
   accessLog:
     add:
       agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+      agw_plus.llm.input_text_tokens: 'llm.inputTextTokens'
+      agw_plus.llm.input_image_tokens: 'llm.inputImageTokens'
+      agw_plus.llm.service_tier: 'llm.serviceTier'
     otlp:
       host: otel-collector:4317   # which forwards to the companion service's cost_reports port
 ```
 
-- The service charges exactly the cost agentgateway reports, whatever the API (chat,
-  embeddings, images, audio, and the rest), not from its own price catalog, which charging does
-  not use yet (see [Prices](#prices)).
-  A cost of zero is a free model's price, charged as nothing.
+- **Every charge is computed here**, from the request's usage counts and the price of the provider
+  route that answered it, in the [price catalog](#the-price-catalog), never from a cost
+  agentgateway reports ([`src/pricing.rs`](src/pricing.rs)). The route is the model the gateway
+  check routed on and the server label of the request's last allowed server check. The price is
+  the route's version in effect when the gateway check allowed the request, so a price change
+  that takes effect while a request is answered does not change its charge.
+- **The counts.** agentgateway reports input tokens (`gen_ai.usage.input_tokens`, which include
+  cache reads and writes, audio and image tokens), cache reads and writes, input and output audio
+  tokens, output tokens (which include reasoning and audio tokens), reasoning tokens, seconds of
+  transcribed audio, the image input tokens and the service tier the provider answered at. The
+  counts agentgateway never reports come from the companion's own gateway check: the number of
+  images a generation asks for (with their size and quality, kept in the audit log), the
+  characters of a speech request, the service tier the request asked for (used when the report
+  gives none), and one request for every successful model call, which is how KServe inference
+  is charged. A failed call (not 2xx) and a model list or KServe metadata call count no request.
+- **Parts.** Overlapping counts are split so nothing is charged twice: `input_text` is the input
+  tokens less cache reads, cache writes, audio and image tokens; `output` is the output tokens
+  less audio tokens, and less reasoning tokens only when the price has a `reasoning` rate.
+  Counts that contradict each other (a part below zero) are unpriced (`inconsistent_counts`).
+  A rate per request is charged when the price has one; otherwise the request is unpriced only
+  if it has no other usage.
+- **Arithmetic.** Rates and quantities are exact decimals; each part's amount is kept exact and
+  the total is rounded once, half up, to the nano-dollar.
+- **What a charge records.** Each charge records its route, price version, the model that
+  answered (`served_model`) and its split counts (`counts`); each priced part is a row of
+  `charge_items` with its quantity, rate, rate condition and amount.
+- **Usage without a price** is never refused and never charged later (see [Usage without a
+  price](#usage-without-a-price)).
 - A whole export is charged in one transaction, and the receiver answers only after it commits.
   If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
   a code the collector treats as permanent. Exports compressed with gzip, the collector's default,
   are accepted.
-- Each request is charged once, keyed by its request id, however often its report arrives. A
-  request is charged only if its gateway check and at least one server check allowed it (without
-  an allowed server attempt no model answered). The cost is added to exactly the budgets its last
-  allowed server check read, recorded with that decision in the audit log (`budget_ids`), so a
-  budget added after the check is not charged for it and one removed since is skipped; it counts
-  in the period in which the request started (its gateway allow). Charges are inserted in request
-  id order and running totals updated in key order, so overlapping exports cannot deadlock.
+- Each request is charged once, keyed by its request id, however often its report arrives and at
+  whichever instance. A request is charged only if its gateway check and at least one server
+  check allowed it (without an allowed server attempt no model answered). The cost is added to
+  exactly the budgets its last allowed server check read, recorded with that decision in the
+  audit log (`budget_ids`), so a budget added after the check is not charged for it and one
+  removed since is skipped; it counts in the period in which the request started (its gateway
+  allow). Charges are inserted in request id order and running totals updated in key order, so
+  overlapping exports cannot deadlock. A report with nothing to charge or record (no usage) is
+  counted, not stored.
 - Charging uses a connection pool of its own (`database.charge_pool_size`), so a burst of checks
-  cannot keep cost reports from being charged, nor a burst of reports keep checks waiting.
+  cannot keep usage reports from being charged, nor a burst of reports keep checks waiting.
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
-  a provider cost used for billing that is present but not a non-negative decimal (text such as `"0.025"`, or a number) or
-  is above $10,000, is refused, logged, and counted, and marks no model as unpriced; running totals
-  stop at the largest 64-bit count; a report whose request id has no gateway allow or no server
-  allow is counted as unmatched. Each outcome is a value of `companion_cost_report_records_total`.
+  a usage count that is not a non-negative whole number (seconds of audio may be fractional), is
+  refused, logged, and counted; running totals stop at the largest 64-bit count; a report whose
+  request id has no gateway allow or no server allow is counted as unmatched. Each outcome is a
+  value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
-- A report with token counts but no cost at all shows that a model has no price (see
-  [Models without a price](#models-without-a-price)). If the service cannot save the refusal, it
-  returns `UNAVAILABLE` so the collector retries.
-- **Calls agentgateway cannot price are not charged.** KServe inference calls are passed through
-  unchanged, so agentgateway reads no usage and reports no cost; the same holds for speech or
-  image calls it reports without usage. Such a record (no cost and no token counts) charges
-  nothing and refuses nothing. Charging them is
-  [later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156).
 
 ## Prices
 
 ### The price catalog
 
 The companion keeps its own price catalog, data in its database
-([`src/prices.rs`](src/prices.rs), [`src/admin/prices.rs`](src/admin/prices.rs)). **Charging
-does not use it yet**: until a later release charges from usage counts, requests are charged the
-cost agentgateway reports, as described below. The catalog is read and changed through the
-[admin API](#the-admin-interface).
+([`src/prices.rs`](src/prices.rs), [`src/admin/prices.rs`](src/admin/prices.rs)), and charges
+every request from it (see [Usage reports](#usage-reports)). The catalog is read and changed
+through the [admin API](#the-admin-interface).
 
 - **Per provider route.** A price belongs to a provider route of the model registry (a model
   served through one server label), so the same model from two providers has two prices.
@@ -664,47 +685,30 @@ cost agentgateway reports, as described below. The catalog is read and changed t
   memory](#data-held-in-memory)), so a saved version is held by every instance within about a
   second, before it takes effect, with no restart.
 
-### Prices agentgateway reports
+### Usage without a price
 
-agentgateway's model catalog (`config.modelCatalog` in its configuration) is the price list
-requests are charged by.
-Hosted models agentgateway knows keep its built-in prices; every other model, including
-self-hosted ones served through a `custom` provider, needs an entry there, with tiers that replace
-agentgateway's built-in price tiers so only its own rates apply (see the
-[example](../../examples/agentgateway/config.yaml)). The service charges exactly the cost
-agentgateway reports for each request ([Cost reports](#cost-reports)), not the prices of its own
-catalog. agentgateway reloads its configuration file while running when it is written in place, so a
-price added or changed there applies to the next request, with no restart anywhere (see
-[Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
+Usage that has no route, no price in effect, or no rate for its part is served like any other
+request: the check never refuses a model for a missing price.
 
-A model priced at zero, such as a local model, is free: its requests are charged nothing and it
-is served normally.
+- Each such part is recorded in `unpriced_usage` with the request id, model, server label,
+  route (if any), usage kind, quantity and reason: `no_route`, `no_price`, `no_rate`, or
+  `inconsistent_counts`. The request's charge has a cost of zero for that part. A warning is
+  logged, and `companion_unpriced_usage_total` counts it by usage kind and reason.
+- It is never charged later: a price added afterwards applies only from its effective time, and
+  a report delivered again charges nothing more.
+- The model's reads show a completeness warning for a route without a price or without a rate
+  its expected usage needs (see [The price catalog](#the-price-catalog)), so it can be priced
+  before it is used.
 
-Models are matched by name alone, whatever their provider, because the checks see the model a
-request names, not the provider agentgateway prices it under.
-
-### Models without a price
-
-agentgateway reports a model it has no price for with its token counts but no cost at all, so
-nothing can be charged ([`src/unpriced.rs`](src/unpriced.rs)):
-
-- **Refusal.** Such a report records the model in `unpriced_models`, logs an error
-  (`agentgateway has no price for this model ...`), and adds to
-  `companion_unpriced_model_reports_total`. From then on both checks refuse the model with 403
-  (`model_not_priced`), for every API. Every change to the table raises its data revision (see
-  [Data held in memory](#data-held-in-memory)), so a refusal added or lifted at any instance
-  applies at all of them within about a second; `companion_unpriced_models` counts the models an
-  instance refuses.
-- **Lifting a refusal.** Give the model a price in agentgateway's `modelCatalog` and write the
-  file in place; agentgateway reloads it within seconds. Then lift the refusal through the admin
-  interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the model
-  name, a `/` as `%2F`). Every instance serves the model again within about a second, with no
-  restart. `GET /api/v1/unpriced-models` lists the refused models, with when and for which
-  request each was found. A lift is recorded in `admin_changes` (target kind `unpriced_model`).
-  A report of a request answered before the price was added can still arrive afterwards and
-  refuse the model again; lift it again then.
+agentgateway's own model catalog (`config.modelCatalog` in its configuration) is not read by the
+companion service and does not change what is charged.
 
 ### Reconciliation
+
+**Leave `[reconciliation]` unset.** It compares agentgateway's cost counter with charges made
+from agentgateway's reported cost (`charges.price_source = 'cost_report'`), and charges are now
+computed from usage counts instead, so it would report every new charge as a shortfall. Until it
+compares usage counts, it describes only deployments that still set it:
 
 The reconciliation ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
 agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
@@ -853,7 +857,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
   OpenAPI document (`x-permission`). The viewer role holds only `read`; the admin role holds every
-  permission (`read`, `manage_budgets`, `block_callers`, `lift_price_refusals`,
+  permission (`read`, `manage_budgets`, `block_callers`,
   `review_tool_definitions`, `manage_models`, `approve_models`, `manage_role_mappings`,
   `set_prices`).
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
@@ -892,8 +896,6 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
-| `GET /unpriced-models` | `read` | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
-| `POST /unpriced-models/{model}/lift` | `lift_price_refusals` | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}`, `DELETE /model-groups/{name}?version=1` | `manage_models` | Change a group's description (`{"version": 1, "description": "..."}`), or remove a group with no models. |
@@ -939,7 +941,7 @@ is now) if it has changed since, so each change record says exactly what it repl
 **Every change is recorded.** Each change is written to `admin_changes` in the same transaction
 as the change itself, so no change is committed without its record: who made it (`issuer#user`),
 what kind of actor they are (`person` for every change through the admin API), the interface
-(`api` with a token, `dashboard` with a browser session), the `Idempotency-Key` it was requested with, if any, when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
+(`api` with a token, `dashboard` with a browser session), the `Idempotency-Key` it was requested with, if any, when, the action (such as `budget.change`, `user.block`, or `price_version.create`), the target, and the target before and
 after the change as JSON (empty before a creation and after a removal). A request that changes
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
@@ -1072,8 +1074,8 @@ records. Each audit record written therefore updates up to three more indexes. S
 **Where to run it.** Keep the admin port off the gateway's path and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
 uses a small connection pool of its own (four connections, ten seconds per statement), so it can
-never take the connections checks need. The price catalog is managed here, but requests are still
-charged at agentgateway's `modelCatalog` prices until a later release (see [Prices](#prices)).
+never take the connections checks need. The price catalog every request is charged from is
+managed here (see [Prices](#prices)).
 
 ## Metrics
 
@@ -1089,14 +1091,13 @@ was recorded under:
 | `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |
 | `companion_audit_insert_statements_total` | | Insert statements for audit batches, including those that split a refused batch. |
 | `companion_audit_batch_duration_seconds` | | Time to write one audit batch. |
-| `companion_cost_report_records_total` | `outcome` (`charged`, `duplicate`, `unmatched`, `without_id`, `without_cost`, `rejected`) | Cost report records received. |
+| `companion_cost_report_records_total` | `outcome` (`charged`, `duplicate`, `unmatched`, `without_id`, `without_usage`, `rejected`) | Usage report records received. `without_usage`: nothing to charge, as for a failed call or a KServe model's metadata. |
 | `companion_cost_report_exports_failed_total` | | Exports answered with `UNAVAILABLE`. |
 | `companion_ready` | | 1 once migrations are applied. |
 | `companion_spend_dollars_total` | `user`, `team`, `organization`, `model` | Dollars charged. |
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
-| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported tokens on server-approved requests, including those reported without a cost. Malformed costs are excluded. |
-| `companion_unpriced_model_reports_total` | `model` | Reports showing a missing price: token counts with no cost. |
-| `companion_unpriced_models` | | Models this instance refuses for having no price. |
+| `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported input and output tokens of the requests charged. |
+| `companion_unpriced_usage_total` | `usage_kind`, `reason` (`no_route`, `no_price`, `no_rate`, `inconsistent_counts`) | Parts of charged requests that could not be priced (see [Usage without a price](#usage-without-a-price)). |
 | `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
 | `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
@@ -1112,14 +1113,12 @@ label while scraping: series that then share their labels overwrite each other a
 lost. To keep fewer series for long, add up with a recording rule instead, such as
 `sum without (user) (rate(companion_spend_dollars_total[5m]))`, and keep only its result.
 
-A report without a cost (a model without a price) is not charged and adds nothing to the dollar
-and charged-request counters, but the tokens it reports are counted, under the caller and model
-of its gateway allow. The receiver ignores incomplete records for already charged requests. If an incomplete record arrives before the charge, its token counts can be included again when the complete record arrives. For an uncharged request nothing records such a report as seen, so one the
-collector delivers twice counts its tokens twice; tokens of charged requests are counted once.
+A request charged with unpriced usage counts in the dollar and charged-request counters with
+the cost of the parts that were priced (zero when none was). Each request is counted once, by the
+instance that charged it, however often its report is delivered.
 
-Alerts should watch `failed` checks, `unmatched` and `rejected` cost records, failed exports,
-`companion_unpriced_model_reports_total`, `companion_reconciliation_alert`, and
-`companion_reconciliation_failures_total`.
+Alerts should watch `failed` checks, `unmatched` and `rejected` usage records, failed exports,
+and `companion_unpriced_usage_total`.
 
 ## Container image
 

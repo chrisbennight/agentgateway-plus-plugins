@@ -17,8 +17,6 @@ pub enum Permission {
     ManageBudgets,
     /// Block and unblock users and teams.
     BlockCallers,
-    /// Lift the refusal of a model that agentgateway had no price for.
-    LiftPriceRefusals,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
     /// Propose models, change them and their provider routes, and add, change and remove model
@@ -34,11 +32,10 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
-        Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
         Self::ManageModels,
         Self::ApproveModels,
@@ -52,7 +49,6 @@ impl Permission {
             Self::Read => "read",
             Self::ManageBudgets => "manage_budgets",
             Self::BlockCallers => "block_callers",
-            Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageModels => "manage_models",
             Self::ApproveModels => "approve_models",

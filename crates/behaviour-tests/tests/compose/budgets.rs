@@ -152,11 +152,11 @@ fn now() -> i64 {
     i64::try_from(crate::now()).expect("a time")
 }
 
-/// Waits until `count` requests are charged in all.
+/// Waits until `count` requests are charged more than nothing in all.
 async fn charged(stack: &Stack, count: i64) {
     let mut found = String::new();
     for _ in 0..120 {
-        found = stack.sql("SELECT count(*) FROM charges");
+        found = stack.sql("SELECT count(*) FROM charges WHERE cost_nanos > 0");
         if found.trim() == count.to_string() {
             return;
         }
@@ -293,6 +293,12 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
     stack.up();
+    // KServe inference calls are free in this test, so only chats spend the budgets.
+    stack.save_prices(&[(
+        "fraud-detector",
+        &["kserve-fraud-primary", "kserve-fraud-fallback"],
+        &[("requests", "0")],
+    )]);
     let gateway = stack.published("agentgateway", "3000");
     let second_gateway = stack.published("agentgateway-2", "3000");
     let provider = IdentityProvider::discover(&stack).await;
@@ -324,8 +330,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     refused(&gateway, &alice, true, ("user", "hour"), "inference").await;
 
     // The hour ends: the hourly spending starts again from zero; the weekly spending is
-    // unchanged. Her inference call is allowed and not charged: agentgateway reports no cost for
-    // KServe calls, and the companion service has no prices of its own.
+    // unchanged. Her inference call is allowed, and free at this test's price.
     end_the_hour(&stack);
     assert_eq!(user_spent(&stack, "week"), (2 * CHAT_NANOS).to_string());
     allowed(&gateway, &alice, true, "alice's inference in the new hour").await;

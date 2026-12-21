@@ -23,5 +23,5 @@ mod prices;
 mod registry;
 mod role_mappings;
 mod support;
-mod unpriced;
 mod upgrade;
+mod usage_charges;

@@ -299,6 +299,7 @@ mod tests {
             body_too_large: false,
             image: None,
             input_characters: None,
+            service_tier: None,
             // The gateway check routed on the same model, unless a test says otherwise.
             routed_model: model.map(str::to_owned),
             routed_group: None,

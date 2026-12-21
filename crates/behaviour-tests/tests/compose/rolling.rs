@@ -5,7 +5,8 @@
 //! at once for the whole run, and checks afterwards that every one was answered, that each was
 //! checked exactly once (one gateway audit record each, so the check relay never had an instance
 //! answer a check twice), that every chat was charged once, and that the cost agentgateway
-//! counted equals the cost charged, so the relay's own requests reached neither side.
+//! counted at the same example prices equals the cost charged, so the relay's own requests
+//! reached neither side.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,14 +215,14 @@ async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outco
         requests.to_string(),
         "gateway audit records"
     );
-    // Every chat charged once, as its cost report arrives.
+    // Every chat charged once, as its usage report arrives.
     crate::prices::sql_until(
         stack,
         "SELECT count(*) FROM charges",
         &outcome.chats.to_string(),
     )
     .await;
-    // The relay's requests reached no cost report: the companion service received none without
+    // The relay's requests reached no usage report: the companion service received none without
     // a request id (every request here was allowed, so it had one).
     let metrics = stack.companion_metrics();
     assert_eq!(
@@ -232,7 +233,7 @@ async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outco
         0.0,
         "{metrics}"
     );
-    // And agentgateway's cost metric, which the reconciliation compares with the ledger, counted
+    // And agentgateway's own cost metric, from its catalog's copy of the example prices, counted
     // exactly what was charged.
     let charged: f64 = stack
         .sql("SELECT coalesce(sum(cost_nanos), 0) FROM charges")

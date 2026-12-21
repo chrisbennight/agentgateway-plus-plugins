@@ -24,8 +24,6 @@ pub const POLL_EVERY: Duration = Duration::from_millis(500);
 /// An area of data that instances hold in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Area {
-    /// The models refused because agentgateway has no price for them (see [`crate::unpriced`]).
-    UnpricedModels,
     /// The model registry: every model, its group and its approval status (see
     /// [`crate::groups`]).
     Registry,
@@ -39,7 +37,6 @@ impl Area {
     /// The area's row in `data_revisions`.
     pub fn name(self) -> &'static str {
         match self {
-            Self::UnpricedModels => "unpriced_models",
             Self::Registry => "registry",
             Self::RoleMappings => "role_mappings",
             Self::Prices => "prices",

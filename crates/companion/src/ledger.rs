@@ -1,8 +1,7 @@
 //! The spend ledger in Postgres: reading the budgets that apply to a caller, the budget stage of
-//! the check pipeline, and charging the cost of finished requests.
+//! the check pipeline, and charging finished requests from their usage counts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use deadpool_postgres::Pool;
@@ -14,7 +13,8 @@ use crate::check::input::Point;
 use crate::check::pipeline::{BudgetDecision, BudgetStage, Refusal, Target, Verdict};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
-use crate::unpriced::Unpriced;
+use crate::prices::{PriceCatalog, prices_revision};
+use crate::pricing::{self, PriceAt};
 
 /// Whom spending counts toward: a user, a team, and an organization, each optional.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,10 +281,10 @@ pub async fn budgets_for(
 /// organization must have money left. The gateway check reads no budgets; it chooses where the
 /// request goes, and each attempt is checked on its own.
 ///
-/// Both checks first refuse a model whose use cannot be charged: one a cost report showed
-/// agentgateway has no price for (see [`crate::unpriced`]).
+/// Prices play no part here: a model without a price is never refused (its usage is recorded as
+/// unpriced when charged; see [`crate::pricing`]).
 ///
-/// Budgets are checked first and charged after the response, from cost reports, so a caller can
+/// Budgets are checked first and charged after the response, from usage reports, so a caller can
 /// go over by the cost of requests not yet charged when the budget ran out. The ids of the
 /// budgets read are recorded with the server check's decision, and a charge goes to exactly
 /// those budgets.
@@ -292,7 +292,6 @@ pub async fn budgets_for(
 pub struct LedgerBudgets {
     pub pool: Pool,
     pub zone: Zone,
-    pub unpriced: Arc<Unpriced>,
 }
 
 impl BudgetStage for LedgerBudgets {
@@ -302,12 +301,6 @@ impl BudgetStage for LedgerBudgets {
         target: &Target<'_>,
         now: SystemTime,
     ) -> Result<BudgetDecision, Error> {
-        if let Some(refusal) = target.model.and_then(|model| self.unpriced.refusal(model)) {
-            return Ok(BudgetDecision {
-                verdict: Verdict::Refuse(refusal),
-                budget_ids: None,
-            });
-        }
         if *target.point == Point::Gateway {
             return Ok(BudgetDecision {
                 verdict: Verdict::Allow,
@@ -360,18 +353,35 @@ pub fn used_up(budget: &BudgetState, now: i64, zone: &Zone) -> Refusal {
     refusal
 }
 
-/// A cost report for one request.
+/// The usage one report gives for one request, as [`crate::charging`] reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<i64>,
+    pub cache_read: Option<i64>,
+    pub cache_write: Option<i64>,
+    pub input_audio: Option<i64>,
+    pub input_image: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reasoning: Option<i64>,
+    pub output_audio: Option<i64>,
+    /// Seconds of audio transcribed, in thousandths of a second.
+    pub audio_millis: Option<i64>,
+    /// The service tier the provider reports it served the request at.
+    pub service_tier: Option<String>,
+    /// The model that actually answered.
+    pub served_model: Option<String>,
+    /// The HTTP status answered to the caller.
+    pub status: Option<i64>,
+}
+
+/// A usage report for one request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub request_id: String,
-    /// The cost agentgateway reported, in nano-dollars.
-    pub cost_nanos: i64,
-    /// The token counts the report gives, if any.
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
+    pub usage: Usage,
 }
 
-/// What happened to a batch of cost reports.
+/// What happened to a batch of usage reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChargeOutcome {
     /// Reports charged now.
@@ -382,18 +392,26 @@ pub struct ChargeOutcome {
     /// request id, no server allow (no server attempt was allowed, so no model could have
     /// answered), or a gateway allow that names nobody. They are counted for an alert.
     pub unmatched: u64,
-    /// The requests charged now, for the spending metrics.
+    /// Reports with nothing to charge or record as unpriced: no usage counts, and no count from
+    /// the gateway check or per request, such as a failed call or a KServe model's metadata. No
+    /// charge is recorded for them.
+    pub without_usage: u64,
+    /// The requests charged now, for the spending metrics and the unpriced-usage warnings.
     pub requests: Vec<ChargedRequest>,
 }
 
-/// A request charged now: whom it is charged to, its model, its cost, and its token counts.
+/// A request charged now: whom it is charged to, its model and server label, its cost, its
+/// token counts, and its usage that could not be priced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChargedRequest {
+    pub request_id: String,
     pub owners: Owners,
     pub model: Option<String>,
+    pub server_label: String,
     pub cost_nanos: i64,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub unpriced: Vec<pricing::Unpriced>,
 }
 
 /// A charge for one request that was new in this batch: its cost, when it started, and the
@@ -405,102 +423,220 @@ struct NewCharge {
     budget_ids: Vec<i64>,
 }
 
-/// The charge's first statement: for request ids `$1` with costs `$2`, find each request's
-/// gateway allow and its last server allow, insert a `charges` row for those not yet charged, and
-/// return every matched request with whom it is charged to, its model, the budgets its server
-/// check recorded, and whether it was charged now.
-pub const CHARGE_INSERT: &str = "WITH input AS (
-                 SELECT * FROM unnest($1::text[], $2::bigint[]) AS t(request_id, cost_nanos)
-             ),
-             matched AS (
-                 SELECT i.request_id, i.cost_nanos, a.recorded_at, a.user_id, a.team_id,
-                        a.org_id, a.model, s.budget_ids
-                 FROM input i
-                 JOIN audit_log a
-                   ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
-                 -- The last attempt allowed is the one whose answer was reported. No allowed
-                 -- attempt means no model answered, so nothing can be charged.
-                 JOIN LATERAL (
-                     SELECT budget_ids FROM audit_log
-                     WHERE request_id = a.request_id AND point = 'server' AND allowed
-                     ORDER BY id DESC LIMIT 1
-                 ) s ON true
-             ),
-             inserted AS (
-                 INSERT INTO charges (request_id, cost_nanos, started_at)
-                 SELECT request_id, cost_nanos, recorded_at
-                 FROM matched
-                 -- Overlapping batches insert in the same order, so they cannot deadlock.
-                 ORDER BY request_id
-                 ON CONFLICT (request_id) DO NOTHING
-                 RETURNING request_id
-             )
-             SELECT m.cost_nanos, floor(extract(epoch FROM m.recorded_at))::bigint,
-                    m.user_id, m.team_id, m.org_id, ins.request_id IS NOT NULL, m.model,
-                    m.budget_ids, m.request_id
-             FROM matched m LEFT JOIN inserted ins USING (request_id)";
+/// The charge's first statement: for request ids `$1`, each request's gateway allow (when it
+/// was allowed, in microseconds and whole seconds since 1970, whom it is charged to, its model,
+/// and the counts and service tier its gateway check read), its last allowed server check (the
+/// server label and the budgets it read), the provider route of that model and label, and
+/// whether the request is already charged, and its policy action. A request without both allows
+/// is left out.
+pub const CHARGE_READ: &str = "SELECT i.request_id,
+            (extract(epoch FROM a.recorded_at) * 1000000)::bigint,
+            floor(extract(epoch FROM a.recorded_at))::bigint,
+            a.user_id, a.team_id, a.org_id, a.model, a.input_characters, a.image_count,
+            a.service_tier, s.server_label, s.budget_ids, r.id,
+            EXISTS (SELECT FROM charges c WHERE c.request_id = i.request_id), a.action
+     FROM unnest($1::text[]) AS i(request_id)
+     JOIN audit_log a
+       ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+     -- The last attempt allowed is the one whose answer was reported. No allowed attempt means
+     -- no model answered, so nothing can be charged.
+     JOIN LATERAL (
+         SELECT server_label, budget_ids FROM audit_log
+         WHERE request_id = a.request_id AND point = 'server' AND allowed
+         ORDER BY id DESC LIMIT 1
+     ) s ON true
+     LEFT JOIN provider_routes r ON r.model = a.model AND r.server_label = s.server_label";
 
-/// Charges a batch of cost reports in one transaction.
+/// Inserts the charges `$1` (request ids) with costs `$2`, routes `$3`, price versions `$4`,
+/// served models `$5` and counts `$6` (JSON text), each started when its gateway check allowed
+/// it, unless already there; returns the request ids inserted now.
+const CHARGE_INSERT: &str =
+    "INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
+                          price_version_id, served_model, counts)
+     SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id, t.version_id,
+            t.served_model, t.counts::jsonb
+     FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[])
+          AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
+     JOIN audit_log a
+       ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
+     -- Overlapping batches insert in the same order, so they cannot deadlock.
+     ORDER BY t.request_id
+     ON CONFLICT (request_id) DO NOTHING
+     RETURNING request_id";
+
+/// A request read by [`CHARGE_READ`] and priced, not charged yet.
+struct Pending<'a> {
+    request_id: &'a str,
+    report: &'a Report,
+    owners: Owners,
+    model: Option<String>,
+    server_label: String,
+    started_at: i64,
+    budget_ids: Vec<i64>,
+    route_id: Option<i64>,
+    version_id: Option<i64>,
+    priced: pricing::Priced,
+}
+
+/// Charges a batch of usage reports in one transaction.
+///
+/// Each request is priced from its usage counts at the price version of its provider route in
+/// effect when its gateway check allowed it (see [`crate::pricing`]). The route is the request's
+/// model and the server label of its last allowed server check, the attempt that answered. The
+/// counts its gateway check read (images and speech characters) and its requested service tier
+/// come from the gateway allow's audit record. The prices are those committed when the charge
+/// starts: the catalog held is read again first if it is older.
 ///
 /// Each request is charged once: its row in `charges` is inserted only if absent, and only
-/// requests inserted now add to the budgets. A request is charged only if the gateway check and
-/// at least one server check allowed it. Its cost is added to exactly the budgets its last
-/// allowed server check read, recorded with that check's decision, in the period (in `zone`) in
-/// which the request started (the time of its gateway allow). A budget added after the check
-/// is not charged, and a budget removed since
-/// is skipped. If the transaction fails, nothing is
-/// charged and the whole batch can be sent again.
+/// requests inserted now get items and unpriced-usage events and add to the budgets, so a
+/// repeated report changes nothing. A request is charged only if the gateway check and at least
+/// one server check allowed it. Its cost is added to exactly the budgets its last allowed server
+/// check read, recorded with that check's decision, in the period (in `zone`) in which the
+/// request started (the time of its gateway allow). A budget added after the check is not
+/// charged, and a budget removed since is skipped. If the transaction fails, nothing is charged
+/// and the whole batch can be sent again.
 ///
-/// Costs must fit the ledger. Running totals stop at the largest count rather than overflowing, a budget the
-/// code cannot read is skipped (its owner's checks are refused on the same budget), and a report
-/// whose request cannot be charged to anyone is counted as unmatched.
-pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<ChargeOutcome, Error> {
+/// Running totals stop at the largest count rather than overflowing, a budget the code cannot
+/// read is skipped (its owner's checks are refused on the same budget), and a report whose
+/// request cannot be charged to anyone is counted as unmatched.
+pub async fn charge(
+    pool: &Pool,
+    prices: &PriceCatalog,
+    reports: &[Report],
+    zone: &Zone,
+) -> Result<ChargeOutcome, Error> {
     let (distinct, within_batch_duplicates) = distinct_reports(reports);
     let request_ids: Vec<&str> = distinct.keys().copied().collect();
-    let costs: Vec<i64> = distinct.values().map(|report| report.cost_nanos).collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
-    let rows = transaction.query(&insert, &[&request_ids, &costs]).await?;
-    let mut new_charges = Vec::new();
+    let catalog = prices
+        .at_least(pool, prices_revision(&*transaction).await?)
+        .await?;
+    let read = transaction.prepare_cached(CHARGE_READ).await?;
+    let rows = transaction.query(&read, &[&request_ids]).await?;
     let mut outcome = ChargeOutcome {
         duplicates: within_batch_duplicates,
         unmatched: (request_ids.len() - rows.len()) as u64,
         ..ChargeOutcome::default()
     };
+    let mut pending = Vec::with_capacity(rows.len());
     for row in &rows {
-        if !row.try_get::<_, bool>(5)? {
+        if row.try_get::<_, bool>(13)? {
             outcome.duplicates += 1;
             continue;
         }
-        let owners = Owners {
-            user: row.try_get(2)?,
-            team: row.try_get(3)?,
-            org: row.try_get(4)?,
+        let request_id: &str = row.try_get(0)?;
+        let Some(report) = distinct.get(request_id).copied() else {
+            continue;
         };
-        if owners.each().next().is_none() {
+        let allowed_at: i64 = row.try_get(1)?;
+        let route_id: Option<i64> = row.try_get(12)?;
+        let usage = &report.usage;
+        let requested_tier: Option<String> = row.try_get(9)?;
+        let counts = pricing::Counts {
+            input_tokens: usage.input_tokens,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            input_audio: usage.input_audio,
+            input_image: usage.input_image,
+            output_tokens: usage.output_tokens,
+            reasoning: usage.reasoning,
+            output_audio: usage.output_audio,
+            audio_millis: usage.audio_millis,
+            images: row.try_get(8)?,
+            characters: row.try_get(7)?,
+            succeeded: usage
+                .status
+                .is_some_and(|status| (200..300).contains(&status)),
+            // Reading a KServe model's metadata (`list`) uses no model.
+            model_call: row.try_get::<_, Option<&str>>(14)? != Some("list"),
+            service_tier: usage.service_tier.clone().or(requested_tier),
+        };
+        let version = route_id.and_then(|route| catalog.in_effect(route, allowed_at));
+        let price = match (route_id, version) {
+            (None, _) => PriceAt::NoRoute,
+            (Some(_), None) => PriceAt::NoPrice,
+            (Some(_), Some(version)) => PriceAt::Version(version),
+        };
+        let priced = pricing::price(&counts, price);
+        if priced.items.is_empty() && priced.unpriced.is_empty() {
+            // Nothing to charge or record, such as a failed call or a KServe model's metadata.
+            outcome.without_usage += 1;
+            continue;
+        }
+        // A server check recorded before budgets were recorded with decisions has none.
+        let budget_ids: Option<Vec<i64>> = row.try_get(11)?;
+        pending.push(Pending {
+            request_id,
+            report,
+            owners: Owners {
+                user: row.try_get(3)?,
+                team: row.try_get(4)?,
+                org: row.try_get(5)?,
+            },
+            model: row.try_get(6)?,
+            server_label: row.try_get(10)?,
+            started_at: row.try_get(2)?,
+            budget_ids: budget_ids.unwrap_or_default(),
+            route_id,
+            version_id: version.map(|version| version.id),
+            priced,
+        });
+    }
+    pending.sort_by_key(|request| request.request_id);
+
+    // Another batch may charge the same requests at the same moment: only those this insert adds
+    // are charged here.
+    let insert = transaction.prepare_cached(CHARGE_INSERT).await?;
+    let ids: Vec<&str> = pending.iter().map(|request| request.request_id).collect();
+    let costs: Vec<i64> = pending
+        .iter()
+        .map(|request| request.priced.cost_nanos)
+        .collect();
+    let routes: Vec<Option<i64>> = pending.iter().map(|request| request.route_id).collect();
+    let versions: Vec<Option<i64>> = pending.iter().map(|request| request.version_id).collect();
+    let served: Vec<Option<&str>> = pending
+        .iter()
+        .map(|request| request.report.usage.served_model.as_deref())
+        .collect();
+    let counts: Vec<String> = pending
+        .iter()
+        .map(|request| request.priced.counts.to_string())
+        .collect();
+    let parameters: [&(dyn ToSql + Sync); 6] = [&ids, &costs, &routes, &versions, &served, &counts];
+    let inserted: BTreeSet<String> = transaction
+        .query(&insert, &parameters)
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    outcome.duplicates += (pending.len() - inserted.len()) as u64;
+    pending.retain(|request| inserted.contains(request.request_id));
+    record_parts(&transaction, &pending).await?;
+
+    let mut new_charges = Vec::with_capacity(pending.len());
+    for request in pending {
+        if request.owners.each().next().is_none() {
             // Checks never allow a request without an identity, so this is a fault in the audit
             // log. The request is recorded as charged, so it is not retried forever, but it adds
             // to no budget; it is counted as unmatched for the alert.
             outcome.unmatched += 1;
             continue;
         }
-        let cost_nanos: i64 = row.try_get(0)?;
-        let request_id: &str = row.try_get(8)?;
-        let report = distinct.get(request_id);
-        outcome.requests.push(ChargedRequest {
-            owners,
-            model: row.try_get(6)?,
-            cost_nanos,
-            input_tokens: report.and_then(|report| report.input_tokens),
-            output_tokens: report.and_then(|report| report.output_tokens),
-        });
-        // A server check recorded before budgets were recorded with decisions has none.
-        let budget_ids: Option<Vec<i64>> = row.try_get(7)?;
         new_charges.push(NewCharge {
-            cost_nanos,
-            started_at: row.try_get(1)?,
-            budget_ids: budget_ids.unwrap_or_default(),
+            cost_nanos: request.priced.cost_nanos,
+            started_at: request.started_at,
+            budget_ids: request.budget_ids,
+        });
+        outcome.requests.push(ChargedRequest {
+            request_id: request.request_id.to_owned(),
+            owners: request.owners,
+            model: request.model,
+            server_label: request.server_label,
+            cost_nanos: request.priced.cost_nanos,
+            input_tokens: request.report.usage.input_tokens,
+            output_tokens: request.report.usage.output_tokens,
+            unpriced: request.priced.unpriced,
         });
     }
     outcome.charged = new_charges.len() as u64;
@@ -575,6 +711,91 @@ pub async fn charge(pool: &Pool, reports: &[Report], zone: &Zone) -> Result<Char
     Ok(outcome)
 }
 
+/// Writes the items and the unpriced-usage events of the requests charged now.
+async fn record_parts(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    charged: &[Pending<'_>],
+) -> Result<(), Error> {
+    let (mut ids, mut kinds, mut quantities, mut rates, mut conditions, mut amounts) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for request in charged {
+        for item in &request.priced.items {
+            ids.push(request.request_id);
+            kinds.push(item.kind);
+            quantities.push(pricing::quantity_text(item.quantity));
+            rates.push(item.rate.as_str());
+            conditions.push(item.condition.to_string());
+            amounts.push(pricing::amount_text(item.amount));
+        }
+    }
+    if !ids.is_empty() {
+        let statement = transaction
+            .prepare_cached(
+                "INSERT INTO charge_items (request_id, part, quantity, rate, condition, amount)
+                 SELECT request_id, part, quantity::numeric, rate::numeric, condition::jsonb,
+                        amount::numeric
+                 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                             $6::text[])
+                      AS t(request_id, part, quantity, rate, condition, amount)",
+            )
+            .await?;
+        let parameters: [&(dyn ToSql + Sync); 6] =
+            [&ids, &kinds, &quantities, &rates, &conditions, &amounts];
+        transaction.execute(&statement, &parameters).await?;
+    }
+    let (mut ids, mut models, mut labels, mut routes, mut kinds, mut quantities, mut reasons) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for request in charged {
+        for part in &request.priced.unpriced {
+            ids.push(request.request_id);
+            models.push(request.model.as_deref());
+            labels.push(request.server_label.as_str());
+            routes.push(request.route_id);
+            kinds.push(part.kind);
+            quantities.push(pricing::quantity_text(part.quantity));
+            reasons.push(part.reason.name());
+        }
+    }
+    if !ids.is_empty() {
+        let statement = transaction
+            .prepare_cached(
+                "INSERT INTO unpriced_usage
+                     (request_id, model, server_label, route_id, usage_kind, quantity, reason)
+                 SELECT request_id, model, server_label, route_id, usage_kind,
+                        quantity::numeric, reason
+                 FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[],
+                             $6::text[], $7::text[])
+                      AS t(request_id, model, server_label, route_id, usage_kind, quantity,
+                           reason)",
+            )
+            .await?;
+        let parameters: [&(dyn ToSql + Sync); 7] = [
+            &ids,
+            &models,
+            &labels,
+            &routes,
+            &kinds,
+            &quantities,
+            &reasons,
+        ];
+        transaction.execute(&statement, &parameters).await?;
+    }
+    Ok(())
+}
+
 /// The distinct reports of a batch by request id, sorted, and how many reports repeated an id
 /// already in the batch. The first report of an id wins; a repeat is a duplicate delivery of the
 /// same report. Sorting makes overlapping batches lock their `charges` rows in the same order.
@@ -614,54 +835,6 @@ fn usage_additions(
         }
     }
     Ok(additions)
-}
-
-/// The caller, model, and action of each request id in `$1` that the gateway check and a server
-/// check allowed, and whether it is charged.
-pub const CALLERS_OF: &str = "SELECT a.request_id, a.user_id, a.team_id, a.org_id, a.model,
-            a.action,
-            EXISTS (SELECT FROM charges c WHERE c.request_id = a.request_id) AS charged
-     FROM audit_log a
-     WHERE a.request_id = ANY($1::text[]) AND a.point = 'gateway' AND a.allowed
-       AND EXISTS (
-           SELECT FROM audit_log s
-           WHERE s.request_id = a.request_id AND s.point = 'server' AND s.allowed
-       )";
-
-/// Who made a request, for which model, and what it asked to do (its policy action), as its
-/// gateway allow recorded them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RequestCaller {
-    pub owners: Owners,
-    pub model: Option<String>,
-    pub action: Option<String>,
-    pub charged: bool,
-}
-
-/// The caller of each request, by request id; only for requests a server check allowed, as for
-/// charges.
-pub async fn callers_of(
-    pool: &Pool,
-    request_ids: &[&str],
-) -> Result<HashMap<String, RequestCaller>, Error> {
-    let client = pool.get().await?;
-    let statement = client.prepare_cached(CALLERS_OF).await?;
-    let rows = client.query(&statement, &[&request_ids]).await?;
-    let mut callers = HashMap::with_capacity(rows.len());
-    for row in &rows {
-        let caller = RequestCaller {
-            owners: Owners {
-                user: row.try_get(1)?,
-                team: row.try_get(2)?,
-                org: row.try_get(3)?,
-            },
-            model: row.try_get(4)?,
-            action: row.try_get(5)?,
-            charged: row.try_get("charged")?,
-        };
-        callers.insert(row.try_get::<_, String>(0)?, caller);
-    }
-    Ok(callers)
 }
 
 /// Seconds since the epoch, rounded down.
@@ -786,11 +959,13 @@ mod tests {
         )
     }
 
-    fn report(id: &str, cost: i64) -> Report {
+    fn report(id: &str, input_tokens: i64) -> Report {
         Report {
             request_id: id.to_owned(),
-            cost_nanos: cost,
-            ..Report::default()
+            usage: Usage {
+                input_tokens: Some(input_tokens),
+                ..Usage::default()
+            },
         }
     }
 
@@ -811,9 +986,9 @@ mod tests {
         assert_eq!(
             distinct
                 .values()
-                .map(|report| report.cost_nanos)
+                .map(|report| report.usage.input_tokens)
                 .collect::<Vec<_>>(),
-            [5, 7, 3]
+            [Some(5), Some(7), Some(3)]
         );
         assert_eq!(duplicates, 2);
     }

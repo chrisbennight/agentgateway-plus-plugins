@@ -333,6 +333,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut image_qualities = Vec::with_capacity(batch.len());
     let mut image_counts = Vec::with_capacity(batch.len());
     let mut image_sizes = Vec::with_capacity(batch.len());
+    let mut service_tiers = Vec::with_capacity(batch.len());
     let mut characters = Vec::with_capacity(batch.len());
     let mut groups = Vec::with_capacity(batch.len());
     let mut allowed = Vec::with_capacity(batch.len());
@@ -359,6 +360,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         image_sizes.push(record.image_size.as_deref());
         image_qualities.push(record.image_quality.as_deref());
         image_counts.push(record.image_count);
+        service_tiers.push(record.service_tier.as_deref());
         groups.push(record.model_group.as_deref());
         allowed.push(record.allowed);
         statuses.push(record.status);
@@ -389,21 +391,22 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
                   policy_reason, action, roles, budget_ids, tool, input_characters, image_size,
-                  image_quality, image_count)
+                  image_quality, image_count, service_tier)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
                     policy_reason, action, roles::jsonb, budget_ids::bigint[],
-                    tool, input_characters, image_size, image_quality, image_count
+                    tool, input_characters, image_size, image_quality, image_count, service_tier
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
                          $14::text[], $15::text[], $16::text[], $17::text[],
                          $18::text[], $19::text[], $20::bigint[], $21::text[], $22::text[],
-                         $23::bigint[])
+                         $23::bigint[], $24::text[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
                             policy_version, policy_reason, action, roles,
-                            budget_ids, tool, input_characters, image_size, image_quality, image_count)",
+                            budget_ids, tool, input_characters, image_size, image_quality, image_count,
+                            service_tier)",
         )
         .await?;
     client
@@ -433,6 +436,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &image_sizes,
                 &image_qualities,
                 &image_counts,
+                &service_tiers,
             ],
         )
         .await?;

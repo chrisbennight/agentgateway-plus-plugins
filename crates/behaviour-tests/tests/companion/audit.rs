@@ -20,6 +20,7 @@ fn record(index: usize) -> AuditRecord {
         image_size: None,
         image_quality: None,
         image_count: None,
+        service_tier: None,
         action: Some("chat"),
         caller_kind: Some("token"),
         user: Some("https://issuer#alice".to_owned()),

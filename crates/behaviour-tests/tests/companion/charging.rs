@@ -1,4 +1,4 @@
-//! Charging cost reports against Postgres, and the cost report receiver over gRPC.
+//! Charging usage reports against Postgres, and the usage report receiver over gRPC.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,18 +6,21 @@ use std::time::Duration;
 use behaviour_tests::gateway::http_client;
 use behaviour_tests::wait::poll_until;
 use companion::charging::{
-    AUDIO_SECONDS_ATTRIBUTE, INPUT_TOKENS_ATTRIBUTE, OUTPUT_TOKENS_ATTRIBUTE, Receiver,
-    passthrough_record, record,
+    AUDIO_SECONDS_ATTRIBUTE, CACHE_READ_ATTRIBUTE, CACHE_WRITE_ATTRIBUTE, INPUT_AUDIO_ATTRIBUTE,
+    INPUT_IMAGE_ATTRIBUTE, INPUT_TOKENS_ATTRIBUTE, OUTPUT_AUDIO_ATTRIBUTE, OUTPUT_TOKENS_ATTRIBUTE,
+    REASONING_ATTRIBUTE, RESPONSE_MODEL_ATTRIBUTE, Receiver, SERVICE_TIER_ATTRIBUTE,
+    STATUS_ATTRIBUTE, passthrough_record, record,
 };
-use companion::ledger::{Owners, Report, budgets_for, charge};
+use companion::ledger::{Owners, Report, Usage, budgets_for, charge};
 use companion::metrics::Metrics;
 use companion::period::{Period, Zone};
-use companion::unpriced::Unpriced;
+use companion::prices::PriceCatalog;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use serde_json::json;
 use tonic::codec::CompressionEncoding;
 
 use crate::support::{Database, config};
@@ -29,12 +32,30 @@ pub(crate) fn id(index: u32) -> String {
     format!("{index:032x}")
 }
 
-fn report(index: u32, cost_nanos: i64) -> Report {
+/// A report of request `index` with `tokens` input tokens, which cost one nano-dollar each at
+/// the price [`per_token`] saves.
+fn report(index: u32, tokens: i64) -> Report {
     Report {
         request_id: id(index),
-        cost_nanos,
-        ..Report::default()
+        usage: Usage {
+            input_tokens: Some(tokens),
+            status: Some(200),
+            ..Usage::default()
+        },
     }
+}
+
+/// Prices `model-a` through the server label `a-primary` at one nano-dollar per input token,
+/// from a day before [`HOUR`].
+async fn per_token(database: &Database) {
+    database
+        .price(
+            "model-a",
+            "a-primary",
+            HOUR - 86_400,
+            &[("input_text", json!({}), "0.001")],
+        )
+        .await;
 }
 
 /// Records a gateway-level decision for request `index` at `time`, by `user` (if any) in team
@@ -128,6 +149,8 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
             server_decision(8, HOUR + 41, "{2,99}", true),
         ))
         .await;
+    per_token(&database).await;
+    let prices = PriceCatalog::default();
     let batch = [
         report(1, 100),
         report(1, 100),
@@ -139,7 +162,9 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
         report(7, 7_000),
         report(8, 8),
     ];
-    let outcome = charge(&database.pool, &batch, &utc).await.expect("charges");
+    let outcome = charge(&database.pool, &prices, &batch, &utc)
+        .await
+        .expect("charges");
     assert_eq!(
         (outcome.charged, outcome.duplicates, outcome.unmatched),
         (4, 1, 3)
@@ -169,7 +194,9 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
     ];
     assert_eq!(usage(&database).await, expected);
 
-    let again = charge(&database.pool, &batch, &utc).await.expect("charges");
+    let again = charge(&database.pool, &prices, &batch, &utc)
+        .await
+        .expect("charges");
     assert_eq!(
         (again.charged, again.duplicates, again.unmatched),
         (0, 5, 3)
@@ -186,7 +213,7 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
     database
         .execute(&allowed(9, HOUR + 45, Some("alice"), "NULL"))
         .await;
-    let old = charge(&database.pool, &[report(9, 9)], &utc)
+    let old = charge(&database.pool, &prices, &[report(9, 9)], &utc)
         .await
         .expect("charges");
     assert_eq!(old.charged, 1);
@@ -201,7 +228,7 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
             allowed(6, HOUR + 40, Some("alice"), "{1}")
         ))
         .await;
-    charge(&database.pool, &[report(6, 1_000)], &utc)
+    charge(&database.pool, &prices, &[report(6, 1_000)], &utc)
         .await
         .expect("a huge total does not fail the batch");
     assert!(usage(&database).await.contains(&(1, HOUR, i64::MAX)));
@@ -223,7 +250,7 @@ async fn charging_is_idempotent_and_goes_to_the_budgets_the_checks_recorded() {
                 if task % 2 == 1 {
                     reports.reverse();
                 }
-                charge(&pool, &reports, &Zone::utc())
+                charge(&pool, &PriceCatalog::default(), &reports, &Zone::utc())
                     .await
                     .map_err(|error| error.to_string())
             })
@@ -261,9 +288,15 @@ async fn charges_count_in_the_periods_of_the_time_zone() {
             allowed(1, started, None, "{1,2}")
         ))
         .await;
-    charge(&database.pool, &[report(1, 5)], &india)
-        .await
-        .expect("charges");
+    per_token(&database).await;
+    charge(
+        &database.pool,
+        &PriceCatalog::default(),
+        &[report(1, 5)],
+        &india,
+    )
+    .await
+    .expect("charges");
     let local_midnight = started - 30 * 60;
     assert_eq!(
         usage(&database).await,
@@ -305,17 +338,19 @@ async fn a_change_of_time_zone_mid_day_keeps_reads_and_charges_on_one_row() {
             allowed(2, noon + 60, None, "{1}")
         ))
         .await;
+    per_token(&database).await;
+    let prices = PriceCatalog::default();
     let blue = Owners {
         user: None,
         team: Some("blue".to_owned()),
         org: None,
     };
     // Before the change: 400 in the UTC day.
-    charge(&database.pool, &[report(1, 400)], &utc)
+    charge(&database.pool, &prices, &[report(1, 400)], &utc)
         .await
         .expect("charges");
     // After the change: 1,200 more, above the limit, in India's day.
-    charge(&database.pool, &[report(2, 1_200)], &india)
+    charge(&database.pool, &prices, &[report(2, 1_200)], &india)
         .await
         .expect("charges");
     let utc_day = Period::Day.start(noon, &utc).expect("day");
@@ -362,10 +397,10 @@ pub(crate) fn with_tokens(mut record: LogRecord, input: i64, output: i64) -> Log
     record
 }
 
-/// The running service accepts a gzip-compressed export on its cost report port, charges it,
-/// and counts it in its metrics, including the tokens of an allowed request reported without a
-/// cost (which is not charged) but not those of a request no server check allowed; when charging
-/// fails, the receiver answers `UNAVAILABLE`, which the OpenTelemetry Collector retries.
+/// The running service accepts a gzip-compressed export on its usage report port, charges it at
+/// its own prices, and counts it in its metrics, but not the tokens of a request no server check
+/// allowed; when charging fails, the receiver answers `UNAVAILABLE`, which the OpenTelemetry
+/// Collector retries.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     let database = Database::migrated().await;
@@ -376,6 +411,18 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
             allowed(3, HOUR, Some("alice"), "{}"),
             gateway_decision(4, HOUR, Some("alice"), true)
         ))
+        .await;
+    // $0.025 for 11 input and 7 output tokens.
+    database
+        .price(
+            "model-a",
+            "a-primary",
+            HOUR - 86_400,
+            &[
+                ("input_text", json!({}), "1000"),
+                ("output", json!({}), "2000"),
+            ],
+        )
         .await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = companion::server::start(config(&database.url), async {
@@ -406,13 +453,13 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
             .expect("connect")
             .send_compressed(CompressionEncoding::Gzip);
     logs.export(export(vec![
-        with_tokens(record(Some(&id(1)), Some("0.025")), 11, 7),
-        record(None, Some("0.5")),
-        record(Some(&id(2)), None),
-        // Allowed, but without a price: its tokens count, nothing is charged.
-        with_tokens(record(Some(&id(3)), None), 9, 4),
+        with_tokens(record(Some(&id(1))), 11, 7),
+        with_tokens(record(None), 5, 5),
+        // No check recorded this request.
+        record(Some(&id(2))),
+        with_tokens(record(Some(&id(3))), 9, 4),
         // Never allowed by a server check: its tokens do not count.
-        with_tokens(record(Some(&id(4)), None), 1_000, 1_000),
+        with_tokens(record(Some(&id(4))), 1_000, 1_000),
     ]))
     .await
     .expect("a gzip export is accepted");
@@ -438,10 +485,10 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
         .await
         .expect("text");
     for line in [
-        "companion_cost_report_records_total{outcome=\"charged\"} 1",
+        "companion_cost_report_records_total{outcome=\"charged\"} 2",
         "companion_cost_report_records_total{outcome=\"without_id\"} 1",
-        "companion_cost_report_records_total{outcome=\"without_cost\"} 3",
-        "companion_charged_requests_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\"} 1",
+        "companion_cost_report_records_total{outcome=\"unmatched\"} 2",
+        "companion_charged_requests_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\"} 2",
         "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"input\"} 20",
         "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"output\"} 11",
     ] {
@@ -462,13 +509,10 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
         pool: database.pool_as("reader"),
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
-        unpriced: Arc::new(Unpriced::new()),
+        prices: Arc::new(PriceCatalog::default()),
     };
     let status = receiver
-        .export(tonic::Request::new(export(vec![record(
-            Some(&id(1)),
-            Some("0.1"),
-        )])))
+        .export(tonic::Request::new(export(vec![record(Some(&id(1)))])))
         .await
         .expect_err("refused");
     assert_eq!(status.code(), tonic::Code::Unavailable);
@@ -484,6 +528,7 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
     database
         .execute(&allowed(1, HOUR, Some("alice"), "{}"))
         .await;
+    per_token(&database).await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = companion::server::start(config(&database.url), async {
         let _ = stopped.await;
@@ -517,7 +562,7 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
     let address = format!("http://127.0.0.1:{}", started.cost_reports.port());
     let export_task = tokio::spawn(async move {
         let mut logs = LogsServiceClient::connect(address).await.expect("connect");
-        logs.export(export(vec![record(Some(&id(1)), Some("0.5"))]))
+        logs.export(export(vec![with_tokens(record(Some(&id(1))), 500, 0)]))
             .await
             .map(|_| ())
     });
@@ -589,6 +634,7 @@ async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch()
             allowed(1, HOUR + 10, Some("alice"), "{1,2}"),
         ))
         .await;
+    per_token(&database).await;
     // An admin's removal of budget 1, in progress: it holds the budget's row.
     let mut remover = database.pool.get().await.expect("connection");
     let removal = remover.transaction().await.expect("transaction");
@@ -603,9 +649,14 @@ async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch()
 
     let pool = database.pool.clone();
     let charging = tokio::spawn(async move {
-        charge(&pool, &[report(1, 700)], &Zone::utc())
-            .await
-            .map_err(|error| error.to_string())
+        charge(
+            &pool,
+            &PriceCatalog::default(),
+            &[report(1, 700)],
+            &Zone::utc(),
+        )
+        .await
+        .map_err(|error| error.to_string())
     });
     // The charge waits for the removal's lock.
     let waiting = poll_until(Duration::from_secs(10), Duration::from_millis(50), || {
@@ -639,15 +690,30 @@ async fn a_budget_removed_during_a_charge_is_skipped_without_failing_the_batch()
     );
 }
 
-/// Records a gateway allow of request `index` by alice for `model` with the policy `action`, and,
-/// if `server` is set, a server allow that read budget 1.
-pub(crate) fn checks(index: u32, model: &str, action: &str, server: bool) -> String {
+/// Records a gateway allow of request `index` by alice for `model` with the policy `action` and
+/// the gateway check's values `gateway` (such as `image_count = 2`, comma separated), and, if
+/// `server` is set, a server allow through `primary` that read budget 1.
+fn checks_with(index: u32, model: &str, action: &str, server: bool, gateway: &str) -> String {
+    let (columns, values): (Vec<&str>, Vec<&str>) = gateway
+        .split(',')
+        .filter(|pair| !pair.trim().is_empty())
+        .map(|pair| pair.split_once('=').expect("column = value"))
+        .map(|(column, value)| (column.trim(), value.trim()))
+        .unzip();
+    let extra = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| format!(", {item}"))
+            .collect::<String>()
+    };
     let mut sql = format!(
         "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, model,
-                                action, allowed, status, reason)
+                                action, allowed, status, reason{})
          VALUES (to_timestamp({HOUR}), '{}', 'gateway', 'alice', 'blue', 'acme', '{model}',
-                 '{action}', true, 200, 'test');",
+                 '{action}', true, 200, 'test'{});",
+        extra(&columns),
         id(index),
+        extra(&values),
     );
     if server {
         sql.push_str(&format!(
@@ -671,54 +737,197 @@ fn with(mut record: LogRecord, key: &str, value: any_value::Value) -> LogRecord 
     record
 }
 
-/// agentgateway's catalog is the only source of prices, so every API is charged exactly the cost
-/// agentgateway reports, once however often its record is delivered, to the budgets its server
-/// check read. A cost of zero is a free model's price: it is charged as nothing and refuses
-/// nothing. A call agentgateway reports no usage for (a KServe inference call, which it passes
-/// through without reading) is not charged and refuses nothing. Only token counts with no cost at
-/// all refuse the model.
+/// A record of request `index` that answered with `status` and reports `counts`, each a usage
+/// attribute and a whole number.
+fn reported(index: u32, status: i64, counts: &[(&str, i64)]) -> LogRecord {
+    let mut record = with(
+        record(Some(&id(index))),
+        STATUS_ATTRIBUTE,
+        any_value::Value::IntValue(status),
+    );
+    for (key, count) in counts {
+        record = with(record, key, any_value::Value::IntValue(*count));
+    }
+    record
+}
+
+/// Every rate kind the gateway or its checks can count is charged from the counts, at the rate
+/// of the route's price in effect when the request was allowed, with conditions on the service
+/// tier (the reported one, else the one requested) and the input tokens; each charge records its
+/// route, price version, served model and split counts, and each priced part its quantity, rate
+/// and amount. Usage without a route, price or rate, and counts that contradict each other, are
+/// recorded as unpriced and counted, never refuse, and are not charged later when a price is
+/// added. A report delivered again charges nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn every_api_is_charged_the_reported_cost_and_only_a_missing_cost_refuses() {
-    let database = Database::migrated().await;
-    database
-        .execute(&format!(
-            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
-                 VALUES ('user', 'alice', 'hour', 1000000000);
-             {}{}{}{}{}{}{}",
-            checks(1, "voice", "speech", true),
-            checks(2, "whisper", "transcribe", true),
-            checks(3, "painter", "generate_image", true),
-            checks(4, "model-k", "infer", true),
-            checks(5, "free-chat", "chat", true),
-            checks(6, "free-whisper", "transcribe", true),
-            checks(7, "missing-chat", "chat", true),
-        ))
+async fn every_rate_kind_and_tier_is_charged_from_the_counts_and_the_rest_is_unpriced() {
+    let models = [
+        "chat",
+        "voice",
+        "painter",
+        "whisper",
+        "model-k",
+        "model-k2",
+        "unpriced-chat",
+    ];
+    let database = Database::migrated_with_models(&models.map(|model| ("group-a", model))).await;
+    let since = HOUR - 86_400;
+    let tokens = |kind: &'static str, rate: &'static str| (kind, json!({}), rate);
+    let chat_version = database
+        .price(
+            "chat",
+            "primary",
+            since,
+            &[
+                tokens("input_text", "1"),
+                ("input_text", json!({"service_tier": "priority"}), "2"),
+                tokens("cache_read", "0.1"),
+                tokens("cache_write", "1.25"),
+                tokens("input_audio", "40"),
+                tokens("input_image", "10"),
+                tokens("output", "4"),
+                ("output", json!({"min_input_tokens": 1000}), "6"),
+                tokens("reasoning", "8"),
+                tokens("output_audio", "80"),
+            ],
+        )
         .await;
+    database
+        .price(
+            "voice",
+            "primary",
+            since,
+            &[("characters", json!({}), "0.000015")],
+        )
+        .await;
+    database
+        .price(
+            "painter",
+            "primary",
+            since,
+            &[
+                ("images", json!({}), "0.04"),
+                tokens("input_text", "5"),
+                tokens("input_image", "10"),
+                tokens("output", "40"),
+            ],
+        )
+        .await;
+    database
+        .price(
+            "whisper",
+            "primary",
+            since,
+            &[("audio_seconds", json!({}), "0.0001")],
+        )
+        .await;
+    database
+        .price(
+            "model-k",
+            "primary",
+            since,
+            &[("requests", json!({}), "0.002")],
+        )
+        .await;
+    database
+        .price("model-k2", "primary", since, &[tokens("input_text", "1")])
+        .await;
+    let mut setup = String::from(
+        "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             VALUES ('user', 'alice', 'hour', 1000000000);
+         INSERT INTO provider_routes (model, server_label, upstream_provider, upstream_model)
+             VALUES ('unpriced-chat', 'primary', 'custom', 'unpriced-chat');",
+    );
+    for (index, model, action, gateway) in [
+        (1, "chat", "chat", ""),
+        (2, "chat", "chat", "service_tier = 'priority'"),
+        (3, "voice", "speech", "input_characters = 1000"),
+        (
+            4,
+            "painter",
+            "generate_image",
+            "image_count = 2, image_size = '1024x1024'",
+        ),
+        (5, "whisper", "transcribe", ""),
+        (6, "model-k", "infer", ""),
+        (7, "missing-chat", "chat", ""),
+        (8, "unpriced-chat", "chat", ""),
+        (9, "model-k2", "infer", ""),
+        (10, "chat", "chat", ""),
+        (11, "painter", "generate_image", "image_count = 2"),
+    ] {
+        setup.push_str(&checks_with(index, model, action, true, gateway));
+    }
+    database.execute(&setup).await;
     let receiver = Receiver {
         pool: database.pool.clone(),
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
-        unpriced: Arc::new(Unpriced::new()),
+        prices: Arc::new(PriceCatalog::default()),
     };
-    let seconds = |value: f64| any_value::Value::DoubleValue(value);
+    let text = |value: &str| any_value::Value::StringValue(value.to_owned());
     let records = vec![
-        record(Some(&id(1)), Some("0.003")),
         with(
-            record(Some(&id(2)), Some("0.006")),
-            AUDIO_SECONDS_ATTRIBUTE,
-            seconds(60.0),
+            with(
+                reported(
+                    1,
+                    200,
+                    &[
+                        (INPUT_TOKENS_ATTRIBUTE, 1_043),
+                        (CACHE_READ_ATTRIBUTE, 300),
+                        (CACHE_WRITE_ATTRIBUTE, 40),
+                        (INPUT_AUDIO_ATTRIBUTE, 7),
+                        (INPUT_IMAGE_ATTRIBUTE, 3),
+                        (OUTPUT_TOKENS_ATTRIBUTE, 200),
+                        (REASONING_ATTRIBUTE, 50),
+                        (OUTPUT_AUDIO_ATTRIBUTE, 9),
+                    ],
+                ),
+                SERVICE_TIER_ATTRIBUTE,
+                text("priority"),
+            ),
+            RESPONSE_MODEL_ATTRIBUTE,
+            text("chat-2026-12-01"),
         ),
-        with_tokens(record(Some(&id(3)), Some("0.04")), 10, 4000),
-        passthrough_record(&id(4), "/v2/models/model-k/infer", 200),
-        // Free models: a cost of zero with usage.
-        with_tokens(record(Some(&id(5)), Some("0")), 10, 20),
+        reported(
+            2,
+            200,
+            &[(INPUT_TOKENS_ATTRIBUTE, 100), (OUTPUT_TOKENS_ATTRIBUTE, 10)],
+        ),
+        reported(3, 200, &[]),
+        reported(
+            4,
+            200,
+            &[
+                (INPUT_TOKENS_ATTRIBUTE, 50),
+                (INPUT_IMAGE_ATTRIBUTE, 10),
+                (OUTPUT_TOKENS_ATTRIBUTE, 4_160),
+            ],
+        ),
         with(
-            record(Some(&id(6)), Some("0")),
+            reported(5, 200, &[]),
             AUDIO_SECONDS_ATTRIBUTE,
-            seconds(12.5),
+            any_value::Value::DoubleValue(60.5),
         ),
-        // No price: token counts but no cost.
-        with_tokens(record(Some(&id(7)), None), 10, 20),
+        passthrough_record(&id(6), "/v2/models/model-k/infer", 200),
+        reported(
+            7,
+            200,
+            &[(INPUT_TOKENS_ATTRIBUTE, 10), (OUTPUT_TOKENS_ATTRIBUTE, 20)],
+        ),
+        reported(
+            8,
+            200,
+            &[(INPUT_TOKENS_ATTRIBUTE, 10), (OUTPUT_TOKENS_ATTRIBUTE, 20)],
+        ),
+        passthrough_record(&id(9), "/v2/models/model-k2/infer", 200),
+        reported(
+            10,
+            200,
+            &[(INPUT_TOKENS_ATTRIBUTE, 100), (CACHE_READ_ATTRIBUTE, 150)],
+        ),
+        // A failed request: what its gateway check counted is not charged, and with no usage
+        // either, no charge is recorded.
+        reported(11, 500, &[]),
     ];
     for delivery in 0..2 {
         receiver
@@ -728,53 +937,180 @@ async fn every_api_is_charged_the_reported_cost_and_only_a_missing_cost_refuses(
     }
 
     let client = database.pool.get().await.expect("connection");
-    let charges: Vec<(String, i64, String)> = client
+    let charges: Vec<(String, i64)> = client
         .query(
-            "SELECT request_id, cost_nanos, price_source FROM charges ORDER BY request_id",
+            "SELECT request_id, cost_nanos FROM charges ORDER BY request_id",
             &[],
         )
         .await
         .expect("charges")
         .iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .map(|row| (row.get(0), row.get(1)))
         .collect();
-    let reported = |index: u32, nanos: i64| (id(index), nanos, "cost_report".to_owned());
+    let expected = [
+        // $1 and $2 per million input text tokens, at the priority tier; output at $6 from 1,000
+        // input tokens; every other part at its own rate.
+        (1, 3_742_000),
+        // The tier the request asked for, as the report gives none.
+        (2, 240_000),
+        (3, 15_000_000),
+        (4, 246_700_000),
+        (5, 6_050_000),
+        (6, 2_000_000),
+        (7, 0),
+        (8, 0),
+        (9, 0),
+        (10, 15_000),
+    ]
+    .map(|(index, nanos)| (id(index), nanos));
+    assert_eq!(charges, expected);
+    assert_eq!(usage(&database).await, [(1, HOUR, 273_747_000)]);
+
+    let route: i64 = client
+        .query_one(
+            "SELECT id FROM provider_routes WHERE model = 'chat' AND server_label = 'primary'",
+            &[],
+        )
+        .await
+        .expect("route")
+        .get(0);
+    let explained = client
+        .query_one(
+            "SELECT route_id, price_version_id, served_model, counts::text, price_source
+             FROM charges WHERE request_id = $1",
+            &[&id(1)],
+        )
+        .await
+        .expect("charge");
+    assert_eq!(explained.get::<_, Option<i64>>(0), Some(route));
+    assert_eq!(explained.get::<_, Option<i64>>(1), Some(chat_version));
+    assert_eq!(explained.get::<_, Option<&str>>(2), Some("chat-2026-12-01"));
+    let counts: serde_json::Value =
+        serde_json::from_str(explained.get::<_, &str>(3)).expect("counts");
     assert_eq!(
-        charges,
+        counts,
+        json!({
+            "parts": {
+                "input_text": "693", "cache_read": "300", "cache_write": "40",
+                "input_audio": "7", "input_image": "3", "output": "141", "reasoning": "50",
+                "output_audio": "9", "requests": "1",
+            },
+            "input_tokens": 1_043,
+            "service_tier": "priority",
+        })
+    );
+    assert_eq!(explained.get::<_, &str>(4), "price_list");
+    let items: Vec<(String, String, String, String, String)> = client
+        .query(
+            "SELECT part, quantity::text, rate::text, condition::text, amount::text
+             FROM charge_items WHERE request_id = $1 ORDER BY part",
+            &[&id(1)],
+        )
+        .await
+        .expect("items")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+        .collect();
+    let item = |part: &str, quantity: &str, rate: &str, condition: &str, amount: &str| {
+        (
+            part.to_owned(),
+            quantity.to_owned(),
+            rate.to_owned(),
+            condition.to_owned(),
+            amount.to_owned(),
+        )
+    };
+    assert_eq!(
+        items,
         [
-            reported(1, 3_000_000),
-            reported(2, 6_000_000),
-            reported(3, 40_000_000),
-            reported(5, 0),
-            reported(6, 0),
+            item("cache_read", "300", "0.1", "{}", "0.00003"),
+            item("cache_write", "40", "1.25", "{}", "0.00005"),
+            item("input_audio", "7", "40", "{}", "0.00028"),
+            item("input_image", "3", "10", "{}", "0.00003"),
+            item(
+                "input_text",
+                "693",
+                "2",
+                "{\"service_tier\": \"priority\"}",
+                "0.001386"
+            ),
+            item(
+                "output",
+                "141",
+                "6",
+                "{\"min_input_tokens\": 1000}",
+                "0.000846"
+            ),
+            item("output_audio", "9", "80", "{}", "0.00072"),
+            item("reasoning", "50", "8", "{}", "0.0004"),
         ]
     );
-    assert_eq!(usage(&database).await, [(1, HOUR, 49_000_000)]);
-    let unpriced: Vec<String> = client
-        .query("SELECT model FROM unpriced_models ORDER BY model", &[])
-        .await
-        .expect("unpriced")
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(unpriced, ["missing-chat"]);
-    assert!(receiver.unpriced.refusal("missing-chat").is_some());
-    for model in [
-        "voice",
-        "whisper",
-        "painter",
-        "model-k",
-        "free-chat",
-        "free-whisper",
-    ] {
-        assert!(receiver.unpriced.refusal(model).is_none(), "{model}");
-    }
+    let unpriced_rows = async || -> Vec<(String, String, String, String)> {
+        client
+            .query(
+                "SELECT request_id, usage_kind, quantity::text, reason FROM unpriced_usage
+                 ORDER BY request_id, usage_kind",
+                &[],
+            )
+            .await
+            .expect("unpriced")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect()
+    };
+    let unpriced = |index: u32, kind: &str, quantity: &str, reason: &str| {
+        (
+            id(index),
+            kind.to_owned(),
+            quantity.to_owned(),
+            reason.to_owned(),
+        )
+    };
+    let expected_unpriced = [
+        unpriced(7, "input_text", "10", "no_route"),
+        unpriced(7, "output", "20", "no_route"),
+        unpriced(8, "input_text", "10", "no_price"),
+        unpriced(8, "output", "20", "no_price"),
+        unpriced(9, "requests", "1", "no_rate"),
+        unpriced(10, "input_text", "50", "inconsistent_counts"),
+    ];
+    assert_eq!(unpriced_rows().await, expected_unpriced);
     let metrics = receiver.metrics.encode().expect("metrics");
     for line in [
-        "companion_cost_report_records_total{outcome=\"charged\"} 5",
-        "companion_cost_report_records_total{outcome=\"duplicate\"} 5",
-        "companion_spend_dollars_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"painter\"} 0.04",
+        "companion_cost_report_records_total{outcome=\"charged\"} 10",
+        "companion_cost_report_records_total{outcome=\"duplicate\"} 10",
+        "companion_cost_report_records_total{outcome=\"without_usage\"} 2",
+        "companion_unpriced_usage_total{usage_kind=\"input_text\",reason=\"no_route\"} 1",
+        "companion_unpriced_usage_total{usage_kind=\"output\",reason=\"no_price\"} 1",
+        "companion_unpriced_usage_total{usage_kind=\"requests\",reason=\"no_rate\"} 1",
+        "companion_unpriced_usage_total{usage_kind=\"input_text\",reason=\"inconsistent_counts\"} 1",
     ] {
         assert!(metrics.contains(line), "{line} missing from\n{metrics}");
     }
+
+    // A price added for the route afterwards, even one that would have applied, does not charge
+    // the unpriced usage when its report is delivered again.
+    database
+        .price(
+            "unpriced-chat",
+            "primary",
+            since,
+            &[tokens("input_text", "1"), tokens("output", "1")],
+        )
+        .await;
+    receiver
+        .export(tonic::Request::new(export(records.clone())))
+        .await
+        .expect("delivered again");
+    let charged_later: i64 = client
+        .query_one(
+            "SELECT cost_nanos FROM charges WHERE request_id = $1",
+            &[&id(8)],
+        )
+        .await
+        .expect("charge")
+        .get(0);
+    assert_eq!(charged_later, 0);
+    assert_eq!(unpriced_rows().await, expected_unpriced);
+    assert_eq!(usage(&database).await, [(1, HOUR, 273_747_000)]);
 }

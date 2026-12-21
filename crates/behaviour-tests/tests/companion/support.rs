@@ -108,6 +108,59 @@ impl Database {
         }
     }
 
+    /// Saves a price version for `model`'s provider route through `label`, adding the route if
+    /// it has none, as an admin would through the admin API: in effect from `effective` (seconds
+    /// since 1970) with `rates`, each a rate kind, a condition (`{}` for every request) and a rate
+    /// in dollars. The catalog's data revision is raised, so every instance reads it. Returns the
+    /// version's id.
+    pub async fn price(
+        &self,
+        model: &str,
+        label: &str,
+        effective: i64,
+        rates: &[(&str, serde_json::Value, &str)],
+    ) -> i64 {
+        let mut client = self.pool.get().await.expect("connection");
+        let transaction = client.transaction().await.expect("transaction");
+        transaction
+            .execute(
+                "INSERT INTO provider_routes (model, server_label, upstream_provider, upstream_model)
+                 VALUES ($1, $2, 'custom', $1) ON CONFLICT (model, server_label) DO NOTHING",
+                &[&model, &label],
+            )
+            .await
+            .expect("route added");
+        let effective = effective as f64;
+        let version: i64 = transaction
+            .query_one(
+                "INSERT INTO price_versions (route_id, effective_at, saved_at, set_by, set_by_kind,
+                                             source_kind)
+                 SELECT id, to_timestamp($3), to_timestamp($3) - interval '2 seconds', 'test',
+                        'person', 'person'
+                 FROM provider_routes WHERE model = $1 AND server_label = $2
+                 RETURNING id",
+                &[&model, &label, &effective],
+            )
+            .await
+            .expect("version saved")
+            .get(0);
+        for (kind, condition, rate) in rates {
+            transaction
+                .execute(
+                    "INSERT INTO price_rates (version_id, rate_kind, condition, rate)
+                     VALUES ($1, $2, $3::text::jsonb, $4::text::numeric)",
+                    &[&version, kind, &condition.to_string(), rate],
+                )
+                .await
+                .expect("rate saved");
+        }
+        companion::revisions::bump(&transaction, companion::revisions::Area::Prices)
+            .await
+            .expect("revision raised");
+        transaction.commit().await.expect("committed");
+        version
+    }
+
     async fn migrate(&self) {
         let mut client = self.pool.get().await.expect("connection");
         companion::migrations::apply(&mut client, companion::migrations::MIGRATIONS)

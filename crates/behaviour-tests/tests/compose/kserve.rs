@@ -1,8 +1,8 @@
 //! KServe models through the running stack, end to end: sign-in, Cedar checks at the gateway and
 //! at each KServe server, failover between the two KServe server groups, token exchange for each
-//! group, the metadata, readiness, and health paths, and no charge: agentgateway passes KServe
-//! calls through without reading them, so it reports no cost, and the companion service has no
-//! prices of its own.
+//! group, the metadata, readiness, and health paths, and a charge per inference call, which the
+//! companion service counts itself: agentgateway passes KServe calls through without reading
+//! them, so it reports no usage for them.
 //!
 //! The stack is the example one, with what only this test changes: Cedar policy files of the
 //! test's own next to the example ones, and a primary KServe server that can be made to fail.
@@ -226,12 +226,11 @@ fn sample(metrics: &str, name: &str, labels: &str) -> f64 {
 /// - when the primary fails with 503, a request fails over to the fallback group and succeeds; a
 ///   caller whose team may not use the fallback never reaches it; a refusal at the primary's
 ///   server check does not take the primary out of rotation for other callers;
-/// - every successful inference call, and nothing else, is charged the price per request in the
-///   price list, to the caller, their team, and their organization, and counted in the metrics;
-///   once the team's budget is used up the caller gets 429.
+/// - every successful inference call, and nothing else, is charged the price per call in the
+///   companion service's price catalog.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
-async fn kserve_models_are_checked_fail_over_and_are_not_charged() {
+async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("kserve");
     let directory = repository()
@@ -552,36 +551,41 @@ async fn kserve_models_are_checked_fail_over_and_are_not_charged() {
     );
 
     // Charging: agentgateway passes KServe calls through without reading them, so it reports
-    // them without usage or a cost. The companion service charges only costs agentgateway
-    // reports, so none of these calls is charged, and none refuses the model. Every request the
-    // gateway check allowed sends one such report; waiting until the receiver has counted one
-    // for each shows that the inference calls' reports have all arrived before the tables are
-    // read.
+    // them without usage. The companion service counts each successful inference call itself
+    // and charges it the price per call; the metadata, readiness and health paths, failed
+    // calls, and refused ones are not charged. Every request the gateway check allowed sends one
+    // report; waiting until the receiver has counted one for each shows that the inference
+    // calls' reports have all arrived before the tables are read.
     let allowed: f64 = stack
         .sql("SELECT count(*) FROM audit_log WHERE point = 'gateway' AND allowed")
         .trim()
         .parse()
         .expect("a number");
+    let counted = |metrics: &str| {
+        // Requests no server check allowed (the metadata, readiness and health paths, and
+        // refused attempts) are unmatched.
+        ["charged", "without_usage", "unmatched"]
+            .iter()
+            .map(|outcome| {
+                sample(
+                    metrics,
+                    "companion_cost_report_records_total",
+                    &format!("outcome=\"{outcome}\""),
+                )
+            })
+            .sum::<f64>()
+    };
     let mut reported = String::new();
     for _ in 0..120 {
         reported = companion_metrics(&stack);
-        if sample(
-            &reported,
-            "companion_cost_report_records_total",
-            "outcome=\"without_cost\"",
-        ) >= allowed
-        {
+        if counted(&reported) >= allowed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(
-        sample(
-            &reported,
-            "companion_cost_report_records_total",
-            "outcome=\"without_cost\""
-        ) >= allowed,
-        "a report without a cost for each of the {allowed} allowed requests: {reported}"
+        counted(&reported) >= allowed,
+        "a report for each of the {allowed} allowed requests: {reported}"
     );
     let answered: usize = stack
         .sql(
@@ -595,13 +599,22 @@ async fn kserve_models_are_checked_fail_over_and_are_not_charged() {
         answered >= alice_calls + carol_calls,
         "every successful inference call passed a server check: {answered}"
     );
-    assert_eq!(stack.sql("SELECT count(*) FROM charges").trim(), "0");
+    // Each successful call is charged $0.0001, the example price per call, at the server that
+    // answered it.
+    let calls = alice_calls + carol_calls;
     assert_eq!(
-        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
-        "0"
+        stack
+            .sql(
+                "SELECT count(*), sum(c.cost_nanos), count(*) FILTER (WHERE a.action = 'infer') \
+                 FROM charges c JOIN audit_log a \
+                   ON a.request_id = c.request_id AND a.point = 'gateway'"
+            )
+            .trim(),
+        format!("{calls}|{}|{calls}", calls * 100_000)
     );
+    assert_eq!(stack.sql("SELECT count(*) FROM unpriced_usage").trim(), "0");
     let reply = infer(&gateway, Some(&alice), &json_inference()).await;
-    assert_scored(&reply, "alice after the uncharged calls");
+    assert_scored(&reply, "alice after the charged calls");
 
     stack.compose_ok(&DOWN);
     for kind in ["ps", "network", "volume"] {

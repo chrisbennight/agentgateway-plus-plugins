@@ -1421,11 +1421,8 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
-        config
-            .reconciliation
-            .expect("a reconciliation")
-            .checked()
-            .expect("valid");
+        // The ledger no longer matches agentgateway's cost metric, so the example compares none.
+        assert!(config.reconciliation.is_none());
         let admin = config.admin.expect("the example has an admin interface");
         assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
         assert_eq!(config.sign_in.admin_claims.len(), 2);
