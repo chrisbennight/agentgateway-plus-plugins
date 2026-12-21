@@ -5279,13 +5279,15 @@
           },
           "image_size": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
-            "description": "The image size an image generation request asked for, as it wrote it, such as `1024x1024`; `auto` when it gave none."
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Up to 128 bytes without control characters. The image size an image generation request asked for, as it wrote it, such as `1024x1024`; `auto` when it gave none."
           },
           "image_quality": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
-            "description": "The image quality an image generation request asked for, as it wrote it, such as `hd`; `auto` when it gave none."
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Up to 128 bytes without control characters. The image quality an image generation request asked for, as it wrote it, such as `hd`; `auto` when it gave none."
           }
         }
       },

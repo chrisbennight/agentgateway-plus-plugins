@@ -5,13 +5,17 @@
 
 -- The token counts each charged report gave, as agentgateway reported them, before they were
 -- split into parts. The reconciliation adds them up and compares them with agentgateway's own
--- token counters, and counts the charges with input tokens against its request count. Empty for
+-- token counters. Keep the checks on new writes without scanning historical rows. Empty for
 -- charges made before this release and for reports without the count.
 ALTER TABLE charges
-    ADD COLUMN reported_input_tokens bigint CHECK (reported_input_tokens >= 0),
-    ADD COLUMN reported_output_tokens bigint CHECK (reported_output_tokens >= 0),
-    ADD COLUMN reported_cache_read_tokens bigint CHECK (reported_cache_read_tokens >= 0),
-    ADD COLUMN reported_cache_write_tokens bigint CHECK (reported_cache_write_tokens >= 0);
+    ADD COLUMN reported_input_tokens bigint,
+    ADD COLUMN reported_output_tokens bigint,
+    ADD COLUMN reported_cache_read_tokens bigint,
+    ADD COLUMN reported_cache_write_tokens bigint,
+    ADD CHECK (reported_input_tokens >= 0) NOT VALID,
+    ADD CHECK (reported_output_tokens >= 0) NOT VALID,
+    ADD CHECK (reported_cache_read_tokens >= 0) NOT VALID,
+    ADD CHECK (reported_cache_write_tokens >= 0) NOT VALID;
 
 -- Each running companion instance, written by the instance itself every few seconds: who it is,
 -- when it started, when it was last seen, and what it knows about its own health (usage report

@@ -352,7 +352,7 @@ pub async fn start_with_indexes(
             tokio::spawn(reconciler.run(stopped(stop.clone())));
         }
         // Every instance writes what it knows about its own health for the system health view.
-        tokio::spawn(
+        let heartbeat = tokio::spawn(
             health
                 .clone()
                 .keep_beating(pool.clone(), stopped(stop.clone())),
@@ -477,11 +477,12 @@ pub async fn start_with_indexes(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports, admin)
+            tokio::join!(http, checks, cost_reports, admin, heartbeat)
         })
         .await
         {
-            Ok((http, checks, cost_reports, admin)) => {
+            Ok((http, checks, cost_reports, admin, heartbeat)) => {
+                heartbeat?;
                 http?;
                 checks?;
                 cost_reports?;

@@ -5,8 +5,8 @@
 //! `agentgateway_gen_ai_client_token_usage`, one series per token type (`input`, `output`,
 //! `input_cache_read`, `input_cache_write`) and label set, when it writes the request's usage
 //! report. Each charge records the token counts its report gave (`charges.reported_*`). So for
-//! the same requests the histogram's sums equal the recorded sums per token type, and the number
-//! of observations of input tokens equals the number of charges with input tokens. Dollars are
+//! the same requests the histogram's sums equal the recorded sums per token type, and successful
+//! POST requests on model group routes correspond to charges with a request count. Dollars are
 //! not compared: the companion prices usage itself, and agentgateway's cost figure is neither
 //! read nor compared.
 //!
@@ -39,8 +39,7 @@
 //! each end of the compared time (and around an interval left out, below) up to one report
 //! delay's worth of traffic is on one side only. With steady traffic the two ends cancel; when
 //! traffic changes, the difference can move by that much, so on a busy deployment set the
-//! tolerances above one report delay's worth of traffic. A report whose every count is zero is
-//! counted by agentgateway but leaves nothing to charge, so it shows as a shortfall of one report.
+//! tolerances above one report delay's worth of traffic.
 //!
 //! **Restarts.** agentgateway 1.8.1 exposes no process start time, so a restart is recognised by
 //! its series: a series that went down or disappeared means a new process, counting from zero,
@@ -76,8 +75,7 @@ const SCRAPE_TIMEOUT: Duration = Duration::from_secs(5);
 /// What is compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Counter {
-    /// Requests whose report gave input tokens: agentgateway's count of input token
-    /// observations, against charges with reported input tokens.
+    /// Successful model calls, including those without token usage.
     Reports,
     InputTokens,
     OutputTokens,
@@ -112,15 +110,13 @@ impl Counter {
         self as usize
     }
 
-    /// The counter a series of the histogram feeds: its sum per token type, and its count of
-    /// input token observations.
-    fn of(part: &str, token_type: &str) -> Option<Self> {
-        match (part, token_type) {
-            ("count", "input") => Some(Self::Reports),
-            ("sum", "input") => Some(Self::InputTokens),
-            ("sum", "output") => Some(Self::OutputTokens),
-            ("sum", "input_cache_read") => Some(Self::CacheReadTokens),
-            ("sum", "input_cache_write") => Some(Self::CacheWriteTokens),
+    /// Token sums by type.
+    fn of(token_type: &str) -> Option<Self> {
+        match token_type {
+            "input" => Some(Self::InputTokens),
+            "output" => Some(Self::OutputTokens),
+            "input_cache_read" => Some(Self::CacheReadTokens),
+            "input_cache_write" => Some(Self::CacheWriteTokens),
             _ => None,
         }
     }
@@ -243,48 +239,61 @@ impl ReconciliationSettings {
     }
 }
 
-/// One gateway's reading: each series of [`TOKEN_USAGE_METRIC`] that feeds a counter, by the
-/// counter and its label set as written.
+/// Request and token counters by label set.
 pub type Reading = BTreeMap<(Counter, String), i64>;
 
-/// Each series of [`TOKEN_USAGE_METRIC`] in a Prometheus text page that feeds a [`Counter`]. No
-/// series (no request with usage yet) is an empty reading.
-pub fn token_series(page: &str) -> Result<Reading, Error> {
+/// Count successful model calls independently of whether the gateway observed any tokens.
+pub fn usage_series(page: &str) -> Result<Reading, Error> {
     let mut series = BTreeMap::new();
     for line in page.lines() {
-        let Some(rest) = line.strip_prefix(TOKEN_USAGE_METRIC) else {
-            continue;
-        };
-        let (part, rest) = if let Some(rest) = rest.strip_prefix("_sum") {
-            ("sum", rest)
-        } else if let Some(rest) = rest.strip_prefix("_count") {
-            ("count", rest)
+        let (request, rest) = if let Some(rest) = line.strip_prefix("agentgateway_requests_total") {
+            (true, rest)
+        } else if let Some(rest) = line
+            .strip_prefix(TOKEN_USAGE_METRIC)
+            .and_then(|s| s.strip_prefix("_sum"))
+        {
+            (false, rest)
         } else {
-            // The buckets, or another metric whose name starts the same way.
             continue;
         };
         let (labels, rest) = if let Some(inside) = rest.strip_prefix('{') {
             match after_labels(inside) {
                 Some(rest) => (&inside[..inside.len() - rest.len() - 1], rest),
-                None => return Err("a token usage series has unreadable labels".into()),
+                None => return Err("a usage series has unreadable labels".into()),
             }
         } else if rest.starts_with([' ', '\t']) {
             ("", rest)
         } else {
             continue;
         };
-        let Some(counter) =
-            label_value(labels, "gen_ai_token_type").and_then(|kind| Counter::of(part, &kind))
-        else {
+        let counter = if request {
+            // The route label includes the namespace. Model metadata uses GET, while
+            // inference, speech, transcription and image generation all use POST.
+            if label_value(labels, "method").as_deref() != Some("POST")
+                || !label_value(labels, "status").is_some_and(|s| s.starts_with('2'))
+                || !label_value(labels, "route").is_some_and(|s| {
+                    s.rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.starts_with("group-"))
+                })
+            {
+                continue;
+            }
+            Counter::Reports
+        } else if let Some(counter) =
+            label_value(labels, "gen_ai_token_type").and_then(|kind| Counter::of(&kind))
+        {
+            counter
+        } else {
             continue;
         };
         let value: f64 = rest
             .split_whitespace()
             .next()
             .and_then(|value| value.parse().ok())
-            .ok_or("a token usage series has no number")?;
+            .ok_or("a usage series has no number")?;
         if !value.is_finite() || value < 0.0 || value >= i64::MAX as f64 {
-            return Err("a token usage series is negative, too large, or not a number".into());
+            return Err("a usage series is negative, too large, or not a number".into());
         }
         series.insert((counter, labels.to_owned()), value.round() as i64);
     }
@@ -400,7 +409,7 @@ pub struct Tracker {
     /// Intervals within the horizon, oldest first, each starting where the one before ended.
     intervals: VecDeque<Interval>,
     /// Since when a difference has been beyond its tolerance, if one is.
-    beyond_since: Option<SystemTime>,
+    beyond_since: [Option<SystemTime>; 5],
     /// Whether an alert is raised.
     alert: bool,
 }
@@ -480,17 +489,21 @@ impl Tracker {
         tolerances: &Counts,
         settle: Duration,
     ) -> bool {
-        let beyond = differences
+        for ((difference, tolerance), since) in differences
             .iter()
             .zip(tolerances)
-            .any(|(difference, tolerance)| difference.saturating_abs() > *tolerance);
-        if beyond {
-            let since = *self.beyond_since.get_or_insert(now);
-            if now.duration_since(since).is_ok_and(|held| held >= settle) {
-                self.alert = true;
+            .zip(&mut self.beyond_since)
+        {
+            if difference.saturating_abs() > *tolerance {
+                let start = *since.get_or_insert(now);
+                if now.duration_since(start).is_ok_and(|held| held >= settle) {
+                    self.alert = true;
+                }
+            } else {
+                *since = None;
             }
-        } else {
-            self.beyond_since = None;
+        }
+        if self.beyond_since.iter().all(Option::is_none) {
             self.alert = false;
         }
         self.alert
@@ -655,7 +668,7 @@ impl Reconciler {
     }
 
     /// What the ledger recorded within `ranges` (each from its start, inclusive, to its end), by
-    /// when each charge was recorded: the charges with reported input tokens, and the sum of each
+    /// when each charge was recorded: the charges for successful model calls, and the sum of each
     /// reported token count.
     async fn recorded_in(&self, ranges: &[(SystemTime, SystemTime)]) -> Result<Counts, Error> {
         let starts: Vec<SystemTime> = ranges.iter().map(|(start, _)| *start).collect();
@@ -663,7 +676,7 @@ impl Reconciler {
         let client = self.pool.get().await?;
         let row = client
             .query_one(
-                "SELECT count(c.reported_input_tokens),
+                "SELECT count(*) FILTER (WHERE c.counts->'parts' ? 'requests'),
                         coalesce(sum(c.reported_input_tokens), 0)::bigint,
                         coalesce(sum(c.reported_output_tokens), 0)::bigint,
                         coalesce(sum(c.reported_cache_read_tokens), 0)::bigint,
@@ -702,7 +715,7 @@ impl Reconciler {
                 })?
                 .text()
                 .await?;
-            readings.push(token_series(&page)?);
+            readings.push(usage_series(&page)?);
         }
         Ok(readings)
     }
@@ -806,13 +819,23 @@ agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"reasoning\"} 9
 agentgateway_gen_ai_client_token_usage_sum 5
 agentgateway_gen_ai_client_token_usage_other 7
 agentgateway_gen_ai_client_cost_usd_total{gen_ai_request_model=\"a\"} 1.5
+agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/group-a\"} 4
+agentgateway_requests_total{method=\"GET\",status=\"200\",route=\"default/group-a\"} 2
+agentgateway_requests_total{method=\"POST\",status=\"403\",route=\"default/group-a\"} 1
+agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/check-relay\"} 9
 # EOF
 ";
         let route = "gen_ai_token_type=\"input\",gen_ai_request_model=\"a\",route=\"x}\\\"y\"";
         assert_eq!(
-            token_series(page).expect("readable"),
+            usage_series(page).expect("readable"),
             BTreeMap::from([
-                ((Counter::Reports, route.to_owned()), 3),
+                (
+                    (
+                        Counter::Reports,
+                        "method=\"POST\",status=\"200\",route=\"default/group-a\"".to_owned()
+                    ),
+                    4
+                ),
                 ((Counter::InputTokens, route.to_owned()), 1_043),
                 (
                     (
@@ -837,14 +860,14 @@ agentgateway_gen_ai_client_cost_usd_total{gen_ai_request_model=\"a\"} 1.5
                 ),
             ])
         );
-        assert!(token_series("").expect("readable").is_empty());
+        assert!(usage_series("").expect("readable").is_empty());
         for bad in [
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\" 1\n",
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"} NaN\n",
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"} -1\n",
-            "agentgateway_gen_ai_client_token_usage_count{gen_ai_token_type=\"input\"}\n",
+            "agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"group-a\"}\n",
         ] {
-            assert!(token_series(bad).is_err(), "{bad}");
+            assert!(usage_series(bad).is_err(), "{bad}");
         }
     }
 

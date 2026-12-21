@@ -127,8 +127,15 @@ impl LogsService for Receiver {
         let started = std::time::Instant::now();
         match ledger::charge(&self.pool, &self.prices, &parsed.reports, &self.zone).await {
             Ok(outcome) => {
-                if let Some(health) = &self.health {
-                    health.export_charged(std::time::SystemTime::now(), parsed.oldest_record);
+                if let Some(health) = &self.health
+                    && !outcome.requests.is_empty()
+                {
+                    let oldest = outcome
+                        .requests
+                        .iter()
+                        .filter_map(|request| parsed.written.get(&request.request_id).copied())
+                        .min();
+                    health.export_charged(std::time::SystemTime::now(), oldest);
                 }
                 if started.elapsed() > SLOW_CHARGE {
                     tracing::warn!(
@@ -189,8 +196,8 @@ pub struct Parsed {
     /// usage count is present but not a non-negative number. The rest of the export is still
     /// charged.
     pub rejected: u64,
-    /// When agentgateway wrote the oldest record to charge, if the records give their time.
-    pub oldest_record: Option<std::time::SystemTime>,
+    /// When the gateway wrote the first report for each request.
+    written: std::collections::HashMap<String, std::time::SystemTime>,
 }
 
 pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
@@ -217,11 +224,10 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                 };
                 if nanos > 0 {
                     let written = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos);
-                    parsed.oldest_record = Some(
-                        parsed
-                            .oldest_record
-                            .map_or(written, |oldest| oldest.min(written)),
-                    );
+                    parsed
+                        .written
+                        .entry(request_id.to_owned())
+                        .or_insert(written);
                 }
                 parsed.reports.push(Report {
                     request_id: request_id.to_owned(),

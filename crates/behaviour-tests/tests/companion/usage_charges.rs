@@ -812,9 +812,8 @@ async fn images_are_charged_at_the_rate_for_their_size_and_quality() {
     );
 }
 
-/// The reconciliation, reading the pinned agentgateway's own token usage histogram, finds a
-/// dropped report as a shortfall of one report and exactly its tokens, of every token type the
-/// gateway counts, and agrees once the report arrives.
+/// The reconciliation, reading the pinned agentgateway's request and token counters, detects
+/// both a missing chat report and missing speech usage without tokens.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateway_counters_reveal_a_dropped_report_and_agree_once_it_arrives() {
     let deployment = Deployment::start().await;
@@ -885,7 +884,7 @@ async fn the_gateway_counters_reveal_a_dropped_report_and_agree_once_it_arrives(
     .await;
 
     // A chat (1,000 input tokens, 300 of them cache reads; 200 output), an Anthropic message
-    // (200 input tokens, 60 cache reads and 40 cache writes; 20 output) and an embedding.
+    // (200 input tokens, 60 cache reads and 40 cache writes; 20 output) an embedding and speech.
     for request in [
         deployment.chat("tier-chat", json!({})),
         deployment.post("/v1/messages").json(&json!({
@@ -895,11 +894,14 @@ async fn the_gateway_counters_reveal_a_dropped_report_and_agree_once_it_arrives(
         deployment
             .post("/v1/embeddings")
             .json(&json!({"model": "embed", "input": "Hi"})),
+        deployment.post("/v1/audio/speech").json(&json!({
+            "model": "voice", "input": "Hello there", "voice": "alloy",
+        })),
     ] {
         let response = request.send().await.expect("the gateway answers");
         assert_eq!(response.status(), StatusCode::OK);
     }
-    let reports = deployment.reports(3).await;
+    let reports = deployment.reports(4).await;
     let delivered: Vec<LogRecord> = ["messages", "embed"]
         .iter()
         .map(|model| reports[*model].clone())
@@ -907,17 +909,19 @@ async fn the_gateway_counters_reveal_a_dropped_report_and_agree_once_it_arrives(
     reconciling.deliver(&delivered).await;
     until(
         [
-            ("reports", 1),
+            ("reports", 2),
             ("input_tokens", 1_000),
             ("output_tokens", 200),
             ("cache_read_tokens", 300),
             ("cache_write_tokens", 0),
         ],
-        "the dropped chat report is a shortfall",
+        "both chat and tokenless speech reports are missing",
     )
     .await;
 
-    reconciling.deliver(&[reports["tier-chat"].clone()]).await;
+    reconciling
+        .deliver(&[reports["tier-chat"].clone(), reports["voice"].clone()])
+        .await;
     until(
         [
             ("reports", 0),

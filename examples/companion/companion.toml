@@ -51,7 +51,8 @@ timeout_ms = 150
 # To find usage reports that were lost or recorded twice, compare the recorded usage counts with
 # every agentgateway instance's request and token counters (see "Reconciliation" in
 # crates/companion/README.md). Each instance shows its latest result in the system health view.
-# The companion must be able to reach each gateway's metrics port.
+# The companion must be able to reach each gateway's metrics port. Reserve the group- route
+# prefix for model calls so successful POST requests can be counted.
 # [reconciliation]
 # gateways = ["http://agentgateway:15020/metrics"]
 

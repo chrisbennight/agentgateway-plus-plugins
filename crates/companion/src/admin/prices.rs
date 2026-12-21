@@ -74,14 +74,9 @@ pub struct Condition {
     pub image_quality: Option<String>,
 }
 
-/// An image size or quality as a request writes it, such as `1024x1024` or `hd`: 1 to 64 ASCII
-/// letters, digits, underscores, hyphens, dots or colons.
+/// Match the options accepted by the gateway check.
 fn is_image_option(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    !text.is_empty() && text.len() <= 128 && !text.contains(char::is_control)
 }
 
 impl Condition {
@@ -113,8 +108,7 @@ impl Condition {
             if let Some(value) = value {
                 if !is_image_option(value) {
                     return Err(StoreError::Invalid(format!(
-                        "{name} must be 1 to 64 ASCII letters, digits, underscores, hyphens, \
-                         dots, or colons, as the request writes it, such as 1024x1024 or hd"
+                        "{name} must be 1 to 128 bytes without control characters"
                     )));
                 }
                 condition.insert(name.to_owned(), value.as_str().into());
@@ -806,7 +800,8 @@ mod tests {
             ..Condition::default()
         };
         assert!(checked_rates(&[rate("output", zero)]).is_err());
-        for bad in ["", "1024 x 1024", "hd\n", &"x".repeat(65)] {
+        assert!(is_image_option("1024 x 1024"));
+        for bad in ["", "hd\n", &"x".repeat(129)] {
             let size = Condition {
                 image_size: Some(bad.to_owned()),
                 ..Condition::default()

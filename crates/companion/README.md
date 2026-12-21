@@ -775,8 +775,11 @@ counts in its histogram `agentgateway_gen_ai_client_token_usage`, one series per
 (`input`, `output`, `input_cache_read`, `input_cache_write`), read from the metrics port (15020)
 of every gateway in `[reconciliation] gateways`. Each charge records the token counts its report
 gave (`charges.reported_*`). For the same requests, the histogram's sum of each token type equals
-the recorded sum, and its number of input token observations equals the number of charges with
-input tokens. Dollars are not compared: the companion prices usage itself, and agentgateway's cost
+the recorded sum, and the number of successful model calls matches the number of
+charges with a request count. For this comparison, give model routes names starting with
+`group-` as in the example and reserve that prefix for model routes. The companion reads
+`agentgateway_requests_total` for POST requests with a 2xx status on those routes, including
+calls with no token counts, such as speech and KServe inference. Dollars are not compared: the companion prices usage itself, and agentgateway's cost
 figure is neither read nor compared. The OpenTelemetry Collector's disk-backed queue, which keeps
 records through a collector or companion restart and retries them until the companion service
 accepts them, is what guards against losses in the first place; the reconciliation shows whether
@@ -819,8 +822,7 @@ recorded (`charges.charged_at`) when its report arrives a moment later.
   end of the compared time, and around an interval left out, up to one report delay's worth of
   traffic is on one side only. With steady traffic the ends cancel; when traffic changes, the
   difference can move by that much for a while. On a busy deployment, set the tolerances above
-  one report delay's worth of traffic. A report whose every count is zero is counted by
-  agentgateway but leaves nothing to charge, so it shows as a shortfall of one report.
+  one report delay's worth of traffic.
 - Every instance makes the same comparison, from when it started, and shows its latest result in
   the [system health](#system-health) view and the metrics below. List every agentgateway
   instance: one left out shows as an excess. The ledger side is one indexed sum over the
@@ -838,7 +840,7 @@ answers for all of them. For each instance:
   seen, and `up`: seen within the last 15 seconds. An instance that stops removes its row; a row
   not seen for a day is removed.
 - `usage_reports`: when it last charged usage reports, and the usage report delay: from the time
-  agentgateway wrote the oldest report of an export to the moment this instance charged it, the
+  agentgateway wrote the oldest newly charged report of an export to the moment this instance charged it, the
   latest and the largest in the last five minutes. It includes time spent in the collector's
   queue, and depends on the gateway's and the companion's clocks agreeing.
 - `reconciliation`: its latest [reconciliation](#reconciliation) round, when `[reconciliation]`

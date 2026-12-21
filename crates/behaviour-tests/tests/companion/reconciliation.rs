@@ -64,6 +64,9 @@ impl Counted {
                 labels(kind),
             ));
         }
+        page.push_str(&format!(
+            "agentgateway_requests_total{{method=\"POST\",status=\"200\",route=\"default/group-a\"}} {}\n", self.requests.len()
+        ));
         // agentgateway's cost counter, which the reconciliation no longer reads.
         page.push_str(
             "agentgateway_gen_ai_client_cost_usd_total{gen_ai_request_model=\"model-a\"} 99.5\n",

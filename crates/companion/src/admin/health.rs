@@ -151,7 +151,7 @@ pub async fn unpriced_usage(
                            < (timestamptz 'epoch' + $5::bigint * interval '1 microsecond',
                               $6::text, $7::text))
                  ORDER BY u.recorded_at DESC, u.request_id DESC, u.usage_kind DESC
-                 LIMIT $8"
+                 LIMIT ($8::bigint + 1)"
             ),
             &[
                 &filter.reason,
@@ -167,7 +167,7 @@ pub async fn unpriced_usage(
         .await?;
     let mut items = Vec::with_capacity(rows.len());
     let mut last = None;
-    for row in &rows {
+    for row in rows.iter().take(filter.limit as usize) {
         let request_id: String = row.try_get(0)?;
         let usage_kind: String = row.try_get(6)?;
         last = Some(cursor_text(row.try_get(2)?, &request_id, &usage_kind));
@@ -182,9 +182,7 @@ pub async fn unpriced_usage(
             "reason": row.try_get::<_, String>(8)?,
         }));
     }
-    let next = (items.len() as i64 == filter.limit)
-        .then_some(last)
-        .flatten();
+    let next = (rows.len() as i64 > filter.limit).then_some(last).flatten();
     Ok((items, next))
 }
 
