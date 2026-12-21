@@ -1103,7 +1103,15 @@ pub async fn search_decisions(
     if from.zip(until).is_some_and(|(start, end)| start >= end) {
         return Err(StoreError::Invalid("The end must follow the start.".into()));
     }
-    let conditions = "FROM audit_log a
+    let category = "CASE
+        WHEN a.reason LIKE 'budget % is used up' THEN 'budget'
+        WHEN a.reason IN ('the user is blocked','the team is blocked') THEN 'blocked'
+        WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
+        WHEN a.reason = 'the current tool definition is not approved' THEN 'unreviewed tool'
+        WHEN a.reason = 'the policy does not allow the request' THEN 'policy'
+        ELSE a.reason END";
+    let conditions = format!(
+        "FROM audit_log a
         WHERE ($1::text[] IS NULL OR a.team_id = ANY($1::text[]))
         AND ($2::text IS NULL OR a.user_id=$2)
         AND ($3::text IS NULL OR a.team_id=$3)
@@ -1111,13 +1119,14 @@ pub async fn search_decisions(
         AND ($5::text IS NULL OR a.server_label=$5)
         AND ($6::text IS NULL OR a.tool=$6)
         AND ($7::boolean IS NULL OR a.allowed=$7)
-        AND ($8::text IS NULL OR a.reason=$8)
+        AND ($8::text IS NULL OR a.reason=$8 OR {category}=$8)
         AND ($9::bigint IS NULL OR a.recorded_at >= to_timestamp($9::bigint))
         AND ($10::bigint IS NULL OR a.recorded_at < to_timestamp($10::bigint))
-        AND a.id < $11";
+        AND a.id < $11"
+    );
     let sql = if refusals {
         format!(
-            "SELECT to_char(a.recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD'), a.reason,count(*)
+            "SELECT to_char(a.recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD'), {category},count(*)
             {conditions} GROUP BY 1,2 ORDER BY 1 DESC,2 LIMIT $12"
         )
     } else {
@@ -1424,6 +1433,9 @@ pub async fn decide_tool(
 pub struct ChangeFilter {
     pub admin: Option<String>,
     pub actor_kind: Option<String>,
+    pub action: Option<String>,
+    pub from: Option<i64>,
+    pub until: Option<i64>,
     pub target_kind: Option<String>,
     pub target_id: Option<String>,
     pub before: Option<i64>,
@@ -1444,6 +1456,9 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
              FROM admin_changes
              WHERE ($1::text IS NULL OR admin = $1::text)
                AND ($6::text IS NULL OR actor_kind = $6::text)
+               AND ($7::text IS NULL OR action = $7::text)
+               AND ($8::bigint IS NULL OR recorded_at >= to_timestamp($8::bigint))
+               AND ($9::bigint IS NULL OR recorded_at < to_timestamp($9::bigint))
                AND ($2::text IS NULL OR target_kind = $2::text)
                AND ($3::text IS NULL OR target_id = $3::text)
                AND id < $4
@@ -1456,6 +1471,9 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
                 &before,
                 &limit,
                 &filter.actor_kind,
+                &filter.action,
+                &filter.from,
+                &filter.until,
             ],
         )
         .await?;

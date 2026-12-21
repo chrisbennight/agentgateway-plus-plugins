@@ -290,7 +290,7 @@ jobs:
       # in key-rotation.yml instead.
       # Run the same Compose scenarios with each provider, giving each run its own timeout and leaving time for cleanup.
       - name: Install the pinned dashboard accessibility checker
-        run: npm ci --prefix prototype/tools --ignore-scripts --no-audit
+        run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
       - name: Keycloak
         run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1

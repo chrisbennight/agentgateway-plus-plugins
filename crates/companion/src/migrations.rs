@@ -251,6 +251,13 @@ pub const INDEXES: &[IndexStep] = &[
         name: "charges_by_user",
         on: "charges (user_id, started_at)",
     },
+    // Date searches span all check types. Summarize the time range of each
+    // group of pages in the append-only log, without indexing every decision.
+    IndexStep {
+        version: 34,
+        name: "audit_log_time_range",
+        on: "audit_log USING brin (recorded_at)",
+    },
 ];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose

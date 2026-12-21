@@ -1009,7 +1009,7 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
             StatusCode::OK,
         )
         .await;
-    assert_eq!(grouped["refusals"][0]["reason"], "budget 1 is used up");
+    assert_eq!(grouped["refusals"][0]["reason"], "budget");
     assert_eq!(grouped["refusals"][0]["count"], 1);
     let trail = admin
         .api(

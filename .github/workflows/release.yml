@@ -301,7 +301,7 @@ jobs:
       # The companion image starts, becomes healthy, and restarts on the same database.
       - run: docker pull --quiet "$(cat deploy/postgres-test.image)"
       - run: crates/companion/container-test.sh "$AGW_PLUS_COMPANION_IMAGE"
-      - run: npm ci --prefix prototype/tools --ignore-scripts --no-audit
+      - run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
       # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
       # in key-rotation.yml instead.
       - run: >-

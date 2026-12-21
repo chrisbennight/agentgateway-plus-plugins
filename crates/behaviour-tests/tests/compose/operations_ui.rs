@@ -52,8 +52,10 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     )
     .await;
     page.contains("Refused").await;
-    page.click("//main//a[text()='Refusals by day']").await;
+    page.click("//main//a[starts-with(text(),'Refusals by day')]")
+        .await;
     page.contains("Day (UTC)").await;
+    page.contains("budget").await;
     page.capture("refusals").await;
 
     // A new tool and a changed one, as observed by the tool registry.
@@ -82,6 +84,7 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
         "Change history",
     )
     .await;
+    page.contains(erin).await;
     page.contains("mcp_tool.approve").await;
     page.contains("mcp_tool.reject").await;
     page.click("//main//summary").await;

@@ -2096,6 +2096,9 @@ async fn changes(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Re
         &[
             "admin",
             "actor_kind",
+            "action",
+            "from",
+            "until",
             "target_kind",
             "target_id",
             "before",
@@ -2105,6 +2108,9 @@ async fn changes(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Re
     let filter = store::ChangeFilter {
         admin: parameters.get("admin").cloned(),
         actor_kind: parameters.get("actor_kind").cloned(),
+        action: parameters.get("action").cloned(),
+        from: answer!(number(&parameters, "from")),
+        until: answer!(number(&parameters, "until")),
         target_kind: parameters.get("target_kind").cloned(),
         target_id: parameters.get("target_id").cloned(),
         before: answer!(number(&parameters, "before")),

@@ -1106,7 +1106,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `DELETE /role-mappings/{id}` | `manage_role_mappings` | Remove one. |
 | `GET /agents` | `read_access` | The agents that have signed in, with the permission sets granted to each (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). |
 | `PATCH /agents/{id}` | `manage_agents` | Replace an agent's permission sets: `{"version": 1, "permission_sets": ["read", "manage_budgets"]}`. A stale version is refused with 409, a set agents may not hold with 400. Applies from the agent's next request. |
-| `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `actor_kind`, `target_kind`, and `target_id`. |
+| `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `actor_kind`, `action`, `target_kind`, `target_id`, `from` and `until` (Unix seconds). |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
 | `GET /spending/export` | `read_spending` | The same report as CSV, up to 100,000 rows at once (422 beyond). For a larger report export each page using the same `limit` and `after` as that page. |

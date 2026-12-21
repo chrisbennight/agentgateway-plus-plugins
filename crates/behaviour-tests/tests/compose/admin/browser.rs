@@ -209,17 +209,17 @@ impl Browser {
         let bytes = Base64::decode_vec(image.as_str().expect("image")).expect("base64 screenshot");
         std::fs::write(output.join(format!("{name}.png")), bytes)
             .expect("save dashboard screenshot");
-        // The prototype pins axe-core in its lockfile. Send that script unchanged.
+        // The browser test pins axe-core in its lockfile. Send that script unchanged.
         if self
             .script("return typeof axe === 'undefined'", json!([]))
             .await
             == true
         {
             let axe = std::fs::read_to_string(
-                root.join("prototype/tools/node_modules/axe-core/axe.min.js"),
+                root.join("crates/behaviour-tests/dashboard/node_modules/axe-core/axe.min.js"),
             )
             .expect(
-                "run npm ci --prefix prototype/tools --ignore-scripts before the browser tests",
+                "run npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts before the browser tests",
             );
             self.script(&axe, json!([])).await;
         }
@@ -484,6 +484,11 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     page.keyboard_to("spending").await;
     page.heading("Spending").await;
     page.capture("spending").await;
+    page.click("//tr[td[1][normalize-space()='ml-platform']]//a")
+        .await;
+    page.heading("Charged requests").await;
+    page.contains(&alice_id).await;
+    page.capture("charged-requests").await;
     page.keyboard_to("budgets").await;
     page.heading("Budgets").await;
     for (period, limit) in [("hour", "5"), ("week", "100")] {
@@ -695,8 +700,26 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
             .await,
             0
         );
-        let csv=page.post("/execute/async",json!({"script":"const done=arguments[0]; fetch(document.querySelector('a[download]').href).then(r=>r.text()).then(s=>done(s.split('\\n')[0]));","args":[]})).await;
-        assert!(csv.as_str().expect("CSV").contains(by));
+        // The fixture names contain no commas. Compare each price on screen
+        // against the matching downloaded record, including sub-cent amounts.
+        let matches = page
+            .post(
+                "/execute/async",
+                json!({"script":r#"
+            const [by,done]=arguments;
+            const rows=[...document.querySelectorAll('tbody tr')];
+            fetch(document.querySelector('a[download]').href).then(r=>r.text()).then(s=>{
+              const [header,...lines]=s.trim().split(/\r?\n/);
+              done(header.includes(by) && lines.length>0 && lines.length===rows.length &&
+                lines.every((line,i)=>{
+                  const [,name,cost]=line.split(',');
+                  return rows[i].cells[1].textContent===name &&
+                    Number(rows[i].cells[3].textContent.slice(1))===Number(cost);
+                }));
+            });"#,"args":[by]}),
+            )
+            .await;
+        assert_eq!(matches, true, "the finance CSV matches {by} spending");
     }
     page.close().await;
     let page = Browser::open(&driver, "alice").await;

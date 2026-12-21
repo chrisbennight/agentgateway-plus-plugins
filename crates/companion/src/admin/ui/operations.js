@@ -40,6 +40,12 @@
     };
   }
 
+  function timeRange(query) {
+    const params = new URLSearchParams(query);
+    for (const key of ['from','until']) if (params.has(key))
+      params.set(key,Date.parse(params.get(key)+'Z')/1000);
+    return params;
+  }
   const auditFields = [
     ['user','Caller'],['team','Team'],['model','Model'],['server','MCP server'],['tool','Tool'],
     ['outcome','Outcome',['','allowed','refused']],['reason','Reason'],
@@ -60,19 +66,19 @@
   register({path:'audit',title:'Audit log',icon:'scroll-text',group:'Operations',roles:[...roles,'team_lead'],
     async render({query,parts}) {
       if (parts[0]) return trail(parts[0],query);
-      const params = new URLSearchParams(query);
+      const params = timeRange(query);
       const grouped = params.get('view')==='refusals';
       params.set('view',grouped?'refusals':'decisions');
-      for (const key of ['from','until']) if (params.has(key))
-        params.set(key,Date.parse(params.get(key)+'Z')/1000);
       const page = await api('/decisions?'+params);
       const switchView = new URLSearchParams(query);
       switchView.delete('before');
       switchView.delete('outcome');
       switchView.set('view',grouped?'decisions':'refusals');
+      if (!grouped && !query.has('from') && !query.has('until'))
+        switchView.set('from', new Date(Date.now()-7*86400000).toISOString().slice(0,16));
       const fields = grouped ? auditFields.filter(([name])=>name!=='outcome') : auditFields;
       const html = pageHeader('Audit log','Open a reason for the recorded evidence.',
-        link('audit?'+switchView,grouped?'Individual decisions':'Refusals by day')) +
+        link('audit?'+switchView,grouped?'Individual decisions':(!query.has('from')&&!query.has('until')?'Refusals by day (last 7 days)':'Refusals by day'))) +
         filters('audit',query,fields) +
         (grouped ? table('Refusals by day',['Day (UTC)','Reason','Count'],page.refusals.map(r=>{
           const details = new URLSearchParams(query);
@@ -91,14 +97,27 @@
     }
   });
 
+  function targetLink(change) {
+    const id = encodeURIComponent(change.target_id);
+    const paths = {
+      user:'people/user/'+id, team:'people/team/'+id, organization:'people/organization/'+id,
+      role_mapping:'access', agent:'access', budget:'budgets', default_budget:'budgets',
+      mcp_tool:'reviews/'+id, model:'models', model_group:'models', provider_route:'prices/'+id,
+      price_proposal:'proposals/'+id, price_version:'prices/'+change.after?.route_id
+    };
+    const path = paths[change.target_kind];
+    const label = change.target_kind+' · '+change.target_id;
+    return path && change.after ? link(path,label) : text(label);
+  }
   register({path:'changes',title:'Change history',icon:'history',group:'Operations',roles,
     async render({query}) {
-      const page = await api('/changes?'+query);
+      const page = await api('/changes?'+timeRange(query));
       const html = pageHeader('Change history','Changes by people, agents and automated sources.') +
         filters('changes',query,[['admin','Actor ID'],['actor_kind','Actor type',['','person','agent','source','settings']],
-          ['target_kind','Target type'],['target_id','Target ID']]) +
+          ['action','Action'],['target_kind','Target type'],['target_id','Target ID'],
+          ['from','From (UTC)',null,'datetime-local'],['until','Until (UTC)',null,'datetime-local']]) +
         table('Changes',['Time','Actor','Interface','Action','Target','Values'],page.items.map(c=>[
-          time(c.recorded_at),text(c.admin)+' · '+text(c.actor_kind),text(c.interface),text(c.action),text(c.target_id),
+          time(c.recorded_at),text(c.admin)+' · '+text(c.actor_kind),text(c.interface),text(c.action),targetLink(c),
           `<details><summary>Before and after</summary><h3>Before</h3>${data(c.before)}<h3>After</h3>${data(c.after)}</details>`
         ])) + next('changes',query,page);
       return {html,bind(root){bindSearch(root,'changes');}};
@@ -127,7 +146,24 @@
         for (const control of root.querySelectorAll('[data-decision]')) {
           control.onclick = () => dialog(control.textContent+' definition',`<p>${text(r.server)} / ${text(r.tool)}</p>`,
             control.textContent,async ()=>{
-              await api(path+'/'+control.dataset.decision,{method:'POST'});
+              try {
+                await api(path+'/'+control.dataset.decision,{method:'POST'});
+              } catch (error) {
+                if (error.status !== 409) throw error;
+                // The id changes with the definition. Show the replacement or
+                // the decision made by another administrator before trying again.
+                let before;
+                do {
+                  const page = await api('/tool-reviews?limit=500'+(before?'&before='+before:''));
+                  const current = page.items.find(item=>item.server===r.server && item.tool===r.tool);
+                  if (current) {
+                    location.hash = '#/reviews/'+current.id;
+                    return 'The definition changed. Review it again.';
+                  }
+                  before = page.next_before;
+                } while (before);
+                return 'Another administrator decided this review.';
+              }
               location.hash = '#/reviews';
               return 'Decision recorded.';
             });
@@ -153,9 +189,9 @@
     dialog('Add role mapping',field('issuer','Issuer')+field('claim','Claim')+field('value','Value')+
       field('role','Role','viewer',['viewer','developer','finance_viewer','team_lead','agent','admin'])+
       '<p>For a team lead, enter teams or a claim containing their names.</p>'+
-      field('teams','Teams (comma separated)')+field('team_claim','Team claim'),'Add mapping',async form=>{
+      '<label class="field">Teams (one per line)<textarea class="input" name="teams"></textarea></label>'+field('team_claim','Team claim'),'Add mapping',async form=>{
         const body = Object.fromEntries(form);
-        if (body.teams) body.teams = body.teams.split(',').map(t=>t.trim());
+        if (body.teams) body.teams = body.teams.split('\n').filter(Boolean);
         else delete body.teams;
         if (!body.team_claim) delete body.team_claim;
         await api('/role-mappings',{method:'POST',body});
@@ -169,7 +205,7 @@
       const html = pageHeader('Access','Roles come from identity provider claims.',
         admin(me)?button('Add role mapping','add','','primary'):'') +
         table('Role mappings',['Issuer','Claim','Value','Role','Teams',...actions],mappings.items.map((m,i)=>[
-          text(m.issuer),text(m.claim),text(m.value),text(m.role),text(m.team_claim?'Claim '+m.team_claim:m.teams?.join(', ')),
+          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(esc).join('<br>')||'—',
           ...(admin(me)?[button('Remove','remove',i)]:[])
         ])) +
         table('Agent permissions',['Agent','Issuer','Subject','Permission sets',...actions],agents.items.map((a,i)=>[
@@ -197,7 +233,11 @@
     if (!r) return status('neutral','No comparison reported');
     if (!r.counters) return status('pending','Awaiting comparison');
     const reports = r.counters.reports;
-    return status(r.alert?'critical':'good',r.alert?'Check counts':'Within tolerance') +
+    const over = Object.entries(r.counters).some(([name,c])=>
+      Math.max(c.shortfall,c.excess)>(name==='reports'?r.tolerance_reports:r.tolerance_tokens));
+    const indicator = r.alert ? status('critical','Check counts') :
+      over ? status('warning','Difference settling') : status('good','Within tolerance');
+    return indicator +
       (reports ? `<p>${count(reports.shortfall)} missing · ${count(reports.excess)} extra</p>` : '') +
       `<details><summary>Comparison details</summary>${data(r)}</details>`;
   }
