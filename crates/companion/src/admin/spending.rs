@@ -282,15 +282,34 @@ fn planned_report(
     let time = now();
     let mut report = report(parameters, scope, &state.zone, time)?;
     let level = Period::from_parts(report.level, None, None).expect("a report level");
+    // Do not count late arrivals from buckets already outside the requested
+    // level's retention. Report the actual lower bound when the request starts earlier.
+    let zone = &state.zone;
+    let keep = state.retention;
+    let oldest = match level {
+        Period::Hour => Ok(time - i64::from(keep.detail_days) * 86400),
+        Period::Day => zone.months_ago(time, keep.daily_months),
+        Period::Week => zone.months_ago(time, keep.weekly_months),
+        Period::Month => zone.months_ago(time, keep.monthly_months),
+        Period::Custom { .. } => unreachable!("only calendar periods are reported"),
+    }
+    .and_then(|start| level.start(start, zone))
+    .map_err(|cause| failed(StoreError::Database(cause)))?;
+    report.from = report.from.max(oldest * MICROS);
+    if report.from >= report.to {
+        return Err(invalid(&format!(
+            "No {} totals are retained before {}. Choose a later date or a coarser period.",
+            level.name(),
+            zone.show(oldest)
+        )));
+    }
     let range = Part {
         level: Some(level),
         from: report.from,
         to: report.to,
         bucket: None,
     };
-    range
-        .split(&mut report.parts, state, time)
-        .map_err(|cause| failed(StoreError::Database(cause)))?;
+    range.split(&mut report.parts, state, time)?;
     Ok(report)
 }
 
@@ -302,8 +321,9 @@ impl Part {
         parts: &mut Vec<Self>,
         state: &AdminState,
         time: i64,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), Response> {
         let zone = &state.zone;
+        let unavailable = |cause| failed(StoreError::Database(cause));
         let Some(level) = self.level else {
             parts.push(self);
             return Ok(());
@@ -312,16 +332,40 @@ impl Part {
         let (child, oldest) = match level {
             Period::Week | Period::Month => (
                 Some(Period::Day),
-                Period::Day.start(zone.months_ago(time, state.retention.daily_months)?, zone)?,
+                Period::Day
+                    .start(
+                        zone.months_ago(time, state.retention.daily_months)
+                            .map_err(unavailable)?,
+                        zone,
+                    )
+                    .map_err(unavailable)?,
             ),
             // Retention keeps the whole boundary hour, but only the unexpired requests within it.
-            Period::Day => (Some(Period::Hour), Period::Hour.start(detail_start, zone)?),
+            Period::Day => (
+                Some(Period::Hour),
+                Period::Hour
+                    .start(detail_start, zone)
+                    .map_err(unavailable)?,
+            ),
             Period::Hour => (None, detail_start),
             Period::Custom { .. } => unreachable!("only calendar periods are reported"),
         };
-        let start = level.start(self.from.div_euclid(MICROS), zone)?;
-        if self.from > start * MICROS && self.from >= oldest * MICROS {
-            let end = (level.end(start, zone)? * MICROS).min(self.to);
+        let start = level
+            .start(self.from.div_euclid(MICROS), zone)
+            .map_err(unavailable)?;
+        let align = |name: &str| {
+            invalid(&format!(
+                "Cannot split this historical {} because finer totals have expired. Align {name} to the start of a {} in {}.",
+                level.name(),
+                level.name(),
+                zone.name()
+            ))
+        };
+        if self.from > start * MICROS {
+            if self.from < oldest * MICROS {
+                return Err(align("from"));
+            }
+            let end = (level.end(start, zone).map_err(unavailable)? * MICROS).min(self.to);
             Self {
                 level: child,
                 from: self.from,
@@ -335,8 +379,13 @@ impl Part {
             }
         }
         if self.to <= time * MICROS {
-            let last = level.start(self.to.div_euclid(MICROS), zone)?;
-            if self.to > last * MICROS && last >= oldest && last * MICROS >= self.from {
+            let last = level
+                .start(self.to.div_euclid(MICROS), zone)
+                .map_err(unavailable)?;
+            if self.to > last * MICROS && last * MICROS >= self.from {
+                if last < oldest {
+                    return Err(align("to"));
+                }
                 Self {
                     level: child,
                     from: last * MICROS,
@@ -702,7 +751,7 @@ async fn answer_report(
         .flatten();
     ok(json!({
         "period": report.level,
-        "from": parameters.get("from").cloned().unwrap_or_else(|| state.zone.show(report.from / MICROS)),
+        "from": if report.from % MICROS == 0 { state.zone.show(report.from / MICROS) } else { parameters["from"].clone() },
         "to": parameters.get("to").cloned().unwrap_or_else(|| state.zone.show(report.to / MICROS)),
         "time_zone": state.zone.name(),
         "by": report.by.iter().map(|dimension| dimension.name()).collect::<Vec<_>>(),

@@ -310,7 +310,7 @@ async fn rollups_and_reports_match_the_ledger_exactly_and_late_reports_land_in_t
     config.retention.detail_days = 110;
     let instance = Instance::start(config, &[]).await;
     let token = viewer(&issuer);
-    let from = end - span - 40 * 86_400;
+    let from = end - end.rem_euclid(86_400) - span - 40 * 86_400;
     let to = end + 86_400;
     let (all_cost, all_requests) = ledger_sum(&database, 0, FOREVER).await;
     for (period, by) in [
@@ -396,6 +396,22 @@ async fn rollups_and_reports_match_the_ledger_exactly_and_late_reports_land_in_t
             (all_cost, all_requests),
             "{period} {by}"
         );
+    }
+    // Older months can only be reported whole once daily totals have expired.
+    let old = companion::period::Period::Month
+        .start(end - 600 * 86_400, &Zone::utc())
+        .expect("a month");
+    for endpoint in ["/spending", "/spending/export"] {
+        let path = format!(
+            "{endpoint}?period=month&from={}&to={}",
+            rfc3339(old),
+            rfc3339(old + 12 * 86_400)
+        );
+        let (status, message) = get_text(&instance, &token, &path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains("Align to"), "{message}");
+        let path = format!("{endpoint}?period=month&from={}", rfc3339(old));
+        assert_eq!(get_text(&instance, &token, &path).await.0, StatusCode::OK);
     }
     // A partial hour must exclude later requests in the same hour.
     let hour = end - end.rem_euclid(3600) - 3600;
