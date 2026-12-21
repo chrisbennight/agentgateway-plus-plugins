@@ -69,7 +69,7 @@
     if (response.status === 403) throw new Error('Your roles do not allow this operation.');
     if (response.status === 204) return null;
     const value = await response.json();
-    if (!response.ok) throw new Error(value.error?.message || value.message || 'Could not complete this request.');
+    if (!response.ok) throw Object.assign(new Error(value.error?.message || value.message || 'Could not complete this request.'), {status:response.status});
     return value;
   }
 

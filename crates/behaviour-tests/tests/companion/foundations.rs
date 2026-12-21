@@ -435,7 +435,7 @@ async fn admin_changes_are_safe_to_repeat_and_record_who_made_them_and_how() {
             "POST",
             "/users/someone/block",
             Some("has space"),
-            None,
+            Some(json!({"version":1})),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");

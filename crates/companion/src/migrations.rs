@@ -186,6 +186,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "spend_rollups",
         sql: include_str!("migrations/0029_spend_rollups.sql"),
     },
+    Migration {
+        version: 33,
+        name: "operation_versions",
+        sql: include_str!("migrations/0033_operation_versions.sql"),
+    },
 ];
 
 /// An index built after startup without blocking writes (see the module documentation).
@@ -245,6 +250,13 @@ pub const INDEXES: &[IndexStep] = &[
         version: 32,
         name: "charges_by_user",
         on: "charges (user_id, started_at)",
+    },
+    // Date searches span all check types. Summarize the time range of each
+    // group of pages in the append-only log, without indexing every decision.
+    IndexStep {
+        version: 34,
+        name: "audit_log_time_range",
+        on: "audit_log USING brin (recorded_at)",
     },
 ];
 

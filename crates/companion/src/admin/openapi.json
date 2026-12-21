@@ -255,7 +255,8 @@
                   "required": [
                     "id",
                     "blocked",
-                    "changed"
+                    "changed",
+                    "version"
                   ],
                   "properties": {
                     "id": {
@@ -267,6 +268,9 @@
                     "changed": {
                       "type": "boolean",
                       "description": "False when it already was so; nothing is recorded then."
+                    },
+                    "version": {
+                      "type": "integer"
                     }
                   }
                 }
@@ -290,13 +294,26 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/users/{id}/unblock": {
@@ -334,7 +351,8 @@
                   "required": [
                     "id",
                     "blocked",
-                    "changed"
+                    "changed",
+                    "version"
                   ],
                   "properties": {
                     "id": {
@@ -346,6 +364,9 @@
                     "changed": {
                       "type": "boolean",
                       "description": "False when it already was so; nothing is recorded then."
+                    },
+                    "version": {
+                      "type": "integer"
                     }
                   }
                 }
@@ -369,13 +390,26 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/teams": {
@@ -549,7 +583,8 @@
                   "required": [
                     "id",
                     "blocked",
-                    "changed"
+                    "changed",
+                    "version"
                   ],
                   "properties": {
                     "id": {
@@ -561,6 +596,9 @@
                     "changed": {
                       "type": "boolean",
                       "description": "False when it already was so; nothing is recorded then."
+                    },
+                    "version": {
+                      "type": "integer"
                     }
                   }
                 }
@@ -584,13 +622,26 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/teams/{id}/unblock": {
@@ -628,7 +679,8 @@
                   "required": [
                     "id",
                     "blocked",
-                    "changed"
+                    "changed",
+                    "version"
                   ],
                   "properties": {
                     "id": {
@@ -640,6 +692,9 @@
                     "changed": {
                       "type": "boolean",
                       "description": "False when it already was so; nothing is recorded then."
+                    },
+                    "version": {
+                      "type": "integer"
                     }
                   }
                 }
@@ -663,13 +718,26 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/organizations": {
@@ -1457,7 +1525,7 @@
     },
     "/api/v1/decisions": {
       "get": {
-        "summary": "Look up audit log decisions by request id, or a caller's latest requests' decisions",
+        "summary": "Search the audit log, count refusals by day and reason or read one request in order",
         "operationId": "list_decisions",
         "x-permission": "read",
         "security": [
@@ -1480,6 +1548,49 @@
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/Decision"
+                      }
+                    },
+                    "next_before": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "refusals": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "day": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          },
+                          "count": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
+                    "charges": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "request_id": {
+                            "type": "string"
+                          },
+                          "price_version": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "cost": {
+                            "type": "string"
+                          }
+                        }
                       }
                     }
                   }
@@ -1532,7 +1643,7 @@
             "name": "before",
             "in": "query",
             "required": false,
-            "description": "When used with user or team, return requests whose first decision has an id lower than this value.",
+            "description": "Return decisions below this ID. For a whole-request lookup this compares the first decision ID.",
             "schema": {
               "type": "integer"
             }
@@ -1541,14 +1652,85 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "Count requests and keep all decisions for each request together. Allowed values run from 1 to 500 and default to 100.",
+            "description": "Page size from 1 to 500, default 100. Counts individual decisions in view=decisions, otherwise whole requests. Daily counts cover the full chosen range.",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "server",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact reason or category such as budget, policy or blocked."
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "decisions",
+                "refusals"
+              ]
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "allowed",
+                "refused"
+              ]
             }
           }
         ],
         "x-team-scoped": true,
-        "description": "A team lead names one of its teams, or a user whose decisions are listed only within its teams; another team, or a request of another team, is refused with 403."
+        "description": "Use view=decisions to page individual decisions newest first, or view=refusals for counts by UTC day and reason across the selected range. Both accept user, team, model, server, tool, outcome, reason and time filters. From and until are Unix seconds, start inclusive and end exclusive. Use request_id alone for a trail with retained charges. The original user or team lookup without filters pages whole requests."
       }
     },
     "/api/v1/tool-reviews": {
@@ -3030,6 +3212,46 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "actor_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "person",
+                "agent",
+                "source",
+                "settings"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Inclusive start in Unix seconds."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Exclusive end in Unix seconds."
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The exact action, such as user.block."
           }
         ]
       }
@@ -5757,6 +5979,10 @@
           "blocked": {
             "type": "boolean",
             "description": "Users and teams only."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Block status version for users and teams."
           }
         }
       },
@@ -6140,6 +6366,14 @@
               "object",
               "null"
             ]
+          },
+          "first_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When this definition was first seen, if recorded."
           }
         }
       },

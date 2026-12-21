@@ -1253,6 +1253,7 @@ async fn asset(Path(name): Path<String>) -> Response {
         "icons.js" => ("text/javascript", include_bytes!("ui/icons.js")),
         "seal-dark.svg" => ("image/svg+xml", include_bytes!("ui/seal-dark.svg")),
         "seal.svg" => ("image/svg+xml", include_bytes!("ui/seal.svg")),
+        "operations.js" => ("text/javascript", include_bytes!("ui/operations.js")),
         "accounts.js" => ("text/javascript", include_bytes!("ui/accounts.js")),
         "catalog.js" => ("text/javascript", include_bytes!("ui/catalog.js")),
         _ => return not_found().await,
@@ -1490,12 +1491,14 @@ async fn set_blocked(
     records: Records,
     id: &str,
     blocked: bool,
+    bytes: Bytes,
 ) -> Response {
+    let read: registry::Version = answer!(body(&bytes));
     let id = answer!(store::checked_id(id).map_err(failed));
     change(state, actor, async |transaction| {
-        let changed = store::set_blocked(transaction, actor, records, id, blocked).await?;
+        let changed = store::set_blocked(transaction, actor, records, id, blocked, read.version).await?;
         Ok(Answer::ok(
-            json!({"id": id, "blocked": blocked, "changed": changed}),
+            json!({"id": id, "blocked": blocked, "changed": changed, "version": read.version + i64::from(changed)}),
         ))
     })
     .await
@@ -1513,16 +1516,18 @@ async fn block_user(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Users, &id, true).await
+    set_blocked(&state, &actor, Records::Users, &id, true, bytes).await
 }
 
 async fn unblock_user(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Users, &id, false).await
+    set_blocked(&state, &actor, Records::Users, &id, false, bytes).await
 }
 
 async fn list_teams(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -1537,16 +1542,18 @@ async fn block_team(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Teams, &id, true).await
+    set_blocked(&state, &actor, Records::Teams, &id, true, bytes).await
 }
 
 async fn unblock_team(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Teams, &id, false).await
+    set_blocked(&state, &actor, Records::Teams, &id, false, bytes).await
 }
 
 async fn list_organizations(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -1926,7 +1933,21 @@ async fn decisions(
 ) -> Response {
     let parameters = answer!(query(
         raw,
-        &["request_id", "user", "team", "before", "limit"]
+        &[
+            "request_id",
+            "user",
+            "team",
+            "before",
+            "limit",
+            "view",
+            "model",
+            "server",
+            "tool",
+            "outcome",
+            "reason",
+            "from",
+            "until"
+        ]
     ));
     if let Some(request_id) = parameters.get("request_id") {
         if parameters.len() > 1 {
@@ -1956,15 +1977,54 @@ async fn decisions(
             {
                 outside_teams()
             }
+            Ok(items) if !items.is_empty() => {
+                let charges = answer!(
+                    store::request_charges(&state.pool, request_id, scope_teams(&scope))
+                        .await
+                        .map_err(failed)
+                );
+                let mut answer = json!({"items":items});
+                if !charges.is_empty() {
+                    answer["charges"] = charges.into();
+                }
+                ok(answer)
+            }
             Ok(items) => ok(json!({"items": items})),
             Err(error) => failed(error),
         };
     }
-    let caller = answer!(caller_of(&parameters));
     answer!(check_user(&state, &scope, parameters.get("user").map(String::as_str)).await);
-    let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
+    if parameters
+        .keys()
+        .any(|key| !matches!(key.as_str(), "user" | "team" | "before" | "limit"))
+    {
+        if parameters
+            .get("team")
+            .is_some_and(|team| !scope.covers(team))
+        {
+            return outside_teams();
+        }
+        let from = answer!(number(&parameters, "from"));
+        let until = answer!(number(&parameters, "until"));
+        return match store::search_decisions(
+            &state.pool,
+            &parameters,
+            scope_teams(&scope),
+            from,
+            until,
+            before,
+            limit,
+        )
+        .await
+        {
+            Ok(answer) => ok(answer),
+            Err(error) => failed(error),
+        };
+    }
+    let caller = answer!(caller_of(&parameters));
+    let teams = answer!(caller_teams(&scope, &caller));
     match store::decisions_of_caller(&state.pool, &caller, teams.as_deref(), before, limit).await {
         Ok(items) => ok(json!({"items": items})),
         Err(error) => failed(error),
@@ -2037,10 +2097,24 @@ async fn reject_tool(
 async fn changes(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
     let parameters = answer!(query(
         raw,
-        &["admin", "target_kind", "target_id", "before", "limit"]
+        &[
+            "admin",
+            "actor_kind",
+            "action",
+            "from",
+            "until",
+            "target_kind",
+            "target_id",
+            "before",
+            "limit"
+        ]
     ));
     let filter = store::ChangeFilter {
         admin: parameters.get("admin").cloned(),
+        actor_kind: parameters.get("actor_kind").cloned(),
+        action: parameters.get("action").cloned(),
+        from: answer!(number(&parameters, "from")),
+        until: answer!(number(&parameters, "until")),
         target_kind: parameters.get("target_kind").cloned(),
         target_id: parameters.get("target_id").cloned(),
         before: answer!(number(&parameters, "before")),

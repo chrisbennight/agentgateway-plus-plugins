@@ -1137,7 +1137,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /overview` | `read` | How many users, teams, organizations, and budgets there are, and how many are blocked. |
 | `GET /users`, `/teams`, `/organizations` | `read` | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
 | `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | `read` | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
-| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
+| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Send `{"version": 1}` with the version read from the user or team. A stale version returns 409. A blocked one's next request is refused with 403. |
 | `GET /budgets` | `read` | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. A team lead sees its teams' budgets. |
 | `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
 | `GET /budgets/{id}` | `read` | One budget with its spending. |
@@ -1147,7 +1147,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /default-budgets`, `PATCH /default-budgets/{id}` | `manage_budgets` | Add or change one; records created from then on receive the defaults as they are then. |
 | `DELETE /default-budgets/{id}` | `remove_budgets` | Remove one; records created from then on no longer receive it. |
 | `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
-| `GET /decisions?request_id=` | `read` | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
+| `GET /decisions?request_id=` | `read` | All audit decisions for one request with retained charges and price versions. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
+| `GET /decisions?view=decisions` | `read` | Search decisions by `user`, `team`, `model`, `server`, `tool`, `outcome` (allowed or refused), `reason`, `from` (inclusive) and `until` (exclusive), in Unix seconds. Page with `before` and `limit`. Use `view=refusals` for totals by UTC day and reason. Team leads see their teams only. |
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
@@ -1177,7 +1178,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `DELETE /role-mappings/{id}` | `manage_role_mappings` | Remove one. |
 | `GET /agents` | `read_access` | The agents that have signed in, with the permission sets granted to each (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). |
 | `PATCH /agents/{id}` | `manage_agents` | Replace an agent's permission sets: `{"version": 1, "permission_sets": ["read", "manage_budgets"]}`. A stale version is refused with 409, a set agents may not hold with 400. Applies from the agent's next request. |
-| `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
+| `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `actor_kind`, `action`, `target_kind`, `target_id`, `from` and `until` (Unix seconds). |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
 | `GET /spending/export` | `read_spending` | The same report as CSV, up to 100,000 rows at once (422 beyond). For a larger report export each page using the same `limit` and `after` as that page. |
@@ -1190,7 +1191,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
-Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
+A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
 
 **Changes are safe to repeat.** Every change accepts an `Idempotency-Key` header: any text the
 client chooses (1 to 255 printable ASCII characters without spaces), the same for every attempt
@@ -1282,6 +1283,13 @@ from this address. Sign out ends the session at both instances.
   models visible to the model listing policy with current route prices. Supply the same
   team, organization and policy role claims on the dashboard ID token as on model access
   tokens. An identity provider that omits those claims cannot show the same policy view.
+- Audit log searches decisions, counts refusals by day and opens a request's checks in
+  order. Times are UTC. Team leads see only their own teams.
+- Administrators and viewers can inspect the change history, tool definitions, access and
+  health. Administrators can approve or reject a pending definition, add or remove a role
+  mapping and change an agent's permission sets. Treat tool definitions as untrusted text.
+- System health shows the companion instances, report delays, reconciliation results,
+  spending rollup lag and job status. A missing comparison does not confirm delivery.
 
 ### Spending
 

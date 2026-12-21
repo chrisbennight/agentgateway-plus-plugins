@@ -34,6 +34,7 @@ mod mcp;
 #[allow(dead_code)]
 #[path = "../behaviour/mcp_client.rs"]
 mod mcp_client;
+mod operations_ui;
 #[allow(dead_code)]
 #[path = "../companion/policy.rs"]
 mod policy;
