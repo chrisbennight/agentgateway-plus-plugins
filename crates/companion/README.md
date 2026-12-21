@@ -41,9 +41,8 @@ audit_writers = 4             # optional; must be smaller than pool_size
 startup_wait_seconds = 60     # optional: how long to wait for Postgres at startup
 charge_pool_size = 4          # optional: connections of their own for charging cost reports
 
-# Each server group and the models it serves, read again when this file changes (see "Model
-# groups" below). A model
-# belongs to at most one group. Group names become the value of the x-agw-plus-model-group header,
+# Each server group and the models it serves, imported once at the first start, with every
+# model pending approval (see "Model groups" below). A model belongs to at most one group. Group names become the value of the x-agw-plus-model-group header,
 # so they are printable ASCII without spaces. Neither group nor model names may hold control
 # characters, quotes, or backslashes.
 [model_groups]
@@ -157,7 +156,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model in no group gets 404. Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires a model in a group that is the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -171,13 +170,42 @@ service's own stages to break each one.
 
 ### Model groups
 
-Which server group serves each model comes from the settings file's `[model_groups]`
-([`src/groups.rs`](src/groups.rs)). Each instance reads the file again every second; when it
-has changed, its new groups route requests within about a second, with no restart. An edit that
-is not valid is logged as an error and the groups in use stay. Write the file in place, as for
-agentgateway's file (see [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
-A group's name is the value of the group header its agentgateway route matches, so a new group
-also needs its route in agentgateway's configuration, which agentgateway reloads while running.
+Which server group serves each model is the **model registry**: model groups, models, and
+provider routes in the database (`model_groups`, `models`, `provider_routes`), changed through
+the [admin API](#the-admin-interface). Each instance holds the models in memory
+([`src/groups.rs`](src/groups.rs)) and reads them again whenever the registry's data revision
+moves, so a change at any instance applies at every instance within about a second, with no
+restart.
+
+- **A model is served only once approved.** A model has a status: `pending` (proposed, waiting
+  for an admin), `approved`, or `disabled`. The gateway check refuses a model the registry lacks
+  with 403 `model_not_registered`, a pending one with 403 `model_pending_approval`, and a
+  disabled one with 403 `model_disabled`; each refusal is recorded with the model. Approving a
+  model (`POST /api/v1/models/{name}/approve`) makes it routable: when its group's route and
+  providers already exist in agentgateway's configuration, which pass the model name through,
+  nothing there changes. Only the `approve_models` permission approves or disables a model.
+- **Groups.** A group's name is the value of the group header its agentgateway route matches, so
+  a new group also needs its route in agentgateway's configuration, which agentgateway reloads
+  while running. A group with models cannot be removed.
+- **Provider routes** say which server label (`context: {server: <label>}` of a provider in
+  agentgateway's configuration) serves a model, with its upstream provider (such as `openai`,
+  `anthropic`, `openrouter`, or `custom`) and the model's name there. A model has at most one
+  route per label. Routes do not decide what is served; a server check for a label with no route
+  is allowed.
+- **Drift.** `GET /api/v1/unregistered-models` lists the models callers asked for in the last 30
+  days that the registry lacks, with how often and when last, and `GET /api/v1/unrouted-labels`
+  the server labels allowed at a server check in the last 30 days for a model they have no route
+  for. Both read the audit log through partial indexes built after startup (see
+  [Database migrations](#database-migrations)); until they are built the lists are slower. Model names in the first
+  list are what callers sent: untrusted text.
+
+**A new deployment.** At the first start, the settings file's `[model_groups]` are imported
+once: each group, and each of its models pending approval, recorded in the change history as
+made by the settings. An admin then approves each model before it is served (`GET
+/api/v1/models?status=pending` lists them). Later starts, and the other instances starting at the
+same time, import nothing; edit the registry through the admin API instead. The settings file
+names no server labels, so provider routes are added through the API. The registry holds at most
+1,000 models.
 
 **Upgrading to this version.** Do it in this order:
 
@@ -389,8 +417,8 @@ SELECT model, allowed, policy_reason FROM audit_log
 WHERE request_id = $1 AND point = 'list' ORDER BY model;
 ```
 
-The policy service accepts at most 1,000 questions in one request, so the model groups may list
-at most 1,000 models in all. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
+The model list shows approved models only. The policy service accepts at most 1,000 questions
+in one request, so the registry holds at most 1,000 models. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
 1,000 models): the policy service's largest decision is about 9 KiB, and an ordinary one about
 150 bytes; a larger answer refuses the list with 503. With the allow-signed-in policy, every
 model is listed.
@@ -689,7 +717,8 @@ first.
 ## Data held in memory
 
 Each instance holds some data in memory so that checks never wait for the database for it: the
-models refused for having no price. The `data_revisions` table has one row per area of such
+model registry's models, with their groups and status, and the models refused for having no
+price. The `data_revisions` table has one row per area of such
 data, with a number that every transaction changing the area raises. Every instance reads that
 table every half second (one small query) and reads an area again when its number has moved, so
 a change made through any instance applies at every instance within about a second, with no
@@ -795,6 +824,17 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
 | `GET /unpriced-models` | `read` | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
 | `POST /unpriced-models/{model}/lift` | `lift_price_refusals` | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
+| `GET /model-groups` | `read` | Every model group, with its description and version. |
+| `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
+| `PATCH /model-groups/{name}`, `DELETE /model-groups/{name}?version=1` | `manage_models` | Change a group's description (`{"version": 1, "description": "..."}`), or remove a group with no models. |
+| `GET /models` | `read` | Models with their status, group, expected usage kinds, who proposed them, and their provider routes, by name; filter by `status`, page with `after` and `limit`. |
+| `GET /models/{name}` | `read` | One model. Names are percent-encoded (`/` as `%2F`). |
+| `POST /models` | `manage_models` | Propose a model in an existing group: `{"name": "model-c", "group": "group-a", "usage_kinds": ["input_text", "output"]}`. It is refused at the gateway until approved. |
+| `PATCH /models/{name}` | `manage_models` | Move a model to another group, or change its usage kinds: `{"version": 2, "group": "group-b"}`. |
+| `POST /models/{name}/approve`, `/disable` | `approve_models` | Approve a model, so every instance serves it within about a second, or disable it: `{"version": 1}`. |
+| `POST /models/{name}/routes` | `manage_models` | Add a provider route: `{"server_label": "general-primary", "upstream_provider": "openai", "upstream_model": "gpt-4o"}` (the upstream model defaults to the model's name). |
+| `DELETE /provider-routes/{id}?version=1` | `manage_models` | Remove a provider route. |
+| `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `POST /import` | `manage_budgets` | Import a budget file (see below). |
@@ -812,7 +852,8 @@ stores nothing, so its repeat is decided again. Keys belong to whoever sent them
 24 hours (`idempotency_keys`); an expired key is deleted when its sender next makes a change
 with a key.
 
-A budget or default budget answer includes its `version`, which counts its changes.
+A budget, default budget, model group, model, or provider route answer includes its `version`,
+which counts its changes.
 A change or removal must give the version it read, and is refused with 409 (with the target as it
 is now) if it has changed since, so each change record says exactly what it replaced.
 
@@ -1223,8 +1264,9 @@ core at 64 concurrent requests.
 file for the first working slice, matching the other examples: the `general` group with the chat
 model `general-chat` and the embedding model `general-embed`, the `premium` group with the chat
 model `frontier-large`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
-groups of [`examples/agentgateway`](../../examples/agentgateway/README.md); a model in none of them
-gets 404), the Cedar policy service at `cedar-pdp:8180` loaded with
+groups of [`examples/agentgateway`](../../examples/agentgateway/README.md), imported at the first
+start with every model pending until an admin approves it; a model in none of them gets 403), the
+Cedar policy service at `cedar-pdp:8180` loaded with
 [`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. Its
 `budgets.initial` gives the `ml-platform` team (alice and bob in
 [`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day, in UTC; it is added at the

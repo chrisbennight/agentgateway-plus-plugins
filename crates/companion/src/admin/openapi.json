@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant a role (see `sign_in.admin_claims`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals apply at every instance within about a second. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant a role (see `sign_in.admin_claims`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals and changes to the model registry apply at every instance within about a second. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -1811,6 +1811,885 @@
         ]
       }
     },
+    "/api/v1/model-groups": {
+      "get": {
+        "summary": "Every model group",
+        "operationId": "list_model_groups",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The groups, sorted by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelGroup"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a model group. Its name is the group header value one agentgateway route matches, so the group also needs that route in agentgateway's configuration",
+        "operationId": "create_model_group",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The group as written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewModelGroup"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/model-groups/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The group's name, percent-encoded (a `/` is written `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "patch": {
+        "summary": "Change a model group's description, if it is still at the version read",
+        "operationId": "change_model_group",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The group as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelGroupChange"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Remove a model group that has no models, if it is still at the version read",
+        "operationId": "remove_model_group",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "description": "The version as read.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/models": {
+      "get": {
+        "summary": "Models in the registry, sorted by name, with their provider routes",
+        "operationId": "list_models",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of models.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "next_after"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Model"
+                      }
+                    },
+                    "next_after": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Pass as `after` for the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only models with this status.",
+            "schema": {
+              "enum": [
+                "pending",
+                "approved",
+                "disabled"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Only models whose name sorts after this one, for the next page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Propose a model in an existing group. It is refused at the gateway, with reason `model_pending_approval`, until an admin approves it",
+        "operationId": "propose_model",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The model as written, pending approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewModel"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/models/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The model's name, percent-encoded (a `/` is written `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "One model with its provider routes",
+        "operationId": "show_model",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Change a model's group or expected usage kinds, if it is still at the version read. Moving a model to another group applies at every instance within about a second",
+        "operationId": "change_model",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The model as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelChange"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/models/{name}/approve": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The model's name, percent-encoded (a `/` is written `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Approve a model, if it is still at the version read: every instance serves it within about a second, with no change to agentgateway's configuration when its group's route already exists",
+        "operationId": "approve_model",
+        "x-permission": "approve_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The model as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/models/{name}/disable": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The model's name, percent-encoded (a `/` is written `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Disable a model, if it is still at the version read: every instance refuses it, with reason `model_disabled`, within about a second",
+        "operationId": "disable_model",
+        "x-permission": "approve_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The model as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/models/{name}/routes": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The model's name, percent-encoded (a `/` is written `%2F`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Add a provider route to a model: which server label of agentgateway's configuration serves it, and as which upstream model",
+        "operationId": "add_provider_route",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The route as written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderRoute"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProviderRoute"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/provider-routes/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "Remove a provider route, if it is still at the version read",
+        "operationId": "remove_provider_route",
+        "x-permission": "manage_models",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "description": "The version as read.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/unregistered-models": {
+      "get": {
+        "summary": "Models callers asked for in the last 30 days that the registry lacks, most recently asked for first. Names are what callers sent: untrusted text",
+        "operationId": "list_unregistered_models",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The models.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "days"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UnregisteredModel"
+                      }
+                    },
+                    "days": {
+                      "type": "integer",
+                      "description": "How many days back the list looks: 30."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/unrouted-labels": {
+      "get": {
+        "summary": "Server labels allowed at a server check in the last 30 days for a model they have no provider route for, most recently seen first",
+        "operationId": "list_unrouted_labels",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The labels.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "days"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UnroutedLabel"
+                      }
+                    },
+                    "days": {
+                      "type": "integer",
+                      "description": "How many days back the list looks: 30."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
     "/api/v1/changes": {
       "get": {
         "summary": "The record of admin changes, newest first",
@@ -2389,7 +3268,8 @@
             "type": "string",
             "examples": [
               "budget.change",
-              "user.create"
+              "user.create",
+              "model.approve"
             ]
           },
           "target_kind": {
@@ -2400,7 +3280,10 @@
               "team",
               "organization",
               "mcp_tool",
-              "unpriced_model"
+              "unpriced_model",
+              "model",
+              "model_group",
+              "provider_route"
             ]
           },
           "target_id": {
@@ -2419,7 +3302,7 @@
               "source",
               "settings"
             ],
-            "description": "What kind of actor made the change. Changes through the admin API are made by a person."
+            "description": "What kind of actor made the change. Changes through the admin API are made by a person; the models imported from the settings file at the first start, by the settings."
           },
           "interface": {
             "enum": [
@@ -2633,6 +3516,293 @@
                 ]
               }
             }
+          }
+        }
+      },
+      "ModelGroup": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "version"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The group header value one agentgateway route matches."
+          },
+          "description": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Only in a change's answer: whether anything changed."
+          }
+        }
+      },
+      "NewModelGroup": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!-~]+$",
+            "description": "Printable ASCII without spaces, quotes, or backslashes."
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        }
+      },
+      "ModelGroupChange": {
+        "type": "object",
+        "required": [
+          "version",
+          "description"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The version as read."
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "name",
+          "group",
+          "status",
+          "usage_kinds",
+          "proposed_by",
+          "version",
+          "routes"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name callers use."
+          },
+          "group": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "approved",
+              "disabled"
+            ],
+            "description": "Only approved models are served and listed to callers."
+          },
+          "usage_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
+            },
+            "maxItems": 32,
+            "description": "The usage kinds the model is expected to report, such as `input_text`, `output` or `images`; stored sorted, without repeats."
+          },
+          "proposed_by": {
+            "type": "string",
+            "description": "`issuer#subject` of whoever proposed it, or `settings` for a model imported from the settings file."
+          },
+          "version": {
+            "type": "integer"
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderRoute"
+            }
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Only in a change's answer: whether anything changed."
+          }
+        }
+      },
+      "NewModel": {
+        "type": "object",
+        "required": [
+          "name",
+          "group"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Without control characters, quotes, or backslashes."
+          },
+          "group": {
+            "type": "string",
+            "description": "An existing group."
+          },
+          "usage_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
+            },
+            "maxItems": 32,
+            "description": "The usage kinds the model is expected to report, such as `input_text`, `output` or `images`; stored sorted, without repeats."
+          }
+        }
+      },
+      "ModelChange": {
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The version as read."
+          },
+          "group": {
+            "type": "string",
+            "description": "An existing group to move the model to."
+          },
+          "usage_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
+            },
+            "maxItems": 32,
+            "description": "The usage kinds the model is expected to report, such as `input_text`, `output` or `images`; stored sorted, without repeats."
+          }
+        }
+      },
+      "VersionRead": {
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The version as read."
+          }
+        }
+      },
+      "ProviderRoute": {
+        "type": "object",
+        "required": [
+          "id",
+          "server_label",
+          "upstream_provider",
+          "upstream_model",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string",
+            "description": "In a route's own answer: the model it serves."
+          },
+          "server_label": {
+            "type": "string",
+            "description": "The server label a provider in agentgateway's configuration passes to its server check."
+          },
+          "upstream_provider": {
+            "type": "string",
+            "examples": [
+              "openai",
+              "anthropic",
+              "openrouter",
+              "custom"
+            ]
+          },
+          "upstream_model": {
+            "type": "string",
+            "description": "The model's name at the upstream provider."
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "NewProviderRoute": {
+        "type": "object",
+        "required": [
+          "server_label",
+          "upstream_provider"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "server_label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "upstream_provider": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "upstream_model": {
+            "type": "string",
+            "description": "The model's name at the upstream provider; the model's own name when left out."
+          }
+        }
+      },
+      "UnregisteredModel": {
+        "type": "object",
+        "required": [
+          "model",
+          "requests",
+          "last_seen"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The name callers sent: untrusted text."
+          },
+          "requests": {
+            "type": "integer",
+            "description": "How many requests were refused for it."
+          },
+          "last_seen": {
+            "type": "string"
+          }
+        }
+      },
+      "UnroutedLabel": {
+        "type": "object",
+        "required": [
+          "server_label",
+          "model",
+          "last_seen"
+        ],
+        "properties": {
+          "server_label": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": "string"
           }
         }
       }

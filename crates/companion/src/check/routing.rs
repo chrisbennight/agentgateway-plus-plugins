@@ -3,9 +3,11 @@
 //! The service owns the mapping from model to server group. The group header must only ever
 //! come from the gateway check, because the group routes match any path under `/v1/` or `/v2/`:
 //!
-//! - A request that names a model in a group is allowed with the group header, replacing any
+//! - A request that names an approved model is allowed with its group's header, replacing any
 //!   value the caller sent.
-//! - A request that names a model in no group is refused, whatever header it carries.
+//! - A request that names a model the registry lacks, or one pending approval or disabled, is
+//!   refused with 403 and a reason the caller can read (`model_not_registered`,
+//!   `model_pending_approval`, `model_disabled`), whatever header it carries.
 //! - A request to one of [`PATHS_WITHOUT_A_MODEL`] is allowed, whatever model its body names,
 //!   with the group header removed, so only those paths' exact routes can match, and with a new
 //!   request id, by which the model list finds the caller. Any other request that names no model
@@ -26,7 +28,7 @@
 //!   A server that accepted the switch would turn the connection into a tunnel whose later traffic
 //!   no check sees and nothing charges.
 //!
-//! The mapping is the model groups held in memory (see [`crate::groups`]), which follow the
+//! The mapping is the model registry held in memory (see [`crate::groups`]), which follows the
 //! database while the service runs.
 //!
 //! KServe names the model in the path, not the body, and binary tensor bodies have no model
@@ -41,7 +43,7 @@ use crate::check::input::CheckInput;
 use crate::check::pipeline::Refusal;
 use crate::check::policy::action_for_path;
 use crate::config::MAX_NAME_BYTES;
-use crate::groups::ModelGroups;
+use crate::groups::{ModelGroups, Status};
 
 /// The exact paths a request may use without naming a model: the model lists and KServe's
 /// server-level health and metadata paths. Each has an exact-path route to this service.
@@ -56,6 +58,11 @@ pub const PATHS_WITHOUT_A_MODEL: [&str; 5] = [
 /// KServe paths that name a model: `/v2/models/{name}` and everything under it.
 const KSERVE_MODEL_PREFIX: &str = "/v2/models/";
 
+/// The reason the audit log records for a refused model the registry lacks. The list of models
+/// callers asked for that are not registered finds the refusals by it, through an index whose
+/// condition names it (see [`crate::migrations::INDEXES`]), so it must never change.
+pub const NOT_REGISTERED_REASON: &str = "the model is not registered";
+
 /// Where a request goes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -66,6 +73,13 @@ pub enum Route {
     },
     /// A path that needs no model.
     WithoutModel,
+    /// Refused for its model, which the audit record names: one the registry lacks (no group),
+    /// or one pending approval or disabled.
+    RefuseModel {
+        model: String,
+        group: Option<String>,
+        refusal: Refusal,
+    },
     Refuse(Refusal),
 }
 
@@ -190,17 +204,47 @@ impl ModelRouting {
         if let Some(refusal) = invalid_model(model) {
             return Route::Refuse(refusal);
         }
-        match self.groups.current().group_of(model) {
-            Some(group) => Route::Group {
-                model: model.to_owned(),
-                group: group.to_owned(),
-            },
-            None => Route::Refuse(Refusal::new(
-                404,
-                "model_not_found",
-                "No server group serves this model.",
-                "no server group serves the model",
-            )),
+        let groups = self.groups.current();
+        let (group, refusal) = match groups.lookup(model) {
+            Some((group, Status::Approved)) => {
+                return Route::Group {
+                    model: model.to_owned(),
+                    group: group.to_owned(),
+                };
+            }
+            Some((group, Status::Pending)) => (
+                Some(group),
+                Refusal::new(
+                    403,
+                    "model_pending_approval",
+                    "This model is waiting for an administrator's approval.",
+                    "the model is pending approval",
+                ),
+            ),
+            Some((group, Status::Disabled)) => (
+                Some(group),
+                Refusal::new(
+                    403,
+                    "model_disabled",
+                    "This model has been disabled by an administrator.",
+                    "the model is disabled",
+                ),
+            ),
+            None => (
+                None,
+                Refusal::new(
+                    403,
+                    "model_not_registered",
+                    "This model is not registered with this gateway. Ask an administrator to \
+                     add it.",
+                    NOT_REGISTERED_REASON,
+                ),
+            ),
+        };
+        Route::RefuseModel {
+            model: model.to_owned(),
+            group: group.map(str::to_owned),
+            refusal,
         }
     }
 }
@@ -277,7 +321,7 @@ mod tests {
 
     fn status(route: Route) -> u16 {
         match route {
-            Route::Refuse(refusal) => refusal.status,
+            Route::Refuse(refusal) | Route::RefuseModel { refusal, .. } => refusal.status,
             other => panic!("not refused: {other:?}"),
         }
     }
@@ -285,7 +329,7 @@ mod tests {
     /// The status and error type of a refusal.
     fn refusal(route: Route) -> (u16, String) {
         match route {
-            Route::Refuse(refusal) => (
+            Route::Refuse(refusal) | Route::RefuseModel { refusal, .. } => (
                 refusal.status,
                 refusal.body["error"]["type"]
                     .as_str()
@@ -307,11 +351,74 @@ mod tests {
             group("model-a", "group-a")
         );
         assert_eq!(
-            status(gateway("/v1/chat/completions", Some("model-x"))),
-            404
+            refusal(gateway("/v1/chat/completions", Some("model-x"))),
+            (403, "model_not_registered".to_owned())
         );
         assert_eq!(status(gateway("/v1/chat/completions", Some(""))), 400);
         assert_eq!(status(gateway("/v1/chat/completions", Some("a\0b"))), 400);
+    }
+
+    /// A model the registry lacks, one pending approval and a disabled one are each refused with
+    /// their own reason, naming the model and, when it has one, its group.
+    #[test]
+    fn only_approved_models_are_routed() {
+        let routing = ModelRouting::live(Arc::new(ModelGroups::holding(
+            crate::groups::Groups::with_status([
+                ("ok".to_owned(), "g".to_owned(), Status::Approved),
+                ("waiting".to_owned(), "g".to_owned(), Status::Pending),
+                ("off".to_owned(), "h".to_owned(), Status::Disabled),
+            ]),
+        )));
+        let route = |model: &str| {
+            routing.route_gateway_check(&check(Point::Gateway, "/v1/chat/completions", Some(model)))
+        };
+        assert_eq!(route("ok"), group("ok", "g"));
+        for (model, group, kind, reason) in [
+            (
+                "unknown",
+                None,
+                "model_not_registered",
+                NOT_REGISTERED_REASON,
+            ),
+            (
+                "waiting",
+                Some("g"),
+                "model_pending_approval",
+                "the model is pending approval",
+            ),
+            ("off", Some("h"), "model_disabled", "the model is disabled"),
+        ] {
+            match route(model) {
+                Route::RefuseModel {
+                    model: refused,
+                    group: refused_group,
+                    refusal,
+                } => {
+                    assert_eq!(refused, model);
+                    assert_eq!(refused_group.as_deref(), group, "{model}");
+                    assert_eq!(refusal.status, 403, "{model}");
+                    assert_eq!(refusal.body["error"]["type"], kind, "{model}");
+                    assert_eq!(refusal.reason, reason, "{model}");
+                }
+                other => panic!("{model} not refused: {other:?}"),
+            }
+        }
+    }
+
+    /// The index the list of unregistered models reads names the refusal's recorded reason.
+    #[test]
+    fn the_unregistered_models_index_names_the_refusal_reason() {
+        let index = crate::migrations::INDEXES
+            .iter()
+            .find(|step| step.name == "audit_log_unregistered_models")
+            .expect("the index step");
+        assert!(
+            index
+                .on
+                .ends_with(&format!("reason = '{NOT_REGISTERED_REASON}'")),
+            "{}",
+            index.on
+        );
     }
 
     #[test]
@@ -442,7 +549,7 @@ mod tests {
                 "{path}"
             );
         }
-        assert_eq!(status(gateway("/v2/models/unknown/infer", None)), 404);
+        assert_eq!(status(gateway("/v2/models/unknown/infer", None)), 403);
         assert_eq!(
             refusal(gateway("/v2/repository/index", Some("model-a"))),
             unsupported()
@@ -474,7 +581,7 @@ mod tests {
         );
         assert_eq!(
             status(routing.route_server_check(&check(server(), "/v1/chat/completions", Some("x")))),
-            404
+            403
         );
     }
 

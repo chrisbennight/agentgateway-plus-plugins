@@ -84,7 +84,6 @@ impl Drop for Slice {
 
 impl Slice {
     async fn start() -> Self {
-        let database = Database::empty().await;
         let policy = PolicyService::start().await;
 
         // The example settings, with what only a test changes: free ports on all interfaces,
@@ -94,6 +93,17 @@ impl Slice {
             "../../../../examples/companion/companion.toml"
         ))
         .expect("the example settings are valid");
+        // The example's models, approved as an admin would before using them.
+        let models: Vec<(&str, &str)> = settings
+            .model_groups
+            .iter()
+            .flat_map(|(group, models)| {
+                models
+                    .iter()
+                    .map(move |model| (group.as_str(), model.as_str()))
+            })
+            .collect();
+        let database = Database::migrated_with_models(&models).await;
         settings.listen.checks = "0.0.0.0:0".parse().expect("address");
         settings.listen.cost_reports = "0.0.0.0:0".parse().expect("address");
         settings.listen.http = "0.0.0.0:0".parse().expect("address");

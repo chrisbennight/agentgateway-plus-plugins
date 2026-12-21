@@ -77,9 +77,11 @@ docker run --rm --network none \
 To confirm an edit is in use, send a request and check the cost it is charged, or agentgateway's
 access log.
 
-Model groups live in the companion's settings file (`examples/companion/companion.toml`); write it
-in place the same way, and every companion instance routes by the new groups within about a
-second, without a restart. A new group also needs its route in agentgateway's file. Refusals of
+Models and model groups live in the companion's database and are changed through its
+[admin API](../crates/companion/README.md#model-groups): a model approved there is routed by
+every companion instance within about a second, without a restart, and needs no change to
+agentgateway's file when its group already has a route there. A new group also needs its route in
+agentgateway's file. Refusals of
 models without a price are lifted through the
 [companion's admin interface](../crates/companion/README.md#the-admin-interface), also without a
 restart. To give a refused model a price, add it to `modelCatalog`, copy

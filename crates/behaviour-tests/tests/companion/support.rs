@@ -43,6 +43,9 @@ impl Database {
         .await;
         database.migrate().await;
         database
+            .register_approved(&[("group-a", "model-a"), ("group-k", "fraud-detector")])
+            .await;
+        database
     }
 
     /// Kills the database server and starts it again (see [`Postgres::restart_abruptly`]).
@@ -66,11 +69,43 @@ impl Database {
         }
     }
 
-    /// Starts a fresh Postgres with the companion service's migrations applied.
+    /// Starts a fresh Postgres with the companion service's migrations applied, and the models
+    /// of [`config`]'s groups registered and approved.
     pub async fn migrated() -> Self {
+        Self::migrated_with_models(&[("group-a", "model-a"), ("group-k", "fraud-detector")]).await
+    }
+
+    /// Starts a fresh Postgres with the companion service's migrations applied, and each
+    /// `(group, model)` of `models` registered and approved.
+    pub async fn migrated_with_models(models: &[(&str, &str)]) -> Self {
         let database = Self::empty().await;
         database.migrate().await;
+        database.register_approved(models).await;
         database
+    }
+
+    /// Registers each `(group, model)` as approved, as an admin would through the admin API,
+    /// before any instance starts. The settings file's import at the first start then leaves
+    /// them as they are.
+    pub async fn register_approved(&self, models: &[(&str, &str)]) {
+        let client = self.pool.get().await.expect("connection");
+        for (group, model) in models {
+            client
+                .execute(
+                    "INSERT INTO model_groups (name) VALUES ($1) ON CONFLICT DO NOTHING",
+                    &[group],
+                )
+                .await
+                .expect("group registered");
+            client
+                .execute(
+                    "INSERT INTO models (name, group_name, status, proposed_by)
+                     VALUES ($1, $2, 'approved', 'test')",
+                    &[model, group],
+                )
+                .await
+                .expect("model registered");
+        }
     }
 
     async fn migrate(&self) {

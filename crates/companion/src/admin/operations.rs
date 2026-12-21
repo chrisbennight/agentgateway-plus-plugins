@@ -10,7 +10,8 @@ use crate::config::AdminRole;
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals and the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry and
+    /// the change history.
     Read,
     /// Create, change, remove and import budgets and default budgets.
     ManageBudgets,
@@ -20,16 +21,23 @@ pub enum Permission {
     LiftPriceRefusals,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
+    /// Propose models, change them and their provider routes, and add, change and remove model
+    /// groups.
+    ManageModels,
+    /// Approve models so they are served, and disable them.
+    ApproveModels,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
         Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
+        Self::ManageModels,
+        Self::ApproveModels,
     ];
 
     /// The permission's name, as the OpenAPI document gives it in `x-permission`.
@@ -40,6 +48,8 @@ impl Permission {
             Self::BlockCallers => "block_callers",
             Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
+            Self::ManageModels => "manage_models",
+            Self::ApproveModels => "approve_models",
         }
     }
 }

@@ -27,9 +27,10 @@ audit_writers = 4
 charge_pool_size = 4
 
 # Two chat groups (one also serves embeddings) and one KServe group, named as in the agentgateway
-# example's routes. Every instance reads this file again when it changes, so an edit here routes
-# requests within a second, without a restart. A new group also needs its route in agentgateway's
-# configuration, which agentgateway reloads while running.
+# example's routes. They are imported once, at the first start, with every model pending until an
+# admin approves it through the admin API; after that the database holds them and this section is
+# not read again. A new group also needs its route in agentgateway's configuration, which
+# agentgateway reloads while running.
 [model_groups]
 general = ["general-chat", "general-embed"]
 premium = ["frontier-large"]

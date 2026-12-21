@@ -491,9 +491,10 @@ async fn agentgateway_calls_the_companion_at_both_check_points() {
     let (status, body) = setup.chat(MODEL, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["type"], "unauthenticated");
-    // A model in no group: refused with 404.
+    // A model the registry lacks: refused with 403 and a reason the caller can read.
     let (status, body) = setup.chat("model-without-a-group", Some(&token)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["type"], "model_not_registered");
     assert_eq!(setup.model_server.request_count(), 1);
     let records = setup.audit().await;
     assert_eq!(records.len(), 4);
@@ -506,10 +507,11 @@ async fn agentgateway_calls_the_companion_at_both_check_points() {
         ("gateway", false, 401)
     );
     assert_eq!(records[2].user, None);
-    assert_eq!((records[3].allowed, records[3].status), (false, 404));
+    assert_eq!((records[3].allowed, records[3].status), (false, 403));
     assert_eq!(
-        records[3].model, None,
-        "a model in no group is not recorded as routed"
+        records[3].model.as_deref(),
+        Some("model-without-a-group"),
+        "the model the registry lacks is recorded, for the list of unregistered models"
     );
 
     // A used-up budget: the server check refuses the attempt with 429 and a retry-after.

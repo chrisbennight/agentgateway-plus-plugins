@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,6 +147,33 @@ def remove_zero_budgets(erin, alice_id):
     return removed
 
 
+def approve_pending(erin):
+    """Approves every model still pending approval, as an admin does once on a new deployment.
+
+    The settings file's models are imported pending at the first start. After approving any, it
+    waits two seconds, in which every companion instance reads the approval. Returns how many it
+    approved.
+    """
+    status, answer = request("GET", f"{ADMIN}/api/v1/models?status=pending&limit=500", erin)
+    if status != 200:
+        raise StepFailed(f"listing the pending models: HTTP {status}, {answer}")
+    approved = 0
+    for model in answer["items"]:
+        name = urllib.parse.quote(model["name"], safe="")
+        status, answer = request(
+            "POST",
+            f"{ADMIN}/api/v1/models/{name}/approve",
+            erin,
+            {"version": model["version"]},
+        )
+        if status != 200:
+            raise StepFailed(f"approving {model['name']}: HTTP {status}, {answer}")
+        approved += 1
+    if approved:
+        time.sleep(2)
+    return approved
+
+
 def error_of(answer):
     """The `error` object of a refusal, or an empty one."""
     if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
@@ -162,6 +190,7 @@ def run():
     try:
         removed = remove_zero_budgets(erin, alice_id)
         print(f"  $0 budgets of alice left by an earlier run, removed: {removed}")
+        print(f"  models pending approval, approved: {approve_pending(erin)}")
         steps(alice, erin, alice_id)
     finally:
         # Remove the budget of step 6 also when a step fails, so the script can run again.
