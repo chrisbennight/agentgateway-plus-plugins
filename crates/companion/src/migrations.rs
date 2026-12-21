@@ -181,6 +181,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "report_counts_and_health",
         sql: include_str!("migrations/0028_report_counts_and_health.sql"),
     },
+    Migration {
+        version: 29,
+        name: "spend_rollups",
+        sql: include_str!("migrations/0029_spend_rollups.sql"),
+    },
 ];
 
 /// An index built after startup without blocking writes (see the module documentation).
@@ -224,6 +229,22 @@ pub const INDEXES: &[IndexStep] = &[
         version: 22,
         name: "audit_log_server_labels",
         on: "audit_log (server_label, model, recorded_at) WHERE point = 'server'",
+    },
+    // Charges may already be arriving when spending reports are first enabled.
+    IndexStep {
+        version: 30,
+        name: "charges_by_start",
+        on: "charges (started_at)",
+    },
+    IndexStep {
+        version: 31,
+        name: "charges_by_team",
+        on: "charges (team_id, started_at)",
+    },
+    IndexStep {
+        version: 32,
+        name: "charges_by_user",
+        on: "charges (user_id, started_at)",
     },
 ];
 

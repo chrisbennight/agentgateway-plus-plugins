@@ -748,17 +748,21 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
          </form>",
         csrf = escaped(&session.csrf_token)
     );
-    let shown = match state.verifier.admin_with(
-        session.admin.clone(),
-        &session.claims,
-        super::operations::Permission::Read,
-    ) {
+    let shown = match state
+        .verifier
+        .person(session.admin.clone(), &session.claims)
+    {
         Ok(admin) => (
             StatusCode::OK,
             format!(
                 "Signed in as {} ({}).",
                 admin.id,
-                super::role_name(admin.role)
+                admin
+                    .roles
+                    .iter()
+                    .map(|role| role.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ),
         Err(Refused::Unavailable) => return starting_page(sign_in),

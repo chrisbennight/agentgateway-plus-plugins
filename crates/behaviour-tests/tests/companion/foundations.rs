@@ -70,6 +70,11 @@ impl Instance {
             self.started.admin.expect("an admin interface").port()
         )
     }
+
+    /// The port of this instance's usage report receiver.
+    pub(crate) fn cost_reports_port(&self) -> u16 {
+        self.started.cost_reports.port()
+    }
 }
 
 /// Two instances with an admin interface, and the identity provider of their admins.

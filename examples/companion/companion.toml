@@ -152,3 +152,33 @@ claim = "roles"
 value = "gateway-agent"
 role = "agent"
 
+
+# The roles scoped to teams or to the person. A team lead reads the spending, budgets, requests
+# and refusals of the teams named here or in its token's `team` claim; a finance viewer reads
+# spending and prices of everyone; a developer reads only their own usage. Uncomment to use
+# them; after the first start, change role mappings through /api/v1/role-mappings instead.
+# [[sign_in.admin_claims]]
+# issuer = "http://keycloak:8080/realms/agw-plus"
+# claim = "roles"
+# value = "gateway-team-lead"
+# role = "team_lead"
+# team_claim = "team"            # or: teams = ["ml-platform"]
+#
+# [[sign_in.admin_claims]]
+# issuer = "http://keycloak:8080/realms/agw-plus"
+# claim = "roles"
+# value = "gateway-finance"
+# role = "finance_viewer"
+#
+# [[sign_in.admin_claims]]
+# issuer = "http://keycloak:8080/realms/agw-plus"
+# claim = "roles"
+# value = "gateway-developer"
+# role = "developer"
+
+# How long spending data is kept; these are the defaults.
+# [retention]
+# detail_days = 7
+# daily_months = 14
+# weekly_months = 27
+# monthly_months = 38

@@ -1072,6 +1072,7 @@ async fn live_voice_charges_each_response_and_stops_at_the_team_budget() {
          JOIN audit_log a ON a.request_id = split_part(c.request_id, ':', 1)
          WHERE a.point='server' AND a.allowed AND a.action='realtime'
          AND a.server_label='realtime' AND c.price_version_id IS NOT NULL
+         AND c.team_id='ml-platform' AND c.model_group='general'
          ORDER BY c.cost_nanos",
             &[],
         )

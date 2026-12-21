@@ -734,7 +734,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // The admin history and lookup must agree with the decisions for the live calls.
     use companion::admin::store::{Caller, decisions_of_request, requests_of_caller};
     let pool = &slice.database.pool;
-    let history = requests_of_caller(pool, &Caller::User(dave_user), i64::MAX, 50)
+    let history = requests_of_caller(pool, &Caller::User(dave_user), None, i64::MAX, 50)
         .await
         .expect("MCP history");
     for allowed in [true, false] {

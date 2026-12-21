@@ -171,13 +171,15 @@ pub const BUDGET_READ: &str = concat!(
 );
 
 /// The admin interface's budget list: the budgets of owner kind `$1` (all kinds when empty) and
-/// owner `$2` (all owners when empty), with id above `$3`, at most `$9` of them, by id; each with
-/// its usage row for the current period (see `budgets_with_usage`).
+/// owner `$2` (all owners when empty), only of the teams `$10` when given, with id above `$3`, at
+/// most `$9` of them, by id; each with its usage row for the current period (see
+/// `budgets_with_usage`).
 pub const BUDGET_LIST: &str = concat!(
     budgets_with_usage!(),
     "
  WHERE ($1::text IS NULL OR b.owner_kind = $1::text)
    AND ($2::text IS NULL OR b.owner_id = $2::text)
+   AND ($10::text[] IS NULL OR (b.owner_kind = 'team' AND b.owner_id = ANY($10::text[])))
    AND b.id > $3::bigint
  ORDER BY b.id
  LIMIT $9::bigint"
@@ -680,6 +682,23 @@ pub async fn charge(
         .collect::<Result<_, _>>()?;
     outcome.duplicates += (pending.len() - inserted.len()) as u64;
     pending.retain(|request| inserted.contains(request.request_id));
+    // Ordinary charges inherit their reporting fields from the matching gateway decision
+    // on insert. Voice responses share the session's decision. Copy its fields before the
+    // transaction makes these charges visible to the roll-up worker.
+    for id in inserted.iter().filter(|id| id.contains(':')) {
+        let updated = transaction
+            .execute(
+                "UPDATE charges c SET user_id = a.user_id, team_id = a.team_id, org_id = a.org_id,
+                                  model = a.model, model_group = a.model_group
+             FROM audit_log a WHERE c.request_id = $1 AND a.request_id = split_part($1, ':', 1)
+               AND a.point = 'gateway' AND a.allowed AND a.action = 'realtime'",
+                &[id],
+            )
+            .await?;
+        if updated != 1 {
+            return Err("missing gateway approval for a live voice response".into());
+        }
+    }
     record_parts(&transaction, &pending).await?;
 
     let mut new_charges = Vec::with_capacity(pending.len());

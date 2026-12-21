@@ -3,14 +3,14 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, `read_access` and `read_health`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the admin role holds every permission; the viewer role every permission that only reads; all human roles have `read_identity`; the finance viewer `read_spending` and `read_prices`; the team lead `read` and `read_spending` over its teams only; the developer `read_own_usage`. A person holds every role their claims are granted. `read` includes the narrower reads. A permission held over a team lead's teams reaches only the operations marked `x-team-scoped`, which read only those teams and refuse with 403 a request naming another, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
       "get": {
         "summary": "Who is signed in, and with which role",
         "operationId": "show_me",
-        "x-permission": "read",
+        "x-permission": "read_identity",
         "security": [
           {
             "bearer": []
@@ -900,7 +900,9 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "x-team-scoped": true,
+        "description": "A team lead reads only the budgets of its teams; naming another owner kind or team is refused with 403."
       },
       "post": {
         "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead",
@@ -1448,7 +1450,9 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "x-team-scoped": true,
+        "description": "A team lead names one of its teams, or a user whose requests are listed only within its teams; another team is refused with 403."
       }
     },
     "/api/v1/decisions": {
@@ -1542,7 +1546,9 @@
               "type": "integer"
             }
           }
-        ]
+        ],
+        "x-team-scoped": true,
+        "description": "A team lead names one of its teams, or a user whose decisions are listed only within its teams; another team, or a request of another team, is refused with 403."
       }
     },
     "/api/v1/tool-reviews": {
@@ -1873,8 +1879,23 @@
                     "enum": [
                       "admin",
                       "viewer",
-                      "agent"
+                      "agent",
+                      "team_lead",
+                      "finance_viewer",
+                      "developer"
                     ]
+                  },
+                  "teams": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "description": "For a team lead: the teams it reads. A team lead mapping names either `teams` or `team_claim`."
+                  },
+                  "team_claim": {
+                    "type": "string",
+                    "description": "For a team lead: the claim of the person's token whose values (its text, or each entry of its list) are the teams it reads."
                   }
                 }
               }
@@ -3123,7 +3144,7 @@
       "get": {
         "summary": "The kinds of usage a price can have a rate for, each with its unit",
         "operationId": "list_rate_kinds",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -3173,7 +3194,7 @@
       "get": {
         "summary": "Every provider route with its price in effect at a time, now by default",
         "operationId": "list_prices",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -3276,7 +3297,7 @@
       "get": {
         "summary": "Price versions whose effective time has not come yet, soonest first",
         "operationId": "list_scheduled_prices",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -3337,7 +3358,7 @@
       "get": {
         "summary": "A provider route's price history: every version, with where each stands now",
         "operationId": "show_route_prices",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -3549,7 +3570,11 @@
                         "approve_prices",
                         "block_callers",
                         "review_tool_definitions",
-                        "set_prices"
+                        "set_prices",
+                        "read_spending",
+                        "read_prices",
+                        "read_own_usage",
+                        "read_identity"
                       ]
                     }
                   }
@@ -4028,7 +4053,7 @@
       "get": {
         "summary": "The trusted price sources, each with its settings and health: when it last succeeded and failed, and its last finished run",
         "operationId": "list_price_sources",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -4078,7 +4103,7 @@
       "get": {
         "summary": "The trusted price sources' runs, newest first",
         "operationId": "list_price_source_runs",
-        "x-permission": "read",
+        "x-permission": "read_prices",
         "security": [
           {
             "bearer": []
@@ -4215,6 +4240,1058 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ]
+      }
+    },
+    "/api/v1/spending": {
+      "get": {
+        "summary": "Spending by period and by user, team, organization, model, route or group, with the totals",
+        "operationId": "show_spending",
+        "x-permission": "read_spending",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendingReport"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The length of each period: `hour`, `day` (the default), `week` (starting Monday) or `month`, in the budgets' time zone. Hours are kept only for the request detail window.",
+            "schema": {
+              "enum": [
+                "hour",
+                "day",
+                "week",
+                "month"
+              ]
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "description": "Group by these, comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`. None: one row per period.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "usage",
+            "in": "query",
+            "required": false,
+            "description": "`true` to add each usage kind's priced and unpriced quantities.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Only this user, `issuer#subject`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team",
+            "in": "query",
+            "required": false,
+            "description": "Only this team. A team lead may name only its own teams.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "description": "Only this organization.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The `next_after` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "x-team-scoped": true,
+        "description": "Read from the roll-ups. A team lead's report holds only its teams; naming another team is refused with 403."
+      }
+    },
+    "/api/v1/spending/export": {
+      "get": {
+        "summary": "The same spending report as a CSV file, with the same totals",
+        "operationId": "export_spending",
+        "x-permission": "read_spending",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "This export exceeds 100,000 rows. Export each report page using its limit and after parameters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The length of each period: `hour`, `day` (the default), `week` (starting Monday) or `month`, in the budgets' time zone. Hours are kept only for the request detail window.",
+            "schema": {
+              "enum": [
+                "hour",
+                "day",
+                "week",
+                "month"
+              ]
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "description": "Group by these, comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`. None: one row per period.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "usage",
+            "in": "query",
+            "required": false,
+            "description": "`true` to add each usage kind's priced and unpriced quantities.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Only this user, `issuer#subject`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team",
+            "in": "query",
+            "required": false,
+            "description": "Only this team. A team lead may name only its own teams.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "description": "Only this organization.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The `next_after` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "x-team-scoped": true,
+        "description": "Read from the roll-ups. A team lead's report holds only its teams; naming another team is refused with 403."
+      }
+    },
+    "/api/v1/spending/requests": {
+      "get": {
+        "summary": "The charged requests behind a spending figure, newest first, within the request detail window",
+        "operationId": "list_spending_requests",
+        "x-permission": "read_spending",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The requests.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ChargedRequest"
+                      }
+                    },
+                    "next_before": {
+                      "description": "Pass as `before` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Requests started at or after this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Requests started before this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Only this user, `issuer#subject`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team",
+            "in": "query",
+            "required": false,
+            "description": "Only this team. A team lead may name only its own teams.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "description": "Only this organization.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The `next_before` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "missing",
+            "in": "query",
+            "required": false,
+            "description": "Only requests with no value for these dimensions, separated by commas.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-team-scoped": true,
+        "description": "A team lead lists only requests of its teams; naming another team is refused with 403."
+      }
+    },
+    "/api/v1/my/spending": {
+      "get": {
+        "summary": "The signed-in person's own spending by period",
+        "operationId": "show_my_spending",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendingReport"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The length of each period: `hour`, `day` (the default), `week` (starting Monday) or `month`, in the budgets' time zone. Hours are kept only for the request detail window.",
+            "schema": {
+              "enum": [
+                "hour",
+                "day",
+                "week",
+                "month"
+              ]
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "description": "Group by these, comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`. None: one row per period.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "usage",
+            "in": "query",
+            "required": false,
+            "description": "`true` to add each usage kind's priced and unpriced quantities.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The `next_after` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/my/spending/export": {
+      "get": {
+        "summary": "The signed-in person's own spending as a CSV file",
+        "operationId": "export_my_spending",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe.",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "This export exceeds 100,000 rows. Export each report page using its limit and after parameters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The length of each period: `hour`, `day` (the default), `week` (starting Monday) or `month`, in the budgets' time zone. Hours are kept only for the request detail window.",
+            "schema": {
+              "enum": [
+                "hour",
+                "day",
+                "week",
+                "month"
+              ]
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "description": "Group by these, comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`. None: one row per period.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "usage",
+            "in": "query",
+            "required": false,
+            "description": "`true` to add each usage kind's priced and unpriced quantities.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The `next_after` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/my/requests": {
+      "get": {
+        "summary": "The signed-in person's own latest requests, newest first, with their decisions and cost",
+        "operationId": "list_my_requests",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The requests.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Request"
+                      }
+                    },
+                    "next_before": {
+                      "description": "Pass as `before` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Only requests listed before this one (its `id`), for the next page.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/my/budgets": {
+      "get": {
+        "summary": "The signed-in person's own budgets with their spending in the current period",
+        "operationId": "list_my_budgets",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The budgets, by id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Budget"
+                      }
+                    },
+                    "next_after": {
+                      "description": "Pass as `after` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Only budgets with a larger id, for the next page.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/my/spending/requests": {
+      "get": {
+        "summary": "The signed-in person's own charged requests behind a spending figure",
+        "operationId": "list_my_spending_requests",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The requests.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ChargedRequest"
+                      }
+                    },
+                    "next_before": {
+                      "description": "Pass as `before` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Requests started at or after this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Requests started before this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The `next_before` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "missing",
+            "in": "query",
+            "required": false,
+            "description": "Only requests with no value for these dimensions, separated by commas.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "A team lead lists only requests of its teams; naming another team is refused with 403."
       }
     },
     "/api/v1/unpriced-usage": {
@@ -4460,8 +5537,12 @@
             "enum": [
               "admin",
               "viewer",
-              "agent"
-            ]
+              "agent",
+              "team_lead",
+              "finance_viewer",
+              "developer"
+            ],
+            "description": "The widest role held."
           },
           "permissions": {
             "type": "array",
@@ -4469,6 +5550,27 @@
               "type": "string"
             },
             "description": "For an agent: the permissions it holds now."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "admin",
+                "viewer",
+                "agent",
+                "team_lead",
+                "finance_viewer",
+                "developer"
+              ]
+            },
+            "description": "Every role held."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For a team lead: the teams it reads."
           }
         }
       },
@@ -5055,9 +6157,24 @@
             "enum": [
               "admin",
               "viewer",
-              "agent"
+              "agent",
+              "team_lead",
+              "finance_viewer",
+              "developer"
             ],
-            "description": "`agent` marks the token as an agent's: it holds the permission sets granted to it (`/agents`) instead of a role, even when another mapping matches too."
+            "description": "`agent` marks the token as an agent's: it holds the permission sets granted to it (`/agents`) instead of a role, even when another mapping matches too. A person holds every role their claims are granted: `team_lead` reads the spending, budgets, requests and refusals of its teams; `finance_viewer` reads spending, prices and exports; `developer` reads their own usage."
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "description": "For a team lead: the teams it reads. A team lead mapping names either `teams` or `team_claim`."
+          },
+          "team_claim": {
+            "type": "string",
+            "description": "For a team lead: the claim of the person's token whose values (its text, or each entry of its list) are the teams it reads."
           }
         }
       },
@@ -6345,6 +7462,210 @@
           }
         }
       },
+      "SpendingRow": {
+        "type": "object",
+        "required": [
+          "period_start",
+          "cost",
+          "cost_nanos",
+          "requests"
+        ],
+        "description": "The totals of one period and one combination of the dimensions in `by`, each of which is named as a field (`user`, `team`, `organization`, `model`, `route`, `group`), null where the requests had none.",
+        "properties": {
+          "period_start": {
+            "type": "string",
+            "description": "The start of the period, in RFC 3339 with the budgets' time zone's offset."
+          },
+          "cost": {
+            "type": "string",
+            "description": "US dollars, every digit."
+          },
+          "cost_nanos": {
+            "type": "integer",
+            "description": "The same cost in whole nano-dollars."
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "priced": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Quantity by usage kind, as exact decimal text. Only with `usage=true`."
+          },
+          "unpriced": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Quantity by usage kind, as exact decimal text. Only with `usage=true`."
+          }
+        },
+        "additionalProperties": true
+      },
+      "SpendingTotals": {
+        "type": "object",
+        "required": [
+          "cost",
+          "cost_nanos",
+          "requests"
+        ],
+        "description": "The totals of every row of the report, not only this page.",
+        "properties": {
+          "cost": {
+            "type": "string"
+          },
+          "cost_nanos": {
+            "type": "integer"
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "priced": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Quantity by usage kind, as exact decimal text. Only with `usage=true`."
+          },
+          "unpriced": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Quantity by usage kind, as exact decimal text. Only with `usage=true`."
+          }
+        }
+      },
+      "SpendingReport": {
+        "type": "object",
+        "required": [
+          "period",
+          "from",
+          "to",
+          "time_zone",
+          "by",
+          "items",
+          "totals"
+        ],
+        "properties": {
+          "period": {
+            "enum": [
+              "hour",
+              "day",
+              "week",
+              "month"
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "time_zone": {
+            "type": "string"
+          },
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpendingRow"
+            }
+          },
+          "totals": {
+            "$ref": "#/components/schemas/SpendingTotals"
+          },
+          "next_after": {
+            "description": "Pass as `after` to get the next page; null on the last page."
+          }
+        }
+      },
+      "ChargedRequest": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "served_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "price_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cost": {
+            "type": "string"
+          },
+          "cost_nanos": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "description": "Each priced part: part, quantity, rate, condition and amount, the numbers as exact decimal text.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "unpriced": {
+            "type": "array",
+            "description": "Each usage kind left unpriced: usage_kind, quantity and reason.",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
       "PriceSourceRun": {
         "type": "object",
         "required": [
@@ -6965,7 +8286,8 @@
           "instances",
           "up_within_seconds",
           "last_charged_at",
-          "price_sources"
+          "price_sources",
+          "rollup_lag_seconds"
         ],
         "properties": {
           "instances": {
@@ -7007,6 +8329,11 @@
                 }
               }
             }
+          },
+          "rollup_lag_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Age of the oldest charge waiting for spending totals, or zero when caught up."
           }
         }
       }

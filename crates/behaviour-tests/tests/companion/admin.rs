@@ -338,7 +338,10 @@ async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
     let me = admin
         .api(&admin_token, "GET", "/me", None, StatusCode::OK)
         .await;
-    assert_eq!(me, json!({"admin": admin.admin_id("ada"), "role": "admin"}));
+    assert_eq!(
+        me,
+        json!({"admin": admin.admin_id("ada"), "role": "admin", "roles": ["admin"]})
+    );
     let me = admin
         .api(&viewer_token, "GET", "/me", None, StatusCode::OK)
         .await;
