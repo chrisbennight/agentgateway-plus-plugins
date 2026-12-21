@@ -1,8 +1,9 @@
 //! The MCP interface for agents, with two companion instances sharing one Postgres and a fake
 //! identity provider: an agent signs in with a token a role mapping marks as an agent's, lists
 //! only the tools its permission sets allow, reads, makes a permitted change under its own
-//! identity, safe to repeat, and is refused everything else with a clear reason. The actions
-//! reserved for people are refused even when the data grants them. Every tool call is recorded.
+//! identity, safe to repeat, and is refused everything else with a clear reason. Granted every
+//! permission, it approves models and edits prices directly, and is still refused changing role
+//! mappings and agents' permissions, even when the data grants them. Every tool call is recorded.
 //! The end-to-end test with Keycloak's client credentials grant is in the Compose tests.
 
 use companion::admin::OPERATIONS;
@@ -213,7 +214,11 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         "forbidden",
     )
     .await;
-    assert!(message.contains("never available to agents"), "{message}");
+    assert!(message.contains("review_tool_definitions"), "{message}");
+    assert!(
+        message.contains("A platform admin can grant it"),
+        "{message}"
+    );
     let unknown = first.call_tool("drop_everything", json!({})).await;
     assert_eq!(unknown.error()["code"], -32602);
     let (status, body) = pair
@@ -237,7 +242,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
             "PATCH",
             &path,
             None,
-            Some(json!({"version": 1, "permission_sets": ["read", "review_tool_definitions"]})),
+            Some(json!({"version": 1, "permission_sets": ["read", "manage_agents"]})),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -388,27 +393,85 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         json!(["read", "manage_budgets", "manage_models"])
     );
 
-    // Reserved actions, and every permission outside the agent sets, are refused even when the
-    // data grants them.
-    pair.database
-        .execute(
-            "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions,
-                 manage_role_mappings, manage_agents, approve_models, read_access,
-                 remove_budgets, remove_models, lift_price_refusals}'",
+    // Granted every permission it may hold: it sees every tool but changing role mappings and
+    // agents' permissions, approves a model it proposed, and edits a price directly.
+    let every: Vec<&str> = Permission::AGENT_SETS
+        .iter()
+        .map(|permission| permission.name())
+        .collect();
+    let (status, body) = pair
+        .send(
+            0,
+            &admin,
+            "PATCH",
+            &path,
+            None,
+            Some(json!({"version": 2, "permission_sets": every})),
         )
         .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let listed = tool_names(&first.list_tools().await);
+    assert_eq!(listed, operations_needing(&Permission::AGENT_SETS));
+    for reserved in ["create_role_mapping", "remove_role_mapping", "change_agent"] {
+        assert!(!listed.iter().any(|name| name == reserved), "{reserved}");
+    }
+    let (is_error, proposed) = outcome(
+        &first
+            .call_tool(
+                "propose_model",
+                json!({"body": {"name": "agent-model", "group": "group-a"}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{proposed}");
+    assert_eq!(proposed["status"], "pending");
+    let (is_error, approved) = outcome(
+        &second
+            .call_tool(
+                "approve_model",
+                json!({"name": "agent-model", "body": {"version": proposed["version"]}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{approved}");
+    assert_eq!(approved["status"], "approved");
+    let (is_error, route) = outcome(
+        &first
+            .call_tool(
+                "add_provider_route",
+                json!({"name": "agent-model",
+                       "body": {"server_label": "agent-label", "upstream_provider": "custom"}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{route}");
+    let (is_error, price) = outcome(
+        &second
+            .call_tool(
+                "save_route_price",
+                json!({"id": route["id"],
+                       "body": {"rates": [{"kind": "input_text", "rate": "1.00"}]}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{price}");
+    assert_eq!(price["set_by"], agent_id);
+    assert_eq!(price["set_by_kind"], "agent");
+    assert_eq!(price["approved_by"], Value::Null);
+
+    // Changing role mappings and agents' permissions stay refused, also when the data grants
+    // them.
+    pair.database
+        .execute(
+            "UPDATE agents SET permission_sets = permission_sets
+                 || '{manage_role_mappings, manage_agents}'",
+        )
+        .await;
     assert_eq!(
-        listed,
-        operations_needing(&[Permission::Read, Permission::ManageBudgets])
+        tool_names(&first.list_tools().await),
+        operations_needing(&Permission::AGENT_SETS)
     );
     for (tool, arguments) in [
-        ("approve_tool_review", json!({"id": 1})),
-        ("reject_tool_review", json!({"id": 1})),
-        (
-            "approve_model",
-            json!({"name": "model-a", "body": {"version": 1}}),
-        ),
         (
             "create_role_mapping",
             json!({"body": {"issuer": pair.issuer.issuer(), "claim": "roles",
@@ -417,26 +480,12 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         ("remove_role_mapping", json!({"id": mapping["id"]})),
         (
             "change_agent",
-            json!({"id": recorded["id"], "body": {"version": 2, "permission_sets": ["read"]}}),
+            json!({"id": recorded["id"], "body": {"version": 3, "permission_sets": ["read"]}}),
         ),
     ] {
         let message = refused(&mut second, tool, arguments, "forbidden").await;
         assert!(
             message.contains("never available to agents"),
-            "{tool}: {message}"
-        );
-    }
-    for (tool, arguments) in [
-        ("list_role_mappings", json!({})),
-        ("list_agents", json!({})),
-        ("remove_budget", json!({"id": 1, "version": 1})),
-        ("import_budgets", json!({"body": {}})),
-        ("remove_provider_route", json!({"id": 1, "version": 1})),
-        ("lift_unpriced_model", json!({"model": "model-a"})),
-    ] {
-        let message = refused(&mut second, tool, arguments, "forbidden").await;
-        assert!(
-            message.contains("not among the permission sets agents may hold"),
             "{tool}: {message}"
         );
     }
@@ -447,7 +496,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
             "PATCH",
             &path,
             None,
-            Some(json!({"version": 2, "permission_sets": ["read"]})),
+            Some(json!({"version": 3, "permission_sets": ["read"]})),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

@@ -390,10 +390,13 @@ do, with the same permissions, refusals and history.
   | Manage models | Propose models, change groups | No |
   | Approve prices | Approve or reject others' price proposals | No |
   | Block callers | Block and unblock users and teams | No |
-  | Never available to agents | Approve MCP tool definitions; change role mappings or agent permissions | — |
+  | Any other permission (approve models, set prices directly, approve MCP tool definitions, ...) | As for people | No |
+  | Never available to agents | Change role mappings or agent permissions | — |
 
-  Approving tool definitions and granting permissions stay with people, so an agent can never
-  widen its own reach or approve the tools agents call.
+  A platform admin may grant an agent any permission but those two, so work an agent is trusted
+  with needs no human approval; changing access stays with people, so an agent can never widen
+  its own access. An agent with "set prices" edits prices directly; one without it proposes them,
+  and nobody approves their own proposal.
 - **AGT-5** Changes are safe to repeat and state the version they read, as in API-2.
 
 ## 4. The dashboard

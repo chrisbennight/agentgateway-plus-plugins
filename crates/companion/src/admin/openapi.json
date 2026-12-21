@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read` and `read_access`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`): `read`, `propose_prices`, `manage_budgets`, `manage_models`, `approve_prices` and `block_callers`. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals, role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read` and `read_access`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals, role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -2834,7 +2834,7 @@
         }
       ],
       "delete": {
-        "summary": "Remove a provider route, if it is still at the version read",
+        "summary": "Remove a provider route, if it is still at the version read and has no price versions; its price proposals go with it",
         "operationId": "remove_provider_route",
         "x-permission": "remove_models",
         "security": [
@@ -3099,7 +3099,8 @@
                 "model_group",
                 "provider_route",
                 "price_version",
-                "agent"
+                "agent",
+                "price_proposal"
               ]
             }
           },
@@ -3875,7 +3876,7 @@
         }
       ],
       "get": {
-        "summary": "A price proposal, with the price it is compared with and the difference rate by rate",
+        "summary": "A price proposal, with the route's price in effect now and the difference from it rate by rate",
         "operationId": "show_price_proposal",
         "x-permission": "read",
         "security": [
@@ -4139,7 +4140,7 @@
     },
     "/api/v1/price-proposal-imports": {
       "post": {
-        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entry for its upstream provider and upstream model in the deployment's own entries, if given, or else in the pinned agentgateway release's built-in list. Proposals from the built-in list are proposed by the list, so anyone else with `approve_prices` may approve them; those from the deployment's entries are proposed by the caller",
+        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one rate by rate as agentgateway does. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
         "operationId": "import_price_proposals",
         "x-permission": "propose_prices",
         "security": [
@@ -4599,7 +4600,8 @@
               "model_group",
               "provider_route",
               "price_version",
-              "agent"
+              "agent",
+              "price_proposal"
             ]
           },
           "target_id": {
@@ -5826,7 +5828,7 @@
       },
       "PriceProposalWithDifferences": {
         "type": "object",
-        "description": "A price proposal with the price it is compared with and the difference rate by rate.",
+        "description": "A price proposal with the route's price in effect now (`current`) and the difference from it rate by rate.",
         "required": [
           "id",
           "route_id",
@@ -5967,7 +5969,7 @@
                 "type": "null"
               }
             ],
-            "description": "The version the proposal is compared with (`based_on`), with where it stands now; null if the route had none."
+            "description": "The route's price in effect now, which the differences compare with; null if it has none. It may differ from `based_on` while that version is scheduled."
           },
           "differences": {
             "type": "array",
@@ -6072,7 +6074,7 @@
           "proposals": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 500,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "required": [

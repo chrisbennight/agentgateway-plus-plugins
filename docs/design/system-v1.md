@@ -320,11 +320,12 @@ Every operation declares one permission. Roles and agent permission sets are set
 | Developer | Read own usage, budgets, requests; models they may use with prices |
 | Agent: Read *(default)* | Read prices, models, groups, budgets, spending, audit, unpriced usage, change history |
 | Agent: Propose prices *(default)* | Submit price proposals |
-| Agent: Manage budgets, Manage models, Approve prices, Block callers | As in AGT-4 |
+| Agent: any other permission (Manage budgets, Manage models, Approve models, Approve prices, Set prices, Approve tool definitions, Block callers, ...) | Granted by a platform admin, as in AGT-4 |
 
-Approving MCP tool definitions, changing role mappings and changing agent permissions are
-refused for any agent in code, not in data, so no data change can grant them. Approving a model
-stays with people: "Manage models" lets an agent propose models and change groups. Team scope is
+A platform admin may grant an agent any permission except two: changing role mappings and
+changing agent permissions are refused for any agent in code, not in data, so no data change can
+grant them and no agent can widen its own access. Work an admin trusts an agent with (approving
+models or tool definitions, editing prices directly) needs no human approval. Team scope is
 applied in the queries, and a request outside it is refused with 403 (TL-4).
 
 ### Admin API
@@ -358,7 +359,7 @@ applied in the queries, and a request outside it is refused with 403 (TL-4).
 - **Tools** (one per operation; names are verbs on nouns): prices and history, proposals
   (submit, list, approve, reject), price sources and runs, models, routes and groups, budgets
   and defaults, spending queries, audit search and request trail, refusals, unpriced usage,
-  tool reviews (read only), change history, block and unblock. `tools/list` shows only the tools
+  tool reviews, change history, block and unblock. `tools/list` shows only the tools
   the agent's permissions allow (AG-4); every call is checked again.
 - **Records:** every call is written to `agent_calls` before it is answered; changes are also in
   `admin_changes` in the same transaction, under the agent's identity and interface `mcp`.

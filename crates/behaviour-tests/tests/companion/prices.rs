@@ -106,7 +106,7 @@ pub(crate) async fn applied_at(
 
 /// The rate kinds and rates of `model`'s first price in the model list the caller gets through
 /// the gateway.
-async fn listed_rates(deployment: &Deployment, model: &str) -> Vec<(String, String)> {
+pub(crate) async fn listed_rates(deployment: &Deployment, model: &str) -> Vec<(String, String)> {
     let response = deployment
         .gateway
         .client()

@@ -921,23 +921,21 @@ mod tests {
         assert!(reader.iter().any(|name| name == "list_budgets"));
         assert!(!reader.iter().any(|name| name == "create_budget"));
         let everything = names(&admin(AdminRole::Agent, &Permission::ALL));
-        for reserved in [
-            "approve_tool_review",
-            "create_role_mapping",
-            "change_agent",
-            "approve_model",
-            "list_role_mappings",
-            "remove_budget",
-            "import_budgets",
-            "remove_provider_route",
-            "lift_unpriced_model",
-        ] {
+        for reserved in ["create_role_mapping", "remove_role_mapping", "change_agent"] {
             assert!(
                 !everything.iter().any(|name| name == reserved),
                 "{reserved}"
             );
         }
-        assert!(everything.iter().any(|name| name == "create_budget"));
+        for granted in [
+            "create_budget",
+            "approve_tool_review",
+            "approve_model",
+            "save_route_price",
+            "list_role_mappings",
+        ] {
+            assert!(everything.iter().any(|name| name == granted), "{granted}");
+        }
     }
 
     #[test]

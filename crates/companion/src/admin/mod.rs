@@ -766,19 +766,14 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
 fn forbidden(admin: &Admin, permission: Permission) -> Response {
     let message = match admin.role {
         AdminRole::Agent if permission.reserved_for_people() => format!(
-            "This needs the permission {}, which is never available to agents: approving MCP \
-             tool definitions, changing role mappings and changing agents' permissions stay with \
-             people.",
+            "This needs the permission {}, which is never available to agents: changing role \
+             mappings and changing agents' permissions stay with people, so no agent can widen \
+             its own access.",
             permission.name()
         ),
         AdminRole::Agent if Permission::AGENT_SETS.contains(&permission) => format!(
             "This needs the permission {}, which this agent's permission sets do not include. A \
              platform admin can grant it.",
-            permission.name()
-        ),
-        AdminRole::Agent => format!(
-            "This needs the permission {}, which is not among the permission sets agents may \
-             hold.",
             permission.name()
         ),
         _ => return refusal(Refused::Forbidden),

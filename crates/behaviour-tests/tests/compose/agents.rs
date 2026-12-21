@@ -48,8 +48,9 @@ fn outcome(answer: &Answer) -> (bool, Value) {
 /// permission sets (read and propose prices), reads budgets, spending and the audit log, and is
 /// refused a budget change with a clear reason. An admin grants it managing budgets; it then
 /// creates a budget through one instance and repeats the call through the other, and the one
-/// change is recorded under its own identity with the interface `mcp`. Actions reserved for people
-/// are refused, and not listed, even after the database grants them.
+/// change is recorded under its own identity with the interface `mcp`. It proposes a price through
+/// MCP, which a person approves. Changing role mappings and agents' permissions is refused, and
+/// not listed, even after the database grants it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak() {
@@ -226,8 +227,8 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         "create_budget|201"
     );
 
-    // Reserved actions, and every permission outside the agent sets, stay refused when the
-    // database grants them.
+    // Any permission but changing role mappings and agents' permissions can be granted; those two
+    // stay refused when the database grants them.
     stack.sql(
         "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions, \
          manage_role_mappings, manage_agents, approve_models, read_access, remove_budgets, \
@@ -236,14 +237,18 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     let listed = one.list_tools().await.tool_names();
     assert_eq!(
         listed,
-        operations_needing(&[Permission::Read, Permission::ManageBudgets])
+        operations_needing(&[
+            Permission::Read,
+            Permission::ManageBudgets,
+            Permission::ReviewToolDefinitions,
+            Permission::ApproveModels,
+            Permission::ReadAccess,
+            Permission::RemoveBudgets,
+            Permission::RemoveModels,
+            Permission::LiftPriceRefusals,
+        ])
     );
     for (tool, arguments) in [
-        ("approve_tool_review", json!({"id": 1})),
-        (
-            "approve_model",
-            json!({"name": "model-a", "body": {"version": 1}}),
-        ),
         (
             "create_role_mapping",
             json!({"body": {"issuer": provider.issuer(), "claim": "roles",

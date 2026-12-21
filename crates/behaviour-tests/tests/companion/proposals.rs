@@ -16,7 +16,9 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::mcp_client::{Answer, McpClient};
-use crate::prices::{applied_at, database_time_in, price_in_effect, priced_deployment};
+use crate::prices::{
+    applied_at, database_time_in, listed_rates, price_in_effect, priced_deployment,
+};
 use crate::registry::{Deployment, SEEDED};
 
 /// The second platform admin; the deployment's own admin is `ada`.
@@ -127,10 +129,12 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
         let (_, scheduled) = deployment.api(at, "GET", "/scheduled-prices", None).await;
         assert_eq!(scheduled["items"], json!([]), "instance {at}");
     }
-    let (_, models) = deployment
+    let (status, models) = deployment
         .api(1, "GET", &format!("/models/{SEEDED}"), None)
         .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
     assert_eq!(models["routes"][0]["price"], Value::Null, "{models}");
+    assert_eq!(listed_rates(&deployment, SEEDED).await, []);
 
     // The review shows the change rate by rate against the current price, which is none.
     let review = shown(&deployment, &proposal).await;
@@ -144,16 +148,33 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
     assert_eq!(changes, ["added", "added"], "{review}");
     assert_eq!(review["source"]["kind"], "pricing_page");
 
-    // A route with a proposal keeps it: the route cannot be removed.
-    let (status, refused) = deployment
+    // An unpriced route with a proposal can be removed, and its proposal goes with it.
+    let spare = second_route(&deployment).await;
+    let spare_proposal = propose(
+        &deployment,
+        0,
+        &ada,
+        json!({"route_id": spare, "rates": rates("1", "1")}),
+    )
+    .await;
+    let (status, removed) = deployment
         .api(
             0,
             "DELETE",
-            &format!("/provider-routes/{route}?version=1"),
+            &format!("/provider-routes/{spare}?version=1"),
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(status.is_success(), "{status}: {removed}");
+    let (status, _) = deployment
+        .api(
+            0,
+            "GET",
+            &format!("/price-proposals/{}", spare_proposal["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Its proposer can neither approve nor reject it.
     for decision in ["approve", "reject"] {
@@ -212,6 +233,23 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
         .await;
     assert_eq!(history["versions"][0]["proposal_id"], proposal["id"]);
     assert_eq!(history["versions"][0]["standing"], "in_effect");
+    assert_eq!(
+        listed_rates(&deployment, SEEDED).await,
+        [
+            ("input_text".to_owned(), "1.00".to_owned()),
+            ("output".to_owned(), "4.00".to_owned())
+        ]
+    );
+    // A priced route keeps its history: it cannot be removed.
+    let (status, refused) = deployment
+        .api(
+            0,
+            "DELETE",
+            &format!("/provider-routes/{route}?version=1"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
 
     // Decided once: a second decision at the old version is refused.
     let (status, _) = decide(
@@ -233,7 +271,14 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
         .iter()
         .map(|change| change["action"].as_str().expect("an action"))
         .collect();
-    assert_eq!(actions, ["price_proposal.approve", "price_proposal.create"]);
+    assert_eq!(
+        actions,
+        [
+            "price_proposal.approve",
+            "price_proposal.create",
+            "price_proposal.create"
+        ]
+    );
 }
 
 /// A bulk approval for a future time: both proposals list as scheduled at both instances until
@@ -390,6 +435,21 @@ async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
     assert_eq!(status, StatusCode::OK, "{approved}");
     let superseded = shown(&deployment, &ada_change).await;
     assert_eq!(superseded["status"], "superseded");
+    let (_, changes) = deployment
+        .api(
+            0,
+            "GET",
+            &format!(
+                "/changes?target_kind=price_proposal&target_id={}",
+                ada_change["id"]
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        changes["items"][0]["action"], "price_proposal.supersede",
+        "{changes}"
+    );
     let (status, _) = decide(
         &deployment,
         0,
@@ -600,7 +660,7 @@ async fn an_agent_proposes_through_mcp_and_a_person_approves() {
 }
 
 /// agentgateway's built-in price list and the deployment's own entries become proposals for the
-/// routes with no price, matched by upstream provider and model, the deployment's entries first.
+/// routes with no price, matched by upstream provider and model, the deployment's entries laid over the built-in ones.
 /// A second import adds nothing. The built-in list's proposals may be approved by whoever
 /// imported them; the deployment's entries are the importer's own.
 #[tokio::test(flavor = "multi_thread")]
@@ -680,15 +740,20 @@ async fn the_gateway_price_lists_are_imported_as_proposals() {
     let shadowed = by_route(routes[2]);
     for own in [&house, &shadowed] {
         assert_eq!(own["proposed_by"], format!("{}#ada", deployment.issuer()));
-        assert_eq!(own["source"]["url"], Value::Null);
     }
-    assert!(
-        shadowed["rates"].as_array().expect("rates").contains(
-            &json!({"kind": "input_text", "condition": {"service_tier": "priority"},
-                              "rate": "4"})
-        ),
-        "the deployment's entry comes before the built-in one: {shadowed}"
-    );
+    assert_eq!(house["source"]["url"], Value::Null);
+    assert_eq!(shadowed["source"]["url"], built_in["source"]["url"]);
+    // The deployment's entry is laid over the built-in one rate by rate: its rates replace the
+    // built-in ones, and the built-in rates it does not give are kept.
+    let shadowed_rates = shadowed["rates"].as_array().expect("rates");
+    for kept in [
+        json!({"kind": "input_text", "condition": {"service_tier": "priority"}, "rate": "4"}),
+        json!({"kind": "input_text", "condition": {}, "rate": "2"}),
+        json!({"kind": "cache_read", "condition": {}, "rate": "1.25"}),
+        json!({"kind": "output", "condition": {"service_tier": "priority"}, "rate": "17"}),
+    ] {
+        assert!(shadowed_rates.contains(&kept), "{kept} in {shadowed}");
+    }
 
     // Imported again: nothing new.
     let (status, again) = deployment

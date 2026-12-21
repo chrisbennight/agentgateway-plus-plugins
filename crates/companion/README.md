@@ -679,36 +679,40 @@ proposal is never in effect; only its approval saves it as a price version.
   stale one is refused with 409), with optional `effective_at` and evidence text of at most
   16 KiB. Evidence is shown as plain text and never interpreted.
 - **Reviewing:** `GET /api/v1/price-proposals?status=pending` lists them;
-  `GET /api/v1/price-proposals/{id}` adds the version it is compared with and the difference rate
-  by rate (`added`, `removed`, `changed` or `unchanged`).
+  `GET /api/v1/price-proposals/{id}` adds the price in effect now (`current`) and the difference
+  from it rate by rate (`added`, `removed`, `changed` or `unchanged`).
 - **Deciding** (`approve_prices`): `POST /api/v1/price-proposals/{id}/approve` with
   `{"version": 1}` saves it as a version in the same transaction, effective at `effective_at` if
   the approver gives one, else the proposal's time, else two seconds from now (the same
   two-second rule as a direct save); until then it is listed in `/scheduled-prices`.
   `POST /api/v1/price-proposals/{id}/reject` rejects it. `POST /api/v1/price-proposal-approvals`
-  with `{"proposals": [{"id": 1, "version": 1}, ...], "effective_at": "..."}` approves up to 500
-  at once, all or none.
+  with `{"proposals": [{"id": 1, "version": 1}, ...], "effective_at": "..."}` approves up to 100
+  at once, all or none; a batch that takes so long that its first prices would apply before it
+  commits is refused, so approve fewer or give a later `effective_at`.
 - **Nobody decides their own proposal,** neither a person nor an agent: the service refuses it
   with 403 and the type `own_proposal` (a bulk approval holding one approves none), and a check in
   the database refuses it too.
 - **Superseded:** any new version of a route, approved or saved directly, marks the route's other
   pending proposals `superseded`, since they were compared with an older price; propose again
   against the new one.
-- A route with proposals, like one with versions, cannot be removed. Every proposal, decision and
-  version is in the change history (`price_proposal.create`, `.approve`, `.reject`).
+- A route with versions cannot be removed; removing an unpriced route removes its proposals.
+  Every proposal, decision and version is in the change history (`price_proposal.create`,
+  `.approve`, `.reject`, `.supersede`).
 
 **Importing agentgateway's price lists (new deployments).** `POST /api/v1/price-proposal-imports`
 (`propose_prices`) makes a proposal for every provider route with no price and no pending
-proposal, from the entry for the route's upstream provider and upstream model:
+proposal, from the entries for the route's upstream provider and upstream model. As agentgateway
+does, the deployment's entry is laid over the built-in one rate by rate: its rates replace the
+built-in rates of the same kind and condition, and the others are kept.
 
-- in the deployment's own entries, if given as `{"deployment_catalog": {"providers": ...}}`: the
+- the deployment's own entries, if given as `{"deployment_catalog": {"providers": ...}}`: the
   `inline` part of a `modelCatalog` in agentgateway's configuration, as JSON (for example
-  `yq -o json '.config.modelCatalog[0].inline' config.yaml`); these come first and are proposed
-  by the caller, so someone else approves them;
-- else in the built-in price list of the pinned agentgateway release, kept compressed in
+  `yq -o json '.config.modelCatalog[0].inline' config.yaml`); a proposal with any rate from these
+  is proposed by the caller, so someone else approves it;
+- the built-in price list of the pinned agentgateway release, kept compressed in
   [`catalog/agentgateway-model-catalog.json.gz`](catalog/agentgateway-model-catalog.json.gz), the
   checksum of the published file pinned in [`deploy/agentgateway-model-catalog.sha256`](../../deploy/agentgateway-model-catalog.sha256).
-  These are proposed by the list itself (`agentgateway v1.8.1 built-in price list`, actor kind
+  Proposals from this list alone are proposed by the list itself (`agentgateway v1.8.1 built-in price list`, actor kind
   `source`), so whoever imported them may approve them.
 
 agentgateway's rates per million tokens become the rate kinds of the same meaning (`input` →
@@ -1180,17 +1184,21 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
 | `approve_prices` | Approve or reject others' price proposals, never its own | No |
 | `block_callers` | Block and unblock users and teams | No |
+| `read_access` | Read the role mappings and the agents with their permission sets | No |
+| `remove_budgets` | Remove budgets and default budgets, and import budgets | No |
+| `remove_models` | Remove provider routes and model groups | No |
+| `approve_models` | Approve models so they are served, and disable them | No |
+| `set_prices` | Save a route's price directly, without a proposal, as people with the permission do | No |
+| `lift_price_refusals` | Lift the refusal of a model agentgateway had no price for | No |
+| `review_tool_definitions` | Approve or reject MCP tool definitions | No |
 
-An agent holds only these sets. Every other permission stays with people: reading who has
-access (`read_access`), removing or importing budgets (`remove_budgets`), removing provider
-routes and model groups (`remove_models`), saving prices directly (`set_prices`; agents propose
-prices instead), and lifting price refusals (`lift_price_refusals`); a
-name outside these sets in an agent's row grants nothing. Approving models (`approve_models`),
-approving MCP tool definitions (`review_tool_definitions`), changing role mappings
-(`manage_role_mappings`) and changing agents' permission sets (`manage_agents`) are never
-available to agents. The service refuses them to every agent in code,
-even if the `agents` table is edited to grant them, and the API refuses to grant them, so an agent
-can never widen its own reach, approve the tools agents call, or decide which models are served. An agent may also call the admin API directly with the
+A platform admin may grant an agent any of these sets; a name outside them in an agent's row
+grants nothing. Only two permissions are never available to agents: changing role mappings
+(`manage_role_mappings`) and changing agents' permission sets (`manage_agents`). The service
+refuses them to every agent in code, even if the `agents` table is edited to grant them, and the
+API refuses to grant them, so an agent can never widen its own access or another agent's. An
+agent with `set_prices` edits prices directly; one without it proposes them, and nobody, person
+or agent, approves their own proposal. An agent may also call the admin API directly with the
 same token and the same permissions.
 
 **The MCP interface.**

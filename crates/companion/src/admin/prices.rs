@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Transaction;
 
+use super::proposals::proposal_in;
 use super::registry::is_short_name;
 use super::store::{Actor, StoreError, page_size, record_change};
 use super::{AdminState, Answer, body, change, error, failed, number, ok, query};
@@ -296,8 +297,8 @@ pub(super) struct Provenance<'a> {
 
 /// Saves a version of `route` with `rates` (as [`checked_rates`] gives them), if the route's
 /// latest version is still `based_on`, taking effect at `effective_at` or, when none is given,
-/// two seconds from now. The route's other pending proposals were compared with the version
-/// this one follows, so they are marked superseded. `actor` made the change and is recorded.
+/// two seconds from now. The route's other pending proposals are marked superseded. `actor` made
+/// the change and is recorded.
 pub(super) async fn insert_version(
     transaction: &Transaction<'_>,
     actor: &Actor,
@@ -339,11 +340,43 @@ pub(super) async fn insert_version(
         ));
     }
     check_kinds(transaction, kinds).await?;
+    let (approved_by, proposal) = provenance.approval.unzip();
+    // The route's other pending proposals were compared with the version this one follows, so
+    // they are superseded, each recorded in the change history.
+    let pending = transaction
+        .query(
+            "SELECT id FROM price_proposals
+             WHERE route_id = $1 AND status = 'pending' AND id IS DISTINCT FROM $2
+             ORDER BY id FOR UPDATE",
+            &[&route, &proposal],
+        )
+        .await?;
+    for row in pending {
+        let superseded: i64 = row.try_get(0)?;
+        let before = proposal_in(transaction, superseded).await?;
+        transaction
+            .execute(
+                "UPDATE price_proposals
+                 SET status = 'superseded', decided_at = now(), version = version + 1
+                 WHERE id = $1",
+                &[&superseded],
+            )
+            .await?;
+        let after = proposal_in(transaction, superseded).await?;
+        record_change(
+            transaction,
+            actor,
+            "price_proposal.supersede",
+            ("price_proposal", &superseded.to_string()),
+            Some(&before),
+            Some(&after),
+        )
+        .await?;
+    }
     // The revision is raised first, so its row lock is held before the clock is read and the
     // rest of the transaction only inserts rows: the version commits well within its two-second
     // lead.
     bump(transaction, Area::Prices).await?;
-    let (approved_by, proposal) = provenance.approval.unzip();
     // One clock reading is both the time saved and, unless given, the base of the effective
     // time, so the two-second lead holds exactly.
     let inserted = transaction
@@ -386,14 +419,6 @@ pub(super) async fn insert_version(
              SELECT $1, kind, condition::jsonb, rate::numeric
              FROM unnest($2::text[], $3::text[], $4::text[]) AS given (kind, condition, rate)",
             &[&id, kinds, conditions, amounts],
-        )
-        .await?;
-    transaction
-        .execute(
-            "UPDATE price_proposals
-             SET status = 'superseded', decided_at = now(), version = version + 1
-             WHERE route_id = $1 AND status = 'pending' AND id IS DISTINCT FROM $2",
-            &[&route, &proposal],
         )
         .await?;
     let after = version_in(transaction, id).await?.json(Standing::Scheduled);

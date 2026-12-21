@@ -65,7 +65,7 @@ fn built_in_text() -> Result<Vec<u8>> {
 const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
 
 /// The most proposals approved in one request.
-const MAX_BULK: usize = 500;
+const MAX_BULK: usize = 100;
 
 /// The statuses a proposal can have.
 const STATUSES: [&str; 4] = ["pending", "approved", "rejected", "superseded"];
@@ -118,7 +118,7 @@ fn proposal_json(row: &tokio_postgres::Row) -> Result<Value> {
 }
 
 /// A proposal as it is now, within the transaction.
-async fn proposal_in(transaction: &Transaction<'_>, id: i64) -> Result<Value> {
+pub(super) async fn proposal_in(transaction: &Transaction<'_>, id: i64) -> Result<Value> {
     let row = transaction
         .query_opt(
             &format!(
@@ -302,6 +302,21 @@ async fn decide(
     version: i64,
     decision: &Decision<'_>,
 ) -> Result<Value> {
+    // The route is locked before the proposal, in the same order as saving a version, so two
+    // decisions on one route wait for each other instead of deadlocking.
+    let route: Option<i64> = transaction
+        .query_opt("SELECT route_id FROM price_proposals WHERE id = $1", &[&id])
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()?;
+    if let Some(route) = route {
+        transaction
+            .execute(
+                "SELECT 1 FROM provider_routes WHERE id = $1 FOR UPDATE",
+                &[&route],
+            )
+            .await?;
+    }
     let row = transaction
         .query_opt(
             &format!(
@@ -573,12 +588,21 @@ fn rates_of(rates: &Value, condition: &Value, into: &mut BTreeMap<(String, Strin
     }
 }
 
-/// The price an agentgateway entry gives, as a proposal's rates: its base rates for every
-/// request, and each tier's rates under the tier's service tier and, for `contextOver: n`, at
-/// least n + 1 input tokens. None if it has no rate this service knows.
-fn entry_rates(entry: &Value) -> Option<Vec<NewRate>> {
+/// The price several agentgateway entries for one model give together, each laid over the ones
+/// before it rate by rate, as agentgateway lays a deployment's entry over its built-in one: base
+/// rates for every request, and each tier's rates under the tier's service tier and, for
+/// `contextOver: n`, at least n + 1 input tokens. None if they have no rate this service knows.
+fn merged_rates(entries: &[&Value]) -> Option<Vec<NewRate>> {
     let mut found = BTreeMap::new();
-    rates_of(&entry["rates"], &json!({}), &mut found);
+    for entry in entries {
+        add_entry(entry, &mut found);
+    }
+    (!found.is_empty()).then(|| found.into_values().collect())
+}
+
+/// Adds one entry's base and tier rates to `found`.
+fn add_entry(entry: &Value, found: &mut BTreeMap<(String, String), NewRate>) {
+    rates_of(&entry["rates"], &json!({}), found);
     for tier in entry["tiers"].as_array().into_iter().flatten() {
         let mut condition = serde_json::Map::new();
         if let Some(service_tier) = tier["serviceTier"].as_str() {
@@ -587,9 +611,8 @@ fn entry_rates(entry: &Value) -> Option<Vec<NewRate>> {
         if let Some(over) = tier["contextOver"].as_i64().filter(|over| *over > 0) {
             condition.insert("min_input_tokens".to_owned(), (over + 1).into());
         }
-        rates_of(&tier["rates"], &Value::Object(condition), &mut found);
+        rates_of(&tier["rates"], &Value::Object(condition), found);
     }
-    (!found.is_empty()).then(|| found.into_values().collect())
 }
 
 /// What to import from: the deployment's own `modelCatalog` entries, in agentgateway's format.
@@ -663,17 +686,18 @@ pub async fn import(
             skipped.push(skip("proposal_pending"));
             continue;
         }
-        let (entry, from_deployment) = match deployment.entry(&provider, &model) {
-            Some(entry) => (entry, true),
-            None => match built_in.entry(&provider, &model) {
-                Some(entry) => (entry, false),
-                None => {
-                    skipped.push(skip("not_in_catalog"));
-                    continue;
-                }
-            },
-        };
-        let Some(rates) = entry_rates(entry) else {
+        let from_built_in = built_in.entry(&provider, &model);
+        let from_deployment = deployment.entry(&provider, &model);
+        let entries: Vec<&Value> = from_built_in
+            .iter()
+            .chain(&from_deployment)
+            .copied()
+            .collect();
+        if entries.is_empty() {
+            skipped.push(skip("not_in_catalog"));
+            continue;
+        }
+        let Some(rates) = merged_rates(&entries) else {
             skipped.push(skip("no_rates"));
             continue;
         };
@@ -681,7 +705,8 @@ pub async fn import(
             skipped.push(skip("unreadable_rates"));
             continue;
         };
-        let evidence = entry.to_string();
+        let evidence =
+            json!({"built_in": from_built_in, "deployment": from_deployment}).to_string();
         let digest: String = Sha256::digest(evidence.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -690,15 +715,17 @@ pub async fn import(
             skipped.push(skip("unreadable_rates"));
             continue;
         };
-        let (proposed_by, proposed_by_kind, url, read_at) = if from_deployment {
-            (actor.id.as_str(), actor.kind.name(), None, None)
+        // Whoever gave the deployment's entry proposes the result; the built-in list alone
+        // proposes under its own name.
+        let (proposed_by, proposed_by_kind) = if from_deployment.is_some() {
+            (actor.id.as_str(), actor.kind.name())
         } else {
-            (
-                built_in_name.as_str(),
-                "source",
-                Some(built_in_url.clone()),
-                built_in_read_at.clone(),
-            )
+            (built_in_name.as_str(), "source")
+        };
+        let (url, read_at) = if from_built_in.is_some() {
+            (Some(built_in_url.clone()), built_in_read_at.clone())
+        } else {
+            (None, None)
         };
         let proposed = Proposed {
             route: id,
@@ -780,15 +807,14 @@ pub(super) async fn show_proposal(
         let mut client = state.pool.get().await?;
         let transaction = client.transaction().await?;
         let mut proposal = proposal_in(&transaction, id).await?;
-        let current = match proposal["based_on"].as_i64() {
-            Some(version) => {
-                let version = version_in(&transaction, version).await?;
-                let catalog = state.prices.current();
-                let standing = catalog.standing(&version, micros(SystemTime::now()));
-                version.json(standing)
-            }
-            None => Value::Null,
-        };
+        // Compared with the price charged now, which may differ from the version the proposal
+        // followed when that one is still scheduled or another has taken effect since.
+        let route = proposal["route_id"].as_i64().unwrap_or_default();
+        let current = state
+            .prices
+            .current()
+            .in_effect(route, micros(SystemTime::now()))
+            .map_or(Value::Null, |version| version.json(Standing::InEffect));
         proposal["differences"] = differences(&current["rates"], &proposal["rates"]);
         proposal["current"] = current;
         Ok::<_, StoreError>(proposal)
@@ -917,6 +943,27 @@ async fn approve_all(
             .await?,
         );
     }
+    // Each version was given its lead when it was saved; a long batch must not use up the lead
+    // of its first versions before it commits.
+    let saved: Vec<i64> = items
+        .iter()
+        .filter_map(|item| item["price_version"]["id"].as_i64())
+        .collect();
+    let late: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM price_versions WHERE id = ANY($1)
+                            AND effective_at < clock_timestamp() + interval '1 second')",
+            &[&saved],
+        )
+        .await?
+        .try_get(0)?;
+    if late {
+        return Err(StoreError::Invalid(
+            "approving these proposals took too long for every price to reach each instance \
+             before it applies; approve fewer at once, or give a later effective_at"
+                .to_owned(),
+        ));
+    }
     Ok(json!({"items": items}))
 }
 
@@ -971,13 +1018,13 @@ mod tests {
         );
         let catalog = built_in().expect("readable");
         let entry = catalog.entry("openai", "gpt-4o-mini").expect("an entry");
-        let rates = entry_rates(entry).expect("rates");
+        let rates = merged_rates(&[entry]).expect("rates");
         let checked = checked_rates(&rates).expect("valid rates");
         assert!(checked.0.contains(&"input_text".to_owned()));
         // Every entry's rates are valid rates.
         for provider in catalog.providers.values() {
             for entry in provider.models.values() {
-                if let Some(rates) = entry_rates(entry) {
+                if let Some(rates) = merged_rates(&[entry]) {
                     checked_rates(&rates).expect("valid rates");
                 }
             }
@@ -995,7 +1042,7 @@ mod tests {
                 {"contextOver": 200000, "rates": {"input": 0.3}},
             ],
         });
-        let rates = checked_rates(&entry_rates(&entry).expect("rates")).expect("valid");
+        let rates = checked_rates(&merged_rates(&[&entry]).expect("rates")).expect("valid");
         let found: Vec<(String, String, String)> = rates
             .0
             .into_iter()
@@ -1017,7 +1064,36 @@ mod tests {
                 expected("output", "{}", "0.6"),
             ]
         );
-        assert!(entry_rates(&json!({"rates": {"perPage": "1"}})).is_none());
+        assert!(merged_rates(&[&json!({"rates": {"perPage": "1"}})]).is_none());
+    }
+
+    #[test]
+    fn a_deployment_entry_is_laid_over_the_built_in_one() {
+        let built_in = json!({
+            "rates": {"input": "1", "output": "2"},
+            "tiers": [{"serviceTier": "priority", "rates": {"input": "3"}}],
+        });
+        let deployment = json!({"rates": {"input": "0.5"}});
+        let rates =
+            checked_rates(&merged_rates(&[&built_in, &deployment]).expect("rates")).expect("valid");
+        let found: Vec<(String, String, String)> = rates
+            .0
+            .into_iter()
+            .zip(rates.1)
+            .zip(rates.2)
+            .map(|((kind, condition), rate)| (kind, condition, rate))
+            .collect();
+        let expected = |kind: &str, condition: &str, rate: &str| {
+            (kind.to_owned(), condition.to_owned(), rate.to_owned())
+        };
+        assert_eq!(
+            found,
+            [
+                expected("input_text", r#"{"service_tier":"priority"}"#, "3"),
+                expected("input_text", "{}", "0.5"),
+                expected("output", "{}", "2"),
+            ]
+        );
     }
 
     #[test]
