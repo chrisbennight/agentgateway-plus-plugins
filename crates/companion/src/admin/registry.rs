@@ -550,10 +550,9 @@ pub async fn set_status(
     if before["status"] == status.name() {
         return Ok((before, false));
     }
-    // Re-approving a disabled model must not take the served models past the policy service's
-    // limit; the lock keeps two approvals from both passing the count. A pending model was
-    // counted when it was proposed.
-    if approve && before["status"] == Status::Disabled.name() {
+    // No approval may take the served models past the policy service's limit, whether the model
+    // was pending or disabled; the lock keeps two approvals from both passing the count.
+    if approve {
         transaction
             .execute("SELECT pg_advisory_xact_lock($1)", &[&PROPOSAL_LOCK])
             .await?;

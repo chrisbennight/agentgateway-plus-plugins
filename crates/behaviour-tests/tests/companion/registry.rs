@@ -592,6 +592,28 @@ async fn disabling_models_makes_room_in_a_full_registry() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
+
+    // With 1000 models served, no further approval passes, of a pending model or a disabled one.
+    {
+        let client = deployment.database.pool.get().await.expect("connection");
+        client
+            .execute(
+                "UPDATE models SET status = 'approved' WHERE name <> 'one-more'",
+                &[],
+            )
+            .await
+            .expect("approved");
+    }
+    let shown = deployment.api(0, "GET", "/models/one-more", None).await.1;
+    let (status, refused) = deployment
+        .api(
+            0,
+            "POST",
+            "/models/one-more/approve",
+            Some(json!({"version": shown["version"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
 }
 
 /// Groups are data: one is added and described; one with models cannot be removed; a model moves
