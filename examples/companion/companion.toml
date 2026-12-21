@@ -133,3 +133,13 @@ claim = "roles"
 value = "gateway-viewer"
 role = "viewer"
 
+# The demo agent (the Keycloak client agw-plus-demo-agent, whose service account holds
+# gateway-agent) signs in with the client credentials grant. Its tokens are an agent's: on first
+# use it gets the default permission sets (read, propose prices), and an admin grants others with
+# PATCH /api/v1/agents/{id}. It uses the MCP interface at http://127.0.0.1:9200/mcp.
+[[sign_in.admin_claims]]
+issuer = "http://keycloak:8080/realms/agw-plus"
+claim = "roles"
+value = "gateway-agent"
+role = "agent"
+

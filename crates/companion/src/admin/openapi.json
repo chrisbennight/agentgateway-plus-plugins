@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals and role mapping changes apply at every instance within about a second. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds the permission sets granted to it (`/agents`), never `review_tool_definitions`, `manage_role_mappings` or `manage_agents`. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals and role mapping changes apply at every instance within about a second. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -1985,7 +1985,8 @@
                   "role": {
                     "enum": [
                       "admin",
-                      "viewer"
+                      "viewer",
+                      "agent"
                     ]
                   }
                 }
@@ -2298,6 +2299,156 @@
           }
         ]
       }
+    },
+    "/api/v1/agents": {
+      "get": {
+        "summary": "The agents: every identity a role mapping marks as an agent's that has signed in, with the permission sets granted to it",
+        "operationId": "list_agents",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Every agent, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Agent"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/agents/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          },
+          "description": "The agent's id."
+        }
+      ],
+      "patch": {
+        "summary": "Grant an agent permission sets, replacing those it holds, if it is still at the version read; applies from its next request",
+        "description": "The sets an agent may hold: `read`, `propose_prices`, `manage_budgets`, `manage_models`, `approve_prices`, `block_callers`. Approving MCP tool definitions, changing role mappings and changing agents' permissions are never available to agents.",
+        "operationId": "change_agent",
+        "x-permission": "manage_agents",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version",
+                  "permission_sets"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "description": "The agent's version as read."
+                  },
+                  "permission_sets": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "read",
+                        "propose_prices",
+                        "manage_budgets",
+                        "manage_models",
+                        "approve_prices",
+                        "block_callers"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The agent as written (or as it is, when `changed` is false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Agent"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2381,8 +2532,16 @@
           "role": {
             "enum": [
               "admin",
-              "viewer"
+              "viewer",
+              "agent"
             ]
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For an agent: the permissions it holds now."
           }
         }
       },
@@ -2690,7 +2849,8 @@
               "organization",
               "mcp_tool",
               "unpriced_model",
-              "role_mapping"
+              "role_mapping",
+              "agent"
             ]
           },
           "target_id": {
@@ -2709,7 +2869,7 @@
               "source",
               "settings"
             ],
-            "description": "What kind of actor made the change. Changes through the admin API are made by a person."
+            "description": "What kind of actor made the change: `person`, or `agent` for a token a role mapping marks as an agent's."
           },
           "interface": {
             "enum": [
@@ -2719,7 +2879,7 @@
               "source_job",
               "settings"
             ],
-            "description": "Through which interface the change was made: `api` with an access token, `dashboard` with a browser session."
+            "description": "Through which interface the change was made: `api` with an access token, `dashboard` with a browser session, `mcp` through the MCP interface."
           },
           "idempotency_key": {
             "type": [
@@ -2727,6 +2887,13 @@
               "null"
             ],
             "description": "The `Idempotency-Key` the change was requested with, if any."
+          },
+          "mcp_call": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The MCP tool call that made the change, if one did."
           }
         }
       },
@@ -2954,8 +3121,56 @@
           "role": {
             "enum": [
               "admin",
-              "viewer"
-            ]
+              "viewer",
+              "agent"
+            ],
+            "description": "`agent` marks the token as an agent's: it holds the permission sets granted to it (`/agents`) instead of a role, even when another mapping matches too."
+          }
+        }
+      },
+      "Agent": {
+        "type": "object",
+        "required": [
+          "id",
+          "issuer",
+          "subject",
+          "display_name",
+          "permission_sets",
+          "first_seen_at",
+          "last_seen_at",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string",
+            "description": "The agent is `issuer#subject`, as recorded with its changes."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "The client the agent's tokens are issued to (`azp` or `client_id`). Text from the identity provider."
+          },
+          "permission_sets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The permission sets granted, by name."
+          },
+          "first_seen_at": {
+            "type": "string"
+          },
+          "last_seen_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "description": "Counts changes to the permission sets; a change must give the version it read."
           }
         }
       }
@@ -2982,7 +3197,7 @@
         }
       },
       "Forbidden": {
-        "description": "The role does not hold the permission this needs, or (type `csrf`) a change made with a browser session lacks the session's CSRF token or comes from another address.",
+        "description": "The role, or the agent's permission sets, do not hold the permission this needs (an action reserved for people is refused to every agent), or (type `csrf`) a change made with a browser session lacks the session's CSRF token or comes from another address.",
         "content": {
           "application/json": {
             "schema": {

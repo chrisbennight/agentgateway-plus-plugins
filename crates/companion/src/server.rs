@@ -188,6 +188,11 @@ pub async fn start_with_indexes(
                 zone: budgets.zone.clone(),
                 readiness: readiness.clone(),
                 sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
+                resource: config
+                    .admin
+                    .as_ref()
+                    .map(|admin| admin.resource.clone())
+                    .unwrap_or_default(),
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))

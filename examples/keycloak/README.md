@@ -57,7 +57,7 @@ curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
 
 Team and organization are user attributes that only administrators can see or change, so users
 cannot move themselves to another team. The `researcher`, `gateway-admin`, and `gateway-viewer`
-roles are client roles of `agw-plus-gateway`. In the companion service's example settings,
+roles are client roles of `agw-plus-gateway`, as is `gateway-agent`, held by the [demo agent](#demo-agent). In the companion service's example settings,
 `gateway-admin` grants the admin role in its admin interface and `gateway-viewer` the viewer role
 (read only); erin and frank are admins only, with no team. With the example Cedar policies, everyone may use the general models, only
 alice and bob (team ml-platform) may use the expensive model, and only alice and carol
@@ -107,9 +107,30 @@ and `resource` are defined by [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693#
 |---|---|---|
 | `agw-plus-admin-cli` | public | **Demo only.** Issues admin tokens through the `agw-plus-admin-audience` scope. |
 | `agw-plus-dashboard` | confidential | The companion service's browser sign-in to its admin interface: the authorization code flow with PKCE (S256), returning to `http://127.0.0.1:9200/auth/callback`, and after signing out to `http://127.0.0.1:9200/auth/signed-out`. Its ID tokens carry `sub` and `roles` through the client scope `agw-plus-dashboard-identity`. Demo secret: `demo-dashboard-secret-change-me`. |
+| `agw-plus-demo-agent` | confidential, client credentials | The demo agent (see [Demo agent](#demo-agent)). Demo secret: `demo-agent-secret-change-me`. |
 | `agw-plus-demo-cli` | public | **Demo only.** Lets the demo users get tokens with a user name and password (the password grant, which is deprecated and must not be enabled in production). Its tokens include `agw-plus-gateway` in `aud` through the client scope `agw-plus-gateway-audience`. |
 | `agw-plus-gateway` | confidential | agentgateway itself. Standard Token Exchange (RFC 8693) is enabled. Demo secret: `demo-gateway-secret-change-me`. |
 | `premium`, `kserve-fraud-primary`, `kserve-fraud-fallback` | confidential, no flows | Exist only to be token audiences, one per server group with token exchange. |
+
+### Demo agent
+
+`agw-plus-demo-agent` is a program that administers the gateway through the companion service's
+MCP interface as itself. It gets access tokens with the client credentials grant and its client
+secret; no person signs in. Its service account (`service-account-agw-plus-demo-agent`) holds the
+client role `gateway-agent` of `agw-plus-gateway`, which the companion service's example settings
+map to the role `agent`, and its tokens carry the admin audience through the client scope
+`agw-plus-admin-audience`. On its first request the companion records it with the default
+permission sets (read, propose prices); an admin grants it more (see [Agents and the MCP
+interface](../../crates/companion/README.md#agents-and-the-mcp-interface)).
+
+```sh
+curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=agw-plus-demo-agent \
+  -d client_secret=demo-agent-secret-change-me
+```
+
+To register another agent, add a confidential client like it with only "Service accounts roles"
+enabled, give its service account the `gateway-agent` role, and keep its secret with the agent.
 
 ### Token exchange
 

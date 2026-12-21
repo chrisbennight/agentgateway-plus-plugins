@@ -1,19 +1,34 @@
-//! Permissions, and what each role holds.
+//! Permissions, and what each role and agent holds.
 //!
 //! Every admin API operation declares one [`Permission`] (see [`super::OPERATIONS`]). A role is a
 //! set of permissions: the viewer role holds only [`Permission::Read`], and the admin role holds
-//! every permission. A request is allowed when the role its token grants holds the operation's
-//! permission.
+//! every permission. An agent holds the permission sets a platform admin granted it, stored as
+//! data (see [`super::agents`]); each set is named after the one permission it grants. A request
+//! is allowed when its role or agent holds the operation's permission.
+//!
+//! Some actions are never available to agents, whatever the data grants (see
+//! [`Permission::reserved_for_people`]): approving MCP tool definitions, changing role mappings,
+//! and changing agents' permissions. So an agent can never widen its own reach, or approve the
+//! tools agents call.
 
 use crate::config::AdminRole;
 
 /// What an operation needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals and the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, role mappings, agents
+    /// and the change history.
     Read,
+    /// Submit price proposals. No operation needs it yet: price proposals arrive in a later
+    /// release.
+    ProposePrices,
     /// Create, change, remove and import budgets and default budgets.
     ManageBudgets,
+    /// Propose models and change model groups. No operation needs it yet: the model registry
+    /// arrives in a later release.
+    ManageModels,
+    /// Approve or reject others' price proposals. No operation needs it yet.
+    ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,
     /// Lift the refusal of a model that agentgateway had no price for.
@@ -22,38 +37,82 @@ pub enum Permission {
     ReviewToolDefinitions,
     /// Add and remove role mappings: which identity-provider claims grant which role.
     ManageRoleMappings,
+    /// Change the permission sets granted to agents.
+    ManageAgents,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Read,
+        Self::ProposePrices,
         Self::ManageBudgets,
+        Self::ManageModels,
+        Self::ApprovePrices,
         Self::BlockCallers,
         Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
         Self::ManageRoleMappings,
+        Self::ManageAgents,
     ];
 
-    /// The permission's name, as the OpenAPI document gives it in `x-permission`.
+    /// The permission sets a platform admin may grant an agent, each named after the permission
+    /// it grants.
+    pub const AGENT_SETS: [Self; 6] = [
+        Self::Read,
+        Self::ProposePrices,
+        Self::ManageBudgets,
+        Self::ManageModels,
+        Self::ApprovePrices,
+        Self::BlockCallers,
+    ];
+
+    /// The permission sets a new agent is granted.
+    pub const AGENT_DEFAULTS: [Self; 2] = [Self::Read, Self::ProposePrices];
+
+    /// The permission's name, as the OpenAPI document gives it in `x-permission`, and the name of
+    /// the agent permission set that grants it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::ProposePrices => "propose_prices",
             Self::ManageBudgets => "manage_budgets",
+            Self::ManageModels => "manage_models",
+            Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
             Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageRoleMappings => "manage_role_mappings",
+            Self::ManageAgents => "manage_agents",
         }
+    }
+
+    /// The permission named `name`, if there is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|permission| permission.name() == name)
+    }
+
+    /// Whether agents are refused this permission whatever their data grants. This is decided
+    /// here, in code, so that no change to data can let an agent approve the tools agents call or
+    /// widen any agent's reach.
+    pub fn reserved_for_people(self) -> bool {
+        matches!(
+            self,
+            Self::ReviewToolDefinitions | Self::ManageRoleMappings | Self::ManageAgents
+        )
     }
 }
 
 impl AdminRole {
-    /// Whether this role holds `permission`.
+    /// Whether this role holds `permission`. The agent role holds nothing by itself: an agent's
+    /// permissions are its granted sets (see [`super::auth::Admin::permits`]).
     pub fn permits(self, permission: Permission) -> bool {
         match self {
             Self::Admin => true,
             Self::Viewer => permission == Permission::Read,
+            Self::Agent => false,
         }
     }
 }
@@ -71,6 +130,31 @@ mod tests {
                 permission == Permission::Read,
                 "{permission:?}"
             );
+            assert!(!AdminRole::Agent.permits(permission), "{permission:?}");
+            assert_eq!(Permission::named(permission.name()), Some(permission));
         }
+        assert_eq!(Permission::named("everything"), None);
+    }
+
+    #[test]
+    fn no_agent_set_grants_an_action_reserved_for_people() {
+        for set in Permission::AGENT_SETS {
+            assert!(!set.reserved_for_people(), "{set:?}");
+        }
+        for default in Permission::AGENT_DEFAULTS {
+            assert!(Permission::AGENT_SETS.contains(&default), "{default:?}");
+        }
+        let reserved: Vec<_> = Permission::ALL
+            .into_iter()
+            .filter(|permission| permission.reserved_for_people())
+            .collect();
+        assert_eq!(
+            reserved,
+            [
+                Permission::ReviewToolDefinitions,
+                Permission::ManageRoleMappings,
+                Permission::ManageAgents
+            ]
+        );
     }
 }

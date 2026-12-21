@@ -3,6 +3,7 @@
 //! behaviour tests. See the crate README for how to run them.
 
 mod admin;
+mod agents;
 mod audit;
 mod budgets;
 mod callers;
