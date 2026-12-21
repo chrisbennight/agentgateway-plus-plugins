@@ -174,10 +174,16 @@ gateway counter comparison excludes relay responses because the gateway does not
 them individually.
 
 The relay checks budgets before opening the upstream connection, before each response
-request, after each completion and once a second during sessions with budgets. A response
+request, after each completion and once a second during all sessions. A response
 can carry spending over the limit. Its completion is returned and the session closes with
 an audit record. A changed budget assignment or period also requires reconnecting. The
-session ends after `max_seconds` even if it still has budget.
+session ends after `max_seconds` even if it still has budget. A refusal includes an error event
+with the reason and, if the budget was spent, when it resets.
+
+If the database is unavailable for five seconds, the connection closes and the writer keeps
+retrying the response in memory. A process failure or an outage that lasts beyond the shutdown
+deadline can still lose an uncommitted response. Only completions received from the provider
+can be charged. The relay allows up to five seconds for queued completion frames on closure.
 
 ## Connections
 

@@ -1049,7 +1049,7 @@ async fn live_voice_charges_each_response_and_stops_at_the_team_budget() {
         .await
         .expect("request");
     let client = slice.database.pool.get().await.expect("connection");
-    for amount in [500_003_000_i64, 1_300_009_000] {
+    for _ in 0..2 {
         let frame = tokio::time::timeout(Duration::from_secs(8), socket.next())
             .await
             .expect("response deadline")
@@ -1057,18 +1057,32 @@ async fn live_voice_charges_each_response_and_stops_at_the_team_budget() {
             .expect("message");
         let event: Value = serde_json::from_str(frame.to_text().expect("text")).expect("event");
         assert_eq!(event["type"], "response.done");
-        let row = client
-            .query_one(
-                "SELECT sum(c.cost_nanos)::bigint FROM charges c
-             JOIN audit_log a ON a.request_id = split_part(c.request_id, ':', 1)
-             WHERE a.point='server' AND a.allowed AND a.action='realtime'
-             AND a.server_label='realtime' AND c.price_version_id IS NOT NULL",
-                &[],
-            )
-            .await
-            .expect("billed responses");
-        assert_eq!(row.get::<_, i64>(0), amount);
     }
+    let error = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("budget deadline")
+        .expect("error frame")
+        .expect("message");
+    let error: Value = serde_json::from_str(error.to_text().expect("text")).expect("error");
+    assert_eq!(error["error"]["type"], "budget_exceeded");
+    assert!(error["error"]["budget"]["resets_at"].is_string());
+    let rows = client
+        .query(
+            "SELECT c.cost_nanos FROM charges c
+         JOIN audit_log a ON a.request_id = split_part(c.request_id, ':', 1)
+         WHERE a.point='server' AND a.allowed AND a.action='realtime'
+         AND a.server_label='realtime' AND c.price_version_id IS NOT NULL
+         ORDER BY c.cost_nanos",
+            &[],
+        )
+        .await
+        .expect("billed responses");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [500_003_000, 800_006_000]
+    );
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(5), socket.next())
             .await

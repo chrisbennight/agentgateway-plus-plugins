@@ -117,6 +117,10 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
+    // Another instance can have checked the upgrade while this one is still starting.
+    if relay.audit.get().is_none() {
+        return Ok(crate::http::starting());
+    }
     let id = headers
         .get(crate::REQUEST_ID_HEADER)
         .and_then(|h| h.to_str().ok())
@@ -165,14 +169,14 @@ async fn upgrade(
         .await;
         drop(client);
         // Limit socket reads, but allow any charge already read to finish committing.
-        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        let until = tokio::time::Instant::now() + WRITE_LIMIT;
         while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(until, backend.next()).await {
             if let Upstream::Text(text) = frame
                 && let Ok(event) = serde_json::from_str::<Value>(&text)
                 && event["type"] == "response.done"
                 && let Some(report) = usage(&session.id, &event["response"])
                 && delivered.insert(report.request_id.clone())
-                && record(relay.clone(), report).await.is_err()
+                && charge(&relay, report).await.is_err()
             {
                 tracing::error!("failed to record final realtime response");
             }
@@ -338,6 +342,21 @@ impl Session {
         Ok(None)
     }
 
+    /// Once upgraded, send the same refusal details as an HTTP error before closing.
+    async fn stop_if_refused(&self, relay: &Relay, client: &mut WebSocket) -> Result<bool, Error> {
+        let Some(refusal) = self.checked_refusal(relay).await? else {
+            return Ok(false);
+        };
+        let mut event = refusal.body;
+        event["type"] = "error".into();
+        tokio::time::timeout(
+            WRITE_LIMIT,
+            client.send(Message::Text(event.to_string().into())),
+        )
+        .await??;
+        Ok(true)
+    }
+
     async fn run(
         &self,
         r: &Relay,
@@ -353,8 +372,8 @@ impl Session {
         // A repeated frame differs from a retry of the same database transaction.
         loop {
             tokio::select! {
-                _ = &mut tick, if !self.budget_ids.is_empty() => {
-                    if self.checked_refusal(r).await?.is_some() { break; }
+                _ = &mut tick => {
+                    if self.stop_if_refused(r, client).await? { break; }
                     // Schedule from completion so a slow read cannot keep winning.
                     tick.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
                 },
@@ -373,12 +392,12 @@ impl Session {
                                 .ok_or("invalid realtime usage")?;
                             // Finish recording received usage even if the socket times out.
                             if !delivered.insert(report.request_id.clone()) { continue; }
-                            tokio::spawn(record(r.clone(), report)).await??;
+                            charge(r, report).await?;
                             pending = None;
                         }
                         // A failed balance read must close the session without withholding paid output.
                         tokio::time::timeout(WRITE_LIMIT, client.send(Message::Text(event.to_string().into()))).await??;
-                        if done && self.checked_refusal(r).await?.is_some() { break }
+                        if done && self.stop_if_refused(r, client).await? { break }
                     }
                     Some(Upstream::Ping(_) | Upstream::Pong(_)) => {},
                     _ => break,
@@ -387,7 +406,7 @@ impl Session {
                     Some(Message::Text(text)) => {
                         let mut event: Value = serde_json::from_str(&text)?;
                         match event["type"].as_str() {
-                            Some("response.create") if pending.is_none() && self.checked_refusal(r).await?.is_none() => {
+                            Some("response.create") if pending.is_none() && !self.stop_if_refused(r, client).await? => {
                                 // Only an error tied to this create may release its slot.
                                 let id = crate::check::pipeline::new_request_id()?;
                                 let original = event["event_id"].clone();
@@ -411,42 +430,37 @@ impl Session {
     }
 }
 
+/// Bound how long the socket waits. Dropping the handle leaves the accepted response
+/// with its writer, which also holds the shutdown channel until the charge completes.
+async fn charge(relay: &Relay, report: Report) -> Result<(), Error> {
+    let writer = tokio::spawn(record(relay.clone(), report));
+    tokio::time::timeout(WRITE_LIMIT, writer).await??
+}
+
 async fn record(relay: Relay, report: Report) -> Result<(), Error> {
     // A retry uses the same response key, including after an uncertain commit.
-    let attempt = async {
-        let mut delay = Duration::from_millis(100);
-        loop {
-            match ledger::charge(
-                &relay.charge_pool,
-                &relay.prices,
-                std::slice::from_ref(&report),
-                &relay.zone,
-            )
-            .await
-            {
-                Ok(outcome) => break outcome,
-                Err(_) => {
-                    tracing::warn!("retrying realtime charge after database error");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(1));
-                }
+    let mut delay = Duration::from_millis(100);
+    let outcome = loop {
+        match ledger::charge(
+            &relay.charge_pool,
+            &relay.prices,
+            std::slice::from_ref(&report),
+            &relay.zone,
+        )
+        .await
+        {
+            Ok(outcome) => break outcome,
+            Err(_) => {
+                tracing::warn!(request_id = %report.request_id, "retrying realtime charge after database error");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(WRITE_LIMIT);
             }
         }
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(10), attempt)
-        .await
-        .inspect_err(|_| {
-            tracing::error!("realtime charge could not be confirmed within ten seconds");
-        })?;
     if outcome.unmatched > 0 {
         return Err("unmatched realtime charge".into());
     }
-    for request in outcome.requests {
-        relay.metrics.count_spending(&request);
-        for part in &request.unpriced {
-            relay.metrics.count_unpriced(part.kind, part.reason);
-        }
-    }
+    crate::charging::observe_charges(&relay.metrics, &outcome.requests);
     Ok(())
 }
 
