@@ -154,7 +154,13 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
         PriceAt::Version(version) => matching_rate(version, kind, tier, input),
         PriceAt::NoRoute | PriceAt::NoPrice => None,
     };
-    let reasoning_apart = rate_for("reasoning").is_some();
+    // Reasoning is split off whenever the price has a reasoning rate, even one whose conditions
+    // this request misses (its reasoning is then unpriced); with no reasoning rate at all it stays
+    // in output, as providers bill it.
+    let reasoning_apart = matches!(
+        price,
+        PriceAt::Version(version) if version.rates.iter().any(|rate| rate.kind == "reasoning")
+    );
     let (parts, inconsistent) = split(counts, reasoning_apart);
     let mut unpriced: Vec<Unpriced> = inconsistent
         .into_iter()
@@ -502,6 +508,25 @@ mod tests {
                 ("input_audio", "7".to_owned(), "no_rate"),
                 ("output_audio", "9".to_owned(), "no_rate"),
             ]
+        );
+        // A reasoning rate for another tier still splits reasoning off, as unpriced.
+        let priority_reasoning = version(vec![
+            tokens("input_text", "1"),
+            tokens("output", "4"),
+            rate(
+                "reasoning",
+                "per_million_tokens",
+                json!({"service_tier": "priority"}),
+                "8",
+            ),
+        ]);
+        let priced = super::price(&chat(), PriceAt::Version(&priority_reasoning));
+        let output = priced.items.iter().find(|item| item.kind == "output");
+        assert_eq!(output.map(|item| item.quantity), Some(141_000));
+        assert!(
+            unpriced(&priced).contains(&("reasoning", "50".to_owned(), "no_rate")),
+            "{:?}",
+            unpriced(&priced)
         );
     }
 

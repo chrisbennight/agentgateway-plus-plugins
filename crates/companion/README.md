@@ -353,7 +353,7 @@ id, one record per model it asked about, or one record saying why the list was r
 | `input_characters` | Unicode scalar count for speech at the gateway. |
 | `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
 | `audio_rate_nanos`, `image_rate_nanos` | Historical rates. New approvals leave these empty. |
-| `price_version` | No longer written (prices come only from agentgateway's catalog); older records keep the version of the price list the service used then. A later migration can drop the column. |
+| `price_version` | No longer written (each charge records the companion price version it used); older records keep the version of the price list the service used then. A later migration can drop the column. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
 or result: identity comes from the verified claims agentgateway sends, and only the claims named
@@ -780,8 +780,8 @@ first.
 ## Data held in memory
 
 Each instance holds some data in memory so that checks never wait for the database for it: the
-model registry's models, with their groups and status, the price catalog, the models refused for
-having no price, and the admin interface's role mappings. The `data_revisions` table has one row per area of such
+model registry's models, with their groups and status, the price catalog, and the admin
+interface's role mappings. The `data_revisions` table has one row per area of such
 data, with a number that every transaction changing the area raises. Every instance reads that
 table every half second (one small query) and reads an area again when its number has moved, so
 a change made through any instance applies at every instance within about a second, with no
@@ -835,8 +835,7 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 ## The admin interface
 
 With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
-users, teams, organizations, the model registry, the price catalog, and models refused for having
-no price on `admin.listen` (127.0.0.1:9200 by default), described in
+users, teams, organizations, the model registry, and the price catalog on `admin.listen` (127.0.0.1:9200 by default), described in
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), and a small
 web page on it at `/` ([`src/admin`](src/admin/mod.rs)). It is not agentgateway's admin port
 (15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
@@ -946,9 +945,10 @@ it never fails the other charges of its batch; a limit change does not make char
 **Changes apply at once.** The gateway check reads the blocked flags of the caller's user and team
 on every request, and the server check reads every budget of the caller on every attempt. So a
 budget or block change applies from the first check that starts after the API has answered, at
-every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
-when their data revision moves (see [Data held in memory](#data-held-in-memory)), so they apply
-at every instance within about a second; so do role mapping and model registry changes. A new
+every instance; there is no delay to wait for. Role mapping and model registry changes are held
+in memory and read again when their data revision moves (see
+[Data held in memory](#data-held-in-memory)), so they apply at every instance within about a
+second. A new
 price version reaches every instance the same way, and applies at its effective time. No change
 needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget

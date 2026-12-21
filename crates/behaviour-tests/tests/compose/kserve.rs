@@ -409,7 +409,7 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
     let primary_attempt = "server kserve-fraud-primary support fraud-detector t 200 permitted";
     let fallback_attempt = "server kserve-fraud-fallback support fraud-detector t 200 permitted";
     let mut tries = Vec::new();
-    let failed_over = loop {
+    let (failed_over, failed_over_cutoff) = loop {
         let cutoff = last_audit_id(&stack);
         let reply = infer(&gateway, Some(&carol), &json_inference()).await;
         if reply.status == StatusCode::OK {
@@ -427,7 +427,7 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
             && attempts.len() >= 3;
         tries.push((reply.status, attempts.clone()));
         if within_itself {
-            break reply;
+            break (reply, cutoff);
         }
         assert!(
             tries.len() < 3,
@@ -613,6 +613,19 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
         format!("{calls}|{}|{calls}", calls * 100_000)
     );
     assert_eq!(stack.sql("SELECT count(*) FROM unpriced_usage").trim(), "0");
+    // carol's request that failed over is charged at the route of the server that answered it,
+    // the fallback, not the primary it tried first.
+    assert_eq!(
+        stack
+            .sql(&format!(
+                "SELECT r.server_label FROM charges c \
+                 JOIN audit_log a ON a.request_id = c.request_id AND a.point = 'gateway' \
+                 JOIN provider_routes r ON r.id = c.route_id \
+                 WHERE a.id > {failed_over_cutoff} ORDER BY a.id LIMIT 1"
+            ))
+            .trim(),
+        "kserve-fraud-fallback"
+    );
     let reply = infer(&gateway, Some(&alice), &json_inference()).await;
     assert_scored(&reply, "alice after the charged calls");
 
