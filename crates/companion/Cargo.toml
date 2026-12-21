@@ -10,6 +10,9 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+# Base64 for browser sign-in's PKCE challenge and client credentials, in constant time. Already in
+# the lockfile through the behaviour tests.
+base64ct = { version = "1.8.3", features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 multer = "3.1.0"
 deadpool-postgres = "0.15.0"

@@ -209,6 +209,44 @@
       ]
     },
     {
+      "name": "agw-plus-dashboard-identity",
+      "description": "The claims the companion service reads from the ID token when a person signs in to its admin interface in a browser: subject and roles.",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "subject",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "access.token.claim": "false",
+            "id.token.claim": "true",
+            "introspection.token.claim": "false"
+          }
+        },
+        {
+          "name": "roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-client-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "usermodel.clientRoleMapping.clientId": "agw-plus-gateway",
+            "claim.name": "roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "access.token.claim": "false",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "false",
+            "introspection.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
       "name": "premium-audience",
       "description": "Lets the gateway exchange a caller's token for one addressed to the premium chat server group.",
       "protocol": "openid-connect",
@@ -313,6 +351,29 @@
         "access.token.header.type.rfc9068": "true"
       },
       "defaultClientScopes": ["agw-plus-identity", "agw-plus-admin-audience"],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "agw-plus-dashboard",
+      "name": "Companion admin interface (browser sign-in)",
+      "description": "The companion service signs people in to its admin interface with the authorization code flow and PKCE, completed on its server. The secret is a published demo value.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "demo-dashboard-secret-change-me",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": true,
+      "redirectUris": ["http://127.0.0.1:9200/auth/callback"],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://127.0.0.1:9200/auth/signed-out"
+      },
+      "defaultClientScopes": ["agw-plus-dashboard-identity"],
       "optionalClientScopes": []
     },
     {

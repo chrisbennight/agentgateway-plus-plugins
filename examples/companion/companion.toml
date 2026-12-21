@@ -103,8 +103,24 @@ jwks_url = "http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs"
 # tokens of their own. Use an https:// jwks_url and leave this out anywhere else.
 allow_insecure_http_for_demo = true
 
-# Only these claim values grant a role: erin (gateway-admin) may make changes, and frank
-# (gateway-viewer) may only read. Every other token is refused with 403.
+# People sign in to the admin interface in a browser at http://127.0.0.1:9200/dashboard: the
+# companion sends the browser to Keycloak and completes the sign-in itself, so the browser gets only
+# a session cookie, shared by both instances. The client secret comes from the environment
+# (COMPANION_SIGN_IN_CLIENT_SECRET; compose.yaml sets it from the environment file), never from
+# this file. Keycloak's address is http://keycloak:8080 inside Docker; for a browser on this
+# machine to reach it under that name, add `127.0.0.1 keycloak` to its hosts file.
+[admin.browser_sign_in]
+public_url = "http://127.0.0.1:9200"
+issuer = "http://keycloak:8080/realms/agw-plus"
+client_id = "agw-plus-dashboard"
+display_name = "Keycloak"
+# A session ends after 30 minutes without use, and 12 hours after signing in.
+idle_minutes = 30
+max_hours = 12
+
+# The claim values that grant a role, written once at the first start; after that the database
+# holds them, and the admin API changes them (/api/v1/role-mappings). erin (gateway-admin) may
+# make changes, and frank (gateway-viewer) may only read. Every other token is refused with 403.
 [[sign_in.admin_claims]]
 issuer = "http://keycloak:8080/realms/agw-plus"
 claim = "roles"

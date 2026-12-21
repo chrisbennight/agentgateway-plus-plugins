@@ -106,6 +106,7 @@ and `resource` are defined by [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693#
 | Client | Kind | Purpose |
 |---|---|---|
 | `agw-plus-admin-cli` | public | **Demo only.** Issues admin tokens through the `agw-plus-admin-audience` scope. |
+| `agw-plus-dashboard` | confidential | The companion service's browser sign-in to its admin interface: the authorization code flow with PKCE (S256), returning to `http://127.0.0.1:9200/auth/callback`, and after signing out to `http://127.0.0.1:9200/auth/signed-out`. Its ID tokens carry `sub` and `roles` through the client scope `agw-plus-dashboard-identity`. Demo secret: `demo-dashboard-secret-change-me`. |
 | `agw-plus-demo-cli` | public | **Demo only.** Lets the demo users get tokens with a user name and password (the password grant, which is deprecated and must not be enabled in production). Its tokens include `agw-plus-gateway` in `aud` through the client scope `agw-plus-gateway-audience`. |
 | `agw-plus-gateway` | confidential | agentgateway itself. Standard Token Exchange (RFC 8693) is enabled. Demo secret: `demo-gateway-secret-change-me`. |
 | `premium`, `kserve-fraud-primary`, `kserve-fraud-fallback` | confidential, no flows | Exist only to be token audiences, one per server group with token exchange. |

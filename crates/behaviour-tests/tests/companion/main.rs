@@ -20,6 +20,7 @@ mod migrations;
 mod model_groups;
 mod model_list;
 mod policy;
+mod role_mappings;
 mod support;
 mod unpriced;
 mod upgrade;

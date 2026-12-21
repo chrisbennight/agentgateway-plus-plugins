@@ -12,8 +12,14 @@ is restarting. To use other ports, set `AGW_PLUS_GATEWAY_PORT`, `AGW_PLUS_KEYCLO
 `AGW_PLUS_ADMIN_PORT` and `AGW_PLUS_ADMIN_PORT_2` in `.env`, and export the first three before
 running the client examples, which read them from the environment.
 
-Use a [separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin (edit)
-or Frank (view). For deployed clients, use
+Sign in to the admin interface in a browser at
+[http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
+back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
+the name the containers use, so add `127.0.0.1 keycloak` to your machine's hosts file once for
+your browser to reach it. Browser sign-in uses 9200 only, the example's public address; 9201
+serves programs while the first instance restarts. See
+[Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs use a
+[separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin or Frank. For deployed clients, use
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).
 The local scripts use the password grant only as a demo shortcut.
 
@@ -24,11 +30,15 @@ uses `collector-queue` for pending reports. `docker compose down -v` deletes bot
 no volume: recreating its container, for example after changing its port, resets the demo realm
 and loses any edits made in its console.
 
+Signed-in browser sessions are kept in PostgreSQL too, so they survive restarts of either
+companion instance; `docker compose down -v` ends them.
+
 Keep real credentials out of the checkout. Replace demo credentials and configure encrypted
 connections before using real accounts.
 
 If you have a Compose `.env` file from an earlier checkout, rename
-`KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value.
+`KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value,
+and copy the `DASHBOARD_CLIENT_SECRET` line from `.env.example`.
 Before restarting the stack, update any custom mounts and gateway file references from
 `keycloak-client-secret` to `token-exchange-client-secret`.
 

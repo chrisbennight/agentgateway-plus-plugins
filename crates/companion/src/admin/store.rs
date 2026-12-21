@@ -109,12 +109,15 @@ impl ActorKind {
 pub enum Interface {
     /// The admin API, with an access token.
     Api,
+    /// The admin interface in a browser, with a session from browser sign-in.
+    Dashboard,
 }
 
 impl Interface {
     pub fn name(self) -> &'static str {
         match self {
             Self::Api => "api",
+            Self::Dashboard => "dashboard",
         }
     }
 }
@@ -297,7 +300,7 @@ async fn lock_budgets(transaction: &Transaction<'_>) -> Result<()> {
 }
 
 /// Writes one change record.
-async fn record_change(
+pub(crate) async fn record_change(
     client: &Transaction<'_>,
     actor: &Actor,
     action: &str,
