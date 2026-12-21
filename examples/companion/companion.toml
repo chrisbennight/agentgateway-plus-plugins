@@ -62,6 +62,13 @@ timeout_ms = 150
 # [price_sources.openrouter]
 # kind = "openrouter"
 
+# Optional live voice. Configure a private gateway listener for the upstream connection
+# first, as described under Live voice in crates/companion/README.md.
+# [live_voice]
+# endpoint = "ws://voice-backend:9010/v1/realtime"
+# model = "gpt-realtime"
+# max_seconds = 3600
+
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
 # mcp_resource = "https://mcp.example.test/mcp"

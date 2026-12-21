@@ -48,6 +48,7 @@ pub mod money;
 pub mod period;
 pub mod prices;
 pub mod pricing;
+pub mod realtime;
 pub mod reconcile;
 pub mod revisions;
 pub mod server;
@@ -78,6 +79,21 @@ pub fn is_request_id(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Ordinary request IDs and live voice response IDs are both valid in charge cursors.
+/// The gateway check accepts only ordinary IDs.
+pub(crate) fn is_charge_id(text: &str) -> bool {
+    match text.split_once(':') {
+        None => is_request_id(text),
+        Some((session, digest)) => {
+            is_request_id(session)
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }
+    }
 }
 
 #[cfg(test)]

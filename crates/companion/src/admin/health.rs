@@ -118,19 +118,12 @@ fn cursor_text(micros: i64, request_id: &str, usage_kind: &str) -> String {
 /// A cursor the list wrote, read back.
 fn read_cursor(text: &str) -> Result<(i64, String, String)> {
     let invalid = || StoreError::Invalid("cursor must be a next_cursor this list gave".to_owned());
-    let mut parts = text.splitn(3, ':');
-    let micros = parts
-        .next()
-        .and_then(|micros| micros.parse::<i64>().ok())
-        .ok_or_else(invalid)?;
-    let request_id = parts
-        .next()
-        .filter(|id| crate::is_request_id(id))
-        .ok_or_else(invalid)?;
-    let usage_kind = parts
-        .next()
-        .filter(|kind| is_short_name(kind))
-        .ok_or_else(invalid)?;
+    let (time, tail) = text.split_once(':').ok_or_else(invalid)?;
+    let micros = time.parse::<i64>().map_err(|_| invalid())?;
+    let (request_id, usage_kind) = tail.rsplit_once(':').ok_or_else(invalid)?;
+    if !crate::is_charge_id(request_id) || !is_short_name(usage_kind) {
+        return Err(invalid());
+    }
     Ok((micros, request_id.to_owned(), usage_kind.to_owned()))
 }
 

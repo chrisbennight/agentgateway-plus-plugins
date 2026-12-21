@@ -84,6 +84,10 @@ impl Drop for Slice {
 
 impl Slice {
     async fn start() -> Self {
+        Self::with_voice(None).await
+    }
+
+    async fn with_voice(voice: Option<String>) -> Self {
         let policy = PolicyService::start().await;
 
         // The example settings, with what only a test changes: free ports on all interfaces,
@@ -118,6 +122,24 @@ impl Slice {
                 ],
             )
             .await;
+        if let Some(endpoint) = voice {
+            settings.live_voice = Some(companion::realtime::Settings {
+                model: CHAT_MODEL.into(),
+                endpoint,
+                max_seconds: 60.try_into().expect("positive"),
+            });
+            database
+                .price(
+                    CHAT_MODEL,
+                    "realtime",
+                    0,
+                    &[
+                        ("input_text", json!({}), "100000"),
+                        ("output", json!({}), "1"),
+                    ],
+                )
+                .await;
+        }
         settings.listen.checks = "0.0.0.0:0".parse().expect("address");
         settings.listen.cost_reports = "0.0.0.0:0".parse().expect("address");
         settings.listen.http = "0.0.0.0:0".parse().expect("address");
@@ -186,6 +208,7 @@ impl Slice {
                 // service, as in the example configuration.
                 "name": "companion-paths",
                 "matches": [
+                    {"path": {"exact": "/v1/realtime"}},
                     {"path": {"exact": "/v1/models"}},
                     {"path": {"exact": "/models"}},
                     {"path": {"exact": "/v2"}},
@@ -991,4 +1014,75 @@ async fn responses_api_requests_are_checked_charged_and_budgeted() {
             ("gateway", 403),
         ]
     );
+}
+
+/// Two responses with five and eight input tokens carry the team past its one-dollar limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_voice_charges_each_response_and_stops_at_the_team_budget() {
+    use behaviour_tests::media_server::RealtimeServer;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error, Message, client::IntoClientRequest},
+    };
+
+    let provider = RealtimeServer::start().await.expect("voice server");
+    let slice = Slice::with_voice(Some(provider.local_endpoint())).await;
+    let url = slice
+        .gateway
+        .url("/v1/realtime?model=general-chat")
+        .replacen("http://", "ws://", 1);
+    assert!(matches!(connect_async(&url).await, Err(Error::Http(r)) if r.status() == 401));
+    let token = slice.token("alice", "ml-platform", "acme", &["researcher"]);
+    let request = || {
+        let mut request = url.as_str().into_client_request().expect("voice URL");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        request
+    };
+    let (mut socket, _) = connect_async(request()).await.expect("approved session");
+    assert_eq!(provider.targets(), ["/v1/realtime?model=general-chat"]);
+    socket
+        .send(Message::text(json!({"type":"response.create"}).to_string()))
+        .await
+        .expect("request");
+    let client = slice.database.pool.get().await.expect("connection");
+    for amount in [500_003_000_i64, 1_300_009_000] {
+        let frame = tokio::time::timeout(Duration::from_secs(8), socket.next())
+            .await
+            .expect("response deadline")
+            .expect("response")
+            .expect("message");
+        let event: Value = serde_json::from_str(frame.to_text().expect("text")).expect("event");
+        assert_eq!(event["type"], "response.done");
+        let row = client
+            .query_one(
+                "SELECT sum(c.cost_nanos)::bigint FROM charges c
+             JOIN audit_log a ON a.request_id = split_part(c.request_id, ':', 1)
+             WHERE a.point='server' AND a.allowed AND a.action='realtime'
+             AND a.server_label='realtime' AND c.price_version_id IS NOT NULL",
+                &[],
+            )
+            .await
+            .expect("billed responses");
+        assert_eq!(row.get::<_, i64>(0), amount);
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("closed at budget"),
+        Some(Ok(Message::Close(_))) | None
+    ));
+    assert!(matches!(connect_async(request()).await, Err(Error::Http(r)) if r.status()==429));
+    let refusal = client
+        .query_one(
+            "SELECT count(*) FROM audit_log a JOIN realtime_sessions s USING (request_id)
+        WHERE a.point='server' AND a.action='realtime' AND NOT a.allowed AND a.status=429",
+            &[],
+        )
+        .await
+        .expect("session refusal");
+    assert_eq!(refusal.get::<_, i64>(0), 1);
 }

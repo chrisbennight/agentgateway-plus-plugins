@@ -457,7 +457,13 @@ pub const CHARGE_READ: &str = "SELECT i.request_id,
             a.image_size, a.image_quality
      FROM unnest($1::text[]) AS i(request_id)
      JOIN audit_log a
-       ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+       ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
+      -- Only response reports from the claimed socket can charge a live session.
+      -- Its ordinary gateway access log has the bare session id.
+      AND CASE WHEN a.action = 'realtime'
+               THEN strpos(i.request_id, ':') > 0 AND EXISTS
+                    (SELECT FROM realtime_sessions rs WHERE rs.request_id = a.request_id)
+               ELSE i.request_id = a.request_id END
      -- The last attempt allowed is the one whose answer was reported. No allowed attempt means
      -- no model answered, so nothing can be charged.
      JOIN LATERAL (
@@ -483,7 +489,7 @@ const CHARGE_INSERT: &str =
           AS t(request_id, cost_nanos, route_id, version_id, served_model, counts, input, output,
                cache_read, cache_write)
      JOIN audit_log a
-       ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
+       ON a.request_id = split_part(t.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
      -- Overlapping batches insert in the same order, so they cannot deadlock.
      ORDER BY t.request_id
      ON CONFLICT (request_id) DO NOTHING
