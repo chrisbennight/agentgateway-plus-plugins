@@ -680,6 +680,30 @@ pub const OPERATIONS: &[Operation] = &[
         handler: |method| on(method, my_requests),
     },
     Operation {
+        name: "list_team_members",
+        method: "GET",
+        path: "/team-members",
+        permission: Permission::Read,
+        team_scoped: true,
+        handler: |method| on(method, team_members),
+    },
+    Operation {
+        name: "list_my_models",
+        method: "GET",
+        path: "/my/models",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, my_models),
+    },
+    Operation {
+        name: "list_spending_months",
+        method: "GET",
+        path: "/spending/months",
+        permission: Permission::ReadSpending,
+        team_scoped: true,
+        handler: |method| on(method, spending_months),
+    },
+    Operation {
         name: "list_my_budgets",
         method: "GET",
         path: "/my/budgets",
@@ -709,6 +733,7 @@ pub struct AdminState {
     pub resource: String,
     /// The price catalog as this instance holds it (see [`crate::prices`]).
     pub prices: Arc<crate::prices::PriceCatalog>,
+    pub models: Arc<std::sync::OnceLock<crate::models::ModelList>>,
 }
 
 /// The pool the admin interface uses: a few connections of its own, with a time limit on every
@@ -760,6 +785,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/", get(page))
         .route("/ui/app.js", get(script))
         .route("/ui/app.css", get(style))
+        .route("/ui/{*name}", get(asset))
         .route(OPENAPI_PATH, get(openapi))
         .route(
             mcp::METADATA_PATH,
@@ -801,7 +827,7 @@ async fn common_headers(request: Request, next: Next) -> Response {
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-             img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+             img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ));
     response
 }
@@ -898,7 +924,9 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
         .map_err(refusal)?
         .ok_or_else(|| refusal(Refused::Forbidden))?;
     if !access.roles.contains(&AdminRole::Agent) {
-        return Ok(Admin::person(verified.id, access.roles, access.teams));
+        return Ok(state
+            .verifier
+            .as_person(verified.id, access, &verified.claims));
     }
     if !state.readiness.is_migrated() {
         return Err(starting());
@@ -1195,6 +1223,40 @@ async fn script() -> Response {
 
 async fn style() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE).into_response()
+}
+
+/// Only the files built into the binary are public.
+async fn asset(Path(name): Path<String>) -> Response {
+    let (kind, bytes): (&str, &[u8]) = match name.as_str() {
+        "favicon.svg" => ("image/svg+xml", include_bytes!("ui/favicon.svg")),
+        "fonts/ibm-plex-sans-latin-400-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-400-normal.woff2"),
+        ),
+        "fonts/ibm-plex-sans-latin-500-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-500-normal.woff2"),
+        ),
+        "fonts/ibm-plex-sans-latin-600-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/ibm-plex-sans-latin-600-normal.woff2"),
+        ),
+        "fonts/source-serif-4-latin-opsz-normal.woff2" => (
+            "font/woff2",
+            include_bytes!("ui/fonts/source-serif-4-latin-opsz-normal.woff2"),
+        ),
+        "guilloche-band-dark.svg" => (
+            "image/svg+xml",
+            include_bytes!("ui/guilloche-band-dark.svg"),
+        ),
+        "guilloche-band.svg" => ("image/svg+xml", include_bytes!("ui/guilloche-band.svg")),
+        "icons.js" => ("text/javascript", include_bytes!("ui/icons.js")),
+        "seal-dark.svg" => ("image/svg+xml", include_bytes!("ui/seal-dark.svg")),
+        "seal.svg" => ("image/svg+xml", include_bytes!("ui/seal.svg")),
+        "accounts.js" => ("text/javascript", include_bytes!("ui/accounts.js")),
+        _ => return not_found().await,
+    };
+    ([(header::CONTENT_TYPE, kind)], bytes).into_response()
 }
 
 async fn openapi() -> Response {
@@ -1768,6 +1830,74 @@ async fn my_requests(
     answer_requests(&state, &Caller::User(admin.id), None, before, limit).await
 }
 
+async fn my_models(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+) -> Response {
+    let Some(models) = state.models.get() else {
+        return starting();
+    };
+    let Some(caller) = admin.caller else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Model listing needs a valid personal identity.",
+        );
+    };
+    match models.for_person(&caller).await {
+        Ok(list) => ok(list),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "The model list is unavailable.",
+        ),
+    }
+}
+
+async fn team_members(
+    State(state): State<AdminState>,
+    axum::Extension(scope): axum::Extension<Scope>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let parameters = answer!(query(raw, &["team", "after", "limit"]));
+    let Some(team) = parameters.get("team") else {
+        return error(StatusCode::BAD_REQUEST, "invalid", "Supply a team.");
+    };
+    if !scope.covers(team) {
+        return outside_teams();
+    }
+    let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
+    let after = parameters.get("after").map_or("", String::as_str);
+    let items = answer!(
+        store::members(&state.pool, &state.zone, now(), team, after, limit)
+            .await
+            .map_err(failed)
+    );
+    let next = (items.len() as i64 == limit)
+        .then(|| items.last().map(|item| item["id"].clone()))
+        .flatten();
+    ok(json!({"items":items,"next_after":next}))
+}
+
+/// Use the server's calendar to align historical queries, including offset changes.
+async fn spending_months(State(state): State<AdminState>) -> Response {
+    let zone = &state.zone;
+    let time = now();
+    let mut items = Vec::new();
+    let mut to: Option<String> = None;
+    for offset in 0..=state.retention.monthly_months {
+        let start = answer!(
+            zone.months_ago(time, offset)
+                .and_then(|t| crate::period::Period::Month.start(t, zone))
+                .map_err(|e| failed(StoreError::Database(e)))
+        );
+        let from = zone.show(start);
+        items.push(json!({"from":from,"to":to}));
+        to = Some(from);
+    }
+    ok(json!({"items":items,"time_zone":zone.name()}))
+}
+
 /// `GET /my/budgets`: the budgets of the signed-in person, with their spending.
 async fn my_budgets(
     State(state): State<AdminState>,
@@ -1777,18 +1907,7 @@ async fn my_budgets(
     let parameters = answer!(query(raw, &["after", "limit"]));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let after = answer!(number(&parameters, "after")).unwrap_or(0);
-    match store::budgets(
-        &state.pool,
-        &state.zone,
-        now(),
-        Some(OwnerKind::User),
-        Some(&admin.id),
-        None,
-        after,
-        limit,
-    )
-    .await
-    {
+    match store::applicable(&state.pool, &state.zone, now(), &admin, after, limit).await {
         Ok(items) => {
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))

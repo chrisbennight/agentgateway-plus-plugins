@@ -1,9 +1,7 @@
-//! The admin web page in a real browser: headless Chromium, driven over the WebDriver protocol
-//! (plain JSON over HTTP, so no client library is needed) from the image pinned in
-//! `deploy/browser-test.image`. The browser runs as an extra Compose service on the network that
-//! publishes the admin port, and opens the page of the first companion instance at
-//! `http://companion-1:9200/`, so the page's own address is the only one it may use.
+//! Dashboard journeys against a fresh Keycloak Compose stack. The browser shares the
+//! gateway network namespace and opens the same public address as the example.
 
+use base64ct::{Base64, Encoding};
 use std::time::Duration;
 
 use behaviour_tests::wait::poll_until;
@@ -19,13 +17,13 @@ use crate::{Stack, client, write_config};
 const BROWSER_IMAGE: &str = include_str!("../../../../../deploy/browser-test.image");
 
 /// The admin page's address as the browser sees it, inside the Compose network.
-const PAGE_ORIGIN: &str = "http://companion-1:9200";
+const PAGE_ORIGIN: &str = "http://127.0.0.1:9200";
 
 /// The content security policy every answer of the admin port must carry: the page may load and
 /// call only its own address, and cannot be framed. Written out here, not taken from the
 /// companion service, so that loosening it fails this test.
 const STRICT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-     connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+     connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; \
      frame-ancestors 'none'";
 
 /// The key under which WebDriver returns a reference to an element of the page.
@@ -38,17 +36,21 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    /// Waits until the driver at `driver` (`127.0.0.1:port`) is ready, then opens a session that
-    /// records every network request the page makes and every message it logs. Chromium resolves
-    /// no host name but `companion-1`, so a request elsewhere fails without leaving the machine,
-    /// and still shows up in the network log this test checks.
-    async fn open(driver: &str) -> Self {
-        Self::start(
+    async fn open(driver: &str, user: &str) -> Self {
+        let page = Self::start_with(
             driver,
-            "companion-1",
-            json!({"performance": "ALL", "browser": "ALL"}),
+            &["127.0.0.1", "keycloak"],
+            json!({"performance":"ALL","browser":"ALL"}),
         )
-        .await
+        .await;
+        page.post("/window/rect", json!({"width":1440,"height":1080}))
+            .await;
+        page.go(&format!("{PAGE_ORIGIN}/dashboard")).await;
+        crate::sign_in::keycloak_sign_in(&page, user).await;
+        crate::sign_in::signed_in(&page).await;
+        page.post("/se/log", json!({"type":"performance"})).await;
+        page.post("/se/log", json!({"type":"browser"})).await;
+        page
     }
 
     async fn start(driver: &str, host: &str, logging: Value) -> Self {
@@ -152,25 +154,6 @@ impl Browser {
             .await;
     }
 
-    /// Picks the option labelled `label` of the drop-down list with the id `select`.
-    async fn choose(&self, select: &str, label: &str) {
-        self.click(&format!(
-            "//select[@id='{select}']/option[normalize-space()='{label}']"
-        ))
-        .await;
-    }
-
-    async fn displayed(&self, id: &str) -> bool {
-        let element = self.find(&format!("//*[@id='{id}']")).await;
-        self.command(
-            reqwest::Method::GET,
-            &format!("/element/{element}/displayed"),
-            None,
-        )
-        .await
-            == true
-    }
-
     /// Runs `script` in the page and returns what it returns, or `None` if the driver refuses,
     /// as it does while a page is between two addresses.
     pub(crate) async fn try_script(&self, script: &str) -> Option<Value> {
@@ -206,141 +189,114 @@ impl Browser {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let shown = self
+        let heading = self
             .script(
-                "return [document.getElementById('who').textContent, \
-                 document.getElementById('message').textContent];",
+                "return document.querySelector('main h1')?.textContent",
                 json!([]),
             )
             .await;
-        panic!("waited for {what}; the page shows {shown}");
+        panic!("waited for {what}; heading {heading}");
     }
 
-    /// Waits until the page's status line reads exactly `text`.
-    async fn wait_for_message(&self, text: &str) {
+    pub(crate) async fn capture(&self, name: &str) {
+        assert!(name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+        let root = crate::repository();
+        let output = root.join("target/dashboard");
+        std::fs::create_dir_all(&output).expect("screenshot directory");
+        let image = self
+            .command(reqwest::Method::GET, "/screenshot", None)
+            .await;
+        let bytes = Base64::decode_vec(image.as_str().expect("image")).expect("base64 screenshot");
+        std::fs::write(output.join(format!("{name}.png")), bytes)
+            .expect("save dashboard screenshot");
+        // The browser test pins axe-core in its lockfile. Send that script unchanged.
+        if self
+            .script("return typeof axe === 'undefined'", json!([]))
+            .await
+            == true
+        {
+            let axe = std::fs::read_to_string(
+                root.join("crates/behaviour-tests/dashboard/node_modules/axe-core/axe.min.js"),
+            )
+            .expect(
+                "run npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts before the browser tests",
+            );
+            self.script(&axe, json!([])).await;
+        }
+        let violations=self.post("/execute/async",json!({"script":
+            "const done=arguments[0]; axe.run(document,{runOnly:{type:'tag', values:['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}).then(r=>done(r.violations.map(v=>[v.id,v.nodes.map(n=>n.target)])),()=>done('axe failed'));",
+            "args":[]})).await;
+        assert_eq!(violations, json!([]), "accessibility on {name}");
+    }
+
+    async fn heading(&self, heading: &str) {
         self.wait_for(
-            &format!("the message {text:?}"),
-            "return document.getElementById('message').textContent === arguments[0];",
+            heading,
+            "return document.querySelector('main h1')?.textContent===arguments[0]",
+            json!([heading]),
+        )
+        .await;
+    }
+
+    pub(crate) async fn screen(&self, name: &str, route: &str, heading: &str) {
+        self.script("location.hash='/'+arguments[0]", json!([route]))
+            .await;
+        self.heading(heading).await;
+        self.capture(name).await;
+    }
+
+    async fn contains(&self, text: &str) {
+        self.wait_for(
+            text,
+            "return document.querySelector('main').innerText.includes(arguments[0])",
             json!([text]),
         )
         .await;
     }
 
-    /// Waits until the page's status line shows a refusal by the API as an error, checks that a
-    /// person can see it, and returns it.
-    async fn wait_for_refusal(&self) -> String {
-        let refusal = self
-            .wait_for(
-                "a refusal",
-                "const m = document.getElementById('message'); \
-                 return m.classList.contains('error') && m.textContent.startsWith('403: ') \
-                     ? m.textContent : null;",
-                json!([]),
-            )
-            .await
-            .as_str()
-            .expect("text")
-            .to_owned();
-        assert!(
-            self.displayed("message").await,
-            "the refusal is shown on screen: {refusal}"
-        );
-        refusal
-    }
-
-    /// Opens the page, pastes `token` into the sign-in box, signs in, and waits until the page
-    /// shows who signed in, which it returns.
-    async fn sign_in(&self, token: &str) -> String {
-        self.go(&format!("{PAGE_ORIGIN}/")).await;
-        self.type_into("//input[@id='token']", token).await;
-        self.click("//button[@id='sign-in-button']").await;
-        let who = self
-            .wait_for(
-                "the sign-in",
-                "const who = document.getElementById('who').textContent; \
-                 return !document.getElementById('signed-in').hidden && who ? who : null;",
-                json!([]),
-            )
-            .await;
-        // The page empties the box, so the token is not left on screen. Only whether it is empty
-        // is read back, so a failure cannot print the token.
-        let emptied = self
-            .script(
-                "return document.getElementById('token').value === '';",
-                json!([]),
-            )
-            .await;
-        assert!(emptied == true, "the token box is emptied after signing in");
-        who.as_str().expect("text").to_owned()
-    }
-
-    /// The rows of the table with the id `table`, below its heading, each as the text of its
-    /// cells; a cell holding an input shows the input's value, followed by the labels of the
-    /// buttons it holds.
-    async fn rows(&self, table: &str) -> Vec<Vec<String>> {
-        let rows = self
-            .script(
-                "return [...document.getElementById(arguments[0]).rows].slice(1).map((row) =>
-                   [...row.cells].map((cell) => {
-                     const input = cell.querySelector('input');
-                     const buttons = [...cell.querySelectorAll('button')]
-                       .map((b) => '[' + b.textContent + ']').join('');
-                     return input ? input.value + buttons : cell.textContent;
-                   }));",
-                json!([table]),
-            )
-            .await;
-        serde_json::from_value(rows).expect("rows of text")
-    }
-
-    /// Lists the user `id` in the users table and waits until the table shows them.
-    async fn list_user(&self, id: &str) -> Vec<String> {
-        self.choose("records-kind", "Users").await;
-        self.type_into("//input[@id='records-search']", id).await;
-        self.click("//button[@id='records-list']").await;
+    async fn save(&self, message: &str) {
+        self.click("//dialog//button[@type='submit']").await;
         self.wait_for(
-            "the user in the table",
-            "return [...document.getElementById('records-table').rows]
-               .some((row) => row.cells[0].textContent === arguments[0]);",
-            json!([id]),
+            message,
+            "return document.getElementById('notice').textContent===arguments[0]",
+            json!([message]),
         )
         .await;
-        self.rows("records-table")
-            .await
-            .into_iter()
-            .find(|row| row[0] == id)
-            .expect("the user's row")
     }
 
-    /// Lists the budgets of the user `id`.
-    async fn list_budgets(&self, id: &str) {
-        self.choose("budgets-owner", "User").await;
-        self.type_into("//input[@id='budgets-owner-id']", id).await;
-        self.click("//button[@id='budgets-list']").await;
-    }
-
-    /// Waits until the budgets table shows the budget of `period` with the limit `limit` (in an
-    /// input for an admin, as text for a viewer).
     async fn wait_for_budget(&self, period: &str, limit: &str) {
-        self.wait_for(
-            &format!("the {period} budget at {limit}"),
-            "return [...document.getElementById('budgets-table').rows].some((row) =>
-               row.cells.length > 2 && row.cells[1].textContent === arguments[0] &&
-               (row.cells[2].querySelector('input')?.value ?? row.cells[2].textContent)
-                 === arguments[1]);",
-            json!([period, limit]),
-        )
-        .await;
+        self.wait_for("budget and limit",
+           "return [...document.querySelectorAll('tbody tr')].some(r=>r.cells[1]?.textContent===arguments[0] && r.cells[2]?.textContent===arguments[1])",
+            json!([period,format!("${limit}")])).await;
     }
 
-    /// Sets the limit of the listed budget of `period` to `limit` with its Save button.
     async fn change_limit(&self, period: &str, limit: &str) {
-        let row = format!("//table[@id='budgets-table']//tr[td[2][normalize-space()='{period}']]");
-        self.type_into(&format!("{row}//input"), limit).await;
-        self.click(&format!("{row}//button[normalize-space()='Save']"))
+        self.click(&format!(
+            "//tr[td[1][normalize-space()='{period}']]//button[normalize-space()='Edit']"
+        ))
+        .await;
+        self.type_into("//dialog//input[@name='limit']", limit)
             .await;
-        self.wait_for_message(&format!("Changed the limit to {limit}."))
-            .await;
+        self.save("Budget updated.").await;
+    }
+
+    /// Traverse actual focus stops and activate the link without a pointer.
+    async fn keyboard_to(&self, route: &str) {
+        for _ in 0..45 {
+            let target = self
+                .script(
+                    "return document.activeElement.getAttribute('href')===('#/'+arguments[0])",
+                    json!([route]),
+                )
+                .await
+                == true;
+            let key = if target { "\u{e007}" } else { "\u{e004}" };
+            self.post("/actions",json!({"actions":[{"type":"key","id":"keyboard","actions":[{"type":"keyDown","value":key},{"type":"keyUp","value":key}]}]})).await;
+            if target {
+                return;
+            }
+        }
+        panic!("could not reach {route} by keyboard");
     }
 
     /// Checks that every network request the page made went to its own address, that the log
@@ -434,26 +390,27 @@ pub(crate) async fn login(
     location.expect("the browser reached the registered callback")
 }
 
-/// The whole stack from a clean state, with a headless browser beside it. In the browser, erin
-/// (admin) pastes her access token into the page and signs in, adds an hourly and a
-/// weekly budget for alice, and alice's next request through the gateway is checked against
-/// both; setting the weekly, then the hourly limit to zero on the page refuses her next request
-/// naming that period. erin blocks dave on the page and his next request is refused; she
-/// unblocks him and it is allowed. frank (viewer) sees the lists with no controls that change
-/// anything; the hidden controls, used anyway, show the API's refusal and change nothing. Every
-/// request either page made went to the admin address itself, nothing broke its content security
-/// policy or failed in its script, and every answer carries the strict policy.
+/// Use the public dashboard to change budgets and access and verify the next real gateway
+/// decision. Read the same deployment as a viewer, lead, developer and finance viewer.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let mut stack = Stack::new("admin-page");
-    attach_browser(&mut stack, "admin-edge");
+    if crate::provider::use_navikt() {
+        return;
+    }
+    let settings = crate::write_file(
+        &stack.project,
+        "companion.toml",
+        &crate::provider::companion_config(),
+    );
+    crate::sign_in::attach_dashboard(&mut stack, &settings);
     stack.build_and_pull();
     stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
     let admin = stack.published("companion-1", "9200");
-    let driver = stack.published("browser", "4444");
+    let driver = stack.published("agentgateway", "4444");
 
     // Every answer of the admin port, the page and the API alike, carries the strict policy;
     // here without a token (the API's answer is a 401).
@@ -499,38 +456,53 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         assert_eq!(status, StatusCode::OK, "{who}'s first chat: {body}");
     }
 
-    // erin signs in on the page with her token.
-    let page = Browser::open(&driver).await;
-    assert_eq!(
-        page.sign_in(&erin).await,
-        format!("Signed in as {erin_id} (admin).")
-    );
-    assert!(
-        page.displayed("new-budget").await,
-        "an admin can add budgets"
-    );
-
-    // She adds an hourly and a weekly budget for alice.
-    page.type_into("//input[@id='new-owner-id']", &alice_id)
-        .await;
-    for (period, limit) in [("hour", "5"), ("week", "100")] {
-        page.choose("new-owner", "User").await;
-        page.choose("new-period", period).await;
-        page.type_into("//input[@id='new-limit']", limit).await;
-        page.click("//button[@id='new-budget']").await;
-        page.wait_for_message(&format!("Added a {period} budget for user {alice_id}."))
+    // The overview uses completed spending roll-ups. Wait until both real requests are visible.
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(250),
+        || async {
+            let summary = api(
+                &admin,
+                &erin,
+                "GET",
+                "/spending?period=month",
+                None,
+                StatusCode::OK,
+            )
             .await;
+            (summary["totals"]["requests"] == 2).then_some(())
+        },
+    )
+    .await
+    .expect("the gateway requests reached the monthly report");
+    let page = Browser::open(&driver, "erin").await;
+    page.screen("overview", "overview", "Overview").await;
+    page.contains("Spending by team").await;
+    page.contains("general-chat").await;
+    page.contains("ml-platform").await;
+    page.contains("Spending by model").await;
+    page.keyboard_to("spending").await;
+    page.heading("Spending").await;
+    page.capture("spending").await;
+    page.click("//tr[td[1][normalize-space()='ml-platform']]//a")
+        .await;
+    page.heading("Charged requests").await;
+    page.contains(&alice_id).await;
+    page.capture("charged-requests").await;
+    page.keyboard_to("budgets").await;
+    page.heading("Budgets").await;
+    for (period, limit) in [("hour", "5"), ("week", "100")] {
+        page.click("//button[@id='new-budget']").await;
+        page.type_into("//dialog//input[@name='id']", &alice_id)
+            .await;
+        page.click(&format!("//dialog//option[@value='{period}']"))
+            .await;
+        page.type_into("//dialog//input[@name='limit']", limit)
+            .await;
+        page.save("Created budget.").await;
         page.wait_for_budget(period, &format!("{limit}.00")).await;
     }
-    let listed = page.rows("budgets-table").await;
-    let mut periods: Vec<&str> = listed.iter().map(|row| row[1].as_str()).collect();
-    periods.sort_unstable();
-    assert_eq!(periods, ["hour", "week"], "{listed:?}");
-    for row in &listed {
-        assert_eq!(row[0], format!("user {alice_id}"), "{row:?}");
-        assert!(row[2].ends_with("[Save]") && row[7] == "Remove", "{row:?}");
-    }
-
+    page.capture("budgets").await;
     // alice's next request is checked against both: its server check records both budgets.
     let stored = api(
         &admin,
@@ -580,39 +552,23 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     refused_for(&gateway, &alice, "hour", "the hourly limit is zero").await;
 
     // She blocks dave on the page, and his next request is refused; unblocking allows it again.
-    let row = page.list_user(&dave_id).await;
-    assert_eq!(row[2], "", "dave is not blocked yet: {row:?}");
-    let dave_row =
-        format!("//table[@id='records-table']//tr[td[1][normalize-space()='{dave_id}']]");
-    page.click(&format!("{dave_row}//button[normalize-space()='Block']"))
+    page.screen("people", "people", "People and teams").await;
+    page.click(&format!("//main//a[normalize-space()='{dave_id}']"))
         .await;
-    page.wait_for_message(&format!("Blocked {dave_id}.")).await;
+    page.heading(&dave_id).await;
+    page.click("//button[@id='block']").await;
+    page.save(&format!("Blocked {dave_id}.")).await;
     let (status, body) = chat(&gateway, &dave).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "dave is blocked: {body}");
     assert_eq!(body["error"]["type"], "blocked", "{body}");
-    page.wait_for(
-        "dave shown as blocked",
-        "return [...document.getElementById('records-table').rows].some((row) =>
-           row.cells[0].textContent === arguments[0] && row.cells[2].textContent === 'blocked');",
-        json!([dave_id]),
-    )
-    .await;
-    page.click(&format!("{dave_row}//button[normalize-space()='Unblock']"))
-        .await;
-    page.wait_for_message(&format!("Unblocked {dave_id}."))
-        .await;
+    page.contains("Unblock").await;
+    page.click("//button[@id='block']").await;
+    page.save(&format!("Unblocked {dave_id}.")).await;
     let (status, body) = chat(&gateway, &dave).await;
     assert_eq!(status, StatusCode::OK, "dave is unblocked: {body}");
 
-    page.assert_only_own_address(&[
-        "/",
-        "/ui/app.js",
-        "/ui/app.css",
-        "/api/v1/me",
-        "/api/v1/budgets",
-        "/api/v1/users",
-    ])
-    .await;
+    page.assert_only_own_address(&["/api/v1/me", "/api/v1/budgets", "/api/v1/users"])
+        .await;
     page.close().await;
 
     // erin's changes, made on the page, are recorded under her name.
@@ -644,63 +600,40 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
 
     // frank (viewer) signs in on a fresh page: he sees the lists, but no control that changes
     // anything.
-    let page = Browser::open(&driver).await;
-    assert_eq!(
-        page.sign_in(&frank).await,
-        format!("Signed in as {frank_id} (viewer).")
-    );
-    for control in ["new-budget", "new-default", "import"] {
-        assert!(
-            !page.displayed(control).await,
-            "the viewer sees no {control} control"
-        );
-    }
-    let row = page.list_user(&dave_id).await;
-    assert_eq!(row[3], "Budgets", "only the read-only action: {row:?}");
-    page.list_budgets(&alice_id).await;
+    let page = Browser::open(&driver, "frank").await;
+    page.screen("viewer-budgets", "budgets", "Budgets").await;
     page.wait_for_budget("hour", "0.00").await;
     page.wait_for_budget("week", "100.00").await;
-    for row in page.rows("budgets-table").await {
-        assert!(
-            !row[2].contains('[') && row[7].is_empty(),
-            "a limit shown as text, with no Save or Remove: {row:?}"
-        );
-    }
-
-    // The hidden controls, used anyway, show the API's refusal and change nothing.
-    page.script(
-        "document.getElementById('new-owner-id').value = arguments[0];
-         document.getElementById('new-limit').value = '1';
-         document.getElementById('new-budget').click();",
-        json!([alice_id]),
-    )
-    .await;
-    let refusal = page.wait_for_refusal().await;
-    assert!(
-        refusal.len() > "403: ".len(),
-        "the refusal is explained: {refusal}"
+    assert_eq!(
+        page.script(
+            "return document.getElementById('who').textContent",
+            json!([])
+        )
+        .await,
+        format!("Signed in as {frank_id} (viewer).")
     );
-    page.click("//button[@id='export']").await;
-    page.wait_for(
-        "the export",
-        "return document.getElementById('message').textContent.startsWith('Exported ');",
-        json!([]),
-    )
-    .await;
-    page.script("document.getElementById('import').click();", json!([]))
+    assert_eq!(
+        page.script(
+            "return document.querySelectorAll('main button').length",
+            json!([])
+        )
+        .await,
+        0
+    );
+    page.screen("viewer-people", "people", "People and teams")
         .await;
-    page.wait_for_refusal().await;
-    page.assert_only_own_address(&[
-        "/",
-        "/ui/app.js",
-        "/ui/app.css",
-        "/api/v1/me",
-        "/api/v1/users",
-        "/api/v1/budgets",
-        "/api/v1/export",
-        "/api/v1/import",
-    ])
-    .await;
+    page.click(&format!("//main//a[normalize-space()='{dave_id}']"))
+        .await;
+    page.heading(&dave_id).await;
+    assert_eq!(
+        page.script("return !!document.getElementById('block')", json!([]))
+            .await,
+        false
+    );
+    let refusals=page.post("/execute/async",json!({"script":"const done=arguments[0]; Promise.all(['/budgets','/import'].map(path=>dashboard.api(path,{method:'POST',body:{}}).then(()=>false,e=>e.message.includes('roles')))).then(done);","args":[]})).await;
+    assert_eq!(refusals, json!([true, true]));
+    page.assert_only_own_address(&["/api/v1/users", "/api/v1/budgets", "/api/v1/import"])
+        .await;
     page.close().await;
     let after = api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await;
     assert_eq!(
@@ -708,6 +641,99 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         changes,
         "the viewer changed nothing"
     );
+
+    for (user, role) in [
+        ("bob", "team_lead"),
+        ("carol", "finance_viewer"),
+        ("alice", "developer"),
+    ] {
+        let id = provider.user_id(&provider.user_token(user).await);
+        let mut mapping = json!({"issuer":provider.issuer(),"claim":"sub","value":id.split_once('#').expect("subject").1,"role":role});
+        if role == "team_lead" {
+            mapping["team_claim"] = json!("team")
+        }
+        api(
+            &admin,
+            &erin,
+            "POST",
+            "/role-mappings",
+            Some(mapping),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let page = Browser::open(&driver, "bob").await;
+    page.screen("lead-overview", "overview", "Overview").await;
+    page.contains("Spending by member").await;
+    page.contains(&alice_id).await;
+    page.contains("Spending by model").await;
+    page.screen("lead-budgets", "budgets", "Budgets").await;
+    page.contains("Near or at a limit").await;
+    page.contains("ml-platform").await;
+    page.click(&format!("//main//a[normalize-space()='{alice_id}']"))
+        .await;
+    page.heading(&alice_id).await;
+    page.contains("Refused").await;
+    page.contains("used up").await;
+    page.capture("member-refusal").await;
+    page.script("location.hash='/people/team/support'", json!([]))
+        .await;
+    page.heading("Unable to open this page").await;
+    page.contains("roles").await;
+    page.close().await;
+    let page = Browser::open(&driver, "carol").await;
+    for by in ["team", "organization", "model"] {
+        page.screen(
+            &format!("finance-{by}"),
+            &format!("spending?by={by}"),
+            "Spending",
+        )
+        .await;
+        page.contains(&format!("Spending by {by}")).await;
+        assert_eq!(
+            page.script(
+                "return document.querySelectorAll('main button:not(#report button)').length",
+                json!([])
+            )
+            .await,
+            0
+        );
+        // The fixture names contain no commas. Compare each price on screen
+        // against the matching downloaded record, including sub-cent amounts.
+        let matches = page
+            .post(
+                "/execute/async",
+                json!({"script":r#"
+            const [by,done]=arguments;
+            const rows=[...document.querySelectorAll('tbody tr')];
+            fetch(document.querySelector('a[download]').href).then(r=>r.text()).then(s=>{
+              const [header,...lines]=s.trim().split(/\r?\n/);
+              done(header.includes(by) && lines.length>0 && lines.length===rows.length &&
+                lines.every((line,i)=>{
+                  const [,name,cost]=line.split(',');
+                  return rows[i].cells[1].textContent===name &&
+                    Number(rows[i].cells[3].textContent.slice(1))===Number(cost);
+                }));
+            });"#,"args":[by]}),
+            )
+            .await;
+        assert_eq!(matches, true, "the finance CSV matches {by} spending");
+    }
+    page.close().await;
+    let page = Browser::open(&driver, "alice").await;
+    page.screen("my-usage", "usage", "My usage").await;
+    for text in [
+        "general-chat",
+        "per million tokens",
+        "ml-platform",
+        "Resets",
+        "Refused",
+        "hour",
+    ] {
+        page.contains(text).await;
+    }
+    page.close().await;
 
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {

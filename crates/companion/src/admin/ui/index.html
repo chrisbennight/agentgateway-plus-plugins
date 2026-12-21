@@ -1,116 +1,54 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agentgateway-plus admin</title>
-<link rel="stylesheet" href="/ui/app.css">
-<script src="/ui/app.js" defer></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentgateway-plus-plugins admin</title>
+  <link rel="icon" href="/ui/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/ui/app.css">
 </head>
 <body>
-<header>
-  <h1>agentgateway-plus admin</h1>
-  <p class="hint">Every change here is recorded with your name and applies from the next request.
-    The page keeps your token in memory only; reloading it signs you out.</p>
-</header>
+  <a class="skip-link" href="#main" id="skip">Skip to content</a>
 
-<section id="sign-in">
-  <h2>Sign in</h2>
-  <label>Access token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
-  <button id="sign-in-button" type="button">Sign in</button>
-  <p id="who" class="status"></p>
-</section>
+  <!-- Engraved fills for meters. Each pattern is 45-degree hatching in the
+       state colour over a lighter wash of the same colour. -->
+  <svg width="0" height="0" class="visually-hidden" aria-hidden="true" focusable="false">
+    <defs>
+      <pattern id="hatch-primary" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-primary" width="4" height="4"/><line class="hatch-primary" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+      <pattern id="hatch-warning" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-warning" width="4" height="4"/><line class="hatch-warning" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+      <pattern id="hatch-critical" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
+        <rect class="hatch-bg-critical" width="4" height="4"/><line class="hatch-critical" x1="0" y1="0" x2="0" y2="4" stroke-width="2.6"/>
+      </pattern>
+    </defs>
+  </svg>
 
-<main id="signed-in" hidden>
-  <p id="message" class="status" role="status"></p>
-
-  <section>
-    <h2>Users, teams, and organizations</h2>
-    <div class="row">
-      <select id="records-kind">
-        <option value="users">Users</option>
-        <option value="teams">Teams</option>
-        <option value="organizations">Organizations</option>
-      </select>
-      <input id="records-search" placeholder="Search ids">
-      <button id="records-list" type="button">List</button>
+  <div class="app" id="app">
+    <nav class="sidebar" id="sidebar" aria-label="Main"></nav>
+    <div class="frame">
+      <div class="band" aria-hidden="true"></div>
+      <header class="toolbar" id="toolbar">
+        <button type="button" class="btn sm menu-button" aria-expanded="false" aria-controls="sidebar" id="menu">Menu</button>
+        <span id="who"></span><span class="spacer"></span>
+        <label>Theme <select id="theme" class="input compact"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <form method="post" action="/auth/logout">
+          <input type="hidden" id="csrf" name="csrf" value="">
+          <button class="btn sm ghost" id="sign-out" type="submit">Sign out</button>
+        </form>
+      </header>
+      <div id="notice" role="status"></div>
+      <main id="main" tabindex="-1"></main>
     </div>
-    <table id="records-table"></table>
-  </section>
+  </div>
+  <div class="tooltip" id="tooltip" role="presentation" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="live" class="visually-hidden" aria-live="polite"></div>
 
-  <section>
-    <h2>Budgets</h2>
-    <div class="row">
-      <select id="budgets-owner">
-        <option value="">Every owner</option>
-        <option value="user">User</option>
-        <option value="team">Team</option>
-        <option value="organization">Organization</option>
-      </select>
-      <input id="budgets-owner-id" placeholder="Owner id">
-      <button id="budgets-list" type="button">List</button>
-    </div>
-    <table id="budgets-table"></table>
-    <h3 class="admin-only">Add a budget</h3>
-    <div class="row admin-only">
-      <select id="new-owner">
-        <option value="user">User</option>
-        <option value="team">Team</option>
-        <option value="organization">Organization</option>
-      </select>
-      <input id="new-owner-id" placeholder="Owner id">
-      <select id="new-period">
-        <option>hour</option><option>day</option><option>week</option><option>month</option><option>custom</option>
-      </select>
-      <input id="new-limit" placeholder="Limit in dollars, such as 5.00">
-      <input id="new-length" placeholder="Custom length, such as 6h">
-      <input id="new-start" placeholder="Custom start, such as 2026-01-01T00:00:00">
-      <button id="new-budget" type="button">Add budget</button>
-      <button id="new-default" type="button">Add as default for new owners</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>Default budgets of new owners</h2>
-    <button id="defaults-list" type="button">List</button>
-    <table id="defaults-table"></table>
-  </section>
-
-  <section>
-    <h2>A caller's recent requests</h2>
-    <div class="row">
-      <select id="requests-kind"><option value="user">User</option><option value="team">Team</option></select>
-      <input id="requests-id" placeholder="User or team id">
-      <button id="requests-list" type="button">List</button>
-    </div>
-    <table id="requests-table"></table>
-  </section>
-
-  <section>
-    <h2>Audit log</h2>
-    <div class="row">
-      <select id="decisions-by">
-        <option value="request_id">Request id</option>
-        <option value="user">User's latest requests</option>
-        <option value="team">Team's latest requests</option>
-      </select>
-      <input id="decisions-request" placeholder="Request id, user id, or team id">
-      <button id="decisions-list" type="button">Look up</button>
-    </div>
-    <table id="decisions-table"></table>
-    <h3>Admin changes</h3>
-    <button id="changes-list" type="button">Latest changes</button>
-    <table id="changes-table"></table>
-  </section>
-
-  <section>
-    <h2>Export and import budgets</h2>
-    <div class="row">
-      <button id="export" type="button">Export</button>
-      <button id="import" type="button" class="admin-only">Import</button>
-    </div>
-    <textarea id="budget-file" rows="12" spellcheck="false"></textarea>
-  </section>
-</main>
+  <script src="/ui/icons.js"></script>
+  <script src="/ui/app.js"></script>
+  <script src="/ui/accounts.js"></script>
 </body>
 </html>

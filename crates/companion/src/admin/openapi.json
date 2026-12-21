@@ -5095,7 +5095,7 @@
     },
     "/api/v1/my/budgets": {
       "get": {
-        "summary": "The signed-in person's own budgets with their spending in the current period",
+        "summary": "Current spending against the personal, team and organization budgets applying to the signed-in person",
         "operationId": "list_my_budgets",
         "x-permission": "read_own_usage",
         "security": [
@@ -5452,6 +5452,177 @@
             "$ref": "#/components/responses/Unavailable"
           }
         }
+      }
+    },
+    "/api/v1/team-members": {
+      "get": {
+        "summary": "Members seen on requests for one team and whether a personal budget has reached 80 percent",
+        "operationId": "list_team_members",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Members seen on requests for one team and whether a personal budget has reached 80 percent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "team",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "x-team-scoped": true
+      }
+    },
+    "/api/v1/my/models": {
+      "get": {
+        "summary": "Models and route prices visible under the signed-in person’s model policy",
+        "operationId": "list_my_models",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Models and route prices visible under the signed-in person’s model policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": []
+      }
+    },
+    "/api/v1/spending/months": {
+      "get": {
+        "summary": "Retained month boundaries in the configured time zone, newest first",
+        "operationId": "list_spending_months",
+        "x-permission": "read_spending",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Retained month boundaries in the configured time zone, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [],
+        "x-team-scoped": true
       }
     }
   },
@@ -7472,6 +7643,10 @@
         ],
         "description": "The totals of one period and one combination of the dimensions in `by`, each of which is named as a field (`user`, `team`, `organization`, `model`, `route`, `group`), null where the requests had none.",
         "properties": {
+          "period_end": {
+            "type": "string",
+            "description": "Exclusive end of this calendar interval, before clipping to the requested report."
+          },
           "period_start": {
             "type": "string",
             "description": "The start of the period, in RFC 3339 with the budgets' time zone's offset."
@@ -7550,6 +7725,10 @@
           "totals"
         ],
         "properties": {
+          "detail_from": {
+            "type": "string",
+            "description": "Earliest retained individual request time for drill-down."
+          },
           "period": {
             "enum": [
               "hour",

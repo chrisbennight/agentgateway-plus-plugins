@@ -5,19 +5,19 @@ How to run the Docker Compose stack day to day: ports, data, secrets, and applyi
 
 ## Ports and access
 
-Only four ports are published, all on `127.0.0.1`. Use 3000 for model requests, 8080 for
-Keycloak and [9200 for administration](http://127.0.0.1:9200/). The companion service runs as two
-instances, and 9201 is the second instance's admin interface, the same data, for when the first
-is restarting. To use other ports, set `AGW_PLUS_GATEWAY_PORT`, `AGW_PLUS_KEYCLOAK_PORT`,
-`AGW_PLUS_ADMIN_PORT` and `AGW_PLUS_ADMIN_PORT_2` in `.env`, and export the first three before
-running the client examples, which read them from the environment.
+The stack publishes three ports on `127.0.0.1`. Use 3000 for model requests, 8080 for
+Keycloak and [9200 for administration](http://127.0.0.1:9200/dashboard). The admin listener
+forwards requests to both companion instances. If one stops, sign-in and existing sessions
+continue at the same address. To use other ports, set `AGW_PLUS_GATEWAY_PORT`,
+`AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export them before
+running the client examples.
 
 Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
 back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
 the name the containers use, so add `127.0.0.1 keycloak` to your machine's hosts file once for
-your browser to reach it. Browser sign-in uses 9200 only, the example's public address; 9201
-serves programs while the first instance restarts. See
+your browser to reach it. If you change the admin port, update the public URL in the
+companion settings and the dashboard client's redirect addresses in Keycloak. See
 [Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs use a
 [separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin or Frank. For deployed clients, use
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).

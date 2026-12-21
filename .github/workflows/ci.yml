@@ -289,12 +289,20 @@ jobs:
       # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
       # in key-rotation.yml instead.
       # Run the same Compose scenarios with each provider, giving each run its own timeout and leaving time for cleanup.
+      - name: Install the pinned dashboard accessibility checker
+        run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
       - name: Keycloak
         run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
           --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
         # Ends the tests well before the job's limit, so the step below still runs.
         timeout-minutes: 45
+      - name: Save dashboard screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard
+          path: target/dashboard/*.png
+          if-no-files-found: error
       - name: Navikt
         env:
           AGW_PLUS_TEST_PROVIDER: navikt

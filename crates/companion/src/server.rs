@@ -208,6 +208,7 @@ pub async fn start_with_indexes(
                     .map(|admin| admin.resource.clone())
                     .unwrap_or_default(),
                 prices: prices.clone(),
+                models: models.clone(),
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))

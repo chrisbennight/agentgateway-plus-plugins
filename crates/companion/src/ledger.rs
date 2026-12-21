@@ -170,6 +170,22 @@ pub const BUDGET_READ: &str = concat!(
     OR (b.owner_kind = 'org' AND b.owner_id = $3)"
 );
 
+/// Page the members seen in this team, including those with no personal budget.
+/// The outer query exposes only whether a member has reached the warning threshold.
+pub(crate) const TEAM_MEMBERS: &str = concat!(
+    "WITH members AS (
+        SELECT user_id FROM audit_log
+          WHERE team_id = $1 AND point IN ('gateway','mcp','mcp_list') AND user_id > $2
+        UNION
+        SELECT user_id FROM spend_rollups
+          WHERE team_id = $1 AND level IN ('hour','day','week','month') AND user_id > $2
+        ORDER BY user_id LIMIT $3
+    ), personal AS (", budgets_with_usage!(),
+    " WHERE b.owner_kind = 'user' AND b.owner_id IN (SELECT user_id FROM members))
+    SELECT user_id, coalesce(bool_or(coalesce(spent_nanos,0)::numeric * 5 >= limit_nanos::numeric * 4),false)
+    FROM members LEFT JOIN personal ON user_id = owner_id GROUP BY user_id ORDER BY user_id"
+);
+
 /// The admin interface's budget list: the budgets of owner kind `$1` (all kinds when empty) and
 /// owner `$2` (all owners when empty), only of the teams `$10` when given, with id above `$3`, at
 /// most `$9` of them, by id; each with its usage row for the current period (see

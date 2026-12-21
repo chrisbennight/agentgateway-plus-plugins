@@ -1,0 +1,6 @@
+# Test-only access for assertions about each instance, independent of load balancing.
+services:
+  companion-1: &instance
+    ports:
+      - 127.0.0.1:0:9200
+  companion-2: *instance

@@ -98,14 +98,21 @@ fn mappable(text: &str) -> bool {
     crate::admin::roles::check_text("value", text).is_ok()
 }
 
-/// The part of a claim kept with the session: the claim itself if it is text, or only the
-/// entries a role mapping could hold if it is a list.
+/// Keep only text that can match a role. Leave the first position empty if its
+/// original value was dropped. Only that position can identify a budget owner.
 fn kept_for_roles(value: Value) -> Value {
     match value {
         Value::Array(values) => Value::Array(
             values
                 .into_iter()
-                .filter(|value| value.as_str().is_some_and(mappable))
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    if value.as_str().is_some_and(mappable) {
+                        Some(value)
+                    } else {
+                        (index == 0).then_some(Value::Null)
+                    }
+                })
                 .collect(),
         ),
         other => other,
@@ -154,14 +161,14 @@ impl SignIn {
         self.settings.public_origin()
     }
 
-    /// The content security policy of the sign-in pages: nothing loads, and forms go only to this
+    /// The sign-in pages load local dashboard assets. Forms go only to this
     /// address and, for signing out, the identity provider.
     fn page_policy(&self) -> String {
         let provider = reqwest::Url::parse(&self.settings.issuer)
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_default();
         format!(
-            "default-src 'none'; form-action 'self' {provider}; base-uri 'none'; \
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; form-action 'self' {provider}; base-uri 'none'; \
              frame-ancestors 'none'"
         )
     }
@@ -408,10 +415,17 @@ fn page(sign_in: &SignIn, status: StatusCode, title: &str, body: &str) -> Respon
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n</head>\n<body>\n<main>\n<h1>{title}</h1>\n{body}\n</main>\n\
+         <title>{title}</title><link rel=\"stylesheet\" href=\"/ui/app.css\"></head>\
+         <body class=\"signin-body\"><div class=\"band\"></div><main class=\"signin\">\
+         <img src=\"/ui/seal.svg\" alt=\"\" width=\"152\" height=\"152\">\
+         <h1>agentgateway-plus-plugins <span>{title}</span></h1>{body}</main>\
          </body>\n</html>\n",
         title = escaped(title)
     );
+    html_response(sign_in, status, html)
+}
+
+fn html_response(sign_in: &SignIn, status: StatusCode, html: String) -> Response {
     let mut response = (
         status,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -446,7 +460,7 @@ fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response
         status,
         "Sign in",
         &format!(
-            "<p id=\"message\">{message}</p>\n<p><a id=\"sign-in\" href=\"{link}\">Sign in with \
+            "<p id=\"message\">{message}</p>\n<p><a class=\"btn primary signin-btn\" id=\"sign-in\" href=\"{link}\">Sign in with \
              {name}</a></p>",
             message = escaped(message),
             link = escaped(&link),
@@ -774,6 +788,18 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
             ),
         ),
     };
+    if shown.0 == StatusCode::OK {
+        let html = super::PAGE
+            .replace(
+                "name=\"csrf\" value=\"\"",
+                &format!("name=\"csrf\" value=\"{}\"", escaped(&session.csrf_token)),
+            )
+            .replace(
+                "<span id=\"who\"></span>",
+                &format!("<span id=\"who\">{}</span>", escaped(&shown.1)),
+            );
+        return html_response(sign_in, shown.0, html);
+    }
     page(
         sign_in,
         shown.0,
@@ -908,6 +934,25 @@ mod tests {
         ] {
             assert!(!grants_roles(&dropped), "{dropped}");
         }
+    }
+
+    #[test]
+    fn session_and_model_use_the_same_budget_owners() {
+        let rule = crate::check::identity::SignInRule::new(&crate::config::SignIn::default());
+        let original = json!({"team":[7,"late"], "organization":[7,"late"]});
+        let claims = original.as_object().expect("claim map");
+        let session = claims
+            .iter()
+            .map(|(name, value)| (name.clone(), kept_for_roles(value.clone())))
+            .collect();
+        let owners = |values| {
+            crate::ledger::Owners::of(
+                &rule
+                    .verified_caller("https://issuer#alice", values)
+                    .expect("valid identity"),
+            )
+        };
+        assert_eq!(owners(&session), owners(claims));
     }
 
     #[test]

@@ -22,18 +22,17 @@
 #                         signing keys, and refuses every request while no companion instance
 #                         can answer
 #
-# Networks: only agentgateway (port 3000), Keycloak (port 8080, for the demo sign-in), and the
-# companion service's admin interface (port 9200 on the first instance, 9201 on the second) are
-# published, and only on 127.0.0.1.
-# Everything else is on internal networks with no route out and no published port:
+# Networks: only agentgateway (3000 for models, 9200 for the companion admin interface)
+# and Keycloak (8080 for demo sign-in) are published, and only on 127.0.0.1.
+# The companions keep outgoing access to identity and price providers on admin-edge.
+# Only the gateway publishes their shared listener. Internal networks connect the stack:
 # `gateway-private` joins agentgateway to the companion service, the collector, and Keycloak;
 # `model-private` joins agentgateway to the model servers only, so a model server cannot reach
 # the companion service's unauthenticated check and cost-report ports (the example model servers
 # do not verify tokens, so they need no path to Keycloak either); `companion-private` joins the
 # companion service to Postgres and the Cedar policy service, which nothing else can reach.
-# `admin-edge` holds the companion service alone, because Docker publishes ports only from a
-# network that is not internal; no other container is on it. The admin interface is not reached
-# through agentgateway: it verifies admins' tokens itself, and no gateway route leads to it.
+# Both companion instances serve the same admin address. The dedicated listener forwards
+# requests to either instance. The companion verifies each browser session or API token.
 #
 # Images: the project's services and the example servers are built from their Dockerfiles in
 # this repository, again on every `up` (`pull_policy: build`; unchanged layers come from the build
@@ -130,10 +129,6 @@ services:
       COMPANION_SIGN_IN_CLIENT_SECRET: ${DASHBOARD_CLIENT_SECRET:?copy .env.example to .env}
     volumes:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
-    # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.
-    # Each instance publishes its own; the second is on port 9201.
-    ports:
-      - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
     networks:
       companion-private: {}
       gateway-private:
@@ -157,8 +152,6 @@ services:
 
   companion-2:
     <<: *companion
-    ports:
-      - 127.0.0.1:${AGW_PLUS_ADMIN_PORT_2:-9201}:9200
 
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
@@ -264,6 +257,7 @@ services:
         target: /etc/agentgateway/secrets/token-exchange-client-secret
     ports:
       - 127.0.0.1:${AGW_PLUS_GATEWAY_PORT:-3000}:3000
+      - 127.0.0.1:${AGW_PLUS_ADMIN_PORT:-9200}:9200
     networks: [edge, gateway-private, model-private]
     healthcheck:
       test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:15021/healthz/ready"]
@@ -304,7 +298,7 @@ networks:
     internal: true
   companion-private:
     internal: true
-  # Only for publishing the admin interface's port (see the top of this file).
+  # Outbound requests to configured providers, with no published companion ports.
   admin-edge: {}
 
 volumes:
