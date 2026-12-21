@@ -95,6 +95,17 @@ impl Actor {
         }
     }
 
+    /// A trusted price source named `name`, in its scheduled run.
+    pub fn source(name: impl Into<String>) -> Self {
+        Self {
+            id: name.into(),
+            kind: ActorKind::Source,
+            interface: Interface::SourceJob,
+            key: None,
+            call: None,
+        }
+    }
+
     /// The settings file, imported at the first start of a new deployment.
     pub fn settings() -> Self {
         Self {
@@ -115,6 +126,8 @@ pub enum ActorKind {
     Agent,
     /// The settings file.
     Settings,
+    /// A trusted price source, applying its list's prices (see [`crate::sources`]).
+    Source,
 }
 
 impl ActorKind {
@@ -123,6 +136,7 @@ impl ActorKind {
             Self::Person => "person",
             Self::Agent => "agent",
             Self::Settings => "settings",
+            Self::Source => "source",
         }
     }
 }
@@ -138,6 +152,8 @@ pub enum Interface {
     Dashboard,
     /// The MCP interface, with an access token (see [`super::mcp`]).
     Mcp,
+    /// A scheduled job, such as a trusted price source's run.
+    SourceJob,
 }
 
 impl Interface {
@@ -147,6 +163,7 @@ impl Interface {
             Self::Settings => "settings",
             Self::Dashboard => "dashboard",
             Self::Mcp => "mcp",
+            Self::SourceJob => "source_job",
         }
     }
 }

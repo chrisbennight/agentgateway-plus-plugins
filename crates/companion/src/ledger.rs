@@ -470,29 +470,20 @@ pub const CHARGE_READ: &str = "SELECT i.request_id,
 
 /// Inserts the charges `$1` (request ids) with costs `$2`, routes `$3`, price versions `$4`,
 /// served models `$5` and counts `$6` (JSON text), each started when its gateway check allowed
-/// it and counted toward the user, team, organization, model and group that check recorded,
-/// unless already there; queues each charge inserted now for the roll-ups (see
-/// [`crate::rollups`]); returns the request ids inserted now.
-const CHARGE_INSERT: &str = "WITH inserted AS (
-         INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
-                              price_version_id, served_model, counts, user_id, team_id, org_id,
-                              model, model_group)
-         SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id,
-                t.version_id, t.served_model, t.counts::jsonb, a.user_id, a.team_id, a.org_id,
-                a.model, a.model_group
-         FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[],
-                     $6::text[])
-              AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
-         JOIN audit_log a
-           ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
-         -- Overlapping batches insert in the same order, so they cannot deadlock.
-         ORDER BY t.request_id
-         ON CONFLICT (request_id) DO NOTHING
-         RETURNING request_id
-     ), queued AS (
-         INSERT INTO rollup_queue (request_id) SELECT request_id FROM inserted
-     )
-     SELECT request_id FROM inserted";
+/// it, unless already there; returns the request ids inserted now.
+const CHARGE_INSERT: &str =
+    "INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
+                          price_version_id, served_model, counts)
+     SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id, t.version_id,
+            t.served_model, t.counts::jsonb
+     FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[])
+          AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
+     JOIN audit_log a
+       ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
+     -- Overlapping batches insert in the same order, so they cannot deadlock.
+     ORDER BY t.request_id
+     ON CONFLICT (request_id) DO NOTHING
+     RETURNING request_id";
 
 /// A request read by [`CHARGE_READ`] and priced, not charged yet.
 struct Pending<'a> {

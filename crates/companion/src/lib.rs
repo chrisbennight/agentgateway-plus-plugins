@@ -17,6 +17,8 @@
 //!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
 //! - [`prices`] and [`pricing`]: the price catalog, and pricing a request from its usage counts.
+//! - [`sources`]: trusted upstream price lists, read on a schedule and applied to their own
+//!   provider's routes.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
 //! - [`rollups`]: spending totals per hour, day, week and month, and how long spending data is
 //!   kept.
@@ -48,6 +50,7 @@ pub mod reconcile;
 pub mod revisions;
 pub mod rollups;
 pub mod server;
+pub mod sources;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is
 /// enough.

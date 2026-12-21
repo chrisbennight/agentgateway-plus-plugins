@@ -89,7 +89,14 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     let listed = two.list_tools().await.tool_names();
     assert_eq!(
         listed,
-        operations_needing(&[Permission::Read, Permission::ProposePrices])
+        operations_needing(&[
+            Permission::Read,
+            Permission::ReadSpending,
+            Permission::ReadPrices,
+            Permission::ReadOwnUsage,
+            Permission::ReadIdentity,
+            Permission::ProposePrices
+        ])
     );
     let (is_error, me) = outcome(&two.call_tool("show_me", json!({})).await);
     assert!(!is_error, "{me}");
@@ -239,6 +246,10 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         listed,
         operations_needing(&[
             Permission::Read,
+            Permission::ReadSpending,
+            Permission::ReadPrices,
+            Permission::ReadOwnUsage,
+            Permission::ReadIdentity,
             Permission::ManageBudgets,
             Permission::ReviewToolDefinitions,
             Permission::ApproveModels,
@@ -251,7 +262,7 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         (
             "create_role_mapping",
             json!({"body": {"issuer": provider.issuer(), "claim": "roles",
-                            "value": "gateway-admin", "role": "admin"}}),
+                            "value": "gateway-admin", "role": "admin", "roles": ["admin"]}}),
         ),
         (
             "change_agent",

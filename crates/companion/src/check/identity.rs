@@ -310,10 +310,6 @@ pub struct Access {
     pub teams: BTreeSet<String>,
 }
 
-/// The most teams one person's team lead mappings may name, through their claims; more are left
-/// out.
-pub const MAX_TEAMS: usize = 1_000;
-
 impl AdminAccess {
     pub fn new(settings: &SignIn) -> Self {
         Self::from_entries(settings.admin_claims.clone())
@@ -358,9 +354,7 @@ impl AdminAccess {
                 .flat_map(|claim| values(claims, claim))
                 .filter(|team| team.len() <= MAX_IDENTITY_BYTES && !team.contains('\0'));
             for team in named.chain(claimed) {
-                if teams.len() < MAX_TEAMS {
-                    teams.insert(team.to_owned());
-                }
+                teams.insert(team.to_owned());
             }
         }
         let roles = AdminRole::ALL

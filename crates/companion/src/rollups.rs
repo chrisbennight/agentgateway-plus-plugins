@@ -50,7 +50,7 @@ pub const RETENTION_BATCH: i64 = 10_000;
 
 /// The key of the transaction advisory lock held while removing expired spending data:
 /// "agwplus3" in ASCII.
-pub const RETENTION_LOCK: i64 = 0x6167_7770_6c75_7333;
+pub const RETENTION_LOCK: i64 = 0x6167_7770_6c75_7334;
 
 /// The shortest request detail window accepted, in days: the detail must outlast the longest
 /// delay of a usage report, or a report delivered again after its charge was removed would be
@@ -276,6 +276,10 @@ async fn remove_detail(
         return Ok(0);
     }
     for statement in [
+        // Charges already present when this version started predate the insert trigger.
+        "INSERT INTO charged_allows SELECT id FROM audit_log
+         WHERE request_id = ANY($1::text[]) AND point = 'gateway' AND allowed
+         ON CONFLICT DO NOTHING",
         "DELETE FROM charge_items WHERE request_id = ANY($1::text[])",
         "DELETE FROM unpriced_usage WHERE request_id = ANY($1::text[])",
         "DELETE FROM charges WHERE request_id = ANY($1::text[])",

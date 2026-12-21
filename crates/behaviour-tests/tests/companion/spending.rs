@@ -553,6 +553,9 @@ async fn retention_removes_expired_data_and_keeps_every_kept_total() {
                 .get::<_, i64>(0)
         }
     };
+    charge(&database.pool, &prices, &[report(1)], &Zone::utc())
+        .await
+        .expect("a retry after retention");
     assert_eq!(count("SELECT count(*) FROM charges").await, 301);
     assert_eq!(
         count(
@@ -677,6 +680,10 @@ async fn a_charge_shows_in_the_spending_report_within_ten_seconds() {
     loop {
         let (status, page) = get(&instance, &token, &path).await;
         assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            sent.elapsed() < Duration::from_secs(10),
+            "the charge did not show within 10 seconds: {page}"
+        );
         if page["totals"]["requests"] == json!(1) {
             let (cost, _) = ledger_sum(&database, 0, FOREVER).await;
             assert!(cost > 0);
@@ -684,10 +691,6 @@ async fn a_charge_shows_in_the_spending_report_within_ten_seconds() {
             assert_eq!(page["items"][0]["user"], "alice");
             break;
         }
-        assert!(
-            sent.elapsed() < Duration::from_secs(10),
-            "the charge did not show within 10 seconds: {page}"
-        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     eprintln!(
@@ -741,7 +744,7 @@ fn scoped_settings(issuer: &TokenIssuer) -> String {
 /// - a team lead whose teams come from its claim reads those teams;
 /// - a finance viewer reads spending of every team, its export and prices, and nothing else;
 /// - a developer reads their own spending, requests and budgets, and nothing else;
-/// - every role reads its own usage, and a person holding two roles holds both.
+/// - a person holding two roles holds both.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
     let database = Database::migrated().await;
@@ -786,7 +789,7 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
     let finance = token(&issuer, "fin", json!({"roles": ["finance"]}));
     let developer = token(&issuer, "dee", json!({"roles": ["dev"]}));
     let lead_and_finance = token(&issuer, "lf", json!({"roles": ["lead-t1", "finance"]}));
-    let window = format!("from={}", rfc3339(now() - 86_400));
+    let window = format!("from={}", rfc3339(now() - 2 * 86_400));
 
     // The roles each person holds, and a team lead's teams.
     let (status, me) = get(&instance, &lead, "/me").await;
@@ -834,7 +837,6 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
         "/requests?user=u1".to_owned(),
         "/decisions?team=t1".to_owned(),
         format!("/decisions?request_id={}", id(1)),
-        format!("/my/spending?{window}"),
     ] {
         let (status, body) = get(&instance, &lead, &path).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
@@ -869,12 +871,17 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
         "{users_requests}"
     );
     for path in [
+        format!("/my/spending?{window}"),
         format!("/spending?team=t2&{window}"),
         format!("/spending/export?team=t2&{window}"),
         "/spending/requests?team=t2".to_owned(),
         "/budgets?owner=team&owner_id=t2".to_owned(),
         "/budgets?owner=user".to_owned(),
         "/requests?team=t2".to_owned(),
+        format!(
+            "/requests?user={}",
+            form_urlencoded::byte_serialize(developer_id.as_bytes()).collect::<String>()
+        ),
         "/decisions?team=t2".to_owned(),
         format!("/decisions?request_id={}", id(2)),
         "/prices".to_owned(),
@@ -909,15 +916,17 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
         format!("/spending?team=t2&{window}"),
         format!("/spending/export?{window}"),
         "/spending/requests?team=t5".to_owned(),
+        "/price-sources".to_owned(),
+        "/price-source-runs".to_owned(),
         "/prices".to_owned(),
         "/rate-kinds".to_owned(),
         "/scheduled-prices".to_owned(),
-        format!("/my/spending?{window}"),
     ] {
         let (status, body) = get(&instance, &finance, &path).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
     for path in [
+        "/my/spending",
         "/budgets",
         "/requests?team=t1",
         "/users",
@@ -985,6 +994,10 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
         "/budgets".to_owned(),
         "/prices".to_owned(),
         "/requests?team=t2".to_owned(),
+        format!(
+            "/requests?user={}",
+            form_urlencoded::byte_serialize(developer_id.as_bytes()).collect::<String>()
+        ),
     ] {
         let (status, body) = get(&instance, &developer, &path).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
@@ -1269,6 +1282,9 @@ async fn generate(database: &Database, shape: &Shape) {
     database
         .execute(&format!(
             "SET maintenance_work_mem = '512MB';
+             -- This fixture inserts the completed roll-ups separately, without audit records.
+             ALTER TABLE charges DISABLE TRIGGER claim_charge;
+             ALTER TABLE charges DISABLE TRIGGER queue_charges;
              DROP INDEX charges_by_start, charges_by_team, charges_by_user;
              INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
                                   user_id, team_id, org_id, model, model_group)
@@ -1278,6 +1294,8 @@ async fn generate(database: &Database, shape: &Shape) {
                     't' || ((i % {users}) % {teams}), 'o' || ((i % {users}) % 20),
                     'model-' || (i % {models}), 'group-' || (i % {models}) % 5
              FROM generate_series(1::bigint, {requests_per_week}) AS i;
+             ALTER TABLE charges ENABLE TRIGGER claim_charge;
+             ALTER TABLE charges ENABLE TRIGGER queue_charges;
              CREATE INDEX charges_by_start ON charges (started_at);
              CREATE INDEX charges_by_team ON charges (team_id, started_at);
              CREATE INDEX charges_by_user ON charges (user_id, started_at);"

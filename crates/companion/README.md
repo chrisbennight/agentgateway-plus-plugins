@@ -102,6 +102,11 @@ settle_seconds = 60           # optional: how long a report may take; also how l
 horizon_seconds = 86400       # optional: how far back the comparison adds up; at least 2 × settle + 2 intervals
 tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
 
+[price_sources.openrouter]    # optional; none by default; see "Trusted price sources" below
+kind = "openrouter"           # OpenRouter's model listing, for routes whose upstream provider is openrouter
+url = "https://openrouter.ai/api/v1/models"  # optional: this by default
+interval_seconds = 3600       # optional: how often to read it, 1 to 604800; hourly by default
+
 [admin]                       # optional: the admin interface; left out, there is none
 resource = "https://admin.example"
 listen = "127.0.0.1:9200"     # optional; this machine only by default
@@ -139,11 +144,11 @@ broken). It never repeats the file's text, the parser's message, or a configured
 ## Connections
 
 Each instance opens up to `pool_size` + 2 × `audit_writers` + `charge_pool_size` connections,
-plus 4 for the admin interface, each pool only as it needs them.
-With the defaults that is 48 + 8 + 4 + 4 = 64. Add this up over every instance that uses the
+plus 4 for the admin interface and 2 for spending jobs, each pool only as it needs them.
+With the defaults that is 48 + 8 + 4 + 4 + 2 = 66. Add this up over every instance that uses the
 database, during a rolling upgrade too, and keep the total below Postgres's `max_connections`
 (100 by default, 3 of them reserved for superusers) with room left for administration and
-migrations. The example settings run two instances with `pool_size = 16`: 38 each, 76 together.
+migrations. The example settings run two instances with `pool_size = 16`: 40 each, 80 together.
 
 ## Stopping
 
@@ -749,6 +754,66 @@ again adds nothing for routes already priced or with a pending proposal. Upstrea
 in the registry are lowercase letters, digits, `_` and `-`, so the list's providers with a dot in
 their name (`aws.bedrock`, `gcp.gemini`, ...) are not matched.
 
+### Trusted price sources
+
+A trusted price source is an upstream provider's published price list, read on a schedule, whose
+prices are saved as new versions of that provider's routes without review
+([`src/sources.rs`](src/sources.rs), [`src/admin/sources.rs`](src/admin/sources.rs)). This
+release has one kind: **OpenRouter's model listing** (`GET /api/v1/models`, public, no credential),
+trusted only for provider routes whose upstream provider is `openrouter`. Its prices never set the
+price of the same model from its maker or another vendor; a trigger in the database refuses a
+version a source saved for a route of another provider. Each source is named in the settings
+(`[price_sources.<name>]`, see [Settings](#settings)); a deployment without one reads nothing.
+
+- **Schedule.** Every instance looks for due runs every second. A run is claimed in the
+  database, so each due time is run by exactly one instance. A run that does not finish within
+  five minutes (an instance that stopped mid-run) is taken over by the next claim and recorded as
+  `abandoned`; anything the stopped run had not saved is not applied. A new source runs at once.
+- **Mapping.** A route's entry is the one whose `id` is the route's upstream model name. The
+  listing gives US dollars per token, stored per million tokens: `prompt` → `input_text`,
+  `completion` → `output`, `input_cache_read` → `cache_read`, `input_cache_write` → `cache_write`,
+  `internal_reasoning` → `reasoning`, `audio` → `input_audio`, `audio_output` → `output_audio`,
+  `image_output` → `output_image`; and per unit: `request` → `requests`, `web_search` →
+  `web_searches`. `prompt` and `completion` must be given. Every known field given is applied,
+  zero included (free), except a zero `internal_reasoning`: OpenRouter writes that for models
+  that bill reasoning tokens as output, and a zero reasoning rate would make them free. Each
+  `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates for
+  `{"min_input_tokens": n + 1}` (OpenRouter applies it above `n`), mapped like the base prices;
+  an entry that prices a kind already priced above the same threshold is not applied. Fields with a price the
+  mapping does not know (such as `image`, per input image, and 1-hour cache writes), a discount,
+  and overrides with any other condition (such as a time window) are listed in the run's
+  `not_mapped` and never applied. An entry with no price of its own (`-1`, as routers such as
+  `openrouter/auto` list) applies nothing to its route.
+- **Applying.** Every version a run saves takes effect at one time: two seconds after the run
+  starts saving, plus a quarter of a second for each of the source's routes, so a run with many
+  changes commits before they apply. When a route's mapped rates differ from its version in
+  effect at that time (a version scheduled for later is not compared), a new version is saved.
+  Each has `set_by` the source's
+  name, actor kind `source`, source kind `provider_list`, the listing's address, when it was read,
+  and the SHA-256 digest of the entry's `id` and `pricing` (whose text the run keeps). It is in the
+  change history under the source, through the interface `source_job`, and supersedes the route's
+  pending proposals like any new version. Everything a run applies is saved in one transaction
+  with its record, with the source's routes locked first; a run that would take so long that its
+  first prices could apply before it commits applies nothing and fails. A price saved or approved by hand for such a route is replaced by the next run
+  when it differs from the listing.
+- **Failures.** A listing that cannot be reached, answers other than 2xx (redirects are not
+  followed), takes over a minute, is over 64 MiB, is not a JSON object with a `data` array, or
+  has an entry for one of the source's routes whose prices, base or long-prompt, cannot be read
+  fails the run, naming those routes, and nothing is applied. A route of an approved model that the listing no longer has is flagged as
+  dropped. Either way, routes keep their last price.
+- **Health.** `GET /api/v1/price-sources` shows each source with when it last succeeded (read
+  and applied its list with every served route listed) and failed, its last error, how many
+  routes of its provider there are, its last finished run, and its standing: `inactive` when the
+  settings no longer name it (an instance starting without it retires it, and its run under way
+  is abandoned), `failing` when that run failed, `routes_dropped` when it no longer lists a route
+  of an approved model, `not_run_yet`, or `ok`. `GET /api/v1/price-source-runs` lists every run,
+  newest first, with what it read, the versions it saved (`changed`), how many routes were
+  `unchanged`, what it could not map, and the routes dropped. Every instance exports
+  `companion_price_source_last_success_timestamp` for each active source from the database (zero
+  until it first succeeds).
+- The listing gives one price per model: OpenRouter's top provider's at the time it is read. A
+  model whose price follows a time window has the window's price of the moment each run reads it.
+
 ### Usage without a price
 
 Usage that has no route, no price in effect, or no rate for its part is served like any other
@@ -921,9 +986,9 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
   OpenAPI document (`x-permission`). The viewer role holds only the read permissions (`read`,
-  `read_access`, `read_spending`, `read_prices`, `read_own_usage`). The finance viewer holds
-  `read_spending`, `read_prices` and `read_own_usage`. The team lead holds `read` and
-  `read_spending` over its teams only, and `read_own_usage`. The developer holds only
+  `read_access`, `read_spending`, `read_prices`, `read_own_usage`, `read_identity`). The finance viewer holds
+  `read_spending`, `read_prices` and `read_identity`. The team lead holds `read` and
+  `read_spending` over its teams only. Every human role holds `read_identity`. The developer also holds
   `read_own_usage`. The admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `review_tool_definitions`,
@@ -931,7 +996,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 - **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
   marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
   teams: a list holds only their rows, and naming another team, another kind of budget owner, or
-  a request with a decision of another team is refused with 403. Every other operation is
+  a user with no retained records in those teams, or a request with a decision of another team is refused with 403. Every other operation is
   refused with 403.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
@@ -952,7 +1017,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 
 | Method and path | Permission | What it does |
 |---|---|---|
-| `GET /me` | `read_own_usage` | Who is signed in, with their roles (`role` is the first), a team lead's teams, and an agent's permissions. |
+| `GET /me` | `read_identity` | Who is signed in, with their roles (`role` is the first), a team lead's teams, and an agent's permissions. |
 | `GET /overview` | `read` | How many users, teams, organizations, and budgets there are, and how many are blocked. |
 | `GET /users`, `/teams`, `/organizations` | `read` | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
 | `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | `read` | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
@@ -986,6 +1051,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /scheduled-prices` | `read_prices` | Price versions whose effective time has not come yet, soonest first. |
 | `GET /provider-routes/{id}/prices` | `read_prices` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
+| `GET /price-sources` | `read_prices` | The [trusted price sources](#trusted-price-sources), each with its settings, health and last finished run. |
+| `GET /price-source-runs` | `read_prices` | The sources' runs, newest first, with what each read, the versions it saved, what it could not map and the routes it dropped; filter by `source`, page with `before` and `limit`. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
 | `GET /role-mappings` | `read_access` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
 | `POST /role-mappings` | `manage_role_mappings` | Add one: `{"issuer": "https://issuer.example", "claim": "roles", "value": "gateway-admin", "role": "admin"}`. The same mapping twice is refused with 409. |
@@ -995,8 +1062,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
 | `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), for periods starting from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
-| `GET /spending/export` | `read_spending` | The same report as CSV, every row, up to 100,000 (422 beyond). |
-| `GET /spending/requests` | `read_spending` | The charged requests behind a figure, newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
+| `GET /spending/export` | `read_spending` | The same report as CSV, up to 100,000 rows at once (422 beyond). For a larger report export each page using the same `limit` and `after` as that page. |
+| `GET /spending/requests` | `read_spending` | The charged requests behind a figure (use `missing=route,user` for a group with neither route nor user), newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and their own budgets with spending. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
@@ -1105,9 +1172,8 @@ monthly for 38. A total is removed once its whole period is older than its reten
 changed before that, so removing detail leaves every kept total as it was. A request not yet
 added to the totals is kept until it is.
 
-Limits: a usage report delivered again after its request's detail was removed would be charged
-again, since the record that it was charged is gone (collectors retry for minutes, not days);
-totals already made keep their periods if the time zone changes.
+After removing detail the service retains only the gateway decision's number until the audit
+record expires, so a delayed retry cannot charge it again. Existing totals already made keep their periods if the time zone changes.
 
 ### Browser sign-in
 
@@ -1221,7 +1287,8 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 |---|---|---|
 | `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history; holds `read_spending`, `read_prices` and `read_own_usage` too | Yes |
 | `read_spending` | Read spending reports, their CSV export and the charged requests behind them | No |
-| `read_prices` | Read the rate kinds and prices | No |
+| `read_prices` | Read the rate kinds, prices, sources and source runs | No |
+| `read_identity` | Read its identity and roles | No |
 | `read_own_usage` | Read its own spending, requests and budgets | No |
 | `propose_prices` | Submit price proposals, and import agentgateway's price lists as proposals | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
@@ -1316,6 +1383,7 @@ was recorded under:
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
 | `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
+| `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
@@ -1332,7 +1400,8 @@ the cost of the parts that were priced (zero when none was). Each request is cou
 instance that charged it, however often its report is delivered.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` usage records, failed exports,
-and `companion_unpriced_usage_total`.
+`companion_unpriced_usage_total`, and a `companion_price_source_last_success_timestamp` older
+than a few of the source's intervals.
 
 ## Container image
 

@@ -8,7 +8,7 @@
 -- Role mappings may now grant the team lead, finance viewer and developer roles; a team lead's
 -- mapping names the teams it may read, or the claim that holds them.
 --
--- Only tables, columns, indexes and functions are added and one check is widened.
+-- The triggers cover both writers during a rolling upgrade.
 
 -- Whom each charge counts toward and what it asked for, copied from its gateway allow when it is
 -- charged, so the roll-up job and the list of requests behind a figure read one table. Empty for
@@ -31,6 +31,42 @@ CREATE TABLE rollup_queue (
     request_id text PRIMARY KEY REFERENCES charges (request_id),
     queued_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Keep only the id of the gateway decision after request detail expires. The same
+-- decision can never fund two charges, even if an exporter retries after cleanup.
+-- Removing that decision also removes the marker and makes charging impossible.
+CREATE TABLE charged_allows (
+    allow_id bigint PRIMARY KEY REFERENCES audit_log (id) ON DELETE CASCADE
+);
+
+CREATE FUNCTION claim_charge() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    decision_id bigint;
+BEGIN
+    SELECT id, user_id, team_id, org_id, model, model_group
+      INTO decision_id, NEW.user_id, NEW.team_id, NEW.org_id, NEW.model, NEW.model_group
+      FROM audit_log
+     WHERE request_id = NEW.request_id AND point = 'gateway' AND allowed;
+    IF FOUND THEN
+        INSERT INTO charged_allows VALUES (decision_id) ON CONFLICT DO NOTHING;
+        IF NOT FOUND THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER claim_charge BEFORE INSERT ON charges
+    FOR EACH ROW EXECUTE FUNCTION claim_charge();
+
+CREATE FUNCTION queue_charges() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO rollup_queue (request_id) SELECT request_id FROM inserted_charges;
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER queue_charges AFTER INSERT ON charges
+    REFERENCING NEW TABLE AS inserted_charges FOR EACH STATEMENT EXECUTE FUNCTION queue_charges();
 
 -- Totals per period (`hour`, `day`, `week` starting Monday, calendar `month`, in the budgets'
 -- time zone) and per combination of user, team, organization, model, provider route and model

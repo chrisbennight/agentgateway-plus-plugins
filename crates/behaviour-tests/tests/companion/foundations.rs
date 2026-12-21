@@ -31,7 +31,7 @@ use crate::support::{Database, config, config_with, wait_until_ready};
 
 /// One running companion instance.
 pub(crate) struct Instance {
-    started: companion::server::Started,
+    pub(crate) started: companion::server::Started,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 

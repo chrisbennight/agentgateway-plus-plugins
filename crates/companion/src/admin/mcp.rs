@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(names(&admin(AdminRole::Admin, &[])).len(), OPERATIONS.len());
         let reader = names(&admin(AdminRole::Agent, &[Permission::Read]));
         let viewer = names(&admin(AdminRole::Viewer, &[]));
-        // A team lead sees only the team scoped reads and its own usage.
+        // A team lead sees only the team scoped reads and its identity.
         let lead = names(&admin(AdminRole::TeamLead, &[]));
         for name in &lead {
             let operation = OPERATIONS
@@ -936,7 +936,7 @@ mod tests {
                 .find(|operation| operation.name == name)
                 .expect("an operation");
             assert!(
-                operation.team_scoped || operation.permission == Permission::ReadOwnUsage,
+                operation.team_scoped || operation.permission == Permission::ReadIdentity,
                 "{name}"
             );
         }

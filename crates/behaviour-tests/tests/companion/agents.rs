@@ -169,7 +169,14 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     let listed = tool_names(&second.list_tools().await);
     assert_eq!(
         listed,
-        operations_needing(&[Permission::Read, Permission::ProposePrices])
+        operations_needing(&[
+            Permission::Read,
+            Permission::ReadSpending,
+            Permission::ReadPrices,
+            Permission::ReadOwnUsage,
+            Permission::ReadIdentity,
+            Permission::ProposePrices
+        ])
     );
     let (status, agents) = pair.send(1, &admin, "GET", "/agents", None, None).await;
     assert_eq!(status, StatusCode::OK, "{agents}");
@@ -187,7 +194,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     assert!(!is_error, "{me}");
     assert_eq!(
         me,
-        json!({"admin": agent_id, "role": "agent", "permissions": ["read", "propose_prices"]})
+        json!({"admin": agent_id, "role": "agent", "roles": ["agent"], "permissions": ["read", "propose_prices", "read_spending", "read_prices", "read_own_usage", "read_identity"]})
     );
     let answer = second
         .call_tool("list_budgets", json!({"owner": "team"}))
@@ -267,6 +274,10 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         listed,
         operations_needing(&[
             Permission::Read,
+            Permission::ReadSpending,
+            Permission::ReadPrices,
+            Permission::ReadOwnUsage,
+            Permission::ReadIdentity,
             Permission::ManageBudgets,
             Permission::ManageModels
         ])
@@ -475,7 +486,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         (
             "create_role_mapping",
             json!({"body": {"issuer": pair.issuer.issuer(), "claim": "roles",
-                            "value": "gateway-admin", "role": "admin"}}),
+                            "value": "gateway-admin", "role": "admin", "roles": ["admin"]}}),
         ),
         ("remove_role_mapping", json!({"id": mapping["id"]})),
         (

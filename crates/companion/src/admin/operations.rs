@@ -9,8 +9,8 @@
 //! |---|---|
 //! | Admin | Every permission |
 //! | Viewer | Read, read access, read spending, read prices, read own usage |
-//! | Finance viewer | Read spending, read prices, read own usage |
-//! | Team lead | Read and read spending over its teams; read own usage |
+//! | Finance viewer | Read spending and prices |
+//! | Team lead | Read and read spending over its teams |
 //! | Developer | Read own usage |
 //!
 //! [`Permission::Read`] reads everything, so whoever holds it also holds the narrower reads
@@ -110,11 +110,13 @@ pub enum Permission {
     ReadPrices,
     /// Read one's own usage: spending, requests and budgets of the signed-in person.
     ReadOwnUsage,
+    /// Read the identity and roles of the signed-in caller.
+    ReadIdentity,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Read,
         Self::ReadAccess,
         Self::ProposePrices,
@@ -132,11 +134,12 @@ impl Permission {
         Self::ReadSpending,
         Self::ReadPrices,
         Self::ReadOwnUsage,
+        Self::ReadIdentity,
     ];
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 15] = [
+    pub const AGENT_SETS: [Self; 16] = [
         Self::Read,
         Self::ReadAccess,
         Self::ProposePrices,
@@ -152,6 +155,7 @@ impl Permission {
         Self::ReadSpending,
         Self::ReadPrices,
         Self::ReadOwnUsage,
+        Self::ReadIdentity,
     ];
 
     /// The permission sets a new agent is granted.
@@ -178,6 +182,7 @@ impl Permission {
             Self::ReadSpending => "read_spending",
             Self::ReadPrices => "read_prices",
             Self::ReadOwnUsage => "read_own_usage",
+            Self::ReadIdentity => "read_identity",
         }
     }
 
@@ -204,6 +209,7 @@ impl Permission {
                 | Self::ReadSpending
                 | Self::ReadPrices
                 | Self::ReadOwnUsage
+                | Self::ReadIdentity
         )
     }
 
@@ -211,7 +217,7 @@ impl Permission {
     pub fn included_in_read(self) -> bool {
         matches!(
             self,
-            Self::ReadSpending | Self::ReadPrices | Self::ReadOwnUsage
+            Self::ReadSpending | Self::ReadPrices | Self::ReadOwnUsage | Self::ReadIdentity
         )
     }
 }
@@ -221,12 +227,16 @@ impl AdminRole {
     /// reads (see [`AdminRole::grants`]). The agent role grants nothing by itself: an agent's
     /// permissions are its granted sets (see [`super::auth::Admin::scope`]).
     fn grants_directly(self, permission: Permission) -> Option<Grant> {
-        use Permission::{Read, ReadAccess, ReadOwnUsage, ReadPrices, ReadSpending};
+        use Permission::{Read, ReadAccess, ReadIdentity, ReadOwnUsage, ReadPrices, ReadSpending};
         match (self, permission) {
             (Self::Admin, _)
-            | (Self::Viewer, Read | ReadAccess | ReadSpending | ReadPrices | ReadOwnUsage)
-            | (Self::FinanceViewer, ReadSpending | ReadPrices | ReadOwnUsage)
-            | (Self::TeamLead | Self::Developer, ReadOwnUsage) => Some(Grant::All),
+            | (
+                Self::Viewer,
+                ReadIdentity | Read | ReadAccess | ReadSpending | ReadPrices | ReadOwnUsage,
+            )
+            | (Self::FinanceViewer, ReadSpending | ReadPrices | ReadIdentity)
+            | (Self::TeamLead, ReadIdentity)
+            | (Self::Developer, ReadIdentity | ReadOwnUsage) => Some(Grant::All),
             (Self::TeamLead, Read | ReadSpending) => Some(Grant::Teams),
             _ => None,
         }
@@ -274,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_scoped_roles_only_read_within_their_scope() {
-        use Permission::{Read, ReadOwnUsage, ReadPrices, ReadSpending};
+        use Permission::{Read, ReadIdentity, ReadOwnUsage, ReadPrices, ReadSpending};
         let granted = |role: AdminRole| -> Vec<(Permission, Grant)> {
             Permission::ALL
                 .into_iter()
@@ -286,7 +296,7 @@ mod tests {
             [
                 (ReadSpending, Grant::All),
                 (ReadPrices, Grant::All),
-                (ReadOwnUsage, Grant::All)
+                (ReadIdentity, Grant::All)
             ]
         );
         // Reading prices is not team scoped, so a team lead's read over its teams reaches no
@@ -297,10 +307,14 @@ mod tests {
                 (Read, Grant::Teams),
                 (ReadSpending, Grant::Teams),
                 (ReadPrices, Grant::Teams),
-                (ReadOwnUsage, Grant::All)
+                (ReadOwnUsage, Grant::Teams),
+                (ReadIdentity, Grant::All)
             ]
         );
-        assert_eq!(granted(AdminRole::Developer), [(ReadOwnUsage, Grant::All)]);
+        assert_eq!(
+            granted(AdminRole::Developer),
+            [(ReadOwnUsage, Grant::All), (ReadIdentity, Grant::All)]
+        );
         for role in AdminRole::ALL {
             for permission in Permission::ALL {
                 if role != AdminRole::Admin && role.grants(permission).is_some() {

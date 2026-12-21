@@ -81,6 +81,7 @@ macro_rules! answer {
 pub mod prices;
 pub mod proposals;
 pub mod registry;
+pub mod sources;
 pub mod spending;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
@@ -105,7 +106,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "show_me",
         method: "GET",
         path: "/me",
-        permission: Permission::ReadOwnUsage,
+        permission: Permission::ReadIdentity,
         team_scoped: false,
         handler: |method| on(method, me),
     },
@@ -516,6 +517,22 @@ pub const OPERATIONS: &[Operation] = &[
         permission: Permission::ApprovePrices,
         team_scoped: false,
         handler: |method| on(method, proposals::approve_all_handler),
+    },
+    Operation {
+        name: "list_price_sources",
+        method: "GET",
+        path: "/price-sources",
+        permission: Permission::ReadPrices,
+        team_scoped: false,
+        handler: |method| on(method, sources::list_sources),
+    },
+    Operation {
+        name: "list_price_source_runs",
+        method: "GET",
+        path: "/price-source-runs",
+        permission: Permission::ReadPrices,
+        team_scoped: false,
+        handler: |method| on(method, sources::list_runs),
     },
     Operation {
         name: "import_price_proposals",
@@ -1653,6 +1670,24 @@ fn caller_of(parameters: &HashMap<String, String>) -> Result<Caller, Response> {
     }
 }
 
+/// A team lead may name a user only if a kept request or spending total links
+/// that user to a team the lead can read. The data query still filters every row.
+async fn check_user(state: &AdminState, scope: &Scope, user: Option<&str>) -> Result<(), Response> {
+    let (Scope::Teams(teams), Some(user)) = (scope, user) else {
+        return Ok(());
+    };
+    let teams: Vec<_> = teams.iter().cloned().collect();
+    let member = async {
+        let client = state.pool.get().await?;
+        let row = client.query_one(
+            "SELECT EXISTS (SELECT FROM audit_log WHERE point = 'gateway' AND user_id = $1 AND team_id = ANY($2))
+             OR EXISTS (SELECT FROM spend_rollups WHERE level IN ('hour','day','week','month') AND user_id = $1 AND team_id = ANY($2))",
+            &[&user, &teams]).await?;
+        Ok::<bool,StoreError>(row.try_get(0)?)
+    }.await.map_err(failed)?;
+    if member { Ok(()) } else { Err(outside_teams()) }
+}
+
 /// The teams a list of a caller's requests or decisions is limited to, within `scope`: a team
 /// lead names one of its teams, or a user whose requests are listed only within its teams.
 fn caller_teams(scope: &Scope, caller: &Caller) -> Result<Option<Vec<String>>, Response> {
@@ -1669,6 +1704,7 @@ async fn requests(
 ) -> Response {
     let parameters = answer!(query(raw, &["user", "team", "before", "limit"]));
     let caller = answer!(caller_of(&parameters));
+    answer!(check_user(&state, &scope, parameters.get("user").map(String::as_str)).await);
     let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
@@ -1776,6 +1812,7 @@ async fn decisions(
         };
     }
     let caller = answer!(caller_of(&parameters));
+    answer!(check_user(&state, &scope, parameters.get("user").map(String::as_str)).await);
     let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);

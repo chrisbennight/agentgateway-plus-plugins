@@ -219,17 +219,17 @@ pub struct Verifier {
 
 /// The client that fetches key sets, and talks to the identity provider for browser sign-in,
 /// over http or https.
-type HttpsClient = hyper_util::client::legacy::Client<
+pub(crate) type HttpsClient = hyper_util::client::legacy::Client<
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
     http_body_util::Full<axum::body::Bytes>,
 >;
 
-/// A client for key sets. https uses rustls with the ring key algorithms and checks certificates
-/// against the operating system's trusted ones. rustls marks the ring provider deprecated because
+/// A client for key sets, the identity provider, and trusted price lists. https uses rustls with
+/// the ring key algorithms and checks certificates against the operating system's trusted ones. rustls marks the ring provider deprecated because
 /// it has no post-quantum key exchange; the provider that has one (aws-lc-rs) carries the OpenSSL
 /// licence, which the project's licence policy does not allow, and these connections only fetch
-/// public keys.
-fn https_client() -> Result<HttpsClient, crate::Error> {
+/// public keys and public price lists.
+pub(crate) fn https_client() -> Result<HttpsClient, crate::Error> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()

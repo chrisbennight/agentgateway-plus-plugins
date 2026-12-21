@@ -66,6 +66,10 @@ pub struct Config {
     /// How long spending data is kept at each level of detail (see [`crate::rollups`]).
     #[serde(default)]
     pub retention: crate::rollups::RetentionSettings,
+    /// Trusted upstream price lists, by name, read on a schedule and applied to their own
+    /// provider's routes without review (see [`crate::sources`]). None by default.
+    #[serde(default)]
+    pub price_sources: BTreeMap<String, crate::sources::SourceSettings>,
     /// The admin interface. Left out, the service runs without one.
     pub admin: Option<AdminSettings>,
     #[serde(default)]
@@ -836,7 +840,13 @@ impl Config {
                 .into());
             }
         }
+        let mut lead_mappings = std::collections::HashSet::new();
         for (index, entry) in self.sign_in.admin_claims.iter().enumerate() {
+            if entry.role == AdminRole::TeamLead
+                && !lead_mappings.insert((&entry.issuer, &entry.claim, &entry.value))
+            {
+                return Err(format!("sign_in.admin_claims[{index}]: combine the teams for the same issuer, claim and value in one team lead mapping").into());
+            }
             if !crate::check::identity::is_http_url(&entry.issuer) {
                 return Err(format!(
                     "sign_in.admin_claims[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
@@ -859,6 +869,11 @@ impl Config {
             reconciliation.checked()?;
         }
         self.retention.check()?;
+        for (name, source) in &self.price_sources {
+            source
+                .checked(name)
+                .map_err(|error| format!("price_sources.{name}: {error}"))?;
+        }
         if let Some(admin) = &self.admin {
             self.check_admin(admin)?;
         }

@@ -98,6 +98,7 @@ impl Dimension {
 enum Filter {
     Text(String),
     Route(i64),
+    Missing,
 }
 
 impl Filter {
@@ -105,6 +106,7 @@ impl Filter {
         match self {
             Self::Text(text) => Box::new(text.clone()),
             Self::Route(id) => Box::new(*id),
+            Self::Missing => unreachable!("IS NULL takes no parameter"),
         }
     }
 }
@@ -141,7 +143,7 @@ const REPORT_PARAMETERS: [&str; 11] = [
     "group",
 ];
 
-/// A time parameter in RFC 3339 with an offset, in seconds since 1970.
+/// A time parameter in RFC 3339 with an offset, in microseconds since 1970.
 fn time_parameter(
     parameters: &std::collections::HashMap<String, String>,
     name: &str,
@@ -150,7 +152,7 @@ fn time_parameter(
         .get(name)
         .map(|text| {
             super::prices::checked_time(text, name)
-                .map(|time| time.as_second())
+                .map(|time| time.as_microsecond())
                 .map_err(failed)
         })
         .transpose()
@@ -236,12 +238,14 @@ fn report(
     };
     let (filters, teams) = filters(parameters, scope)?;
     let from = match time_parameter(parameters, "from")? {
-        Some(from) => from,
+        Some(from) => from.div_euclid(1_000_000) + i64::from(from.rem_euclid(1_000_000) != 0),
         None => Period::Month
             .start(now, zone)
             .map_err(|cause| failed(StoreError::Database(cause)))?,
     };
-    let to = time_parameter(parameters, "to")?.unwrap_or(now.saturating_add(1));
+    let to = time_parameter(parameters, "to")?
+        .map(|to| to.div_euclid(1_000_000) + i64::from(to.rem_euclid(1_000_000) != 0))
+        .unwrap_or(now.saturating_add(1));
     if from >= to {
         return Err(invalid("from must be before to"));
     }
@@ -397,13 +401,12 @@ fn quantities(text: Option<String>) -> Result<Option<Map<String, Value>>, StoreE
 
 /// Runs `report`'s rows statement.
 async fn read_rows(
-    state: &AdminState,
+    client: &tokio_postgres::Client,
     report: &Report,
     after: Option<&[Value]>,
     limit: i64,
 ) -> Result<Vec<Row>, StoreError> {
     let (statement, parameters) = rows_statement(report, after, limit);
-    let client = state.pool.get().await?;
     let parameters: Vec<&(dyn ToSql + Sync)> = parameters
         .iter()
         .map(|parameter| parameter.as_ref() as &(dyn ToSql + Sync))
@@ -512,6 +515,11 @@ async fn answer_report(
         Ok(parameters) => parameters,
         Err(response) => return response,
     };
+    if let Err(response) =
+        super::check_user(state, scope, parameters.get("user").map(String::as_str)).await
+    {
+        return response;
+    }
     let mut report = match report(&parameters, scope, &state.zone, now()) {
         Ok(report) => report,
         Err(response) => return response,
@@ -534,11 +542,22 @@ async fn answer_report(
         },
         None => None,
     };
-    // The page and the totals over the whole report, read at once on two connections.
-    let (rows, totals) = match tokio::try_join!(
-        read_rows(state, &report, after.as_deref(), limit),
-        totals(state, &report)
-    ) {
+    // One snapshot keeps the totals consistent with the page during a roll-up.
+    let (rows, totals) = match async {
+        let mut client = state.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .read_only(true)
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let rows = read_rows(transaction.client(), &report, after.as_deref(), limit).await?;
+        let totals = totals(transaction.client(), &report).await?;
+        transaction.commit().await?;
+        Ok::<_, StoreError>((rows, totals))
+    }
+    .await
+    {
         Ok(found) => found,
         Err(cause) => return failed(cause),
     };
@@ -557,9 +576,8 @@ async fn answer_report(
     }))
 }
 
-async fn totals(state: &AdminState, report: &Report) -> Result<Value, StoreError> {
+async fn totals(client: &tokio_postgres::Client, report: &Report) -> Result<Value, StoreError> {
     let (statement, parameters) = totals_statement(report);
-    let client = state.pool.get().await?;
     let parameters: Vec<&(dyn ToSql + Sync)> = parameters
         .iter()
         .map(|parameter| parameter.as_ref() as &(dyn ToSql + Sync))
@@ -672,6 +690,7 @@ async fn answer_export(
     me: Option<&str>,
 ) -> Response {
     let mut allowed: Vec<&str> = REPORT_PARAMETERS.to_vec();
+    allowed.extend(["after", "limit"]);
     if me.is_some() {
         allowed.retain(|name| !matches!(*name, "user" | "team" | "organization"));
     }
@@ -679,6 +698,11 @@ async fn answer_export(
         Ok(parameters) => parameters,
         Err(response) => return response,
     };
+    if let Err(response) =
+        super::check_user(state, scope, parameters.get("user").map(String::as_str)).await
+    {
+        return response;
+    }
     let mut report = match report(&parameters, scope, &state.zone, now()) {
         Ok(report) => report,
         Err(response) => return response,
@@ -688,14 +712,35 @@ async fn answer_export(
             .filters
             .insert(Dimension::User, Filter::Text(me.to_owned()));
     }
-    let rows = match read_rows(state, &report, None, MAX_EXPORT_ROWS as i64 + 1).await {
+    let after = match parameters
+        .get("after")
+        .map(|text| decoded_cursor(text, &report))
+        .transpose()
+    {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let limit = match number(&parameters, "limit") {
+        Ok(Some(n)) => match store::page_size(Some(n)) {
+            Ok(size) => size,
+            Err(cause) => return failed(cause),
+        },
+        Ok(None) => MAX_EXPORT_ROWS as i64 + 1,
+        Err(response) => return response,
+    };
+    let rows = match async {
+        let client = state.pool.get().await?;
+        read_rows(&client, &report, after.as_deref(), limit).await
+    }
+    .await
+    {
         Ok(rows) => rows,
         Err(cause) => return failed(cause),
     };
     if rows.len() > MAX_EXPORT_ROWS {
         return failed(StoreError::TooLarge(format!(
-            "the report has more than {MAX_EXPORT_ROWS} rows; narrow its range, its filters or \
-             its grouping"
+            "the report has more than {MAX_EXPORT_ROWS} rows; use the report pages with limit and \
+             after"
         )));
     }
     (
@@ -748,7 +793,8 @@ pub async fn export_my_spending(
 }
 
 /// The parameters the list of requests behind a figure takes.
-const REQUEST_PARAMETERS: [&str; 10] = [
+const REQUEST_PARAMETERS: [&str; 11] = [
+    "missing",
     "from",
     "to",
     "user",
@@ -773,10 +819,28 @@ pub async fn spending_requests(
         Ok(parameters) => parameters,
         Err(response) => return response,
     };
-    let (filters, teams) = match filters(&parameters, &scope) {
+    if let Err(response) =
+        super::check_user(&state, &scope, parameters.get("user").map(String::as_str)).await
+    {
+        return response;
+    }
+    let (mut filters, teams) = match filters(&parameters, &scope) {
         Ok(found) => found,
         Err(response) => return response,
     };
+    if let Some(names) = parameters.get("missing") {
+        for name in names.split(',') {
+            let Some(dimension) = Dimension::named(name) else {
+                return invalid("missing lists dimension names");
+            };
+            if filters.insert(dimension, Filter::Missing).is_some() {
+                return invalid("a missing dimension cannot have another filter");
+            }
+            if dimension == Dimension::Team && matches!(scope, Scope::Teams(_)) {
+                return outside_scope();
+            }
+        }
+    }
     let (from, to) = match (
         time_parameter(&parameters, "from"),
         time_parameter(&parameters, "to"),
@@ -823,15 +887,22 @@ async fn read_requests(
     limit: i64,
 ) -> Result<(Vec<Value>, Option<String>), StoreError> {
     let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(range.0)];
-    let mut conditions = vec!["c.started_at >= to_timestamp($1::bigint)".to_owned()];
+    let mut conditions = vec![
+        "c.started_at >= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'".to_owned(),
+        "NOT EXISTS (SELECT FROM rollup_queue q WHERE q.request_id = c.request_id)".to_owned(),
+    ];
     if let Some(to) = range.1 {
         parameters.push(Box::new(to));
         conditions.push(format!(
-            "c.started_at < to_timestamp(${}::bigint)",
+            "c.started_at < timestamptz 'epoch' + ${}::bigint * interval '1 microsecond'",
             parameters.len()
         ));
     }
     for (dimension, filter) in filters {
+        if matches!(filter, Filter::Missing) {
+            conditions.push(format!("c.{} IS NULL", dimension.column()));
+            continue;
+        }
         parameters.push(filter.parameter());
         conditions.push(format!("c.{} = ${}", dimension.column(), parameters.len()));
     }

@@ -131,6 +131,12 @@ pub struct TokenLabels {
     pub kind: TokenKind,
 }
 
+/// A trusted price source, by the name the settings give it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SourceLabels {
+    pub source: String,
+}
+
 /// A usage kind that could not be priced, and why.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct UnpricedLabels {
@@ -192,6 +198,7 @@ pub struct Metrics {
     pub reconciliation_alerts: Counter,
     pub reconciliation_failures: Counter,
     pub reconciliation_skipped: Counter,
+    pub price_source_last_success: Family<SourceLabels, Gauge>,
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
@@ -328,6 +335,13 @@ impl Default for Metrics {
              them",
             reconciliation_skipped.clone(),
         );
+        let price_source_last_success = Family::<SourceLabels, Gauge>::default();
+        registry.register(
+            "price_source_last_success_timestamp",
+            "When each trusted price source last read its list and applied it, in seconds since \
+             1970, as the database records it for every instance",
+            price_source_last_success.clone(),
+        );
         Self {
             registry,
             checks,
@@ -349,6 +363,7 @@ impl Default for Metrics {
             reconciliation_alerts,
             reconciliation_failures,
             reconciliation_skipped,
+            price_source_last_success,
         }
     }
 }
