@@ -86,6 +86,33 @@ CREATE TRIGGER price_rates_insert_only
 CREATE TRIGGER price_rates_no_truncate
     BEFORE TRUNCATE ON price_rates
     FOR EACH STATEMENT EXECUTE FUNCTION price_catalog_refuse_change();
+-- A rate kind's unit gives every earlier rate of the kind its meaning, so kinds are only added.
+CREATE TRIGGER rate_kinds_insert_only
+    BEFORE UPDATE OR DELETE ON rate_kinds
+    FOR EACH ROW EXECUTE FUNCTION price_catalog_refuse_change();
+CREATE TRIGGER rate_kinds_no_truncate
+    BEFORE TRUNCATE ON rate_kinds
+    FOR EACH STATEMENT EXECUTE FUNCTION price_catalog_refuse_change();
+
+-- A version's rates are written in the transaction that saves the version, never added later:
+-- the version row must have been inserted by the current transaction.
+CREATE FUNCTION price_rates_with_their_version() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM price_versions
+        WHERE id = NEW.version_id
+          AND xmin::text = (pg_current_xact_id()::text::numeric % 4294967296)::text
+    ) THEN
+        RAISE EXCEPTION 'a price version''s rates are saved with it and never added later'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER price_rates_saved_with_their_version
+    BEFORE INSERT ON price_rates
+    FOR EACH ROW EXECUTE FUNCTION price_rates_with_their_version();
 
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check

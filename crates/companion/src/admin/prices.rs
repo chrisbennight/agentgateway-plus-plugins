@@ -28,7 +28,7 @@ use crate::revisions::{Area, bump};
 type Result<T> = std::result::Result<T, StoreError>;
 
 /// The most rates one version may have.
-const MAX_RATES: usize = 100;
+const MAX_RATES: usize = 1_000;
 
 /// The longest source address, in bytes.
 const MAX_URL_BYTES: usize = 2_048;
@@ -117,6 +117,22 @@ pub struct Source {
     pub evidence_sha256: Option<String>,
 }
 
+/// An http or https address with a host and without a user name or password, which would be
+/// shown to everyone who may read prices.
+fn is_source_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= MAX_URL_BYTES
+        && url.bytes().all(|byte| byte.is_ascii_graphic())
+        && !authority.is_empty()
+        && !authority.contains('@')
+}
+
 /// A source checked: its kind, address, when read (in RFC 3339) and evidence digest.
 type CheckedSource = (String, Option<String>, Option<String>, Option<String>);
 
@@ -128,18 +144,20 @@ impl Source {
             ));
         }
         if let Some(url) = &self.url
-            && !((url.starts_with("https://") || url.starts_with("http://"))
-                && url.len() <= MAX_URL_BYTES
-                && url.bytes().all(|byte| byte.is_ascii_graphic()))
+            && !is_source_url(url)
         {
             return Err(StoreError::Invalid(format!(
-                "source.url must be an http or https address of at most {MAX_URL_BYTES} \
-                 printable ASCII characters without spaces"
+                "source.url must be an http or https address with a host and no user name or \
+                 password, of at most {MAX_URL_BYTES} printable ASCII characters without spaces"
             )));
         }
-        if self.kind != "person" && self.url.is_none() {
+        if self.kind != "person"
+            && (self.url.is_none() || self.read_at.is_none() || self.evidence_sha256.is_none())
+        {
             return Err(StoreError::Invalid(
-                "source.url is needed for a pricing page or a price list".to_owned(),
+                "a pricing page or a price list needs source.url, source.read_at and \
+                 source.evidence_sha256"
+                    .to_owned(),
             ));
         }
         let read_at = self
@@ -292,6 +310,10 @@ pub async fn save_price(
             "a rate's kind must be one of the rate kinds (GET /rate-kinds)".to_owned(),
         ));
     }
+    // The revision is raised first, so its row lock is held before the clock is read and the
+    // rest of the transaction only inserts rows: the version commits well within its two-second
+    // lead.
+    bump(transaction, Area::Prices).await?;
     // One clock reading is both the time saved and, unless given, the base of the effective
     // time, so the two-second lead holds exactly.
     let inserted = transaction
@@ -343,7 +365,6 @@ pub async fn save_price(
         Some(&after),
     )
     .await?;
-    bump(transaction, Area::Prices).await?;
     Ok(after)
 }
 
@@ -663,6 +684,17 @@ mod tests {
                 .is_ok()
         );
         assert!(source("pricing_page", None).checked().is_err());
+        let mut unread = source("pricing_page", Some("https://example.com/pricing"));
+        unread.read_at = None;
+        assert!(unread.checked().is_err());
+        for bad in [
+            "https://",
+            "https:///pricing",
+            "https://user:secret@example.com/pricing",
+            "https://example.com/a b",
+        ] {
+            assert!(source("person", Some(bad)).checked().is_err(), "{bad}");
+        }
         assert!(source("rumour", None).checked().is_err());
         assert!(
             source("person", Some("ftp://example.com"))

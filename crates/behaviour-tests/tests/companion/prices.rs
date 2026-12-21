@@ -207,7 +207,8 @@ async fn versions_are_immutable_and_a_priced_route_keeps_its_history() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 
-    // Neither the version nor its rates can be changed or removed, even with SQL.
+    // Neither the version nor its rates can be changed, removed or added to, nor a rate kind's
+    // unit changed, even with SQL.
     let client = deployment.database.pool.get().await.expect("connection");
     for statement in [
         "UPDATE price_versions SET effective_at = now()",
@@ -216,6 +217,10 @@ async fn versions_are_immutable_and_a_priced_route_keeps_its_history() {
         "UPDATE price_rates SET rate = 0",
         "DELETE FROM price_rates",
         "TRUNCATE price_rates",
+        "UPDATE rate_kinds SET unit = 'per_request'",
+        &format!(
+            "INSERT INTO price_rates (version_id, rate_kind, rate) VALUES ({first}, 'output', 1)"
+        ),
     ] {
         let refused = client.batch_execute(statement).await;
         assert!(refused.is_err(), "{statement} is refused");
@@ -319,23 +324,26 @@ async fn a_scheduled_version_lists_as_scheduled_and_then_applies_on_both_instanc
     .await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
     let second_id = second["id"].as_i64().expect("an id");
+    // Each instance reads the catalog on its own, so each is waited for.
     let listed = Instant::now();
-    let scheduled = loop {
-        let (_, scheduled) = deployment.api(1, "GET", "/scheduled-prices", None).await;
-        if scheduled["items"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
-            break scheduled;
-        }
-        assert!(
-            listed.elapsed() < Duration::from_millis(1_500),
-            "the second instance lists the scheduled version"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(scheduled["items"][0]["id"], second_id);
-    assert_eq!(scheduled["items"][0]["standing"], "scheduled");
+    for at in [0, 1] {
+        let scheduled = loop {
+            let (_, scheduled) = deployment.api(at, "GET", "/scheduled-prices", None).await;
+            if scheduled["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                break scheduled;
+            }
+            assert!(
+                listed.elapsed() < Duration::from_millis(1_500),
+                "instance {at} lists the scheduled version"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(scheduled["items"][0]["id"], second_id);
+        assert_eq!(scheduled["items"][0]["standing"], "scheduled");
+    }
     for at in [0, 1] {
         let (_, history) = deployment
             .api(at, "GET", &format!("/provider-routes/{route}/prices"), None)

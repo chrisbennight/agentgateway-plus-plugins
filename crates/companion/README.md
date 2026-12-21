@@ -653,7 +653,8 @@ cost agentgateway reports, as described below. The catalog is read and changed t
   scheduled until it applies; nothing has to run for it to apply.
 - **Provenance.** Each version records who set it (`issuer#subject`) and what kind of actor, when
   it was saved, and its source: a person, a provider's pricing page, or a provider's price list,
-  with the source's address, when it was read, and the SHA-256 digest of the evidence when given.
+  with the source's address, when it was read, and the SHA-256 digest of the evidence (all three
+  needed for a pricing page or a price list; an address may not carry a user name or password).
 - **Completeness warnings.** A model's reads (`GET /api/v1/models`) show each route's price now
   and, for an approved model, `price_warnings`: no provider route (`no_route`), a route with no
   price now (`no_price`), or a price without a rate for every request of a usage kind the model
@@ -671,8 +672,8 @@ Hosted models agentgateway knows keep its built-in prices; every other model, in
 self-hosted ones served through a `custom` provider, needs an entry there, with tiers that replace
 agentgateway's built-in price tiers so only its own rates apply (see the
 [example](../../examples/agentgateway/config.yaml)). The service charges exactly the cost
-agentgateway reports for each request ([Cost reports](#cost-reports)); it has no prices of its
-own. agentgateway reloads its configuration file while running when it is written in place, so a
+agentgateway reports for each request ([Cost reports](#cost-reports)), not the prices of its own
+catalog. agentgateway reloads its configuration file while running when it is written in place, so a
 price added or changed there applies to the next request, with no restart anywhere (see
 [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
 
