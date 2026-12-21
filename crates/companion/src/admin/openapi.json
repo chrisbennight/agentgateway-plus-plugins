@@ -2629,7 +2629,7 @@
     },
     "/api/v1/unrouted-labels": {
       "get": {
-        "summary": "Server labels allowed at a server check in the last 30 days for a model they have no provider route for, most recently seen first",
+        "summary": "Server labels seen at a server check in the last 30 days for a model they have no provider route for, most recently seen first",
         "operationId": "list_unrouted_labels",
         "x-permission": "read",
         "security": [
@@ -2761,7 +2761,10 @@
                 "team",
                 "organization",
                 "mcp_tool",
-                "unpriced_model"
+                "unpriced_model",
+                "model",
+                "model_group",
+                "provider_route"
               ]
             }
           },

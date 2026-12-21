@@ -428,13 +428,18 @@ pub async fn propose_model(
             "the group does not exist; add it first".to_owned(),
         ));
     }
+    // Disabled models do not count, so disabling models makes room for new proposals.
     let count = transaction
-        .query_one("SELECT count(*) FROM models", &[])
+        .query_one(
+            "SELECT count(*) FROM models WHERE status <> 'disabled'",
+            &[],
+        )
         .await?
         .try_get::<_, i64>(0)?;
     if count >= MAX_MODELS as i64 {
         return Err(StoreError::Conflict(
-            "the registry holds as many models as it may (1000)",
+            "the registry holds as many pending and approved models as it may (1000); disable \
+             some first",
             Value::Null,
         ));
     }
@@ -541,6 +546,27 @@ pub async fn set_status(
     }
     if before["status"] == status.name() {
         return Ok((before, false));
+    }
+    // Re-approving a disabled model must not take the served models past the limit; the lock
+    // keeps two approvals from both passing the count.
+    if approve && before["status"] == Status::Disabled.name() {
+        transaction
+            .execute("SELECT pg_advisory_xact_lock($1)", &[&PROPOSAL_LOCK])
+            .await?;
+        let count = transaction
+            .query_one(
+                "SELECT count(*) FROM models WHERE status <> 'disabled'",
+                &[],
+            )
+            .await?
+            .try_get::<_, i64>(0)?;
+        if count >= MAX_MODELS as i64 {
+            return Err(StoreError::Conflict(
+                "the registry holds as many pending and approved models as it may (1000); \
+                 disable some first",
+                before,
+            ));
+        }
     }
     transaction
         .execute(
@@ -708,7 +734,12 @@ pub async fn remove_route(
 ) -> Result<()> {
     let row = transaction
         .query_opt(
-            &format!("SELECT {ROUTE_COLUMNS} FROM provider_routes WHERE id = $1 FOR UPDATE"),
+            // The route's model is locked too, as other changes to the model lock it, so a
+            // change that reads the model's routes twice sees the same routes both times.
+            "SELECT r.id, r.model, r.server_label, r.upstream_provider, r.upstream_model,
+                    r.version
+             FROM provider_routes r JOIN models m ON m.name = r.model
+             WHERE r.id = $1 FOR UPDATE",
             &[&id],
         )
         .await?
@@ -775,7 +806,7 @@ pub async fn unregistered_models(pool: &Pool, limit: i64) -> Result<Vec<Value>> 
         .collect()
 }
 
-/// Server labels allowed at a server check in the last [`DRIFT_DAYS`] days for a model they have
+/// Server labels seen at a server check, allowed or refused, in the last [`DRIFT_DAYS`] days for a model they have
 /// no provider route for, most recently seen first. Each distinct label and model is found by
 /// stepping through the partial index on server checks, so the work grows with the number of
 /// labels and models, not of requests.
@@ -786,14 +817,14 @@ pub async fn unrouted_labels(pool: &Pool, limit: i64) -> Result<Vec<Value>> {
             &format!(
                 "WITH RECURSIVE seen AS (
                      (SELECT server_label, model FROM audit_log
-                      WHERE point = 'server' AND allowed
+                      WHERE point = 'server'
                         AND server_label IS NOT NULL AND model IS NOT NULL
                       ORDER BY server_label, model LIMIT 1)
                      UNION ALL
                      SELECT next.server_label, next.model FROM seen
                      CROSS JOIN LATERAL (
                          SELECT server_label, model FROM audit_log
-                         WHERE point = 'server' AND allowed
+                         WHERE point = 'server'
                            AND server_label IS NOT NULL AND model IS NOT NULL
                            AND (server_label, model) > (seen.server_label, seen.model)
                          ORDER BY server_label, model LIMIT 1
@@ -804,7 +835,7 @@ pub async fn unrouted_labels(pool: &Pool, limit: i64) -> Result<Vec<Value>> {
                  FROM seen
                  CROSS JOIN LATERAL (
                      SELECT max(recorded_at) AS at FROM audit_log
-                     WHERE point = 'server' AND allowed
+                     WHERE point = 'server'
                        AND server_label = seen.server_label AND model = seen.model
                  ) last
                  WHERE last.at > now() - make_interval(days => $1)

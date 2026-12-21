@@ -148,17 +148,19 @@ def remove_zero_budgets(erin, alice_id):
 
 
 def approve_pending(erin):
-    """Approves every model still pending approval, as an admin does once on a new deployment.
+    """Approves the models the settings file imported, as an admin does once on a new deployment.
 
-    The settings file's models are imported pending at the first start. After approving any, it
-    waits two seconds, in which every companion instance reads the approval. Returns how many it
-    approved.
+    The settings file's models are imported pending at the first start; models others proposed
+    are left pending. After approving any, it waits two seconds, in which every companion
+    instance reads the approval. Returns how many it approved.
     """
     status, answer = request("GET", f"{ADMIN}/api/v1/models?status=pending&limit=500", erin)
     if status != 200:
         raise StepFailed(f"listing the pending models: HTTP {status}, {answer}")
     approved = 0
     for model in answer["items"]:
+        if model["proposed_by"] != "settings":
+            continue
         name = urllib.parse.quote(model["name"], safe="")
         status, answer = request(
             "POST",

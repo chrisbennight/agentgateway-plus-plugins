@@ -194,8 +194,8 @@ restart.
   is allowed.
 - **Drift.** `GET /api/v1/unregistered-models` lists the models callers asked for in the last 30
   days that the registry lacks, with how often and when last, and `GET /api/v1/unrouted-labels`
-  the server labels allowed at a server check in the last 30 days for a model they have no route
-  for. Both read the audit log through partial indexes built after startup (see
+  the server labels seen at a server check, allowed or refused, in the last 30 days for a model
+  they have no route for. Both read the audit log through partial indexes built after startup (see
   [Database migrations](#database-migrations)); until they are built the lists are slower. Model names in the first
   list are what callers sent: untrusted text.
 
@@ -205,7 +205,9 @@ made by the settings. An admin then approves each model before it is served (`GE
 /api/v1/models?status=pending` lists them). Later starts, and the other instances starting at the
 same time, import nothing; edit the registry through the admin API instead. The settings file
 names no server labels, so provider routes are added through the API. The registry holds at most
-1,000 models.
+1,000 pending and approved models; disabled models do not count, so disabling one makes room.
+The `[model_groups]` section must still list at least one group, but changing it after the first
+start has no effect.
 
 **Upgrading to this version.** Do it in this order:
 
@@ -418,7 +420,7 @@ WHERE request_id = $1 AND point = 'list' ORDER BY model;
 ```
 
 The model list shows approved models only. The policy service accepts at most 1,000 questions
-in one request, so the registry holds at most 1,000 models. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
+in one request, so the registry holds at most 1,000 pending and approved models. The batch answer is read up to 16 KiB per model plus 1 KiB (about 16 MiB for
 1,000 models): the policy service's largest decision is about 9 KiB, and an ordinary one about
 150 bytes; a larger answer refuses the list with 503. With the allow-signed-in policy, every
 model is listed.

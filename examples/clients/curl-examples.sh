@@ -124,14 +124,15 @@ remove_zero_budgets() {
   echo "$removed"
 }
 
-# Approves every model still pending approval, as an admin does once on a new deployment, whose
-# settings file's models are imported pending; then waits two seconds, in which every companion
-# instance reads the approval. Prints how many it approved.
+# Approves the models the settings file imported, as an admin does once on a new deployment,
+# whose settings file's models are imported pending; models others proposed are left pending.
+# Then waits two seconds, in which every companion instance reads the approval. Prints how many
+# it approved.
 approve_pending() {
   local status listed approved=0 name version
   status="$(send GET "${admin}/api/v1/models?status=pending&limit=500" "$erin")"
   [[ "$status" == 200 ]] || { echo "listing the pending models: HTTP ${status}" >&2; return 1; }
-  listed="$(jq --raw-output '.items[] | "\(.name | @uri) \(.version)"' "$body")" || return 1
+  listed="$(jq --raw-output '.items[] | select(.proposed_by == "settings") | "\(.name | @uri) \(.version)"' "$body")" || return 1
   while read -r name version; do
     [[ -n "$name" ]] || continue
     status="$(send POST "${admin}/api/v1/models/${name}/approve" "$erin" "{\"version\": ${version}}")"

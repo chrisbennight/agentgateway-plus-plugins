@@ -426,14 +426,24 @@ async fn each_refusal_reaches_the_caller_and_approval_makes_a_model_routable() {
         .collect();
     assert_eq!(actions, ["model.disable", "model.approve", "model.propose"]);
 
-    // A restart of both instances imports nothing again: the registry is as the admin left it.
+    // A restart of both instances imports nothing again, even a model added to the settings
+    // file since: the registry is as the admin left it.
     drop(deployment.instances);
-    let settings = config_with(
+    let mut settings = config_with(
         &deployment.database.url,
         &admin_settings(&deployment.issuer),
     );
+    settings
+        .model_groups
+        .entry(GROUP.to_owned())
+        .or_default()
+        .push("added-later".to_owned());
     let again = Instance::start(settings).await;
     drop(again);
+    assert_eq!(
+        count("SELECT count(*) FROM models WHERE name = 'added-later'").await,
+        0
+    );
     assert_eq!(
         count("SELECT count(*) FROM admin_changes WHERE admin = 'settings'").await,
         4
@@ -531,6 +541,57 @@ async fn the_drift_lists_show_unregistered_models_and_labels_without_a_route() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, unrouted) = deployment.api(1, "GET", "/unrouted-labels", None).await;
     assert_eq!(unrouted["items"].as_array().map(Vec::len), Some(1));
+}
+
+/// The registry holds at most 1000 pending and approved models. A full registry refuses a new
+/// proposal, and disabling a model makes room for one; a disabled model is not approved again
+/// while the registry is full.
+#[tokio::test(flavor = "multi_thread")]
+async fn disabling_models_makes_room_in_a_full_registry() {
+    let deployment = Deployment::start().await;
+    {
+        let client = deployment.database.pool.get().await.expect("connection");
+        let pending: i64 = client
+            .query_one("SELECT count(*) FROM models", &[])
+            .await
+            .expect("count")
+            .get(0);
+        client
+            .execute(
+                "INSERT INTO models (name, group_name, status, proposed_by)
+                 SELECT 'filler-' || i, $1, 'pending', 'test'
+                 FROM generate_series(1, 1000 - $2::bigint) AS i",
+                &[&GROUP, &pending],
+            )
+            .await
+            .expect("filled");
+    }
+    let propose = || {
+        deployment.api(
+            0,
+            "POST",
+            "/models",
+            Some(json!({"name": "one-more", "group": GROUP})),
+        )
+    };
+    let (status, refused) = propose().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    let disabled = deployment.decide(0, "filler-1", "disable").await;
+    assert_eq!(disabled["status"], "disabled");
+    let (status, proposed) = propose().await;
+    assert_eq!(status, StatusCode::CREATED, "{proposed}");
+
+    // Full again: the disabled model cannot come back until another makes room.
+    let (status, refused) = deployment
+        .api(
+            0,
+            "POST",
+            "/models/filler-1/approve",
+            Some(json!({"version": disabled["version"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
 }
 
 /// Groups are data: one is added and described; one with models cannot be removed; a model moves

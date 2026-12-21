@@ -183,12 +183,12 @@ pub const INDEXES: &[IndexStep] = &[
         on: "audit_log (recorded_at) WHERE point = 'gateway' AND NOT allowed \
              AND reason = 'the model is not registered'",
     },
-    // Each server label and model allowed at a server check, for the list of labels with no
+    // Each server label and model seen at a server check, for the list of labels with no
     // provider route.
     IndexStep {
         version: 21,
         name: "audit_log_server_labels",
-        on: "audit_log (server_label, model, recorded_at) WHERE point = 'server' AND allowed",
+        on: "audit_log (server_label, model, recorded_at) WHERE point = 'server'",
     },
 ];
 
