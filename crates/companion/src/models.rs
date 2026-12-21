@@ -108,6 +108,27 @@ impl ModelList {
         }
     }
 
+    /// The dashboard has already verified the person. Apply the same policy and
+    /// prices as the gateway list without claiming a gateway request.
+    pub(crate) async fn for_person(&self, caller: &Caller) -> Result<Value, Error> {
+        let groups = self.groups.current();
+        let listing = self.policy.list(caller, groups.models()).await?;
+        Ok(self.priced(&groups, &listing.allowed, SystemTime::now()))
+    }
+
+    fn priced(&self, groups: &Groups, allowed: &[bool], now: SystemTime) -> Value {
+        let (catalog, at) = (self.prices.current(), crate::prices::micros(now));
+        list_body(
+            groups
+                .models()
+                .iter()
+                .zip(allowed)
+                .filter(|(_, shown)| **shown)
+                .map(|(model, _)| model),
+            |model| catalog.model_prices(model, at),
+        )
+    }
+
     /// The list for the request whose gateway check handed out `request_id`, at `now`: the
     /// answer's JSON body, or a refusal. The decisions are written to the audit log first.
     /// `read` says whether the request reads the list (`GET` or `HEAD`); any other request is
@@ -151,16 +172,7 @@ impl ModelList {
                         ..record.clone()
                     })
                     .collect();
-                let (catalog, at) = (self.prices.current(), crate::prices::micros(now));
-                let body = list_body(
-                    groups
-                        .models()
-                        .iter()
-                        .zip(&listing.allowed)
-                        .filter(|(_, shown)| **shown)
-                        .map(|(model, _)| model),
-                    |model| catalog.model_prices(model, at),
-                );
+                let body = self.priced(&groups, &listing.allowed, now);
                 (ListAnswer::Listed(body), records)
             }
             Decision::Refused(refusal) => {

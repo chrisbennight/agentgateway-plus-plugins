@@ -269,21 +269,29 @@ impl SignInRule {
                 "the token audience is not valid for the model API"
             });
         }
-        let user = format!("{issuer}#{subject}");
+        match self.verified_caller(&format!("{issuer}#{subject}"), &token.claims) {
+            Some(caller) => Identified::Caller(caller),
+            None => refused("an identity value in the token is too long or not storable text"),
+        }
+    }
+
+    /// Project an already verified identity onto the same owners and roles the model API uses.
+    pub(crate) fn verified_caller(&self, id: &str, values: &Map<String, Value>) -> Option<Caller> {
+        let claims = &self.claims;
         match (
-            storable(Some(&user)),
-            storable(first_text(&token.claims, &claims.team)),
-            storable(first_text(&token.claims, &claims.organization)),
-            roles(&token.claims, &claims.roles),
+            storable(Some(id)),
+            storable(first_text(values, &claims.team)),
+            storable(first_text(values, &claims.organization)),
+            roles(values, &claims.roles),
         ) {
-            (Ok(user), Ok(team), Ok(org), Ok(roles)) => Identified::Caller(Caller {
+            (Ok(user), Ok(team), Ok(org), Ok(roles)) => Some(Caller {
                 kind: CallerKind::Token,
                 user,
                 team,
                 org,
                 roles,
             }),
-            _ => refused("an identity value in the token is too long or not storable text"),
+            _ => None,
         }
     }
 }

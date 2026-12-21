@@ -87,6 +87,8 @@ pub struct Admin {
     /// For an agent, the permissions its data grants it now (see [`super::agents`]); empty for a
     /// person.
     pub granted: Vec<Permission>,
+    /// Only a verified person has model policy attributes.
+    pub caller: Option<crate::check::identity::Caller>,
 }
 
 impl Admin {
@@ -96,6 +98,7 @@ impl Admin {
             id,
             roles,
             teams,
+            caller: None,
             granted: Vec::new(),
         }
     }
@@ -106,6 +109,7 @@ impl Admin {
             id,
             roles: vec![AdminRole::Agent],
             teams: BTreeSet::new(),
+            caller: None,
             granted,
         }
     }
@@ -328,7 +332,18 @@ impl Verifier {
         if access.roles.contains(&AdminRole::Agent) {
             return Err(Refused::Forbidden);
         }
-        Ok(Admin::person(id, access.roles, access.teams))
+        Ok(self.as_person(id, access, claims))
+    }
+
+    pub(super) fn as_person(
+        &self,
+        id: String,
+        access: Access,
+        claims: &Map<String, Value>,
+    ) -> Admin {
+        let mut person = Admin::person(id, access.roles, access.teams);
+        person.caller = self.sign_in.verified_caller(&person.id, claims);
+        person
     }
 
     /// Verifies an ID token from browser sign-in: issued by `issuer`, for the client

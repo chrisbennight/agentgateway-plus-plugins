@@ -294,6 +294,60 @@ pub async fn budgets(
     Ok(budgets)
 }
 
+/// The signed-in person's applicable budgets, in the same order as the budget list.
+pub(super) async fn applicable(
+    pool: &Pool,
+    zone: &Zone,
+    now: i64,
+    admin: &super::Admin,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let client = pool.get().await?;
+    let [hour, day, week, month] = current_starts(now, zone)?;
+    let team = admin.caller.as_ref().and_then(|c| c.team.as_deref());
+    let org = admin.caller.as_ref().and_then(|c| c.org.as_deref());
+    let rows = client
+        .query(
+            crate::ledger::BUDGET_READ,
+            &[&admin.id, &team, &org, &now, &hour, &day, &week, &month],
+        )
+        .await?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (budget, version) = budget_state(&row, now, zone)?;
+        if budget.id > after {
+            items.push(budget_json(&budget, version, zone));
+        }
+    }
+    items.sort_by_key(|item| item["id"].as_i64());
+    items.truncate(limit as usize);
+    Ok(items)
+}
+
+pub(super) async fn members(
+    pool: &Pool,
+    zone: &Zone,
+    now: i64,
+    team: &str,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let client = pool.get().await?;
+    let [hour, day, week, month] = current_starts(now, zone)?;
+    client
+        .query(
+            crate::ledger::TEAM_MEMBERS,
+            &[&team, &after, &limit, &now, &hour, &day, &week, &month],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(json!({"id":row.try_get::<_,String>(0)?, "near_limit":row.try_get::<_,bool>(1)?}))
+        })
+        .collect()
+}
+
 /// One budget with its spending.
 pub async fn budget(pool: &Pool, zone: &Zone, now: i64, id: i64) -> Result<Value> {
     let found = budgets(pool, zone, now, None, None, None, id.saturating_sub(1), 1).await?;

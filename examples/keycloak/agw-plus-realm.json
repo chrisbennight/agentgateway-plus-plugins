@@ -214,7 +214,7 @@
     },
     {
       "name": "agw-plus-dashboard-identity",
-      "description": "The claims the companion service reads from the ID token when a person signs in to its admin interface in a browser: subject and roles.",
+      "description": "The claims the companion service reads from the ID token when a person signs in to its admin interface in a browser: subject, roles, team and organization.",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "false",
@@ -229,6 +229,38 @@
           "config": {
             "access.token.claim": "false",
             "id.token.claim": "true",
+            "introspection.token.claim": "false"
+          }
+        },
+        {
+          "name": "team",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "team",
+            "claim.name": "team",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "access.token.claim": "false",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "false",
+            "introspection.token.claim": "false"
+          }
+        },
+        {
+          "name": "organization",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "organization",
+            "claim.name": "organization",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "access.token.claim": "false",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "false",
             "introspection.token.claim": "false"
           }
         },
