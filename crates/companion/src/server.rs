@@ -347,7 +347,12 @@ pub async fn start_with_indexes(
         }
         watcher.poll().await?;
         tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
-        // Trusted price sources run on every instance; each due run is claimed by one.
+        // Trusted price sources run on every instance; each due run is claimed by one. Sources
+        // the settings no longer name stop.
+        let named: Vec<String> = config.price_sources.keys().cloned().collect();
+        crate::admin::sources::retire_others(&pool, &named)
+            .await
+            .map_err(|error| format!("the price sources could not be recorded: {error:?}"))?;
         if !config.price_sources.is_empty() {
             let runner =
                 crate::sources::Runner::new(pool.clone(), &config.price_sources, metrics.clone())?;

@@ -19,6 +19,8 @@ CREATE TABLE price_sources (
     -- statement that finds it due, so exactly one instance runs each; while a run is under way
     -- it is the end of the run's lease, after which another instance may take the run over.
     next_run_at timestamptz NOT NULL,
+    -- Whether the settings name it; one they no longer name is kept with its runs, but not run.
+    active boolean NOT NULL DEFAULT true,
     -- The run under way, if any.
     current_run bigint,
     last_success_at timestamptz,

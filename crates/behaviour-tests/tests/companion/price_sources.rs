@@ -261,11 +261,23 @@ impl Setup {
             .cloned()
     }
 
-    /// Waits for a run that started after now to finish; returns it.
+    /// Waits for a run claimed after now to finish; returns it.
     async fn next_run(&self) -> Value {
-        // Every run claimed so far may have read the listing before the change being waited
-        // for; one claimed later reads it after.
         let since = self.newest().await.unwrap_or(0);
+        self.run_after(since).await
+    }
+
+    /// Makes the listing answer `status` with `body`, and waits for the first run that reads
+    /// it to finish; returns that run. Every run claimed before the change may have read the
+    /// listing before it; one claimed later reads it after.
+    async fn change(&self, status: u16, body: String) -> Value {
+        let since = self.newest().await.unwrap_or(0);
+        self.fake.set(status, body);
+        self.run_after(since).await
+    }
+
+    /// Waits for a run newer than run `since` to finish; returns the newest finished one.
+    async fn run_after(&self, since: i64) -> Value {
         let started = Instant::now();
         loop {
             if let Some(run) = self.last_finished(1).await
@@ -279,6 +291,33 @@ impl Setup {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The time `seconds` from now by the database's clock, as the API writes times.
+    async fn database_time_in(&self, seconds: f64) -> String {
+        let client = self.database.pool.get().await.expect("connection");
+        client
+            .query_one(
+                "SELECT to_char((clock_timestamp() + make_interval(secs => $1)) AT TIME ZONE 'UTC',
+                                'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+                &[&seconds],
+            )
+            .await
+            .expect("the time")
+            .get(0)
+    }
+
+    /// How many runs are under way.
+    async fn running_count(&self) -> i64 {
+        let client = self.database.pool.get().await.expect("connection");
+        client
+            .query_one(
+                "SELECT count(*) FROM price_source_runs WHERE status = 'running'",
+                &[],
+            )
+            .await
+            .expect("runs")
+            .get(0)
     }
 
     /// The id of the newest run, finished or not.
@@ -389,18 +428,19 @@ fn rate(kind: &str, condition: Value, rate: &str) -> (String, String, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn listed_prices_apply_automatically_and_only_to_openrouter_routes() {
     let setup = Setup::start(1).await;
-    setup.fake.set(
-        200,
-        listing(&[
-            ("acme/chat", chat_pricing("0.000003", "0.000015")),
-            (
-                "openrouter/auto",
-                json!({"prompt": "-1", "completion": "-1"}),
-            ),
-        ])
-        .to_string(),
-    );
-    let run = setup.next_run().await;
+    let run = setup
+        .change(
+            200,
+            listing(&[
+                ("acme/chat", chat_pricing("0.000003", "0.000015")),
+                (
+                    "openrouter/auto",
+                    json!({"prompt": "-1", "completion": "-1"}),
+                ),
+            ])
+            .to_string(),
+        )
+        .await;
     assert_eq!(run["status"], "succeeded", "{run}");
     assert_eq!(run["models_listed"], 2, "{run}");
     let changed = run["changed"].as_array().expect("changed");
@@ -444,6 +484,7 @@ async fn listed_prices_apply_automatically_and_only_to_openrouter_routes() {
             rate("input_text", json!({"min_input_tokens": 200001}), "6"),
             rate("input_text", json!({}), "3"),
             rate("output", json!({}), "15"),
+            rate("requests", json!({}), "0"),
         ]
     );
     assert!(setup.versions(0, setup.direct).await.is_empty());
@@ -474,12 +515,56 @@ async fn listed_prices_apply_automatically_and_only_to_openrouter_routes() {
     assert_eq!(run["unchanged"], 1, "{run}");
     assert_eq!(setup.versions(0, setup.openrouter).await.len(), 1);
 
-    // A new price applies as a new version, at both instances, with no review.
-    setup.fake.set(
-        200,
-        listing(&[("acme/chat", chat_pricing("0.000004", "0.000015"))]).to_string(),
-    );
+    // A price scheduled by hand for a few seconds from now is not compared before it applies;
+    // once it is about to apply and differs from the listing, a run restores the listed price.
+    let first = version["id"].as_i64().expect("an id");
+    setup.wait_in_effect(0, setup.openrouter, first).await;
+    let (status, scheduled) = setup
+        .api(
+            0,
+            "POST",
+            &format!("/provider-routes/{}/prices", setup.openrouter),
+            Some(json!({
+                "based_on": first,
+                "effective_at": setup.database_time_in(4.0).await,
+                "rates": [{"kind": "input_text", "rate": "9"}, {"kind": "output", "rate": "9"}],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scheduled}");
+    let scheduled = scheduled["id"].as_i64().expect("an id");
     let run = setup.next_run().await;
+    assert_eq!(run["changed"], json!([]), "{run}");
+    // Runs compare the price in effect two seconds ahead, so the listed price follows the
+    // scheduled one at once.
+    let since = Instant::now();
+    loop {
+        let current = setup.in_effect(0, setup.openrouter).await.unwrap_or(0);
+        if current > scheduled {
+            let restored = setup
+                .versions_once(0, setup.openrouter, 3)
+                .await
+                .into_iter()
+                .find(|version| version["id"] == current)
+                .expect("the restored version");
+            assert_eq!(restored["set_by"], "openrouter", "{restored}");
+            assert_eq!(rates(&restored), rates(version));
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "the listed price was not restored"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // A new price applies as a new version, at both instances, with no review.
+    let run = setup
+        .change(
+            200,
+            listing(&[("acme/chat", chat_pricing("0.000004", "0.000015"))]).to_string(),
+        )
+        .await;
     assert_eq!(run["status"], "succeeded", "{run}");
     let id = run["changed"][0]["price_version_id"]
         .as_i64()
@@ -487,8 +572,8 @@ async fn listed_prices_apply_automatically_and_only_to_openrouter_routes() {
     for at in [0, 1] {
         setup.wait_in_effect(at, setup.openrouter, id).await;
     }
-    let versions = setup.versions_once(1, setup.openrouter, 2).await;
-    assert_eq!(versions.len(), 2);
+    let versions = setup.versions_once(1, setup.openrouter, 4).await;
+    assert_eq!(versions.len(), 4);
     let new = versions
         .iter()
         .find(|version| version["id"] == id)
@@ -518,26 +603,33 @@ async fn listed_prices_apply_automatically_and_only_to_openrouter_routes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_listing_or_a_dropped_route_is_flagged_and_the_last_price_kept() {
     let setup = Setup::start(1).await;
-    setup.fake.set(
-        200,
-        listing(&[("acme/chat", chat_pricing("0.000003", "0.000015"))]).to_string(),
-    );
-    let run = setup.next_run().await;
+    let complete = || {
+        listing(&[
+            ("acme/chat", chat_pricing("0.000003", "0.000015")),
+            ("acme/fraud", json!({"prompt": "0", "completion": "0"})),
+        ])
+        .to_string()
+    };
+    let run = setup.change(200, complete()).await;
     assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["dropped"], json!([]), "{run}");
     let kept = setup.versions_once(0, setup.openrouter, 1).await[0]["id"]
         .as_i64()
         .expect("a version");
     setup.wait_in_effect(1, setup.openrouter, kept).await;
-    // The fraud model's route is served but not listed: flagged as dropped.
-    let dropped = run["dropped"].as_array().expect("dropped");
-    assert_eq!(dropped.len(), 1, "{run}");
-    assert_eq!(dropped[0]["route_id"], setup.unlisted);
-    assert_eq!(dropped[0]["upstream_model"], "acme/fraud");
+    setup.versions_once(1, setup.unlisted, 1).await;
     let source = setup.source(1).await;
-    assert_eq!(source["standing"], "routes_dropped", "{source}");
+    assert_eq!(source["standing"], "ok", "{source}");
     assert_eq!(source["routes"], 2, "{source}");
-    let succeeded = source["last_success_at"].clone();
-    assert!(succeeded.is_string(), "{source}");
+    assert!(source["last_success_at"].is_string(), "{source}");
+    // While the listing is unchanged, runs keep succeeding; after a failing or dropping run
+    // starts, the last success stays before it.
+    let succeeded_before = |source: &Value, run: &Value| {
+        let succeeded = source["last_success_at"].as_str().expect("a last success");
+        let started = run["started_at"].as_str().expect("a start");
+        assert!(succeeded < started, "{source} {run}");
+        succeeded.to_owned()
+    };
 
     for (status, body, error) in [
         (500, "{}".to_owned(), "the listing answered 500"),
@@ -551,22 +643,56 @@ async fn an_unreadable_listing_or_a_dropped_route_is_flagged_and_the_last_price_
             json!({"models": []}).to_string(),
             "the listing has no data array",
         ),
+        (
+            200,
+            listing(&[
+                (
+                    "acme/chat",
+                    json!({"prompt": "cheap", "completion": "0.00001"}),
+                ),
+                (
+                    "acme/fraud",
+                    json!({"prompt": "0.000001", "completion": "0.000001"}),
+                ),
+            ])
+            .to_string(),
+            "the listing's prices for 1 of the source's routes cannot be read; nothing was \
+             applied",
+        ),
     ] {
-        setup.fake.set(status, body);
-        let run = setup.next_run().await;
+        let run = setup.change(status, body).await;
         assert_eq!(run["status"], "failed", "{run}");
         assert_eq!(run["error"], error, "{run}");
         let source = setup.source(0).await;
         assert_eq!(source["standing"], "failing", "{source}");
         assert_eq!(source["last_error"], error, "{source}");
-        assert_eq!(source["last_success_at"], succeeded, "{source}");
+        succeeded_before(&source, &run);
         assert!(source["last_failure_at"].is_string(), "{source}");
+        // Nothing was applied, not even the readable price of the fraud model's route.
+        assert_eq!(setup.versions(1, setup.unlisted).await.len(), 1);
         assert_eq!(setup.in_effect(1, setup.openrouter).await, Some(kept));
     }
 
+    // The fraud model's route is served but no longer listed: flagged as dropped, and the
+    // source's last success stays where it was.
+    let run = setup
+        .change(
+            200,
+            listing(&[("acme/chat", chat_pricing("0.000003", "0.000015"))]).to_string(),
+        )
+        .await;
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let dropped = run["dropped"].as_array().expect("dropped");
+    assert_eq!(dropped.len(), 1, "{run}");
+    assert_eq!(dropped[0]["route_id"], setup.unlisted);
+    assert_eq!(dropped[0]["upstream_model"], "acme/fraud");
+    let source = setup.source(1).await;
+    assert_eq!(source["standing"], "routes_dropped", "{source}");
+    let succeeded = succeeded_before(&source, &run);
+    assert_eq!(setup.versions(0, setup.unlisted).await.len(), 1);
+
     // The listing drops the OpenRouter route too: it is flagged and keeps its last price.
-    setup.fake.set(200, listing(&[]).to_string());
-    let run = setup.next_run().await;
+    let run = setup.change(200, listing(&[]).to_string()).await;
     assert_eq!(run["status"], "succeeded", "{run}");
     assert_eq!(
         run["dropped"].as_array().expect("dropped").len(),
@@ -577,18 +703,15 @@ async fn an_unreadable_listing_or_a_dropped_route_is_flagged_and_the_last_price_
     assert_eq!(setup.versions(0, setup.openrouter).await.len(), 1);
     assert_eq!(setup.in_effect(0, setup.openrouter).await, Some(kept));
 
-    // Listed again, the source is healthy.
-    setup.fake.set(
-        200,
-        listing(&[
-            ("acme/chat", chat_pricing("0.000003", "0.000015")),
-            ("acme/fraud", json!({"prompt": "0", "completion": "0"})),
-        ])
-        .to_string(),
-    );
-    let run = setup.next_run().await;
+    // Listed again, the source is healthy, with a new last success.
+    let run = setup.change(200, complete()).await;
     assert_eq!(run["dropped"], json!([]), "{run}");
-    assert_eq!(setup.source(0).await["standing"], "ok");
+    let source = setup.source(0).await;
+    assert_eq!(source["standing"], "ok", "{source}");
+    assert!(
+        source["last_success_at"].as_str().expect("a last success") > succeeded.as_str(),
+        "{source}"
+    );
 
     // Both instances export when the source last succeeded.
     for instance in &setup.instances {
@@ -654,4 +777,20 @@ async fn each_due_run_is_run_by_one_instance() {
         .expect("overlaps")
         .get(0);
     assert_eq!(overlapping, 0);
+
+    // An instance started with settings that no longer name the source retires it: it is shown
+    // as inactive, and no instance runs it again.
+    let _third = Instance::start(
+        config_with(&setup.database.url, &admin_settings(&setup.issuer)),
+        &[],
+    )
+    .await;
+    let source = setup.source(0).await;
+    assert_eq!(source["active"], false, "{source}");
+    assert_eq!(source["standing"], "inactive", "{source}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let newest = setup.newest().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(setup.newest().await, newest);
+    assert_eq!(setup.running_count().await, 0);
 }

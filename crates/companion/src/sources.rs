@@ -165,7 +165,7 @@ struct Field {
 }
 
 /// The listing's price fields the mapping knows. OpenRouter gives every price in US dollars, per
-/// token, per request, per web search, or per output image.
+/// token, per request, or per web search.
 const FIELDS: [Field; 10] = [
     Field {
         name: "prompt",
@@ -204,8 +204,8 @@ const FIELDS: [Field; 10] = [
     },
     Field {
         name: "image_output",
-        kind: "images",
-        per_token: false,
+        kind: "output_image",
+        per_token: true,
     },
     Field {
         name: "request",
@@ -296,9 +296,9 @@ fn is_zero(value: &Value) -> bool {
 
 /// Maps a listing entry's `pricing` object to rates.
 ///
-/// `prompt` and `completion` are always applied, zero included (a free model). Other known
-/// fields are applied when not zero: OpenRouter writes zero for a price it does not charge
-/// separately, such as reasoning tokens billed as output. Each `overrides` entry whose only
+/// `prompt` and `completion` must be given. Every known field given is applied, zero included
+/// (free), except a zero `internal_reasoning`: OpenRouter writes that for models that bill
+/// reasoning tokens as output, and a zero reasoning rate would make them free. Each `overrides` entry whose only
 /// condition is `min_prompt_tokens` becomes rates for requests with more prompt tokens than that;
 /// an entry with any other condition (such as a time window), or a price field the mapping does
 /// not know, is not applied. Fields with a non-zero price the mapping does not know, and a
@@ -313,9 +313,10 @@ pub fn map_pricing(pricing: &Value) -> Result<Mapped, &'static str> {
             }
             continue;
         };
-        let required = ["prompt", "completion"].contains(&field.name);
         let rate = field_rate(field, value)?;
-        if required || rate != "0" {
+        // OpenRouter writes zero reasoning for models that bill reasoning tokens as output; a
+        // zero reasoning rate would make them free.
+        if field.name != "internal_reasoning" || rate != "0" {
             mapped.rates.push(MappedRate {
                 kind: field.kind,
                 condition: json!({}),
@@ -590,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn known_fields_map_to_rate_kinds_and_zero_extras_are_left_out() {
+    fn known_fields_map_to_rate_kinds_and_zero_reasoning_is_left_out() {
         let mapped = map_pricing(&json!({
             "prompt": "0.000003",
             "completion": "0.000015",
@@ -599,7 +600,7 @@ mod tests {
             "internal_reasoning": "0",
             "audio": "0.00004",
             "audio_output": "0.00008",
-            "image_output": "0.04",
+            "image_output": "0.00003",
             "request": "0.001",
             "web_search": "0.01",
             "image": "0",
@@ -616,7 +617,7 @@ mod tests {
                 rate("cache_write", condition.clone(), "3.75"),
                 rate("input_audio", condition.clone(), "40"),
                 rate("output_audio", condition.clone(), "80"),
-                rate("images", condition.clone(), "0.04"),
+                rate("output_image", condition.clone(), "30"),
                 rate("requests", condition.clone(), "0.001"),
                 rate("web_searches", condition, "0.01"),
             ])
@@ -625,15 +626,19 @@ mod tests {
     }
 
     #[test]
-    fn a_free_model_keeps_its_zero_prompt_and_completion_rates() {
-        let mapped =
-            map_pricing(&json!({"prompt": "0", "completion": "0", "request": "0"})).expect("maps");
+    fn zero_prices_are_kept_as_free_rates() {
+        let mapped = map_pricing(&json!({
+            "prompt": "0", "completion": "0", "request": "0", "input_cache_read": "0",
+        }))
+        .expect("maps");
         assert_eq!(
             mapped.rates,
-            vec![
+            sorted(vec![
                 rate("input_text", json!({}), "0"),
                 rate("output", json!({}), "0"),
-            ]
+                rate("requests", json!({}), "0"),
+                rate("cache_read", json!({}), "0"),
+            ])
         );
     }
 

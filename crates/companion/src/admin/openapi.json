@@ -6345,7 +6345,7 @@
               "failed",
               "abandoned"
             ],
-            "description": "`failed`: the listing could not be read, or its prices could not be saved, and nothing was applied. `abandoned`: the run did not finish within its lease and another took it over."
+            "description": "`failed`: the listing could not be read, had an entry for one of the source's routes whose prices cannot be read, or its prices could not be saved in time; nothing was applied. `abandoned`: the run did not finish within its lease and another took it over, or the source was removed from the settings."
           },
           "url": {
             "type": "string",
@@ -6406,10 +6406,9 @@
                 },
                 "reason": {
                   "enum": [
-                    "no_fixed_price",
-                    "unreadable_price"
+                    "no_fixed_price"
                   ],
-                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own (a router such as `openrouter/auto`), or a price that cannot be read."
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
                 },
                 "fields": {
                   "type": "array",
@@ -6459,10 +6458,9 @@
                 },
                 "reason": {
                   "enum": [
-                    "no_fixed_price",
-                    "unreadable_price"
+                    "no_fixed_price"
                   ],
-                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own (a router such as `openrouter/auto`), or a price that cannot be read."
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
                 },
                 "fields": {
                   "type": "array",
@@ -6508,10 +6506,9 @@
                 },
                 "reason": {
                   "enum": [
-                    "no_fixed_price",
-                    "unreadable_price"
+                    "no_fixed_price"
                   ],
-                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own (a router such as `openrouter/auto`), or a price that cannot be read."
+                  "description": "In `not_mapped`, when nothing was applied: the entry has no price of its own, as routers such as `openrouter/auto` list."
                 },
                 "fields": {
                   "type": "array",
@@ -6537,6 +6534,7 @@
         "type": "object",
         "required": [
           "name",
+          "active",
           "kind",
           "provider",
           "url",
@@ -6554,6 +6552,10 @@
           "name": {
             "type": "string",
             "description": "The name the settings give it, recorded as `set_by` of each version it saves."
+          },
+          "active": {
+            "type": "boolean",
+            "description": "Whether the settings name it. An inactive source is kept with its runs but not run."
           },
           "kind": {
             "enum": [
@@ -6583,7 +6585,8 @@
               "string",
               "null"
             ],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When a run last read and applied the list with every served route listed."
           },
           "last_failure_at": {
             "type": [
@@ -6608,9 +6611,10 @@
               "ok",
               "failing",
               "routes_dropped",
-              "not_run_yet"
+              "not_run_yet",
+              "inactive"
             ],
-            "description": "From its last finished run: `failing` if it failed, `routes_dropped` if it no longer lists a route of an approved model."
+            "description": "`inactive` if the settings no longer name it; otherwise from its last finished run: `failing` if it failed, `routes_dropped` if it no longer lists a route of an approved model."
           },
           "last_run": {
             "oneOf": [

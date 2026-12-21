@@ -751,35 +751,41 @@ version a source saved for a route of another provider. Each source is named in 
 - **Mapping.** A route's entry is the one whose `id` is the route's upstream model name. The
   listing gives US dollars per token, stored per million tokens: `prompt` → `input_text`,
   `completion` → `output`, `input_cache_read` → `cache_read`, `input_cache_write` → `cache_write`,
-  `internal_reasoning` → `reasoning`, `audio` → `input_audio`, `audio_output` → `output_audio`;
-  and per unit: `request` → `requests`, `web_search` → `web_searches`, `image_output` (per output
-  image) → `images`. `prompt` and `completion` are always applied (zero for a free model); other
-  fields only when not zero, since OpenRouter writes zero for a price it does not charge
-  separately. Each `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates
+  `internal_reasoning` → `reasoning`, `audio` → `input_audio`, `audio_output` → `output_audio`,
+  `image_output` → `output_image`; and per unit: `request` → `requests`, `web_search` →
+  `web_searches`. `prompt` and `completion` must be given. Every known field given is applied,
+  zero included (free), except a zero `internal_reasoning`: OpenRouter writes that for models
+  that bill reasoning tokens as output, and a zero reasoning rate would make them free. Each `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates
   for `{"min_input_tokens": n + 1}` (OpenRouter applies it above `n`). Fields with a price the
   mapping does not know (such as `image`, per input image, and 1-hour cache writes), a discount,
   and overrides with any other condition (such as a time window) are listed in the run's
   `not_mapped` and never applied. An entry with no price of its own (`-1`, as routers such as
-  `openrouter/auto` list) or a price that cannot be read applies nothing to its route.
-- **Applying.** When a route's mapped rates differ from its latest version, a new version is
+  `openrouter/auto` list) applies nothing to its route.
+- **Applying.** When a route's mapped rates differ from its version in effect two seconds ahead
+  (when a new version would apply; a version scheduled for later is not compared), a new version is
   saved, taking effect two seconds later as every saved version does, with `set_by` the source's
   name, actor kind `source`, source kind `provider_list`, the listing's address, when it was read,
   and the SHA-256 digest of the entry's `id` and `pricing` (whose text the run keeps). It is in the
   change history under the source, through the interface `source_job`, and supersedes the route's
   pending proposals like any new version. Everything a run applies is saved in one transaction
-  with its record. A price saved or approved by hand for such a route is replaced by the next run
+  with its record, with the source's routes locked first; a run that would take so long that its
+  first prices could apply before it commits applies nothing and fails. A price saved or approved by hand for such a route is replaced by the next run
   when it differs from the listing.
 - **Failures.** A listing that cannot be reached, answers other than 2xx (redirects are not
-  followed), takes over a minute, is over 64 MiB or is not a JSON object with a `data` array fails
-  the run. A route of an approved model that the listing no longer has is flagged as dropped.
-  Either way, routes keep their last price.
-- **Health.** `GET /api/v1/price-sources` shows each source with when it last succeeded and
-  failed, its last error, how many routes of its provider there are, its last finished run, and
-  its standing: `failing` when that run failed, `routes_dropped` when it no longer lists a route
+  followed), takes over a minute, is over 64 MiB, is not a JSON object with a `data` array, or
+  has an entry for one of the source's routes whose prices cannot be read fails the run, and
+  nothing is applied. A route of an approved model that the listing no longer has is flagged as
+  dropped. Either way, routes keep their last price.
+- **Health.** `GET /api/v1/price-sources` shows each source with when it last succeeded (read
+  and applied its list with every served route listed) and failed, its last error, how many
+  routes of its provider there are, its last finished run, and its standing: `inactive` when the
+  settings no longer name it (an instance starting without it retires it, and its run under way
+  is abandoned), `failing` when that run failed, `routes_dropped` when it no longer lists a route
   of an approved model, `not_run_yet`, or `ok`. `GET /api/v1/price-source-runs` lists every run,
   newest first, with what it read, the versions it saved (`changed`), how many routes were
   `unchanged`, what it could not map, and the routes dropped. Every instance exports
-  `companion_price_source_last_success_timestamp` from the database.
+  `companion_price_source_last_success_timestamp` for each active source from the database (zero
+  until it first succeeds).
 - The listing gives one price per model: OpenRouter's top provider's at the time it is read. A
   model whose price follows a time window has the window's price of the moment each run reads it.
 
@@ -1332,7 +1338,7 @@ was recorded under:
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
 | `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
-| `companion_price_source_last_success_timestamp` | `source` | When each [trusted price source](#trusted-price-sources) last read its list and applied it, in seconds since 1970, as the database records it, so every instance shows the same. |
+| `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and

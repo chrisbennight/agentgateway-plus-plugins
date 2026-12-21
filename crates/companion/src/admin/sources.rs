@@ -22,7 +22,9 @@ use super::prices::{Provenance, insert_version, latest_version, version_in};
 use super::store::{Actor, StoreError, page_size};
 use super::{AdminState, failed, number, ok, query};
 use crate::prices::Version;
-use crate::sources::{Listing, MappedRate, SourceSettings, map_pricing, normalized};
+use crate::sources::{
+    Listing, MappedRate, SourceSettings, UNREADABLE_PRICE, map_pricing, normalized,
+};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -40,7 +42,8 @@ pub async fn register(pool: &Pool, name: &str, settings: &SourceSettings) -> Res
             "INSERT INTO price_sources (name, kind, provider, url, interval_seconds, next_run_at)
              VALUES ($1, $2, $3, $4, $5, now())
              ON CONFLICT (name) DO UPDATE
-             SET kind = EXCLUDED.kind, provider = EXCLUDED.provider, url = EXCLUDED.url,
+             SET active = true, kind = EXCLUDED.kind, provider = EXCLUDED.provider,
+                 url = EXCLUDED.url,
                  interval_seconds = EXCLUDED.interval_seconds,
                  next_run_at = CASE
                      WHEN price_sources.current_run IS NULL
@@ -59,6 +62,31 @@ pub async fn register(pool: &Pool, name: &str, settings: &SourceSettings) -> Res
     Ok(())
 }
 
+/// Marks every source the settings no longer name as inactive, so it is neither run nor shown as
+/// healthy, and ends its run under way, if any, as abandoned. Its record and runs are kept.
+pub async fn retire_others(pool: &Pool, names: &[String]) -> Result<()> {
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .execute(
+            "UPDATE price_source_runs
+             SET status = 'abandoned', finished_at = now(),
+                 error = 'the source was removed from the settings'
+             WHERE status = 'running' AND NOT (source = ANY($1))",
+            &[&names],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE price_sources SET active = false, current_run = NULL
+             WHERE active AND NOT (name = ANY($1))",
+            &[&names],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 /// A run this instance claimed.
 #[derive(Debug)]
 pub struct Claimed {
@@ -74,7 +102,7 @@ pub async fn claim(pool: &Pool, name: &str, lease: Duration) -> Result<Option<Cl
     let due = transaction
         .query_opt(
             "SELECT next_run_at, url, current_run FROM price_sources
-             WHERE name = $1 AND next_run_at <= now()
+             WHERE name = $1 AND active AND next_run_at <= now()
              FOR UPDATE SKIP LOCKED",
             &[&name],
         )
@@ -172,15 +200,37 @@ struct Outcome {
     dropped: Vec<Value>,
 }
 
-/// Saves a version for each of source `name`'s routes whose listed prices differ from its latest
-/// version, as done by the source.
+/// The id of the version of `route` that will be in effect two seconds from now, when a version
+/// saved now would take effect: of those effective by then, the latest effective, and of those
+/// the one saved last. A version scheduled for later is not compared, so it cannot hide a
+/// difference from the listing.
+async fn version_compared(transaction: &Transaction<'_>, route: i64) -> Result<Option<i64>> {
+    Ok(transaction
+        .query_opt(
+            "SELECT id FROM price_versions
+             WHERE route_id = $1 AND effective_at <= clock_timestamp() + interval '2 seconds'
+             ORDER BY effective_at DESC, id DESC LIMIT 1",
+            &[&route],
+        )
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()?)
+}
+
+/// Saves a version for each of source `name`'s routes whose listed prices differ from the
+/// version in effect, as done by the source. Returns `Err` with the run's failure, applying
+/// nothing, when the listing has an entry for a route whose prices cannot be read: the listing
+/// is then malformed, and every route keeps its last price.
 async fn apply(
     transaction: &Transaction<'_>,
     name: &str,
     url: &str,
     listing: &Listing,
-) -> Result<Outcome> {
+) -> Result<std::result::Result<Outcome, String>> {
     let actor = Actor::source(name);
+    // Every route of the source is locked first, in order, before the prices' revision is
+    // raised: an admin saving one of them meanwhile locks its route before the revision too, so
+    // neither waits for the other in turn.
     let rows = transaction
         .query(
             "SELECT r.id, r.model, r.server_label, r.upstream_model, m.status = 'approved'
@@ -188,11 +238,13 @@ async fn apply(
              JOIN models m ON m.name = r.model
              JOIN price_sources s ON s.provider = r.upstream_provider
              WHERE s.name = $1
-             ORDER BY r.id",
+             ORDER BY r.id
+             FOR UPDATE OF r",
             &[&name],
         )
         .await?;
     let mut outcome = Outcome::default();
+    let mut unreadable = 0;
     for row in rows {
         let route = Route {
             id: row.try_get(0)?,
@@ -211,6 +263,9 @@ async fn apply(
         let mapped = match map_pricing(&entry["pricing"]) {
             Ok(mapped) => mapped,
             Err(reason) => {
+                if reason == UNREADABLE_PRICE {
+                    unreadable += 1;
+                }
                 let mut item = route.json();
                 item["reason"] = reason.into();
                 outcome.not_mapped.push(item);
@@ -222,9 +277,8 @@ async fn apply(
             item["fields"] = json!(mapped.not_applied);
             outcome.not_mapped.push(item);
         }
-        let latest = latest_version(transaction, route.id).await?;
-        if let Some(latest) = latest
-            && same_rates(&version_in(transaction, latest).await?, &mapped.rates)
+        if let Some(compared) = version_compared(transaction, route.id).await?
+            && same_rates(&version_in(transaction, compared).await?, &mapped.rates)
         {
             outcome.unchanged += 1;
             continue;
@@ -248,7 +302,7 @@ async fn apply(
             transaction,
             &actor,
             route.id,
-            latest,
+            latest_version(transaction, route.id).await?,
             None,
             &rates,
             &Provenance {
@@ -269,7 +323,35 @@ async fn apply(
         item["evidence"] = evidence.into();
         outcome.changed.push(item);
     }
-    Ok(outcome)
+    if unreadable > 0 {
+        return Ok(Err(format!(
+            "the listing's prices for {unreadable} of the source's routes cannot be read; \
+             nothing was applied"
+        )));
+    }
+    // Each version was given its lead when it was saved; a long run must not use up the lead of
+    // its first versions before it commits.
+    let saved: Vec<i64> = outcome
+        .changed
+        .iter()
+        .filter_map(|item| item["price_version_id"].as_i64())
+        .collect();
+    let late: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM price_versions WHERE id = ANY($1)
+                            AND effective_at < clock_timestamp() + interval '1 second')",
+            &[&saved],
+        )
+        .await?
+        .try_get(0)?;
+    if late {
+        return Ok(Err(
+            "saving the prices took too long for every price to reach each instance before it \
+             applies; nothing was applied"
+                .to_owned(),
+        ));
+    }
+    Ok(Ok(outcome))
 }
 
 /// The summary of a run that another instance took over.
@@ -304,7 +386,8 @@ pub async fn finish(
 ) -> Result<String> {
     let error = match read {
         Ok(listing) => match succeed(pool, name, run, &listing).await {
-            Ok(summary) => return Ok(summary),
+            Ok(Ok(summary)) => return Ok(summary),
+            Ok(Err(failure)) => failure,
             Err(error) => {
                 tracing::warn!(
                     source = name,
@@ -327,18 +410,28 @@ pub async fn finish(
     Ok(format!("failed: {error}"))
 }
 
-/// Applies `listing` for run `run` of source `name` and records the run as succeeded.
-async fn succeed(pool: &Pool, name: &str, run: i64, listing: &Listing) -> Result<String> {
+/// Applies `listing` for run `run` of source `name` and records the run as succeeded; `Err`
+/// with the run's failure when the listing cannot be applied, with nothing saved.
+async fn succeed(
+    pool: &Pool,
+    name: &str,
+    run: i64,
+    listing: &Listing,
+) -> Result<std::result::Result<String, String>> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
     if !holds(&transaction, name, run).await? {
-        return Ok(TAKEN_OVER.to_owned());
+        return Ok(Ok(TAKEN_OVER.to_owned()));
     }
     let url: String = transaction
         .query_one("SELECT url FROM price_source_runs WHERE id = $1", &[&run])
         .await?
         .try_get(0)?;
-    let outcome = apply(&transaction, name, &url, listing).await?;
+    let outcome = match apply(&transaction, name, &url, listing).await? {
+        Ok(outcome) => outcome,
+        // Dropping the transaction rolls back everything the run saved.
+        Err(failure) => return Ok(Err(failure)),
+    };
     let listed = i32::try_from(listing.entries.len()).unwrap_or(i32::MAX);
     transaction
         .execute(
@@ -359,25 +452,29 @@ async fn succeed(pool: &Pool, name: &str, run: i64, listing: &Listing) -> Result
             ],
         )
         .await?;
+    // A run that no longer finds a served route is not a success for the source's health: its
+    // last success, and the metric read from it, stay where they were until every served route
+    // is listed again.
     transaction
         .execute(
             "UPDATE price_sources s
-             SET current_run = NULL, last_success_at = now(),
+             SET current_run = NULL,
+                 last_success_at = CASE WHEN $3 THEN now() ELSE s.last_success_at END,
                  next_run_at = GREATEST(r.started_at + make_interval(secs => s.interval_seconds),
                                         now())
              FROM price_source_runs r
              WHERE s.name = $1 AND r.id = $2",
-            &[&name, &run],
+            &[&name, &run, &outcome.dropped.is_empty()],
         )
         .await?;
     transaction.commit().await?;
-    Ok(format!(
+    Ok(Ok(format!(
         "succeeded: {} changed, {} unchanged, {} not fully mapped, {} dropped",
         outcome.changed.len(),
         outcome.unchanged,
         outcome.not_mapped.len(),
         outcome.dropped.len()
-    ))
+    )))
 }
 
 /// Records run `run` of source `name` as failed with `error`.
@@ -408,13 +505,14 @@ async fn failed_run(
     Ok(())
 }
 
-/// Each source that has succeeded, with when it last did, in whole seconds since 1970.
+/// Each active source with when it last succeeded, in whole seconds since 1970; zero if it never
+/// has.
 pub async fn last_successes(pool: &Pool) -> Result<Vec<(String, i64)>> {
     let client = pool.get().await?;
     let rows = client
         .query(
-            "SELECT name, floor(extract(epoch FROM last_success_at))::bigint FROM price_sources
-             WHERE last_success_at IS NOT NULL",
+            "SELECT name, COALESCE(floor(extract(epoch FROM last_success_at))::bigint, 0)
+             FROM price_sources WHERE active",
             &[],
         )
         .await?;
@@ -459,8 +557,9 @@ fn run_json(row: &tokio_postgres::Row) -> Result<Value> {
 }
 
 /// Each source with its settings and health: when it last succeeded and failed, its last
-/// finished run, and its standing: `failing` when that run failed, `routes_dropped` when it
-/// succeeded but no longer lists a route of an approved model, `not_run_yet`, or `ok`.
+/// finished run, and its standing: `inactive` when the settings no longer name it, `failing`
+/// when that run failed, `routes_dropped` when it succeeded but no longer lists a route of an
+/// approved model, `not_run_yet`, or `ok`.
 async fn sources(pool: &Pool) -> Result<Vec<Value>> {
     let client = pool.get().await?;
     let rows = client
@@ -475,7 +574,8 @@ async fn sources(pool: &Pool) -> Result<Vec<Value>> {
                          WHERE r.upstream_provider = s.provider),
                         (SELECT r.id FROM price_source_runs r
                          WHERE r.source = s.name AND r.status IN ('succeeded', 'failed')
-                         ORDER BY r.id DESC LIMIT 1)
+                         ORDER BY r.id DESC LIMIT 1),
+                        s.active
                  FROM price_sources s ORDER BY s.name"
             ),
             &[],
@@ -498,7 +598,10 @@ async fn sources(pool: &Pool) -> Result<Vec<Value>> {
             )?,
             None => Value::Null,
         };
-        let standing = if last_run.is_null() {
+        let active: bool = row.try_get(12)?;
+        let standing = if !active {
+            "inactive"
+        } else if last_run.is_null() {
             "not_run_yet"
         } else if last_run["status"] == "failed" {
             "failing"
@@ -512,6 +615,7 @@ async fn sources(pool: &Pool) -> Result<Vec<Value>> {
         };
         items.push(json!({
             "name": row.try_get::<_, String>(0)?,
+            "active": active,
             "kind": row.try_get::<_, String>(1)?,
             "provider": row.try_get::<_, String>(2)?,
             "url": row.try_get::<_, String>(3)?,
