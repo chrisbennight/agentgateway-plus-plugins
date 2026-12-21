@@ -9,7 +9,9 @@
 //!   that request is charged;
 //! - usage without a route, price or rate is served, recorded as unpriced and counted, and not
 //!   charged when a price is added later;
-//! - the same reports delivered again, to either instance, charge nothing more.
+//! - the same reports delivered again, to either instance, charge nothing more;
+//! - images are charged at the rate for the size and quality they asked for;
+//! - the reconciliation, reading the gateway's own token counters, finds a dropped report.
 //!
 //! The gateway's reports go to a test receiver, which stands in for the deployment's collector,
 //! so the test can deliver the very same reports to each instance.
@@ -694,4 +696,237 @@ async fn a_price_change_during_a_request_does_not_change_its_charge() {
         [(1_200_000, Some(old)), (2_400_000, Some(new))],
         "the held request at the old version, the next at the new"
     );
+}
+
+/// An image charge item: the size and quality asked for, the quantity, rate, condition and
+/// amount, and the price version.
+type ImageItem = (String, String, String, String, String, String, Option<i64>);
+
+/// Two image requests of different size and quality, checked by the gateway and reported by it,
+/// are each charged at the image rate whose conditions match the size and quality they asked
+/// for, not at the price's other image rates.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_are_charged_at_the_rate_for_their_size_and_quality() {
+    let deployment = Deployment::start().await;
+    let database = &deployment.database;
+    let since = now() - 86_400;
+    let version = database
+        .price(
+            "painter",
+            LABEL,
+            since,
+            &[
+                ("images", json!({}), "0.5"),
+                (
+                    "images",
+                    json!({"image_size": "1024x1024", "image_quality": "standard"}),
+                    "0.04",
+                ),
+                ("images", json!({"image_size": "1024x1024"}), "0.06"),
+                (
+                    "images",
+                    json!({"image_size": "1792x1024", "image_quality": "hd"}),
+                    "0.12",
+                ),
+                ("input_text", json!({}), "5"),
+                ("input_image", json!({}), "10"),
+                ("output", json!({}), "40"),
+            ],
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (size, quality, n) in [("1024x1024", "standard", 1), ("1792x1024", "hd", 2)] {
+        let response = deployment
+            .post("/v1/images/generations")
+            .json(&json!({
+                "model": "painter", "prompt": "a cat", "n": n, "size": size, "quality": quality,
+            }))
+            .send()
+            .await
+            .expect("the gateway answers");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let records = deployment.records(2).await;
+    deployment.instances[0].deliver(&records).await;
+
+    let client = database.pool.get().await.expect("connection");
+    let images: Vec<ImageItem> = client
+        .query(
+            "SELECT a.image_size, a.image_quality, i.quantity::text, i.rate::text,
+                    i.condition::text, i.amount::text, c.price_version_id
+             FROM charge_items i
+             JOIN charges c ON c.request_id = i.request_id
+             JOIN audit_log a ON a.request_id = i.request_id AND a.point = 'gateway'
+             WHERE i.part = 'images'
+             ORDER BY a.image_size",
+            &[],
+        )
+        .await
+        .expect("image items")
+        .iter()
+        .map(|row| {
+            (
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+                row.get(4),
+                row.get(5),
+                row.get(6),
+            )
+        })
+        .collect();
+    let item = |size: &str, quality: &str, quantity: &str, rate: &str, condition: &str, amount| {
+        (
+            size.to_owned(),
+            quality.to_owned(),
+            quantity.to_owned(),
+            rate.to_owned(),
+            condition.to_owned(),
+            String::from(amount),
+            Some(version),
+        )
+    };
+    assert_eq!(
+        images,
+        [
+            item(
+                "1024x1024",
+                "standard",
+                "1",
+                "0.04",
+                r#"{"image_size": "1024x1024", "image_quality": "standard"}"#,
+                "0.04",
+            ),
+            item(
+                "1792x1024",
+                "hd",
+                "2",
+                "0.12",
+                r#"{"image_size": "1792x1024", "image_quality": "hd"}"#,
+                "0.24",
+            ),
+        ]
+    );
+}
+
+/// The reconciliation, reading the pinned agentgateway's own token usage histogram, finds a
+/// dropped report as a shortfall of one report and exactly its tokens, of every token type the
+/// gateway counts, and agrees once the report arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_counters_reveal_a_dropped_report_and_agree_once_it_arrives() {
+    let deployment = Deployment::start().await;
+    let mut settings = config_with(
+        &deployment.database.url,
+        &admin_settings(&deployment.issuer),
+    );
+    settings.reconciliation = Some(companion::reconcile::ReconciliationSettings {
+        gateways: vec![deployment.gateway.stats_url("/metrics")],
+        interval_seconds: 1,
+        settle_seconds: 2,
+        horizon_seconds: 300,
+        tolerance_reports: 0,
+        tolerance_tokens: 0,
+    });
+    let reconciling = Instance::start(settings).await;
+    let gauges = |metrics: &str, kind: &str| -> Vec<(String, i64)> {
+        metrics
+            .lines()
+            .filter_map(|line| {
+                let rest =
+                    line.strip_prefix(&format!("companion_reconciliation_{kind}{{counter=\""))?;
+                let (counter, value) = rest.split_once("\"} ")?;
+                Some((counter.to_owned(), value.parse().ok()?))
+            })
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect()
+    };
+    let until = |shortfall: [(&'static str, i64); 5], what: &'static str| {
+        let reconciling = &reconciling;
+        async move {
+            let expected: Vec<(String, i64)> =
+                BTreeMap::from(shortfall.map(|(counter, value)| (counter.to_owned(), value)))
+                    .into_iter()
+                    .collect();
+            let none: Vec<(String, i64)> = expected
+                .iter()
+                .map(|(counter, _)| (counter.clone(), 0))
+                .collect();
+            let found = poll_until(
+                Duration::from_secs(30),
+                Duration::from_millis(250),
+                || async {
+                    let metrics = reconciling.metrics().await;
+                    (gauges(&metrics, "shortfall") == expected
+                        && gauges(&metrics, "excess") == none)
+                        .then_some(())
+                },
+            )
+            .await;
+            if found.is_none() {
+                panic!("{what}:\n{}", reconciling.metrics().await);
+            }
+        }
+    };
+    // The comparison runs, with nothing counted yet.
+    until(
+        [
+            ("reports", 0),
+            ("input_tokens", 0),
+            ("output_tokens", 0),
+            ("cache_read_tokens", 0),
+            ("cache_write_tokens", 0),
+        ],
+        "the comparison starts",
+    )
+    .await;
+
+    // A chat (1,000 input tokens, 300 of them cache reads; 200 output), an Anthropic message
+    // (200 input tokens, 60 cache reads and 40 cache writes; 20 output) and an embedding.
+    for request in [
+        deployment.chat("tier-chat", json!({})),
+        deployment.post("/v1/messages").json(&json!({
+            "model": "messages", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hi"}],
+        })),
+        deployment
+            .post("/v1/embeddings")
+            .json(&json!({"model": "embed", "input": "Hi"})),
+    ] {
+        let response = request.send().await.expect("the gateway answers");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let reports = deployment.reports(3).await;
+    let delivered: Vec<LogRecord> = ["messages", "embed"]
+        .iter()
+        .map(|model| reports[*model].clone())
+        .collect();
+    reconciling.deliver(&delivered).await;
+    until(
+        [
+            ("reports", 1),
+            ("input_tokens", 1_000),
+            ("output_tokens", 200),
+            ("cache_read_tokens", 300),
+            ("cache_write_tokens", 0),
+        ],
+        "the dropped chat report is a shortfall",
+    )
+    .await;
+
+    reconciling.deliver(&[reports["tier-chat"].clone()]).await;
+    until(
+        [
+            ("reports", 0),
+            ("input_tokens", 0),
+            ("output_tokens", 0),
+            ("cache_read_tokens", 0),
+            ("cache_write_tokens", 0),
+        ],
+        "everything agrees once the report arrives",
+    )
+    .await;
 }

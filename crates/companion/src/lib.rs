@@ -9,6 +9,8 @@
 //! - [`callers`]: user, team, and organization records, created when first seen, and blocking.
 //! - [`charging`]: the usage report receiver, which charges finished requests.
 //! - [`groups`]: the model groups, held in Postgres and changed while the service runs.
+//! - [`health`]: what each instance knows about its own health, written for the system health
+//!   view.
 //! - [`ledger`]: budgets and charges in Postgres.
 //! - [`mcp`]: the MCP hook, through which Cedar decides every MCP request.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
@@ -17,7 +19,8 @@
 //!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
 //! - [`prices`] and [`pricing`]: the price catalog, and pricing a request from its usage counts.
-//! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
+//! - [`reconcile`]: comparing the recorded usage counts with agentgateway's request and token
+//!   counters.
 //! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
@@ -32,6 +35,7 @@ pub mod check;
 pub mod config;
 pub mod db;
 pub mod groups;
+pub mod health;
 pub mod http;
 pub mod ledger;
 pub mod mcp;

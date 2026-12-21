@@ -22,9 +22,11 @@
 //!
 //! Each part is priced at the rate for its kind in the route's price version in effect when the
 //! request was allowed. A rate with a condition applies only to a request that matches it: the
-//! service tier (the one the report gives, else the one the request asked for), and the fewest
-//! input tokens. Of the rates that match, the most specific wins: the one with the most
-//! conditions, then the one with the highest input token threshold. A part with no route, no
+//! service tier (the one the report gives, else the one the request asked for), the fewest input
+//! tokens, and for image generation the image size and quality the request asked for (as the
+//! gateway check read them; `auto` when the request gives none). Of the rates that match, the
+//! most specific wins: the one with the most conditions, then the one with the highest input
+//! token threshold. A part with no route, no
 //! price or no matching rate is recorded as unpriced usage and never charged. The per-request
 //! count is the exception: most prices have no per-request rate, so a request is unpriced for it
 //! only when it is the request's only usage, as for a KServe inference call.
@@ -73,6 +75,9 @@ pub struct Counts {
     pub model_call: bool,
     /// The service tier rates are matched on.
     pub service_tier: Option<String>,
+    /// The image size and quality the request asked for, from the gateway check.
+    pub image_size: Option<String>,
+    pub image_quality: Option<String>,
 }
 
 /// Why usage could not be priced.
@@ -150,8 +155,14 @@ pub enum PriceAt<'a> {
 pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
     let input = counts.input_tokens.unwrap_or(0);
     let tier = counts.service_tier.as_deref();
+    let request = Matched {
+        tier,
+        input,
+        image_size: counts.image_size.as_deref(),
+        image_quality: counts.image_quality.as_deref(),
+    };
     let rate_for = |kind: &str| match price {
-        PriceAt::Version(version) => matching_rate(version, kind, tier, input),
+        PriceAt::Version(version) => matching_rate(version, kind, &request),
         PriceAt::NoRoute | PriceAt::NoPrice => None,
     };
     // Reasoning is split off whenever the price has a reasoning rate, even one whose conditions
@@ -223,6 +234,12 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
     if let Some(tier) = tier {
         recorded["service_tier"] = tier.into();
     }
+    if let Some(size) = &counts.image_size {
+        recorded["image_size"] = size.as_str().into();
+    }
+    if let Some(quality) = &counts.image_quality {
+        recorded["image_quality"] = quality.as_str().into();
+    }
     Priced {
         items,
         unpriced,
@@ -283,14 +300,16 @@ fn split(counts: &Counts, reasoning_apart: bool) -> (Parts, Parts) {
     (parts, inconsistent)
 }
 
-/// The rate for `kind` in `version` that matches a request at service tier `tier` with `input`
-/// input tokens; the most specific when several match.
-fn matching_rate<'a>(
-    version: &'a Version,
-    kind: &str,
-    tier: Option<&str>,
+/// What rate conditions are matched on.
+struct Matched<'a> {
+    tier: Option<&'a str>,
     input: i64,
-) -> Option<&'a Rate> {
+    image_size: Option<&'a str>,
+    image_quality: Option<&'a str>,
+}
+
+/// The rate for `kind` in `version` that matches `request`; the most specific when several match.
+fn matching_rate<'a>(version: &'a Version, kind: &str, request: &Matched<'_>) -> Option<&'a Rate> {
     version
         .rates
         .iter()
@@ -299,11 +318,15 @@ fn matching_rate<'a>(
             let condition = rate.condition.as_object()?;
             let mut threshold = 0;
             for (key, value) in condition {
+                let equals =
+                    |given: Option<&str>| value.as_str().is_some() && value.as_str() == given;
                 match key.as_str() {
-                    "service_tier" if value.as_str().is_some() && value.as_str() == tier => {}
+                    "service_tier" if equals(request.tier) => {}
+                    "image_size" if equals(request.image_size) => {}
+                    "image_quality" if equals(request.image_quality) => {}
                     "min_input_tokens" => {
                         let least = value.as_i64()?;
-                        if input < least {
+                        if request.input < least {
                             return None;
                         }
                         threshold = least;
@@ -677,6 +700,54 @@ mod tests {
         assert_eq!(rate_at(Some("flex"), 1_000), "3");
         assert_eq!(rate_at(Some("priority"), 100), "5");
         assert_eq!(rate_at(Some("priority"), 1_000), "7");
+    }
+
+    #[test]
+    fn images_are_priced_by_the_size_and_quality_requested() {
+        let per_image =
+            |condition: Value, rate_text: &str| rate("images", "per_image", condition, rate_text);
+        let price = version(vec![
+            per_image(json!({}), "0.04"),
+            per_image(json!({"image_size": "1024x1024"}), "0.05"),
+            per_image(json!({"image_quality": "hd"}), "0.07"),
+            per_image(
+                json!({"image_size": "1792x1024", "image_quality": "hd"}),
+                "0.12",
+            ),
+        ]);
+        let priced_at = |size: &str, quality: &str| {
+            let counts = Counts {
+                images: Some(2),
+                image_size: Some(size.to_owned()),
+                image_quality: Some(quality.to_owned()),
+                succeeded: true,
+                model_call: true,
+                ..Counts::default()
+            };
+            super::price(&counts, PriceAt::Version(&price))
+        };
+        let rate_of = |priced: &Priced| priced.items[0].rate.clone();
+        assert_eq!(rate_of(&priced_at("auto", "auto")), "0.04");
+        assert_eq!(rate_of(&priced_at("1024x1024", "standard")), "0.05");
+        assert_eq!(rate_of(&priced_at("1024x1536", "hd")), "0.07");
+        let wide_hd = priced_at("1792x1024", "hd");
+        assert_eq!(rate_of(&wide_hd), "0.12");
+        assert_eq!(wide_hd.cost_nanos, 240_000_000);
+        assert_eq!(wide_hd.counts["image_size"], "1792x1024");
+        assert_eq!(wide_hd.counts["image_quality"], "hd");
+        // Only a rate for one size and quality: other requests are unpriced.
+        let only_hd = version(vec![per_image(json!({"image_quality": "hd"}), "0.08")]);
+        let counts = Counts {
+            images: Some(1),
+            image_size: Some("1024x1024".to_owned()),
+            image_quality: Some("standard".to_owned()),
+            succeeded: true,
+            model_call: true,
+            ..Counts::default()
+        };
+        let priced = super::price(&counts, PriceAt::Version(&only_hd));
+        assert!(priced.items.is_empty());
+        assert_eq!(unpriced(&priced), [("images", "1".to_owned(), "no_rate")]);
     }
 
     #[test]

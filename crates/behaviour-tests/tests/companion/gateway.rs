@@ -234,6 +234,7 @@ impl Setup {
             metrics: metrics.clone(),
             zone: companion::period::Zone::utc(),
             prices: Arc::new(companion::prices::PriceCatalog::default()),
+            health: None,
         };
         let checks = Server::builder()
             .add_service(CheckService::new(Arc::new(pipeline), metrics).into_server())

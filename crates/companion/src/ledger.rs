@@ -445,15 +445,16 @@ struct NewCharge {
 /// The charge's first statement: for request ids `$1`, each request's gateway allow (when it
 /// was allowed, in microseconds and whole seconds since 1970, whom it is charged to, its model,
 /// and the counts and service tier its gateway check read), its last allowed server check (the
-/// server label and the budgets it read), the provider route of that model and label, and
-/// whether the request is already charged, and its policy action. A request without both allows
-/// is left out.
+/// server label and the budgets it read), the provider route of that model and label, whether
+/// the request is already charged, its policy action, and the image size and quality its gateway
+/// check read. A request without both allows is left out.
 pub const CHARGE_READ: &str = "SELECT i.request_id,
             (extract(epoch FROM a.recorded_at) * 1000000)::bigint,
             floor(extract(epoch FROM a.recorded_at))::bigint,
             a.user_id, a.team_id, a.org_id, a.model, a.input_characters, a.image_count,
             a.service_tier, s.server_label, s.budget_ids, r.id,
-            EXISTS (SELECT FROM charges c WHERE c.request_id = i.request_id), a.action
+            EXISTS (SELECT FROM charges c WHERE c.request_id = i.request_id), a.action,
+            a.image_size, a.image_quality
      FROM unnest($1::text[]) AS i(request_id)
      JOIN audit_log a
        ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
@@ -467,15 +468,20 @@ pub const CHARGE_READ: &str = "SELECT i.request_id,
      LEFT JOIN provider_routes r ON r.model = a.model AND r.server_label = s.server_label";
 
 /// Inserts the charges `$1` (request ids) with costs `$2`, routes `$3`, price versions `$4`,
-/// served models `$5` and counts `$6` (JSON text), each started when its gateway check allowed
-/// it, unless already there; returns the request ids inserted now.
+/// served models `$5`, counts `$6` (JSON text) and the input, output, cache read and cache write
+/// tokens their reports gave (`$7` to `$10`, compared by the reconciliation), each started when
+/// its gateway check allowed it, unless already there; returns the request ids inserted now.
 const CHARGE_INSERT: &str =
     "INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
-                          price_version_id, served_model, counts)
+                          price_version_id, served_model, counts, reported_input_tokens,
+                          reported_output_tokens, reported_cache_read_tokens,
+                          reported_cache_write_tokens)
      SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id, t.version_id,
-            t.served_model, t.counts::jsonb
-     FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[])
-          AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
+            t.served_model, t.counts::jsonb, t.input, t.output, t.cache_read, t.cache_write
+     FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[],
+                 $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[])
+          AS t(request_id, cost_nanos, route_id, version_id, served_model, counts, input, output,
+               cache_read, cache_write)
      JOIN audit_log a
        ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
      -- Overlapping batches insert in the same order, so they cannot deadlock.
@@ -584,6 +590,8 @@ pub async fn charge(
             // Reading a KServe model's metadata (`list`) uses no model.
             model_call: row.try_get::<_, Option<&str>>(14)? != Some("list"),
             service_tier: usage.service_tier.clone().or(requested_tier),
+            image_size: row.try_get(15)?,
+            image_quality: row.try_get(16)?,
         };
         let version = route_id.and_then(|route| catalog.in_effect(route, allowed_at));
         let price = match (route_id, version) {
@@ -636,7 +644,28 @@ pub async fn charge(
         .iter()
         .map(|request| request.priced.counts.to_string())
         .collect();
-    let parameters: [&(dyn ToSql + Sync); 6] = [&ids, &costs, &routes, &versions, &served, &counts];
+    let reported = |count: fn(&Usage) -> Option<i64>| -> Vec<Option<i64>> {
+        pending
+            .iter()
+            .map(|request| count(&request.report.usage))
+            .collect()
+    };
+    let input = reported(|usage| usage.input_tokens);
+    let output = reported(|usage| usage.output_tokens);
+    let cache_read = reported(|usage| usage.cache_read);
+    let cache_write = reported(|usage| usage.cache_write);
+    let parameters: [&(dyn ToSql + Sync); 10] = [
+        &ids,
+        &costs,
+        &routes,
+        &versions,
+        &served,
+        &counts,
+        &input,
+        &output,
+        &cache_read,
+        &cache_write,
+    ];
     let inserted: BTreeSet<String> = transaction
         .query(&insert, &parameters)
         .await?

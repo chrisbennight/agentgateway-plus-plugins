@@ -60,8 +60,8 @@ pub struct Config {
     /// are gone. Accepted and ignored for one release, like `prices`.
     #[serde(default)]
     realtime: Option<serde::de::IgnoredAny>,
-    /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
-    /// it, no comparison is made.
+    /// Comparing the recorded usage counts with agentgateway's request and token counters (see
+    /// [`crate::reconcile`]). Without it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
     /// The admin interface. Left out, the service runs without one.
     pub admin: Option<AdminSettings>,
@@ -1424,7 +1424,8 @@ mod tests {
         assert_eq!(routes["general-chat"], "general");
         assert_eq!(routes["general-embed"], "general");
         assert_eq!(routes["fraud-detector"], "kserve-fraud");
-        // The ledger no longer matches agentgateway's cost metric, so the example compares none.
+        // The example shows the reconciliation commented out: its gateways depend on the
+        // deployment.
         assert!(config.reconciliation.is_none());
         let admin = config.admin.expect("the example has an admin interface");
         assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());

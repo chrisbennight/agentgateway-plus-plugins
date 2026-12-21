@@ -22,6 +22,7 @@
 
 pub mod agents;
 pub mod auth;
+pub mod health;
 pub mod idempotency;
 pub mod mcp;
 pub mod operations;
@@ -500,6 +501,20 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/agents/{id}",
         permission: Permission::ManageAgents,
         handler: |method| on(method, change_agent),
+    },
+    Operation {
+        name: "list_unpriced_usage",
+        method: "GET",
+        path: "/unpriced-usage",
+        permission: Permission::Read,
+        handler: |method| on(method, health::list_unpriced),
+    },
+    Operation {
+        name: "show_system_health",
+        method: "GET",
+        path: "/health",
+        permission: Permission::Read,
+        handler: |method| on(method, health::show_health),
     },
     Operation {
         name: "list_changes",

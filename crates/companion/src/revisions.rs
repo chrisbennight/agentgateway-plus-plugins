@@ -68,6 +68,8 @@ pub struct Watcher {
     areas: Vec<(Area, Reload)>,
     /// The revision each area was last read at; an area not here has not been read yet.
     read_at: HashMap<Area, Option<i64>>,
+    /// Where each poll's outcome is recorded for the system health view.
+    health: Option<std::sync::Arc<crate::health::Health>>,
 }
 
 impl Watcher {
@@ -76,7 +78,15 @@ impl Watcher {
             pool,
             areas: Vec::new(),
             read_at: HashMap::new(),
+            health: None,
         }
+    }
+
+    /// Records each poll's outcome in `health`.
+    #[must_use]
+    pub fn with_health(mut self, health: std::sync::Arc<crate::health::Health>) -> Self {
+        self.health = Some(health);
+        self
     }
 
     /// Adds an area and how to read it.
@@ -129,7 +139,19 @@ impl Watcher {
                 () = &mut stop => return,
                 _ = ticks.tick() => {}
             }
-            match self.poll().await {
+            let polled = self.poll().await;
+            if let Some(health) = &self.health {
+                let now = std::time::SystemTime::now();
+                match &polled {
+                    Ok(()) => health.job_succeeded(crate::health::RELOAD_JOB, now),
+                    Err(error) => health.job_failed(
+                        crate::health::RELOAD_JOB,
+                        now,
+                        &crate::db::describe_any(error),
+                    ),
+                }
+            }
+            match polled {
                 Ok(()) if failing => {
                     failing = false;
                     tracing::info!("reading the data revisions works again");

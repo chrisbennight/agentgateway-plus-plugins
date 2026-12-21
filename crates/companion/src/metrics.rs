@@ -131,6 +131,13 @@ pub struct TokenLabels {
     pub kind: TokenKind,
 }
 
+/// A count the reconciliation compares: `reports`, `input_tokens`, `output_tokens`,
+/// `cache_read_tokens` or `cache_write_tokens`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct CounterLabels {
+    pub counter: &'static str,
+}
+
 /// A usage kind that could not be priced, and why.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct UnpricedLabels {
@@ -186,8 +193,8 @@ pub struct Metrics {
     pub tokens: Family<TokenLabels, Counter>,
     pub ready: Gauge,
     pub unpriced_usage: Family<UnpricedLabels, Counter>,
-    pub reconciliation_shortfall: Gauge<f64, AtomicU64>,
-    pub reconciliation_excess: Gauge<f64, AtomicU64>,
+    pub reconciliation_shortfall: Family<CounterLabels, Gauge>,
+    pub reconciliation_excess: Family<CounterLabels, Gauge>,
     pub reconciliation_alert: Gauge,
     pub reconciliation_alerts: Counter,
     pub reconciliation_failures: Counter,
@@ -287,32 +294,33 @@ impl Default for Metrics {
              kind and reason (no_route, no_price, no_rate, inconsistent_counts)",
             unpriced_usage.clone(),
         );
-        let reconciliation_shortfall = Gauge::<f64, AtomicU64>::default();
+        let reconciliation_shortfall = Family::<CounterLabels, Gauge>::default();
         registry.register(
-            "reconciliation_shortfall_dollars",
-            "Cost agentgateway's cost metric counted that the ledger has not charged, over the \
-             compared part of the horizon",
+            "reconciliation_shortfall",
+            "How much agentgateway's request and token counters counted that the companion has \
+             not recorded, over the compared part of the horizon, by counter: reports lost or late",
             reconciliation_shortfall.clone(),
         );
-        let reconciliation_excess = Gauge::<f64, AtomicU64>::default();
+        let reconciliation_excess = Family::<CounterLabels, Gauge>::default();
         registry.register(
-            "reconciliation_excess_dollars",
-            "Cost the ledger charged beyond what agentgateway's cost metric counted, over the \
-             compared part of the horizon",
+            "reconciliation_excess",
+            "How much the companion recorded beyond what agentgateway's request and token \
+             counters counted, over the compared part of the horizon, by counter: reports counted \
+             twice",
             reconciliation_excess.clone(),
         );
         let reconciliation_alert = Gauge::default();
         registry.register(
             "reconciliation_alert",
-            "1 once the ledger and agentgateway's cost metric have disagreed by more than the \
-             tolerance for the settling time, until they agree again",
+            "1 once the recorded counts and agentgateway's counters have disagreed by more than \
+             the tolerance for the settling time, until they agree again",
             reconciliation_alert.clone(),
         );
         let reconciliation_alerts = Counter::default();
         registry.register(
             "reconciliation_alerts",
-            "Times the ledger and agentgateway's cost metric began to disagree by more than the \
-             tolerance",
+            "Times the recorded counts and agentgateway's counters began to disagree by more than \
+             the tolerance",
             reconciliation_alerts.clone(),
         );
         let reconciliation_failures = Counter::default();

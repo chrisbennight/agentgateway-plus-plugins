@@ -56,9 +56,13 @@ own [price catalog](../crates/companion/README.md#the-price-catalog), KServe inf
 included, at their price per call. Watch `companion_unpriced_usage_total`: it counts usage that
 had no route, price or rate, which is served but not charged (see
 [Usage without a price](../crates/companion/README.md#usage-without-a-price)); give the route a
-price to charge its later requests. Leave the companion's `[reconciliation]` unset: it compares
-the ledger with agentgateway's own cost counter, which no longer matches what is charged (see
-[Reconciliation](../crates/companion/README.md#reconciliation)).
+price to charge its later requests. To find usage reports that were lost or recorded twice, set
+the companion's `[reconciliation]`, listing every agentgateway instance's metrics address: it
+compares the usage counts the companion recorded with agentgateway's request and token counters
+and raises `companion_reconciliation_alert` when they disagree (see
+[Reconciliation](../crates/companion/README.md#reconciliation)). The admin API's
+[system health](../crates/companion/README.md#system-health) view (`GET /api/v1/health`) shows
+every companion instance, how late usage reports arrive, and each instance's reconciliation.
 
 ## Applying gateway changes
 
