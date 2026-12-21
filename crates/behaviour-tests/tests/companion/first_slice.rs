@@ -87,8 +87,8 @@ impl Slice {
         let policy = PolicyService::start().await;
 
         // The example settings, with what only a test changes: free ports on all interfaces,
-        // this test's database, the policy service's loopback address, and no comparison with a
-        // gateway's metrics (there is none).
+        // this test's database, the policy service's loopback address, no browser sign-in, and no
+        // comparison with a gateway's metrics (there is none).
         let mut settings = Config::parse(include_str!(
             "../../../../examples/companion/companion.toml"
         ))
@@ -109,6 +109,8 @@ impl Slice {
         settings.listen.http = "0.0.0.0:0".parse().expect("address");
         if let Some(admin) = settings.admin.as_mut() {
             admin.listen = "127.0.0.1:0".parse().expect("address");
+            // Browser sign-in needs Keycloak and its client secret; the Compose tests cover it.
+            admin.browser_sign_in = None;
         }
         settings.database.url = database.url.clone();
         settings.database.pool_size = 16;

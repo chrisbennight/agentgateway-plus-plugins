@@ -118,6 +118,7 @@ pub async fn start_with_indexes(
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let unpriced = Arc::new(Unpriced::new());
+    let role_mappings = Arc::new(crate::admin::roles::RoleMappings::default());
     // Empty until read from the database, before the first check.
     let groups = Arc::new(ModelGroups::default());
     let reconciliation = config
@@ -181,9 +182,13 @@ pub async fn start_with_indexes(
         Some(listener) => {
             let state = crate::admin::AdminState {
                 pool: crate::admin::pool(config.database_connection()?)?,
-                verifier: Arc::new(crate::admin::auth::Verifier::new(&config)?),
+                verifier: Arc::new(crate::admin::auth::Verifier::new(
+                    &config,
+                    role_mappings.clone(),
+                )?),
                 zone: budgets.zone.clone(),
                 readiness: readiness.clone(),
+                sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))
@@ -276,6 +281,23 @@ pub async fn start_with_indexes(
             );
         }
 
+        // The settings' role mappings are written at the first start with an admin interface;
+        // after that the database holds them.
+        if config.admin.is_some() {
+            if crate::admin::roles::seed(&pool, &config.sign_in.admin_claims).await? {
+                tracing::info!(
+                    mappings = config.sign_in.admin_claims.len(),
+                    "the settings' role mappings (sign_in.admin_claims) are written; from now on \
+                     the database holds them"
+                );
+            } else if !config.sign_in.admin_claims.is_empty() {
+                tracing::info!(
+                    "sign_in.admin_claims is ignored: the role mappings were written at the first \
+                     start, and the admin interface changes them"
+                );
+            }
+        }
+
         // A new deployment imports the settings file's model groups once, as models pending
         // approval.
         let seeded = {
@@ -310,6 +332,10 @@ pub async fn start_with_indexes(
         let mut watcher = crate::revisions::Watcher::new(pool.clone())
             .with(area, reload)
             .with(registry, reload_registry);
+        if config.admin.is_some() {
+            let (area, reload) = role_mappings.reload(&pool);
+            watcher = watcher.with(area, reload);
+        }
         watcher.poll().await?;
         tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
         if let Some(settings) = reconciliation {

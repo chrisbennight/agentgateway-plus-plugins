@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant a role (see `sign_in.admin_claims`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals and changes to the model registry apply at every instance within about a second. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals, role mapping changes and changes to the model registry apply at every instance within about a second. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -14,6 +14,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -50,6 +53,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -86,6 +92,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -176,6 +185,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -226,6 +238,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -301,6 +316,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -365,6 +383,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -455,6 +476,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -505,6 +529,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -580,6 +607,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -644,6 +674,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -734,6 +767,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -773,6 +809,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -863,6 +902,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -931,6 +973,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -968,6 +1013,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1026,6 +1074,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1078,6 +1129,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1120,6 +1174,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1188,6 +1245,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1246,6 +1306,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1298,6 +1361,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1386,6 +1452,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1477,6 +1546,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "parameters": [
@@ -1546,6 +1618,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "parameters": [
@@ -1595,6 +1670,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "parameters": [
@@ -1650,6 +1728,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "parameters": [
@@ -1705,6 +1786,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1760,6 +1844,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1811,6 +1898,192 @@
         ]
       }
     },
+    "/api/v1/role-mappings": {
+      "get": {
+        "summary": "The role mappings: which identity-provider claim values grant which role",
+        "operationId": "list_role_mappings",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Every role mapping, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RoleMapping"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a role mapping; it applies at every instance within about a second, also to people already signed in",
+        "operationId": "create_role_mapping",
+        "x-permission": "manage_role_mappings",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "issuer",
+                  "claim",
+                  "value",
+                  "role"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "issuer": {
+                    "type": "string"
+                  },
+                  "claim": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "enum": [
+                      "admin",
+                      "viewer"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "201": {
+            "description": "Added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleMapping"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/role-mappings/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          },
+          "description": "The role mapping's id."
+        }
+      ],
+      "delete": {
+        "summary": "Remove a role mapping; it applies at every instance within about a second, also to people already signed in",
+        "operationId": "remove_role_mapping",
+        "x-permission": "manage_role_mappings",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "204": {
+            "description": "Removed."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
     "/api/v1/model-groups": {
       "get": {
         "summary": "Every model group",
@@ -1819,6 +2092,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1864,6 +2140,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1932,6 +2211,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -1990,6 +2272,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2042,6 +2327,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2128,6 +2416,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2199,6 +2490,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2236,6 +2530,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2307,6 +2604,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2378,6 +2678,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2449,6 +2752,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2520,6 +2826,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2572,6 +2881,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2635,6 +2947,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2698,6 +3013,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2762,6 +3080,7 @@
                 "organization",
                 "mcp_tool",
                 "unpriced_model",
+                "role_mapping",
                 "model",
                 "model_group",
                 "provider_route"
@@ -2806,6 +3125,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2852,6 +3174,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "session": []
           }
         ],
         "responses": {
@@ -2905,6 +3230,12 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT"
+      },
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-agwp_session",
+        "description": "The browser session cookie set by signing in at `/auth/login`. Changes also need the `X-CSRF-Token` header."
       }
     },
     "schemas": {
@@ -3284,6 +3615,7 @@
               "organization",
               "mcp_tool",
               "unpriced_model",
+              "role_mapping",
               "model",
               "model_group",
               "provider_route"
@@ -3315,7 +3647,7 @@
               "source_job",
               "settings"
             ],
-            "description": "Through which interface the change was made."
+            "description": "Through which interface the change was made: `api` with an access token, `dashboard` with a browser session."
           },
           "idempotency_key": {
             "type": [
@@ -3519,6 +3851,39 @@
                 ]
               }
             }
+          }
+        }
+      },
+      "RoleMapping": {
+        "type": "object",
+        "required": [
+          "id",
+          "issuer",
+          "claim",
+          "value",
+          "role"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "issuer": {
+            "type": "string",
+            "description": "The issuer, exactly as in the token's `iss` claim."
+          },
+          "claim": {
+            "type": "string",
+            "description": "The claim's name, such as `roles`."
+          },
+          "value": {
+            "type": "string",
+            "description": "The value that grants the role: the claim's text, or one entry of its list."
+          },
+          "role": {
+            "enum": [
+              "admin",
+              "viewer"
+            ]
           }
         }
       },
@@ -3832,7 +4197,7 @@
         }
       },
       "Forbidden": {
-        "description": "The token's role does not hold the permission this needs.",
+        "description": "The role does not hold the permission this needs, or (type `csrf`) a change made with a browser session lacks the session's CSRF token or comes from another address.",
         "content": {
           "application/json": {
             "schema": {

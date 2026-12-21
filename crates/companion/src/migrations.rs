@@ -143,8 +143,13 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 19,
+        name: "browser_sign_in",
+        sql: include_str!("migrations/0019_browser_sign_in.sql"),
+    },
+    Migration {
+        version: 20,
         name: "model_registry",
-        sql: include_str!("migrations/0019_model_registry.sql"),
+        sql: include_str!("migrations/0020_model_registry.sql"),
     },
 ];
 
@@ -178,7 +183,7 @@ pub const INDEXES: &[IndexStep] = &[
     // for that are not registered. Its condition must match the refusal's recorded reason,
     // [`crate::check::routing::NOT_REGISTERED_REASON`], which a test checks.
     IndexStep {
-        version: 20,
+        version: 21,
         name: "audit_log_unregistered_models",
         on: "audit_log (recorded_at) WHERE point = 'gateway' AND NOT allowed \
              AND reason = 'the model is not registered'",
@@ -186,7 +191,7 @@ pub const INDEXES: &[IndexStep] = &[
     // Each server label and model seen at a server check, for the list of labels with no
     // provider route.
     IndexStep {
-        version: 21,
+        version: 22,
         name: "audit_log_server_labels",
         on: "audit_log (server_label, model, recorded_at) WHERE point = 'server'",
     },

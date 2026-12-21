@@ -125,6 +125,8 @@ services:
       dockerfile: crates/companion/Dockerfile
     environment:
       COMPANION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+      # The client secret of the admin interface's browser sign-in at Keycloak.
+      COMPANION_SIGN_IN_CLIENT_SECRET: ${DASHBOARD_CLIENT_SECRET:?copy .env.example to .env}
     volumes:
       - ./examples/companion/companion.toml:/etc/companion/companion.toml:ro
     # The admin interface (http://127.0.0.1:9200/), for the demo admins in examples/keycloak.

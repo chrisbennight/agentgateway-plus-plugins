@@ -32,7 +32,7 @@ const STRICT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 's
 const ELEMENT: &str = "element-6066-11e4-a52e-4f735466cecf";
 
 /// One browser session: a fresh profile with nothing stored, as a person opening the page.
-struct Browser {
+pub(crate) struct Browser {
     driver: String,
     session: String,
 }
@@ -52,6 +52,11 @@ impl Browser {
     }
 
     async fn start(driver: &str, host: &str, logging: Value) -> Self {
+        Self::start_with(driver, &[host], logging).await
+    }
+
+    /// Opens a session in which Chromium resolves no host name but `hosts`.
+    pub(crate) async fn start_with(driver: &str, hosts: &[&str], logging: Value) -> Self {
         let mut ready = false;
         for _ in 0..120 {
             if let Ok(response) = client().get(format!("http://{driver}/status")).send().await
@@ -64,13 +69,18 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         assert!(ready, "the browser's driver became ready");
+        let excluded: String = hosts
+            .iter()
+            .map(|host| format!(", EXCLUDE {host}"))
+            .collect();
+        let arguments = [
+            "--headless=new".to_owned(),
+            format!("--host-resolver-rules=MAP * ~NOTFOUND{excluded}"),
+        ];
         let capabilities = json!({"capabilities": {"alwaysMatch": {
             "browserName": "chrome",
             "goog:loggingPrefs": logging,
-            "goog:chromeOptions": {"args": [
-                "--headless=new",
-                format!("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {host}"),
-            ]},
+            "goog:chromeOptions": {"args": arguments},
         }}});
         let response = client()
             .post(format!("http://{driver}/session"))
@@ -91,7 +101,12 @@ impl Browser {
     }
 
     /// Keep sensitive form fields and redirect URLs out of failure messages.
-    async fn command(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
+    pub(crate) async fn command(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Value {
         let url = format!("http://{}/session/{}{path}", self.driver, self.session);
         let mut request = client().request(method.clone(), url);
         if let Some(body) = body {
@@ -104,16 +119,16 @@ impl Browser {
         answer["value"].clone()
     }
 
-    async fn post(&self, path: &str, body: Value) -> Value {
+    pub(crate) async fn post(&self, path: &str, body: Value) -> Value {
         self.command(reqwest::Method::POST, path, Some(body)).await
     }
 
-    async fn go(&self, url: &str) {
+    pub(crate) async fn go(&self, url: &str) {
         self.post("/url", json!({"url": url})).await;
     }
 
     /// The element at `xpath`, which must exist.
-    async fn find(&self, xpath: &str) -> String {
+    pub(crate) async fn find(&self, xpath: &str) -> String {
         let found = self
             .post("/element", json!({"using": "xpath", "value": xpath}))
             .await;
@@ -122,14 +137,14 @@ impl Browser {
 
     /// Clicks the element at `xpath` as a person would: WebDriver refuses an element that is
     /// hidden or covered.
-    async fn click(&self, xpath: &str) {
+    pub(crate) async fn click(&self, xpath: &str) {
         let element = self.find(xpath).await;
         self.post(&format!("/element/{element}/click"), json!({}))
             .await;
     }
 
     /// Replaces the text of the input at `xpath` by typing `text` into it.
-    async fn type_into(&self, xpath: &str, text: &str) {
+    pub(crate) async fn type_into(&self, xpath: &str, text: &str) {
         let element = self.find(xpath).await;
         self.post(&format!("/element/{element}/clear"), json!({}))
             .await;
@@ -156,8 +171,27 @@ impl Browser {
             == true
     }
 
+    /// Runs `script` in the page and returns what it returns, or `None` if the driver refuses,
+    /// as it does while a page is between two addresses.
+    pub(crate) async fn try_script(&self, script: &str) -> Option<Value> {
+        let response = client()
+            .post(format!(
+                "http://{}/session/{}/execute/sync",
+                self.driver, self.session
+            ))
+            .json(&json!({"script": script, "args": []}))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let answer: Value = response.json().await.ok()?;
+        Some(answer["value"].clone())
+    }
+
     /// Runs `script` in the page with `args` and returns what it returns.
-    async fn script(&self, script: &str, args: Value) -> Value {
+    pub(crate) async fn script(&self, script: &str, args: Value) -> Value {
         self.post("/execute/sync", json!({"script": script, "args": args}))
             .await
     }
@@ -348,7 +382,7 @@ impl Browser {
         }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.command(reqwest::Method::DELETE, "", None).await;
     }
 }

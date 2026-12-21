@@ -564,6 +564,7 @@ name = "companion"
 version = "0.2.1"
 dependencies = [
  "axum",
+ "base64ct",
  "clap",
  "deadpool-postgres",
  "envoy-types",

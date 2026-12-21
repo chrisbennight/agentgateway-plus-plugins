@@ -124,6 +124,8 @@ pub enum Interface {
     Api,
     /// The settings file, read at startup.
     Settings,
+    /// The admin interface in a browser, with a session from browser sign-in.
+    Dashboard,
 }
 
 impl Interface {
@@ -131,6 +133,7 @@ impl Interface {
         match self {
             Self::Api => "api",
             Self::Settings => "settings",
+            Self::Dashboard => "dashboard",
         }
     }
 }

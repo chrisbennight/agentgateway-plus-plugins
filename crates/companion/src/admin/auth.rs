@@ -15,8 +15,8 @@
 //!   must name the admin.
 //! - **Token type.** The `typ` header must be one the issuer is configured to accept in
 //!   `sign_in.issuers` (by default `at+jwt` and `application/at+jwt`), as for callers.
-//! - **Role.** Only a claim value listed in `sign_in.admin_claims` grants a role (see
-//!   [`AdminAccess`]). A valid token without one is refused with 403.
+//! - **Role.** Only a claim value listed in the role mappings grants a role (see
+//!   [`super::roles`]). A valid token without one is refused with 403.
 //!
 //! Key sets are cached per issuer. A key set is fetched again when it is older than
 //! [`REFRESH_AFTER`], or when a token names a key it does not hold, at most once per
@@ -27,10 +27,14 @@
 //! fetch at all, tokens are refused with 503, because the service cannot tell a valid token from
 //! an invalid one. A token naming a key the issuer does not publish is refused with 401.
 //!
+//! The same keys verify the ID tokens of browser sign-in ([`Verifier::id_token`]), with the
+//! client as the audience instead of the admin resource.
+//!
 //! Tokens are never logged or stored; only the admin's `issuer#user` is recorded with each
 //! change.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::{
@@ -41,7 +45,8 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
 use super::operations::Permission;
-use crate::check::identity::{AdminAccess, Api, MAX_IDENTITY_BYTES, SignInRule};
+use super::roles::RoleMappings;
+use crate::check::identity::{Api, MAX_IDENTITY_BYTES, SignInRule};
 use crate::config::{AdminIssuer, AdminRole, Config};
 
 /// Clock difference allowed when checking `exp` and `nbf`.
@@ -115,14 +120,15 @@ struct Issuer {
 pub struct Verifier {
     issuers: HashMap<String, Issuer>,
     sign_in: SignInRule,
-    access: AdminAccess,
+    roles: Arc<RoleMappings>,
     http: HttpsClient,
 }
 
-/// The client that fetches key sets, over http or https.
+/// The client that fetches key sets, and talks to the identity provider for browser sign-in,
+/// over http or https.
 type HttpsClient = hyper_util::client::legacy::Client<
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    http_body_util::Empty<axum::body::Bytes>,
+    http_body_util::Full<axum::body::Bytes>,
 >;
 
 /// A client for key sets. https uses rustls with the ring key algorithms and checks certificates
@@ -145,8 +151,9 @@ fn https_client() -> Result<HttpsClient, crate::Error> {
 }
 
 impl Verifier {
-    /// A verifier for the admin interface of `config`, which must have one.
-    pub fn new(config: &Config) -> Result<Self, crate::Error> {
+    /// A verifier for the admin interface of `config`, which must have one, granting roles by
+    /// `roles`.
+    pub fn new(config: &Config, roles: Arc<RoleMappings>) -> Result<Self, crate::Error> {
         let admin = config
             .admin
             .as_ref()
@@ -174,7 +181,7 @@ impl Verifier {
         Ok(Self {
             issuers,
             sign_in: SignInRule::from_config(config),
-            access: AdminAccess::new(&config.sign_in),
+            roles,
             http,
         })
     }
@@ -198,11 +205,115 @@ impl Verifier {
             return Err(Refused::Unauthenticated("the token is too long"));
         }
         let (claims, admin) = self.verify(token).await?;
-        let role = self.access.role_of(&claims).ok_or(Refused::Forbidden)?;
+        self.admin_with(admin, &claims, needed)
+    }
+
+    /// Whether `issuer` is one of `admin.issuers`, whose tokens this interface accepts.
+    pub fn accepts_issuer(&self, issuer: &str) -> bool {
+        self.issuers.contains_key(issuer)
+    }
+
+    /// The admin `id` with verified `claims` is, if the role the current mappings grant holds
+    /// `needed`.
+    pub fn admin_with(
+        &self,
+        id: String,
+        claims: &Map<String, Value>,
+        needed: Permission,
+    ) -> Result<Admin, Refused> {
+        let role = self
+            .roles
+            .role_of(claims)
+            .map_err(|_| Refused::Unavailable)?
+            .ok_or(Refused::Forbidden)?;
         if !role.permits(needed) {
             return Err(Refused::Forbidden);
         }
-        Ok(Admin { id: admin, role })
+        Ok(Admin { id, role })
+    }
+
+    /// Verifies an ID token from browser sign-in: issued by `issuer`, for the client
+    /// `client_id`, carrying `nonce`, and signed with a key the issuer publishes in its
+    /// `admin.issuers` entry. Returns its claims and the person's `issuer#user`.
+    pub async fn id_token(
+        &self,
+        token: &str,
+        issuer: &str,
+        client_id: &str,
+        nonce: &str,
+    ) -> Result<(Map<String, Value>, String), Refused> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(Refused::Unauthenticated("the ID token is too long"));
+        }
+        let issuer = self
+            .issuers
+            .get(issuer)
+            .ok_or(Refused::Unauthenticated("the issuer is not accepted"))?;
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|_| Refused::Unauthenticated("the ID token is not a signed token"))?;
+        let claims = self
+            .check_signature(issuer, &header, token, &[client_id])
+            .await?;
+        if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+            return Err(Refused::Unauthenticated(
+                "the ID token's nonce does not match",
+            ));
+        }
+        // With several audiences, the client the token was issued to must be named.
+        if claims.get("aud").is_some_and(Value::is_array)
+            && claims["aud"].as_array().is_some_and(|all| all.len() > 1)
+            && claims.get("azp").and_then(Value::as_str) != Some(client_id)
+        {
+            return Err(Refused::Unauthenticated(
+                "the ID token was not issued to this client",
+            ));
+        }
+        let user = self.user_of(issuer, &claims)?;
+        Ok((claims, user))
+    }
+
+    /// `issuer#user` of verified `claims`.
+    fn user_of(&self, issuer: &Issuer, claims: &Map<String, Value>) -> Result<String, Refused> {
+        let user = claims
+            .get(self.sign_in.user_claim())
+            .and_then(Value::as_str)
+            .filter(|user| !user.is_empty())
+            .ok_or(Refused::Unauthenticated("the token names no user"))?;
+        let admin = format!("{}#{user}", issuer.settings.issuer);
+        if admin.len() > MAX_IDENTITY_BYTES || admin.contains('\0') {
+            return Err(Refused::Unauthenticated(
+                "the token's user is too long or not storable text",
+            ));
+        }
+        Ok(admin)
+    }
+
+    /// The user claim's value within `issuer#user`.
+    pub fn user_claim(&self) -> &str {
+        self.sign_in.user_claim()
+    }
+
+    /// Sends `request` and reads the answer's status and body, of at most `max_bytes`, each
+    /// within a few seconds. Redirects are not followed. The errors are fixed text, never quoting
+    /// the request or the answer.
+    pub(crate) async fn send(
+        &self,
+        request: axum::http::Request<http_body_util::Full<axum::body::Bytes>>,
+        max_bytes: usize,
+    ) -> Result<(axum::http::StatusCode, axum::body::Bytes), crate::Error> {
+        use http_body_util::BodyExt;
+        let response = tokio::time::timeout(FETCH_TIMEOUT, self.http.request(request))
+            .await
+            .map_err(|_| "the request timed out")?
+            .map_err(|_| "the request failed")?;
+        let status = response.status();
+        let body = http_body_util::Limited::new(response.into_body(), max_bytes);
+        let body = tokio::time::timeout(FETCH_TIMEOUT, body.collect())
+            .await
+            .map_err(|_| "the answer timed out")?
+            .map_err(|_| "the answer could not be read, or is too large")?
+            .to_bytes();
+        Ok((status, body))
     }
 
     /// Verifies `token` and returns its claims and the admin's `issuer#user`.
@@ -229,24 +340,22 @@ impl Verifier {
                 "the token's type is not accepted from its issuer",
             ));
         }
-        let claims = self.check_signature(issuer, &header, token).await?;
+        let audiences: Vec<&str> = issuer
+            .settings
+            .audiences
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let claims = self
+            .check_signature(issuer, &header, token, &audiences)
+            .await?;
         if !self
             .sign_in
             .valid_audience(issuer_name, claims.get("aud"), Api::Admin)
         {
             return Err(Refused::Unauthenticated("invalid admin token audience"));
         }
-        let user = claims
-            .get(self.sign_in.user_claim())
-            .and_then(Value::as_str)
-            .filter(|user| !user.is_empty())
-            .ok_or(Refused::Unauthenticated("the token names no user"))?;
-        let admin = format!("{}#{user}", issuer.settings.issuer);
-        if admin.len() > MAX_IDENTITY_BYTES || admin.contains('\0') {
-            return Err(Refused::Unauthenticated(
-                "the token's user is too long or not storable text",
-            ));
-        }
+        let admin = self.user_of(issuer, &claims)?;
         Ok((claims, admin))
     }
 
@@ -255,6 +364,7 @@ impl Verifier {
         issuer: &Issuer,
         header: &jsonwebtoken::Header,
         token: &str,
+        audiences: &[&str],
     ) -> Result<Map<String, Value>, Refused> {
         let mut cache = issuer.cache.lock().await;
         let now = Instant::now();
@@ -307,7 +417,7 @@ impl Verifier {
         validation.validate_exp = true;
         validation.validate_nbf = true;
         validation.set_issuer(&[&issuer.settings.issuer]);
-        validation.set_audience(&issuer.settings.audiences);
+        validation.set_audience(audiences);
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         jsonwebtoken::decode::<Map<String, Value>>(token, &key.decoding, &validation)
             .map(|data| data.claims)
@@ -316,7 +426,6 @@ impl Verifier {
 
     /// Fetches and reads an issuer's key set. Redirects are not followed.
     async fn fetch(&self, issuer: &Issuer) -> Result<Vec<Key>, crate::Error> {
-        use http_body_util::BodyExt;
         let uri: axum::http::Uri = issuer
             .jwks_url
             .as_str()
@@ -324,21 +433,15 @@ impl Verifier {
             .map_err(|_| "the key set URL is not valid")?;
         let request = axum::http::Request::get(uri)
             .header(axum::http::header::ACCEPT, "application/json")
-            .body(http_body_util::Empty::new())?;
+            .body(http_body_util::Full::default())?;
         // The errors can name the URL, which is not secret, but messages are kept fixed anyway.
-        let response = tokio::time::timeout(FETCH_TIMEOUT, self.http.request(request))
+        let (status, body) = self
+            .send(request, MAX_KEY_SET_BYTES)
             .await
-            .map_err(|_| "the key set request timed out")?
-            .map_err(|_| "the key set request failed")?;
-        if !response.status().is_success() {
-            return Err(format!("the key set answered {}", response.status().as_u16()).into());
+            .map_err(|error| format!("key set: {error}"))?;
+        if !status.is_success() {
+            return Err(format!("the key set answered {}", status.as_u16()).into());
         }
-        let body = http_body_util::Limited::new(response.into_body(), MAX_KEY_SET_BYTES);
-        let body = tokio::time::timeout(FETCH_TIMEOUT, body.collect())
-            .await
-            .map_err(|_| "the key set request timed out")?
-            .map_err(|_| "the key set could not be read, or is too large")?
-            .to_bytes();
         // A key set the issuer answered with is authoritative, even with no usable key: keys it
         // has withdrawn must stop being trusted at once.
         read_key_set(&body)

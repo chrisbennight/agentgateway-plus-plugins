@@ -40,6 +40,7 @@ mod prices;
 mod provider;
 mod rolling;
 mod rotation;
+mod sign_in;
 #[allow(dead_code)]
 #[path = "../companion/support.rs"]
 mod support;
@@ -70,10 +71,11 @@ fn repository() -> PathBuf {
 /// The variables the environment file sets, and those Compose reads from the environment that
 /// would change what the tests run. They are removed from the environment of every `docker
 /// compose` call, because the caller's environment takes priority over the environment file.
-const CLEARED_VARIABLES: [&str; 9] = [
+const CLEARED_VARIABLES: [&str; 10] = [
     "POSTGRES_PASSWORD",
     "KEYCLOAK_ADMIN_PASSWORD",
     "TOKEN_EXCHANGE_CLIENT_SECRET",
+    "DASHBOARD_CLIENT_SECRET",
     "AGW_PLUS_GATEWAY_CONFIG",
     "COMPOSE_FILE",
     "COMPOSE_PROJECT_NAME",

@@ -33,7 +33,7 @@ use crate::support::{Database, config, config_with, wait_until_ready};
 use crate::unpriced::checked;
 
 /// One running companion instance.
-struct Instance {
+pub(crate) struct Instance {
     started: companion::server::Started,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -49,7 +49,7 @@ impl Drop for Instance {
 impl Instance {
     /// Starts an instance with `settings`, building `indexes` after startup, and waits until it
     /// is ready.
-    async fn start(settings: Config, indexes: &'static [IndexStep]) -> Self {
+    pub(crate) async fn start(settings: Config, indexes: &'static [IndexStep]) -> Self {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let started = companion::server::start_with_indexes(
             settings,
@@ -76,14 +76,14 @@ impl Instance {
 }
 
 /// Two instances with an admin interface, and the identity provider of their admins.
-struct Pair {
-    database: Database,
-    issuer: TokenIssuer,
-    instances: [Instance; 2],
+pub(crate) struct Pair {
+    pub(crate) database: Database,
+    pub(crate) issuer: TokenIssuer,
+    pub(crate) instances: [Instance; 2],
 }
 
 impl Pair {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let database = Database::migrated().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
         let settings = || config_with(&database.url, &admin_settings(&issuer));
@@ -97,7 +97,7 @@ impl Pair {
     }
 
     /// An access token of `subject` with `roles`.
-    fn token(&self, subject: &str, roles: &[&str]) -> String {
+    pub(crate) fn token(&self, subject: &str, roles: &[&str]) -> String {
         let mut claims = self.issuer.standard_claims(subject);
         claims["roles"] = json!(roles);
         self.issuer
@@ -107,7 +107,7 @@ impl Pair {
 
     /// Sends `method path` with `body` to instance `at`'s admin API, with `token` and the
     /// `Idempotency-Key` `key` if given; returns the status and the body (null when empty).
-    async fn send(
+    pub(crate) async fn send(
         &self,
         at: usize,
         token: &str,

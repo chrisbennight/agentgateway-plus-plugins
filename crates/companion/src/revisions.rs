@@ -29,6 +29,8 @@ pub enum Area {
     /// The model registry: every model, its group and its approval status (see
     /// [`crate::groups`]).
     Registry,
+    /// Which claims grant which admin interface role (see [`crate::admin::roles`]).
+    RoleMappings,
 }
 
 impl Area {
@@ -37,6 +39,7 @@ impl Area {
         match self {
             Self::UnpricedModels => "unpriced_models",
             Self::Registry => "registry",
+            Self::RoleMappings => "role_mappings",
         }
     }
 }

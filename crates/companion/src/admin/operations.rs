@@ -26,11 +26,13 @@ pub enum Permission {
     ManageModels,
     /// Approve models so they are served, and disable them.
     ApproveModels,
+    /// Add and remove role mappings: which identity-provider claims grant which role.
+    ManageRoleMappings,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
@@ -38,6 +40,7 @@ impl Permission {
         Self::ReviewToolDefinitions,
         Self::ManageModels,
         Self::ApproveModels,
+        Self::ManageRoleMappings,
     ];
 
     /// The permission's name, as the OpenAPI document gives it in `x-permission`.
@@ -50,6 +53,7 @@ impl Permission {
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageModels => "manage_models",
             Self::ApproveModels => "approve_models",
+            Self::ManageRoleMappings => "manage_role_mappings",
         }
     }
 }
