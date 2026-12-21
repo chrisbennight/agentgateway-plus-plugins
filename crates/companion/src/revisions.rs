@@ -31,6 +31,8 @@ pub enum Area {
     Registry,
     /// Which claims grant which admin interface role (see [`crate::admin::roles`]).
     RoleMappings,
+    /// The price catalog: every provider route's price versions (see [`crate::prices`]).
+    Prices,
 }
 
 impl Area {
@@ -40,6 +42,7 @@ impl Area {
             Self::UnpricedModels => "unpriced_models",
             Self::Registry => "registry",
             Self::RoleMappings => "role_mappings",
+            Self::Prices => "prices",
         }
     }
 }

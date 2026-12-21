@@ -31,8 +31,8 @@ const MODEL_AUDIENCE: &str = "https://models.example";
 /// The group the settings file names, its server label in the gateway's configuration, and its
 /// model; [`crate::support::config`] also names `fraud-detector` in `group-k`.
 const GROUP: &str = "group-a";
-const LABEL: &str = "a-primary";
-const SEEDED: &str = "model-a";
+pub(crate) const LABEL: &str = "a-primary";
+pub(crate) const SEEDED: &str = "model-a";
 
 /// The token type header, read from the raw token, as the deployment's policies send it.
 const TOKEN_TYPE_EXPRESSION: &str =
@@ -85,17 +85,18 @@ fn check_policy(host: &str, context: Value, model: &str) -> Value {
 }
 
 /// Two instances started on a new deployment's empty database, the gateway checking every
-/// request at the first, one model group with one server, and the admins' identity provider.
-struct Deployment {
-    database: Database,
+/// request at the first and sending the model list to it, one model group with one server, and
+/// the admins' identity provider.
+pub(crate) struct Deployment {
+    pub(crate) database: Database,
     issuer: TokenIssuer,
     instances: [Instance; 2],
     server: ModelServer,
-    gateway: Gateway,
+    pub(crate) gateway: Gateway,
 }
 
 impl Deployment {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let database = Database::empty().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
         let settings = || config_with(&database.url, &admin_settings(&issuer));
@@ -122,6 +123,11 @@ impl Deployment {
                 ),
             }},
             "routes": [{
+                // The model list, served by the first instance, as in the example configuration.
+                "name": "companion-paths",
+                "matches": [{"path": {"exact": "/v1/models"}}],
+                "backends": [{"host": address_from_gateway(first.started.http.port())}],
+            }, {
                 "name": GROUP,
                 "matches": [{
                     "path": {"pathPrefix": "/v1/"},
@@ -161,7 +167,7 @@ impl Deployment {
     }
 
     /// A caller's access token for the model APIs.
-    fn caller(&self) -> String {
+    pub(crate) fn caller(&self) -> String {
         let mut claims = self.issuer.standard_claims("alice");
         claims["aud"] = json!(MODEL_AUDIENCE);
         self.issuer
@@ -171,7 +177,7 @@ impl Deployment {
 
     /// Sends `method path` with `body` to instance `at`'s admin API as an admin; returns the
     /// status and the body (null when empty).
-    async fn api(
+    pub(crate) async fn api(
         &self,
         at: usize,
         method: &str,
@@ -234,7 +240,7 @@ impl Deployment {
     }
 
     /// Approves (or disables) `model` at instance `at`, at the version the API shows.
-    async fn decide(&self, at: usize, model: &str, decision: &str) -> Value {
+    pub(crate) async fn decide(&self, at: usize, model: &str, decision: &str) -> Value {
         let (status, shown) = self.api(at, "GET", &format!("/models/{model}"), None).await;
         assert_eq!(status, StatusCode::OK, "{shown}");
         let (status, decided) = self

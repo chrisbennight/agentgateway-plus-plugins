@@ -40,6 +40,7 @@ pub mod migrations;
 pub mod models;
 pub mod money;
 pub mod period;
+pub mod prices;
 pub mod reconcile;
 pub mod revisions;
 pub mod server;

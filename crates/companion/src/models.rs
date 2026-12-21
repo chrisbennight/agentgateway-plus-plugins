@@ -40,6 +40,7 @@ use crate::check::policy::{
 };
 use crate::groups::{Groups, ModelGroups};
 use crate::is_request_id;
+use crate::prices::PriceCatalog;
 
 /// The audit record point of a model list decision.
 pub const LIST_POINT: &str = "list";
@@ -55,6 +56,8 @@ pub struct ModelList {
     pool: Pool,
     /// Every model and its group, as held now (see [`crate::groups`]).
     groups: Arc<ModelGroups>,
+    /// The price catalog, as held now (see [`crate::prices`]).
+    prices: Arc<PriceCatalog>,
     policy: ConfiguredPolicy,
     audit: AuditLog,
 }
@@ -87,16 +90,19 @@ enum Decision {
 }
 
 impl ModelList {
-    /// The list shows the models of `groups` as they are when it is asked for.
+    /// The list shows the models of `groups`, with their prices in `prices`, as they are when it
+    /// is asked for.
     pub fn new(
         pool: Pool,
         groups: Arc<ModelGroups>,
+        prices: Arc<PriceCatalog>,
         policy: ConfiguredPolicy,
         audit: AuditLog,
     ) -> Self {
         Self {
             pool,
             groups,
+            prices,
             policy,
             audit,
         }
@@ -145,6 +151,7 @@ impl ModelList {
                         ..record.clone()
                     })
                     .collect();
+                let (catalog, at) = (self.prices.current(), crate::prices::micros(now));
                 let body = list_body(
                     groups
                         .models()
@@ -152,6 +159,7 @@ impl ModelList {
                         .zip(&listing.allowed)
                         .filter(|(_, shown)| **shown)
                         .map(|(model, _)| model),
+                    |model| catalog.model_prices(model, at),
                 );
                 (ListAnswer::Listed(body), records)
             }
@@ -336,11 +344,18 @@ impl ModelList {
     }
 }
 
-/// The model list in OpenAI's format, for the `(model, group)` pairs given.
-pub fn list_body<'a>(models: impl Iterator<Item = &'a (String, String)>) -> Value {
+/// The model list in OpenAI's format, for the `(model, group)` pairs given, each with the prices
+/// `prices` gives it: those of its provider routes now.
+pub fn list_body<'a>(
+    models: impl Iterator<Item = &'a (String, String)>,
+    prices: impl Fn(&str) -> Value,
+) -> Value {
     let data: Vec<Value> = models
         .map(|(model, group)| {
-            json!({"id": model, "object": "model", "created": 0, "owned_by": group})
+            json!({
+                "id": model, "object": "model", "created": 0, "owned_by": group,
+                "prices": prices(model),
+            })
         })
         .collect();
     json!({"object": "list", "data": data})
@@ -356,13 +371,25 @@ mod tests {
             ("fraud-detector".to_owned(), "kserve-fraud".to_owned()),
             ("general-chat".to_owned(), "general".to_owned()),
         ];
+        let prices = |model: &str| {
+            if model == "general-chat" {
+                json!([{"server_label": "general-primary"}])
+            } else {
+                json!([])
+            }
+        };
         assert_eq!(
-            list_body(models.iter()),
+            list_body(models.iter(), prices),
             json!({"object": "list", "data": [
-                {"id": "fraud-detector", "object": "model", "created": 0, "owned_by": "kserve-fraud"},
-                {"id": "general-chat", "object": "model", "created": 0, "owned_by": "general"},
+                {"id": "fraud-detector", "object": "model", "created": 0, "owned_by": "kserve-fraud",
+                 "prices": []},
+                {"id": "general-chat", "object": "model", "created": 0, "owned_by": "general",
+                 "prices": [{"server_label": "general-primary"}]},
             ]})
         );
-        assert_eq!(list_body([].iter()), json!({"object": "list", "data": []}));
+        assert_eq!(
+            list_body([].iter(), prices),
+            json!({"object": "list", "data": []})
+        );
     }
 }
