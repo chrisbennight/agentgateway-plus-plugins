@@ -583,9 +583,14 @@ fn forbidden(admin: &Admin, permission: Permission) -> Response {
              people.",
             permission.name()
         ),
-        AdminRole::Agent => format!(
+        AdminRole::Agent if Permission::AGENT_SETS.contains(&permission) => format!(
             "This needs the permission {}, which this agent's permission sets do not include. A \
              platform admin can grant it.",
+            permission.name()
+        ),
+        AdminRole::Agent => format!(
+            "This needs the permission {}, which is not among the permission sets agents may \
+             hold.",
             permission.name()
         ),
         _ => return refusal(Refused::Forbidden),
@@ -715,6 +720,21 @@ async fn change(
         Ok(answer) => answer,
         Err(cause) => return failed(cause),
     };
+    // A change an MCP tool call made is recorded with the call in the same transaction, so the
+    // call's record and the change's link to it are committed together.
+    if let Some(call) = &actor.call
+        && let Err(cause) = mcp::record_in(
+            &transaction,
+            call,
+            &actor.id,
+            actor.kind.name(),
+            answer.status,
+            None,
+        )
+        .await
+    {
+        return failed(StoreError::Database(cause));
+    }
     if let Some(key) = &actor.key
         && let Err(cause) = idempotency::store(
             &transaction,

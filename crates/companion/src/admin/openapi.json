@@ -2160,7 +2160,8 @@
                 "organization",
                 "mcp_tool",
                 "unpriced_model",
-                "role_mapping"
+                "role_mapping",
+                "agent"
               ]
             }
           },

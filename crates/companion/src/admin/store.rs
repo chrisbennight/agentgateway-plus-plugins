@@ -77,7 +77,7 @@ pub struct Actor {
     /// The key the change was requested with, if any.
     pub key: Option<super::idempotency::RequestKey>,
     /// The MCP tool call the change was made by, if any (see [`super::mcp`]).
-    pub call: Option<String>,
+    pub call: Option<super::mcp::Call>,
 }
 
 impl Actor {
@@ -332,7 +332,7 @@ pub(crate) async fn record_change(
                 &actor.kind.name(),
                 &actor.interface.name(),
                 &actor.key.as_ref().map(|key| key.key.as_str()),
-                &actor.call,
+                &actor.call.as_ref().map(|call| call.id.as_str()),
             ],
         )
         .await?;

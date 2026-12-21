@@ -328,6 +328,16 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         .expect("count")
         .get(0);
     assert_eq!(refusals, 2, "both refused calls are recorded");
+    let unknown_calls: i64 = client_db
+        .query_one(
+            "SELECT count(*) FROM agent_calls WHERE actor = $1 AND tool = 'drop_everything'
+               AND status = 404 AND error_type = 'unknown_tool'",
+            &[&agent_id],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(unknown_calls, 1, "a call naming no tool is recorded too");
     let (status, grant) = pair
         .send(0, &admin, "GET", "/changes?target_kind=agent", None, None)
         .await;

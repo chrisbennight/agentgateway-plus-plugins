@@ -1027,7 +1027,8 @@ same token and the same permissions.
   answer 405. Protocol revisions 2025-11-25, 2025-06-18 and 2025-03-26 are served.
 - **Signing in:** `Authorization: Bearer <token>`, verified as for the admin API. Without a valid
   token the answer is 401 with `WWW-Authenticate: Bearer
-  resource_metadata="<admin.resource>/.well-known/oauth-protected-resource"`; that document
+  resource_metadata="<origin of admin.resource>/.well-known/oauth-protected-resource"`; that
+  document
   (RFC 9728) names `admin.resource` as the resource and `admin.issuers` as the authorization
   servers. A request with an `Origin` other than that of `admin.resource` is refused with 403.
   A person's admin token works too, with the person's role.
@@ -1040,14 +1041,19 @@ same token and the same permissions.
   own routes, with the same permission check, handler and records; the result holds the API's
   JSON answer, and a refusal is a tool error holding the API's error, such as `forbidden` with
   the permission it needs, or `conflict` with the target as it is now.
-- **Records:** every tool call is written to `agent_calls` before it is answered: its id, who
-  called and whether a person or an agent, the tool, its arguments, and the status and error type
-  the operation answered with. Like the audit log, the table only grows, under the same six-month
-  rule. Every change a call makes is in `admin_changes` with the caller, the interface `mcp`, and
-  the call's id (`mcp_call`). If a call's record cannot be written, the call is answered with an
-  error; repeat it with the same `idempotency_key`.
+- **Records:** every tool call is written to `agent_calls` before it is answered, also one naming
+  no tool or with arguments that do not fit: its id, who called and whether a person or an agent,
+  the tool, its arguments, and the status and error type the operation answered with. Like the
+  audit log, the table only grows, under the same six-month rule. Every change a call makes is in
+  `admin_changes` with the caller, the interface `mcp`, and the call's id (`mcp_call`), written in
+  the same transaction as the call's record. If a call's record cannot be written, the call is
+  answered with an error; repeat it with the same `idempotency_key`.
 - Text that came from outside the service (names, tool definitions, the record of changes) is
   returned as data, and every tool's description says so.
+
+**Upgrading.** A release from before agents does not know the role `agent`: an instance still on
+it fails to read the role mappings once one has that role. Finish upgrading every instance before
+adding an agent role mapping.
 
 The example stack registers a demo agent at its Keycloak, `agw-plus-demo-agent` (see
 [examples/keycloak](../../examples/keycloak/README.md#demo-agent)):
