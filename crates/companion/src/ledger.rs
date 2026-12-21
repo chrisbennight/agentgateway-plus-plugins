@@ -1,7 +1,7 @@
 //! The spend ledger in Postgres: reading the budgets that apply to a caller, the budget stage of
 //! the check pipeline, and charging finished requests from their usage counts.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
 use deadpool_postgres::Pool;
@@ -374,6 +374,25 @@ pub struct Usage {
     pub status: Option<i64>,
 }
 
+impl Usage {
+    /// Whether the report gives any usage count.
+    pub fn has_counts(&self) -> bool {
+        [
+            self.input_tokens,
+            self.cache_read,
+            self.cache_write,
+            self.input_audio,
+            self.input_image,
+            self.output_tokens,
+            self.reasoning,
+            self.output_audio,
+            self.audio_millis,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+}
+
 /// A usage report for one request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -388,9 +407,9 @@ pub struct ChargeOutcome {
     pub charged: u64,
     /// Reports for requests already charged, by an earlier batch or earlier in this one.
     pub duplicates: u64,
-    /// Reports that cannot be charged to anyone: no gateway allow in the audit log for their
-    /// request id, no server allow (no server attempt was allowed, so no model could have
-    /// answered), or a gateway allow that names nobody. They are counted for an alert.
+    /// Reports with usage counts that cannot be charged to anyone: no gateway allow in the audit
+    /// log for their request id, no server allow (no server attempt was allowed, so no model
+    /// could have answered), or a gateway allow that names nobody. They are counted for an alert.
     pub unmatched: u64,
     /// Reports with nothing to charge or record as unpriced: no usage counts, and no count from
     /// the gateway check or per request, such as a failed call or a KServe model's metadata. No
@@ -509,16 +528,30 @@ pub async fn charge(
     let request_ids: Vec<&str> = distinct.keys().copied().collect();
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
-    let catalog = prices
-        .at_least(pool, prices_revision(&*transaction).await?)
-        .await?;
+    let revision = prices_revision(&*transaction).await?;
+    let catalog = prices.at_least(&*transaction, revision).await?;
     let read = transaction.prepare_cached(CHARGE_READ).await?;
     let rows = transaction.query(&read, &[&request_ids]).await?;
     let mut outcome = ChargeOutcome {
         duplicates: within_batch_duplicates,
-        unmatched: (request_ids.len() - rows.len()) as u64,
         ..ChargeOutcome::default()
     };
+    // A report the read left out has no gateway allow or no server allow. Without any usage
+    // count (a model list, a health path, an attempt every server check refused) there was
+    // nothing to charge; with usage it is unmatched: usage no one can be charged for.
+    let read_ids: HashSet<&str> = rows
+        .iter()
+        .map(|row| row.try_get::<_, &str>(0))
+        .collect::<Result<_, _>>()?;
+    for (request_id, report) in &distinct {
+        if !read_ids.contains(request_id) {
+            if report.usage.has_counts() {
+                outcome.unmatched += 1;
+            } else {
+                outcome.without_usage += 1;
+            }
+        }
+    }
     let mut pending = Vec::with_capacity(rows.len());
     for row in &rows {
         if row.try_get::<_, bool>(13)? {

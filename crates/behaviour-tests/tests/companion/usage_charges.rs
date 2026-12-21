@@ -54,7 +54,7 @@ const TOKEN_TYPE_EXPRESSION: &str =
 /// The gateway check's model entry, exactly as the example configuration writes it: the model,
 /// and for speech the input text, for image generation the size, quality and number of images,
 /// and otherwise the service tier the body asks for.
-const MODEL_ENTRY_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}";
+const MODEL_ENTRY_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}";
 
 /// The model whose answer the upstream holds until the test releases it.
 const HELD: &str = "held-chat";
@@ -592,6 +592,18 @@ async fn requests_are_charged_from_their_counts_once_and_unpriced_usage_never_re
             "companion_unpriced_usage_total{{usage_kind=\"{kind}\",reason=\"{reason}\"}} {times}"
         );
         assert!(metrics.contains(&line), "{line} in:\n{metrics}");
+    }
+
+    // Recorded unpriced usage does not refuse the model's later requests.
+    for model in ["no-price-chat", "no-route-chat"] {
+        let response = deployment
+            .chat(model, json!({}))
+            .send()
+            .await
+            .expect("the gateway answers");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{model}: {body}");
     }
 
     // A price for the unpriced route, and the same reports again, to each instance: nothing is

@@ -1,5 +1,5 @@
 //! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, the model
-//! registry, the price catalog, and models refused for having no price, and a small web page
+//! registry, the price catalog, and a small web page
 //! built on it, served on a port of its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]). [`OPERATIONS`]

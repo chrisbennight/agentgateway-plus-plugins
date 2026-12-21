@@ -164,9 +164,18 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
             reason: Reason::InconsistentCounts,
         })
         .collect();
+    // A request that also used tokens, images, characters or seconds is
+    // charged through that usage when its price has no per-request fee, so
+    // the missing fee is not recorded as unpriced usage. When the price does
+    // have a per-request fee that this request's conditions miss, the request
+    // is recorded as unpriced.
     let others = parts
         .iter()
         .any(|(kind, quantity)| *kind != "requests" && *quantity > 0);
+    let has_request_fee = matches!(
+        price,
+        PriceAt::Version(version) if version.rates.iter().any(|rate| rate.kind == "requests")
+    );
     let mut items = Vec::new();
     for (kind, quantity) in &parts {
         let (kind, quantity) = (*kind, *quantity);
@@ -185,7 +194,7 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
                 None => Reason::NoRate,
             },
         };
-        if kind == "requests" && others {
+        if kind == "requests" && others && !has_request_fee {
             continue;
         }
         unpriced.push(Unpriced {
@@ -537,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_unpriced_only_when_it_is_the_only_usage() {
+    fn a_request_without_a_fee_is_unpriced_only_when_it_is_the_only_usage() {
         let kserve = Counts {
             succeeded: true,
             model_call: true,
@@ -569,6 +578,26 @@ mod tests {
                 .iter()
                 .any(|part| part.kind == "output" && part.quantity == 191_000)
         );
+        // A per-request fee whose condition this request misses leaves the
+        // request unpriced even though its tokens are charged.
+        let priority_fee = version(vec![
+            tokens("input_text", "1"),
+            rate(
+                "requests",
+                "per_request",
+                json!({"service_tier": "priority"}),
+                "0.002",
+            ),
+        ]);
+        let embedding = Counts {
+            input_tokens: Some(1_000),
+            succeeded: true,
+            model_call: true,
+            ..Counts::default()
+        };
+        let priced = super::price(&embedding, PriceAt::Version(&priority_fee));
+        assert_eq!(priced.cost_nanos, 1_000_000);
+        assert_eq!(unpriced(&priced), [("requests", "1".to_owned(), "no_rate")]);
     }
 
     #[test]

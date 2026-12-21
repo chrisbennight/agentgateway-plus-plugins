@@ -562,9 +562,9 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
         .parse()
         .expect("a number");
     let counted = |metrics: &str| {
-        // Requests no server check allowed (the metadata, readiness and health paths, and
-        // refused attempts) are unmatched.
-        ["charged", "without_usage", "unmatched"]
+        // Requests with nothing to charge (the metadata, readiness and health paths, refused
+        // attempts) are counted without usage.
+        ["charged", "without_usage"]
             .iter()
             .map(|outcome| {
                 sample(

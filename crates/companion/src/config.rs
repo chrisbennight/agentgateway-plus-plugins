@@ -873,8 +873,8 @@ impl Config {
         if self.prices.is_some() {
             ignored.push((
                 "prices",
-                "prices now come only from agentgateway's modelCatalog, and the companion \
-                 charges the cost agentgateway reports",
+                "prices now come only from the companion's price catalog, managed through \
+                 the admin API",
             ));
         }
         if self.realtime.is_some() {

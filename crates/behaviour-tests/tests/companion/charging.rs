@@ -455,7 +455,7 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     logs.export(export(vec![
         with_tokens(record(Some(&id(1))), 11, 7),
         with_tokens(record(None), 5, 5),
-        // No check recorded this request.
+        // No check recorded this request, and it used nothing: nothing to charge.
         record(Some(&id(2))),
         with_tokens(record(Some(&id(3))), 9, 4),
         // Never allowed by a server check: its tokens do not count.
@@ -487,7 +487,8 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
     for line in [
         "companion_cost_report_records_total{outcome=\"charged\"} 2",
         "companion_cost_report_records_total{outcome=\"without_id\"} 1",
-        "companion_cost_report_records_total{outcome=\"unmatched\"} 2",
+        "companion_cost_report_records_total{outcome=\"unmatched\"} 1",
+        "companion_cost_report_records_total{outcome=\"without_usage\"} 1",
         "companion_charged_requests_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\"} 2",
         "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"input\"} 20",
         "companion_tokens_total{user=\"alice\",team=\"blue\",organization=\"acme\",model=\"model-a\",kind=\"output\"} 11",

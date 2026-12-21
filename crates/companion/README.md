@@ -222,21 +222,12 @@ start has no effect.
 this version imports its settings file's models pending, like a new one, and serves none of them
 until an admin approves each; the steps below do not change that.
 
-**Upgrading to this version.** Do it in this order:
-
-1. Make sure agentgateway's `modelCatalog` prices every model the price list priced by tokens;
-   from now on it is the only price list (calls it cannot price, such as KServe, are not charged).
-2. Upgrade every instance, one at a time if you like, keeping the settings file as it is,
-   `[prices]` and `[realtime]` included: instances still on the previous release read them, so
-   they keep their prices while the others are upgraded. This version starts with both, ignores
-   them, and logs a warning naming each one.
-3. Once every instance runs this version, remove `[prices]` and `[realtime]` from the settings.
-   A later release will stop accepting them.
-
-The migration only widens the check on `admin_changes` and deletes refusals for a missing price
-per request; the `price_version` columns are no longer written or read, and are left for a later
-migration to drop. During the upgrade, instances still on the previous release keep refusing a
-model whose refusal was lifted until they are replaced.
+**Upgrading to this version.** Prices come only from the companion's price catalog (see
+[Prices](#prices)); agentgateway's `modelCatalog` no longer decides what is charged. Before
+upgrading, save a price for each provider route you want charged: usage without one is served and
+recorded as unpriced, never charged later. This version starts with a `[prices]` or `[realtime]`
+section in the settings, ignores it, and logs a warning naming it; remove both. The migration adds
+columns and tables only.
 
 ### Users, teams, and organizations
 
@@ -639,7 +630,8 @@ frontendPolicies:
 - One record cannot fail an export: a request id the gateway check could not have handed out, or
   a usage count that is not a non-negative whole number (seconds of audio may be fractional), is
   refused, logged, and counted; running totals stop at the largest 64-bit count; a report whose
-  request id has no gateway allow or no server allow is counted as unmatched. Each outcome is a
+  request id has no gateway allow or no server allow is counted as unmatched when it carries
+  usage, and as without usage when it carries none. Each outcome is a
   value of `companion_cost_report_records_total`.
 - Each charge adds to the spending metrics (see [Metrics](#metrics)), with the token counts the
   report gives (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`).
