@@ -1258,7 +1258,10 @@ A report uses the requested periods for complete intervals. For partial weeks an
 uses daily totals while they are retained, and for partial days it uses available hourly totals.
 For a boundary inside a retained hour, only that partial hour uses individual charges already
 included in the totals. This exception keeps the report, CSV and request list consistent.
-Outside request retention the finest kept periods are included by their start times.
+The report starts no earlier than the oldest retained bucket at the requested level. If an
+edge would split a historical bucket whose finer data has expired, both the report and CSV
+return 400 with the boundary to use. For example, select whole calendar months once daily
+totals have expired.
 For example, a weekly report starting on the first of the current month includes that month's
 share of the opening week. The request list accepts precise times within the detail window.
 
