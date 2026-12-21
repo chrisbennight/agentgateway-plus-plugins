@@ -22,13 +22,13 @@ async fn status_within_two_seconds(
 ) {
     loop {
         let (status, body) = pair.send(at, token, "GET", "/me", None, None).await;
+        assert!(
+            since.elapsed() < Duration::from_secs(2),
+            "instance {at} answered {status} ({body}), not {expected}, within 2 seconds"
+        );
         if status == expected {
             return;
         }
-        assert!(
-            since.elapsed() < Duration::from_secs(2),
-            "instance {at} answered {status} ({body}), not {expected}, after 2 seconds"
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

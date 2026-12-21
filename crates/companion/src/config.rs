@@ -157,6 +157,21 @@ impl BrowserSignIn {
                     .into(),
             );
         }
+        // The session cookie is Secure, and browsers keep a Secure cookie from a plain http
+        // address only on the computer itself; anywhere else sign-in would loop.
+        let host = public.host_str().unwrap_or_default();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if public.scheme() == "http" && !loopback {
+            return Err(
+                "admin.browser_sign_in.public_url must be an https:// address; browsers keep the \
+                 Secure session cookie from plain http only at localhost or 127.0.0.1"
+                    .into(),
+            );
+        }
         let Some(issuer) = admin
             .issuers
             .iter()
@@ -766,11 +781,13 @@ impl Config {
                 )
                 .into());
             }
-            if entry.claim.is_empty() || entry.value.is_empty() {
-                return Err(format!(
-                    "sign_in.admin_claims[{index}]: the claim name and value must not be empty"
-                )
-                .into());
+            for (name, text) in [
+                ("issuer", &entry.issuer),
+                ("claim", &entry.claim),
+                ("value", &entry.value),
+            ] {
+                crate::admin::roles::check_text(name, text)
+                    .map_err(|error| format!("sign_in.admin_claims[{index}]: {error}"))?;
             }
         }
         crate::budgets::Budgets::from_settings(&self.budgets)?;
@@ -1036,6 +1053,8 @@ mod tests {
             entry("apikey:blue", "roles", "gateway-admin", "admin"),
             entry("https://issuer", "", "gateway-admin", "admin"),
             entry("https://issuer", "roles", "", "admin"),
+            // Longer than the role mappings table stores, so it could not be seeded.
+            entry("https://issuer", "roles", &"x".repeat(513), "admin"),
         ] {
             assert!(Config::parse(&broken).is_err(), "{broken}");
         }
@@ -1216,7 +1235,17 @@ mod tests {
             ))
             .is_err()
         );
+        // Plain http only at the computer itself, where browsers keep a Secure cookie from it.
+        for local in [
+            "http://127.0.0.1:9200",
+            "http://localhost:9200",
+            "http://[::1]:9200",
+        ] {
+            let local = valid.replace("https://admin.example.test", local);
+            assert!(Config::parse(&admin(issuer, &local)).is_ok(), "{local}");
+        }
         for broken in [
+            valid.replace("https://admin.example.test", "http://admin.example.test"),
             valid.replace(
                 "https://admin.example.test",
                 "https://admin.example.test/sub",

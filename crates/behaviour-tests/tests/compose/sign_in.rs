@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::admin::browser::Browser;
 use crate::provider::{IdentityProvider, use_navikt};
@@ -43,6 +44,11 @@ fn holds_token(text: &str) -> bool {
                 .count();
         bytes.get(end) == Some(&b'.') && text[end + 1..].starts_with("eyJ")
     })
+}
+
+/// `bytes` as lowercase hex, as PostgreSQL's `encode(..., 'hex')` writes it.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Sends `method path` to the admin interface at `admin` with the session cookie `cookie`, and
@@ -217,13 +223,14 @@ async fn role_within_two_seconds(
 ) -> Duration {
     loop {
         let me = me(admin, cookie).await.expect("the session works");
-        if me["role"] == role {
-            return since.elapsed();
-        }
+        let took = since.elapsed();
         assert!(
-            since.elapsed() < Duration::from_secs(2),
+            took < Duration::from_secs(2),
             "the role became {role} within 2 seconds: {me}"
         );
+        if me["role"] == role {
+            return took;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -434,7 +441,9 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     let since = Instant::now();
     assert_eq!(status, StatusCode::CREATED, "{added}");
     let took = role_within_two_seconds(&second, &frank, "admin", since).await;
-    eprintln!("the added mapping applied after {took:?}");
+    eprintln!("the added mapping applied at the second instance after {took:?}");
+    let took = role_within_two_seconds(&first, &frank, "admin", since).await;
+    eprintln!("the added mapping applied at the first instance after {took:?}");
     other.go(&format!("{PUBLIC}/dashboard")).await;
     assert_eq!(
         signed_in(&other).await,
@@ -454,7 +463,9 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     let since = Instant::now();
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let took = role_within_two_seconds(&second, &frank, "viewer", since).await;
-    eprintln!("the removed mapping applied after {took:?}");
+    eprintln!("the removed mapping applied at the second instance after {took:?}");
+    let took = role_within_two_seconds(&first, &frank, "viewer", since).await;
+    eprintln!("the removed mapping applied at the first instance after {took:?}");
     let (status, changes) = with_session(
         &second,
         Method::GET,
@@ -591,12 +602,13 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
         }
         assert_eq!(answer, Ok(json!({"admin": erin_id, "role": "admin"})));
     }
-    let digests = stack.sql(&format!(
-        "SELECT count(*) FROM sessions WHERE id_digest = sha256('{erin}'::bytea)"
-    ));
-    assert_eq!(
-        digests.trim(),
-        "1",
+    // Session cookies are compared here, never put into SQL: a failed database command prints
+    // its arguments, and a cookie there would be a working credential in the test output.
+    let digests = stack.sql("SELECT encode(id_digest, 'hex') FROM sessions");
+    let digests: Vec<&str> = digests.lines().map(str::trim).collect();
+    let erin_digest = hex(&Sha256::digest(erin.as_bytes()));
+    assert!(
+        digests.contains(&erin_digest.as_str()),
         "the session table holds the cookie's digest"
     );
 
@@ -660,11 +672,12 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
         "SELECT count(*) FROM sessions WHERE claims::text LIKE '%eyJ%' OR csrf_token LIKE 'eyJ%'",
     );
     assert_eq!(stored.trim(), "0", "no token in the session table");
+    let digests = stack.sql("SELECT encode(id_digest, 'hex') FROM sessions");
     for cookie in &cookies {
-        let stored = stack.sql(&format!(
-            "SELECT count(*) FROM sessions WHERE encode(id_digest, 'hex') = '{cookie}'"
-        ));
-        assert_eq!(stored.trim(), "0", "no cookie value in the session table");
+        assert!(
+            !digests.contains(cookie.as_str()),
+            "no cookie value in the session table"
+        );
     }
 
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);

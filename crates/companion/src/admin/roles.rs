@@ -197,6 +197,17 @@ pub struct NewMapping {
     pub role: AdminRole,
 }
 
+/// Refuses a mapping's issuer, claim name or claim value that the `role_mappings` table would
+/// not store, so settings that pass `--check` also seed.
+pub fn check_text(name: &str, text: &str) -> Result<(), String> {
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+        return Err(format!(
+            "{name} must be 1 to {MAX_TEXT_BYTES} bytes without NUL characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Adds a role mapping, records the change, and raises the revision so every instance applies
 /// it.
 pub async fn create(
@@ -214,11 +225,7 @@ pub async fn create(
         ("claim", &new.claim),
         ("value", &new.value),
     ] {
-        if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
-            return Err(StoreError::Invalid(format!(
-                "{name} must be 1 to {MAX_TEXT_BYTES} bytes without NUL characters"
-            )));
-        }
+        check_text(name, text).map_err(StoreError::Invalid)?;
     }
     let entry = AdminClaim {
         issuer: new.issuer,

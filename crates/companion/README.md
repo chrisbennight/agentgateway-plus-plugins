@@ -931,8 +931,11 @@ the provider must be listed there too; plain http is allowed only when that entr
 - **Signing out** (the Sign out button, `POST /auth/logout`) deletes the session, so it ends at
   both instances, clears the cookie, and sends the browser to the provider's sign-out
   (`end_session_endpoint`), which returns it to the sign-in page.
-- No token from the provider is put in a page, an address or the log; secure cookies need the
-  browser to see the address as secure, so use https (or `localhost`/`127.0.0.1` for a demo).
+- No token from the provider is put in a page, an address or the log. The session keeps only
+  the claims a role mapping can match (text, or lists of text).
+- `public_url` must be https, except at `localhost`, `127.0.0.1` or `[::1]` for a demo: browsers
+  keep the Secure session cookie from plain http only there, so `--check` refuses any other
+  http address.
 
 ### Role mappings
 
@@ -942,7 +945,16 @@ settings' `sign_in.admin_claims` are written there at the first start with an ad
 after that the settings' list is ignored (the log says so at startup), and the role mappings are
 changed through `/api/v1/role-mappings`, recorded like every other change. Every instance applies
 a change within about a second. Removing the last admin mapping leaves no one able to change
-mappings through the API; add one back with SQL if that happens.
+mappings through the API. If that happens, add one back with SQL and raise the revision in the
+same transaction, so the running instances read it:
+
+```sql
+BEGIN;
+INSERT INTO role_mappings (issuer, claim, value, role)
+  VALUES ('https://issuer.example.com', 'roles', 'gateway-admin', 'admin');
+UPDATE data_revisions SET revision = revision + 1 WHERE area = 'role_mappings';
+COMMIT;
+```
 
 **Looking up requests** by caller and by request id uses three indexes on the audit log: one
 on the request id of every record, and one each on the user and the team of gateway check

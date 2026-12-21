@@ -75,6 +75,16 @@ const MAX_FORM_BYTES: usize = 4 * 1024;
 /// Claims of the ID token not kept with the session: they only served its verification.
 const DROPPED_CLAIMS: [&str; 3] = ["nonce", "at_hash", "c_hash"];
 
+/// Whether a role mapping can match this claim value: text, or a list holding text. Only such
+/// claims are kept with the session; others, such as an address object, could grant no role.
+fn grants_roles(value: &Value) -> bool {
+    match value {
+        Value::String(_) => true,
+        Value::Array(values) => values.iter().any(Value::is_string),
+        _ => false,
+    }
+}
+
 /// Browser sign-in, as configured, with the client secret.
 pub struct SignIn {
     settings: BrowserSignIn,
@@ -603,9 +613,7 @@ pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
         Err(Refused::Forbidden) => return failed_page(sign_in),
     };
     drop(id_token);
-    for name in DROPPED_CLAIMS {
-        claims.remove(name);
-    }
+    claims.retain(|name, value| !DROPPED_CLAIMS.contains(&name.as_str()) && grants_roles(value));
     let subject = admin
         .strip_prefix(&format!("{}#", sign_in.settings.issuer))
         .unwrap_or_default()
@@ -810,6 +818,24 @@ pub async fn signed_out(State(state): State<AdminState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_claims_a_role_mapping_can_match_are_kept() {
+        for kept in [json!("gateway-admin"), json!(["a", "b"]), json!(["a", 7])] {
+            assert!(grants_roles(&kept), "{kept}");
+        }
+        for dropped in [
+            json!({"street_address": "1 Main St"}),
+            json!(1_800_000_000),
+            json!(true),
+            json!(null),
+            json!([1, 2]),
+            json!([]),
+        ] {
+            assert!(!grants_roles(&dropped), "{dropped}");
+        }
+    }
 
     #[test]
     fn return_paths_stay_on_this_address() {
