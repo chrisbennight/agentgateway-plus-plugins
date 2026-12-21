@@ -689,7 +689,9 @@ impl Reconciler {
                         coalesce(sum(c.reported_cache_write_tokens), 0)::bigint
                  FROM unnest($1::timestamptz[], $2::timestamptz[]) AS r(range_start, range_end)
                  JOIN charges c
-                   ON c.charged_at >= r.range_start AND c.charged_at < r.range_end",
+                   ON c.charged_at >= r.range_start AND c.charged_at < r.range_end
+                 -- The voice relay charges responses directly, outside gateway usage reporting.
+                 WHERE strpos(c.request_id, ':') = 0",
                 &[&starts, &ends],
             )
             .await?;

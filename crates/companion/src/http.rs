@@ -243,7 +243,7 @@ pub const STARTING_HEADER: &str = "x-agw-plus-starting";
 
 /// The answer of a path that needs the database before the service is ready: 503, marked with
 /// [`STARTING_HEADER`].
-fn starting() -> Response {
+pub(crate) fn starting() -> Response {
     let mut refusal = Refusal::failed("the service is starting");
     refusal
         .headers

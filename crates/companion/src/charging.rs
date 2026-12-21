@@ -97,6 +97,25 @@ impl Receiver {
     }
 }
 
+/// Record spending and every unpriced part once the ledger commits, for either report path.
+pub(crate) fn observe_charges(metrics: &Metrics, requests: &[ledger::ChargedRequest]) {
+    for request in requests {
+        metrics.count_spending(request);
+        for part in &request.unpriced {
+            metrics.count_unpriced(part.kind, part.reason);
+            tracing::warn!(
+                request_id = %request.request_id,
+                model = request.model.as_deref().unwrap_or_default(),
+                server_label = %request.server_label,
+                usage_kind = part.kind,
+                quantity = %quantity_text(part.quantity),
+                reason = part.reason.name(),
+                "usage could not be priced; it is recorded as unpriced and not charged"
+            );
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl LogsService for Receiver {
     async fn export(
@@ -154,21 +173,7 @@ impl LogsService for Receiver {
                     .count_reports(ReportOutcome::Unmatched, outcome.unmatched);
                 self.metrics
                     .count_reports(ReportOutcome::WithoutUsage, outcome.without_usage);
-                for request in &outcome.requests {
-                    self.metrics.count_spending(request);
-                    for part in &request.unpriced {
-                        self.metrics.count_unpriced(part.kind, part.reason);
-                        tracing::warn!(
-                            request_id = %request.request_id,
-                            model = request.model.as_deref().unwrap_or_default(),
-                            server_label = %request.server_label,
-                            usage_kind = part.kind,
-                            quantity = %quantity_text(part.quantity),
-                            reason = part.reason.name(),
-                            "usage could not be priced; it is recorded as unpriced and not charged"
-                        );
-                    }
-                }
+                observe_charges(&self.metrics, &outcome.requests);
                 Ok(Response::new(ExportLogsServiceResponse::default()))
             }
             Err(error) => {
@@ -255,6 +260,7 @@ fn usage(attributes: &[KeyValue]) -> Option<Usage> {
     };
     Some(Usage {
         input_tokens: count(INPUT_TOKENS_ATTRIBUTE)?,
+        unsplit_input: 0,
         cache_read: count(CACHE_READ_ATTRIBUTE)?,
         cache_write: count(CACHE_WRITE_ATTRIBUTE)?,
         input_audio: count(INPUT_AUDIO_ATTRIBUTE)?,
@@ -420,6 +426,7 @@ mod tests {
                 request_id: A.to_owned(),
                 usage: Usage {
                     input_tokens: Some(1_000),
+                    unsplit_input: 0,
                     cache_read: Some(300),
                     cache_write: Some(40),
                     input_audio: Some(7),

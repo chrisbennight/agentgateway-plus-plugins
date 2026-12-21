@@ -359,6 +359,8 @@ pub fn used_up(budget: &BudgetState, now: i64, zone: &Zone) -> Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: Option<i64>,
+    /// Uncached input tokens with no reliable split between text, audio and images.
+    pub unsplit_input: i64,
     pub cache_read: Option<i64>,
     pub cache_write: Option<i64>,
     pub input_audio: Option<i64>,
@@ -459,7 +461,13 @@ pub const CHARGE_READ: &str = "SELECT i.request_id,
             a.image_size, a.image_quality
      FROM unnest($1::text[]) AS i(request_id)
      JOIN audit_log a
-       ON a.request_id = i.request_id AND a.point = 'gateway' AND a.allowed
+       ON a.request_id = split_part(i.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
+      -- Only response reports from the claimed socket can charge a live session.
+      -- Its ordinary gateway access log has the bare session id.
+      AND CASE WHEN a.action = 'realtime'
+               THEN strpos(i.request_id, ':') > 0 AND EXISTS
+                    (SELECT FROM realtime_sessions rs WHERE rs.request_id = a.request_id)
+               ELSE i.request_id = a.request_id END
      -- The last attempt allowed is the one whose answer was reported. No allowed attempt means
      -- no model answered, so nothing can be charged.
      JOIN LATERAL (
@@ -485,7 +493,7 @@ const CHARGE_INSERT: &str =
           AS t(request_id, cost_nanos, route_id, version_id, served_model, counts, input, output,
                cache_read, cache_write)
      JOIN audit_log a
-       ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
+       ON a.request_id = split_part(t.request_id, ':', 1) AND a.point = 'gateway' AND a.allowed
      -- Overlapping batches insert in the same order, so they cannot deadlock.
      ORDER BY t.request_id
      ON CONFLICT (request_id) DO NOTHING
@@ -576,6 +584,7 @@ pub async fn charge(
         let requested_tier: Option<String> = row.try_get(9)?;
         let counts = pricing::Counts {
             input_tokens: usage.input_tokens,
+            unsplit_input: usage.unsplit_input,
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
             input_audio: usage.input_audio,
@@ -676,6 +685,23 @@ pub async fn charge(
         .collect::<Result<_, _>>()?;
     outcome.duplicates += (pending.len() - inserted.len()) as u64;
     pending.retain(|request| inserted.contains(request.request_id));
+    // Ordinary charges inherit their reporting fields from the matching gateway decision
+    // on insert. Voice responses share the session's decision. Copy its fields before the
+    // transaction makes these charges visible to the roll-up worker.
+    for id in inserted.iter().filter(|id| id.contains(':')) {
+        let updated = transaction
+            .execute(
+                "UPDATE charges c SET user_id = a.user_id, team_id = a.team_id, org_id = a.org_id,
+                                  model = a.model, model_group = a.model_group
+             FROM audit_log a WHERE c.request_id = $1 AND a.request_id = split_part($1, ':', 1)
+               AND a.point = 'gateway' AND a.allowed AND a.action = 'realtime'",
+                &[id],
+            )
+            .await?;
+        if updated != 1 {
+            return Err("missing gateway approval for a live voice response".into());
+        }
+    }
     record_parts(&transaction, &pending).await?;
 
     let mut new_charges = Vec::with_capacity(pending.len());

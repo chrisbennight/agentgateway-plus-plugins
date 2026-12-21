@@ -414,8 +414,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     which agentgateway reads for its log record, but `llm.requestModel` is not set, so the server
     check sees no model. agentgateway v1.8.1 keeps only the last `response.done` event's usage and
     writes the session's one record when the connection closes, so a session with several
-    responses is under-reported, and nothing is reported while it runs. The deployment therefore
-    refuses realtime: the companion refuses every upgrade request.
+    responses is under-reported, and nothing is reported while it runs. The optional [live voice relay](../crates/companion/README.md#live-voice)
+    reads and charges each response itself.
 - **Rapid release pace.** Version 1.0 was released in March 2026 and 1.8 on December 1, with
   breaking changes in 1.6, 1.7, and 1.8 and no long-term-support releases in the open-source build.
   Every upgrade runs the behaviour tests first and follows
@@ -707,7 +707,7 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   backend), TCP and TLS gateways, separate `listeners`, and the sections that add any of these,
   such as `tcpRoutes`, `llm`, `backends`, and `ui`. Nothing checks this; it is a rule for
   reviewing configuration changes.
-- **The check relay.** The one other gateway, `checks`, listens on `127.0.0.1:9001` inside
+- **The check relay.** The gateway `checks`, listens on `127.0.0.1:9001` inside
   agentgateway's container, so no caller and no other container can reach it, and carries only
   the route that sends checks to the companion service's instances (see
   [the check relay](../examples/agentgateway/README.md#the-check-relay)). It has no sign-in or
@@ -716,9 +716,12 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   the access log export, so they never reach the companion service as cost reports
   (`compose::rolling`; behaviour test
   `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`).
+- **Optional voice backend.** Only when live voice is enabled, bind a private gateway to the
+  companion-only interface. Permit only the realtime route to one configured TLS backend.
+  No public route may reach that gateway. See [live voice](../crates/companion/README.md#live-voice).
 - **Protocol switches other than HTTP/2.** agentgateway passes other upgrades, such as WebSocket,
   on to the server, which could turn the connection into a tunnel no check sees. The companion
-  service refuses upgrades on every path with 400
+  service refuses upgrades outside the dedicated live voice path with 400
   (`upgrade_not_supported`) (unit tests; `compose::` stack test, on the KServe inference path,
   which needs no body). A CONNECT request is refused and opens no tunnel (`compose::` stack test).
 - **Unsafe settings.** Never configure a missing body size limit

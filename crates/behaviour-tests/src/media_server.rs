@@ -224,6 +224,11 @@ impl RealtimeServer {
         })
     }
 
+    /// Private endpoint for the companion service running alongside the test.
+    pub fn local_endpoint(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1/realtime", self.port)
+    }
+
     /// The `host:port` address at which the gateway container reaches this server.
     pub fn address_from_gateway(&self) -> String {
         address_from_gateway(self.port)

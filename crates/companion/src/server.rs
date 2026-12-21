@@ -61,12 +61,14 @@ pub fn pipeline(
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
+    let mut routing = ModelRouting::live(groups.clone());
+    routing.live_voice = config.live_voice.as_ref().map(|voice| voice.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
             sign_in: SignInRule::from_config(config),
             pool: pool.clone(),
         },
-        routing: ModelRouting::live(groups.clone()),
+        routing,
         policy,
         budget: LedgerBudgets {
             pool: pool.clone(),
@@ -161,6 +163,18 @@ pub async fn start_with_indexes(
         shutdown.await;
         let _ = stop_sender.send(true);
     });
+    // Upgraded sockets and in-flight charges keep the sender alive until shutdown.
+    let (active, mut drained) = tokio::sync::mpsc::channel::<()>(1);
+    let voice_audit = Arc::new(std::sync::OnceLock::new());
+    let voice_router = crate::realtime::router(
+        &config,
+        prices.clone(),
+        (voice_audit.clone(), charge_pool.clone()),
+        budgets.zone.clone(),
+        metrics.clone(),
+        stop.clone(),
+        active,
+    )?;
     let http_task = tokio::spawn(
         axum::serve(
             http_listener,
@@ -168,7 +182,8 @@ pub async fn start_with_indexes(
                 metrics: metrics.clone(),
                 readiness: readiness.clone(),
                 models: models.clone(),
-            }),
+            })
+            .merge(voice_router),
         )
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future(),
@@ -387,6 +402,9 @@ pub async fn start_with_indexes(
         );
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &groups)?);
+        voice_audit
+            .set(pipeline.audit.clone())
+            .map_err(|_| "audit writer already set")?;
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
@@ -505,11 +523,11 @@ pub async fn start_with_indexes(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports, admin, heartbeat)
+            tokio::join!(http, checks, cost_reports, admin, heartbeat, drained.recv())
         })
         .await
         {
-            Ok((http, checks, cost_reports, admin, heartbeat)) => {
+            Ok((http, checks, cost_reports, admin, heartbeat, _)) => {
                 heartbeat?;
                 http?;
                 checks?;

@@ -56,10 +56,11 @@ pub struct Config {
     /// while every instance is upgraded in turn (see [`Config::ignored_sections`]).
     #[serde(default)]
     prices: Option<serde::de::IgnoredAny>,
-    /// Removed: the realtime relay could only be charged from the companion's own prices, which
-    /// are gone. Accepted and ignored for one release, like `prices`.
+    /// The legacy relay settings are ignored. Opt in to catalog pricing with `live_voice`.
     #[serde(default)]
     realtime: Option<serde::de::IgnoredAny>,
+    /// Optional live voice relay using the database price catalog.
+    pub live_voice: Option<crate::realtime::Settings>,
     /// Comparing the recorded usage counts with agentgateway's request and token counters (see
     /// [`crate::reconcile`]). Without it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
@@ -810,6 +811,9 @@ impl Config {
             );
         }
         self.model_routes()?;
+        if let Some(voice) = &self.live_voice {
+            voice.checked()?;
+        }
         if let Policy::Cedar(cedar) = &self.policy {
             cedar.url()?;
             if !(1..=MAX_POLICY_TIMEOUT_MS).contains(&cedar.timeout_ms) {
@@ -984,7 +988,7 @@ impl Config {
         if self.realtime.is_some() {
             ignored.push((
                 "realtime",
-                "the realtime relay is gone until agentgateway can price realtime sessions",
+                "configure live_voice to charge each response using the provider route",
             ));
         }
         ignored
