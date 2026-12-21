@@ -1,6 +1,8 @@
 # Container image for the Cedar policy service. Build from the repository root:
 #   docker build -f crates/cedar-pdp/Dockerfile -t cedar-pdp .
 
+ARG BINARY_SOURCE=binary
+
 # The builder uses Debian 13 (trixie) so the binary links against the same C library as the
 # runtime image. rust-toolchain.toml is not copied: the image already provides the pinned Rust
 # version, and the file would make rustup download development-only components.
@@ -25,9 +27,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cargo auditable build --release --locked -p cedar-pdp \
     && cp target/release/cedar-pdp /cedar-pdp
 
+# Local builds compile here. Release builds supply the binaries built on native runners
+# as a named build context, with a directory for each architecture.
+FROM scratch AS binary
+ARG TARGETARCH
+COPY --from=build /cedar-pdp /${TARGETARCH}/cedar-pdp
+
+FROM ${BINARY_SOURCE} AS executables
+
 # Minimal runtime: C runtime libraries only, no shell, running as an unprivileged user.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
-COPY --from=build /cedar-pdp /usr/local/bin/cedar-pdp
+ARG TARGETARCH
+COPY --chmod=755 --from=executables /${TARGETARCH}/cedar-pdp /usr/local/bin/cedar-pdp
 USER nonroot:nonroot
 # Mount the schema and policies here, or point these variables elsewhere. CEDAR_PDP_URL has no
 # default and must be set.

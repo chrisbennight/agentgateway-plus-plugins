@@ -11,7 +11,7 @@
 # Usage: deploy/verify-release-image.sh IMAGE@sha256:DIGEST TAG
 #   for example ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:... v0.2.0
 #
-# Needs cosign 3 or later, the GitHub CLI (signed in, or GH_TOKEN set), git, and jq. Exits 0 only
+# Needs cosign 3 or later, the GitHub CLI (signed in, or GH_TOKEN set), git, Docker Buildx, and jq. Exits 0 only
 # when every check passes. RELEASE_REPOSITORY overrides the repository, owner/name.
 set -eu
 
@@ -66,12 +66,16 @@ cosign verify "$image" \
   --certificate-oidc-issuer "$issuer" \
   --certificate-github-workflow-sha "$commit" > /dev/null
 
-# 4. The SBOM, from the same workflow, tag, and commit.
-gh attestation verify "oci://${image}" \
-  --repo "$repository" \
-  --signer-workflow "$workflow" \
-  --source-ref "refs/tags/${tag}" \
-  --source-digest "$commit" \
-  --predicate-type https://cyclonedx.org/bom > /dev/null
+# 4. Verify a separate SBOM for each platform covered by the signed index.
+"$(dirname "$0")/image-platforms.sh" "$image" allow-single > "$history/platforms"
+while read -r arch digest; do
+  echo "Verifying linux/$arch SBOM"
+  gh attestation verify "oci://${image%@*}@$digest" \
+    --repo "$repository" \
+    --signer-workflow "$workflow" \
+    --source-ref "refs/tags/${tag}" \
+    --source-digest "$commit" \
+    --predicate-type https://cyclonedx.org/bom </dev/null > /dev/null
+done < "$history/platforms"
 
-echo "verified ${image}: signed, with provenance and an SBOM, built from ${commit} on main"
+echo "verified ${image}: signed, with provenance and platform SBOMs, built from ${commit} on main"

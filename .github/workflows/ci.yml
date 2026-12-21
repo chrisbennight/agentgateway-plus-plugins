@@ -166,6 +166,22 @@ jobs:
       - run: docker pull "$(cat deploy/postgres-test.image)"
       - run: crates/companion/container-test.sh companion:ci
 
+  platforms:
+    name: Build and run both service images on ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: deploy/build-binaries.sh "${{ matrix.arch }}"
+
   examples:
     name: Example policies and images
     runs-on: ubuntu-24.04
@@ -211,7 +227,11 @@ jobs:
   compose:
     name: End-to-end tests against the Compose stack
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 120
+    env:
+      AGW_PLUS_TEST_COMPOSE_FILE: ${{ github.workspace }}/deploy/compose/published-images.yaml
+      AGW_PLUS_COMPANION_IMAGE: agw-plus-companion:local
+      AGW_PLUS_CEDAR_PDP_IMAGE: agw-plus-cedar-pdp:local
     permissions:
       contents: read
     steps:
@@ -240,7 +260,11 @@ jobs:
           cosign verify "$image" \
             --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-      # Starts from a clean state with .env.example as the only setting, starts the stack, runs
+      - name: Build both services once for the two local identity providers
+        run: |
+          docker compose --env-file .env.example build companion-1 cedar-pdp
+          docker image inspect --format '{{.Id}}' "$AGW_PLUS_COMPANION_IMAGE" "$AGW_PLUS_CEDAR_PDP_IMAGE" > "$RUNNER_TEMP/service-ids"
+      # Starts from a clean state using the release image override, starts the stack, runs
       # the first slice's end-to-end scenario, and removes everything with `docker compose down -v`. A
       # failing test prints every service's log before removing its stack. compose.yaml must name
       # the image verified above (a test in this run checks that). One test also drives the admin
@@ -261,6 +285,9 @@ jobs:
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
           --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
         timeout-minutes: 45
+      - name: Verify the same service images were used throughout
+        run: |
+          docker image inspect --format '{{.Id}}' "$AGW_PLUS_COMPANION_IMAGE" "$AGW_PLUS_CEDAR_PDP_IMAGE" | diff "$RUNNER_TEMP/service-ids" -
       # A test removes its stack itself, also when it fails, but not when the run is cancelled or
       # times out. Print the logs of any stack left behind and remove it.
       - name: Remove any stack a cancelled run left behind
