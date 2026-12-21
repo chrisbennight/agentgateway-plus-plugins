@@ -16,7 +16,7 @@ use crate::registry::{Deployment, LABEL, SEEDED};
 
 /// The deployment, with its imported model approved and given one provider route; returns the
 /// route's id.
-async fn priced_deployment() -> (Deployment, i64) {
+pub(crate) async fn priced_deployment() -> (Deployment, i64) {
     let deployment = Deployment::start().await;
     deployment.decide(0, SEEDED, "approve").await;
     let (status, route) = deployment
@@ -45,7 +45,7 @@ async fn save(deployment: &Deployment, at: usize, route: i64, price: Value) -> (
 }
 
 /// The time `seconds` from now by the database's clock, as the API writes times.
-async fn database_time_in(deployment: &Deployment, seconds: f64) -> String {
+pub(crate) async fn database_time_in(deployment: &Deployment, seconds: f64) -> String {
     let client = deployment.database.pool.get().await.expect("connection");
     client
         .query_one(
@@ -59,7 +59,7 @@ async fn database_time_in(deployment: &Deployment, seconds: f64) -> String {
 }
 
 /// The id of the price version in effect for `route` at instance `at`, now, or at `moment`.
-async fn price_in_effect(
+pub(crate) async fn price_in_effect(
     deployment: &Deployment,
     at: usize,
     route: i64,
@@ -84,7 +84,7 @@ async fn price_in_effect(
 
 /// Waits up to `within` for instance `at` to show version `id` in effect for `route`; returns
 /// when it first did.
-async fn applied_at(
+pub(crate) async fn applied_at(
     deployment: &Deployment,
     at: usize,
     route: i64,
@@ -106,7 +106,7 @@ async fn applied_at(
 
 /// The rate kinds and rates of `model`'s first price in the model list the caller gets through
 /// the gateway.
-async fn listed_rates(deployment: &Deployment, model: &str) -> Vec<(String, String)> {
+pub(crate) async fn listed_rates(deployment: &Deployment, model: &str) -> Vec<(String, String)> {
     let response = deployment
         .gateway
         .client()

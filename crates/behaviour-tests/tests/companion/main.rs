@@ -21,6 +21,7 @@ mod migrations;
 mod model_list;
 mod policy;
 mod prices;
+mod proposals;
 mod registry;
 mod role_mappings;
 mod support;

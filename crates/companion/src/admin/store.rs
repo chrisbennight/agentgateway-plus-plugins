@@ -55,6 +55,9 @@ pub enum StoreError {
     Invalid(String),
     /// The answer would be larger than the API allows.
     TooLarge(String),
+    /// The caller may not make this change, whatever their permissions: an error type and its
+    /// message.
+    Refused(&'static str, &'static str),
     /// The database failed.
     Database(crate::Error),
 }

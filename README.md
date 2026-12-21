@@ -62,8 +62,8 @@ server|general-chat|429|budget 2 is used up|
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429. The
   companion charges every request itself, from its usage counts and its own price catalog per
-  provider route, with history and scheduled changes; usage without a price is served and
-  recorded, never refused.
+  provider route, with history, scheduled changes, and price proposals that someone other than
+  the proposer approves; usage without a price is served and recorded, never refused.
 - **An audit log you can query.** Every policy decision and refusal the companion service
   makes is written to PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.

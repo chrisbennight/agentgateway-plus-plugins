@@ -78,6 +78,7 @@ macro_rules! answer {
 }
 
 pub mod prices;
+pub mod proposals;
 pub mod registry;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
@@ -417,6 +418,55 @@ pub const OPERATIONS: &[Operation] = &[
         handler: |method| on(method, prices::save_price_handler),
     },
     Operation {
+        name: "list_price_proposals",
+        method: "GET",
+        path: "/price-proposals",
+        permission: Permission::Read,
+        handler: |method| on(method, proposals::list_proposals),
+    },
+    Operation {
+        name: "propose_price",
+        method: "POST",
+        path: "/price-proposals",
+        permission: Permission::ProposePrices,
+        handler: |method| on(method, proposals::propose_handler),
+    },
+    Operation {
+        name: "show_price_proposal",
+        method: "GET",
+        path: "/price-proposals/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, proposals::show_proposal),
+    },
+    Operation {
+        name: "approve_price_proposal",
+        method: "POST",
+        path: "/price-proposals/{id}/approve",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::approve_handler),
+    },
+    Operation {
+        name: "reject_price_proposal",
+        method: "POST",
+        path: "/price-proposals/{id}/reject",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::reject_handler),
+    },
+    Operation {
+        name: "approve_price_proposals",
+        method: "POST",
+        path: "/price-proposal-approvals",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::approve_all_handler),
+    },
+    Operation {
+        name: "import_price_proposals",
+        method: "POST",
+        path: "/price-proposal-imports",
+        permission: Permission::ProposePrices,
+        handler: |method| on(method, proposals::import_handler),
+    },
+    Operation {
         name: "list_role_mappings",
         method: "GET",
         path: "/role-mappings",
@@ -702,19 +752,14 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
 fn forbidden(admin: &Admin, permission: Permission) -> Response {
     let message = match admin.role {
         AdminRole::Agent if permission.reserved_for_people() => format!(
-            "This needs the permission {}, which is never available to agents: approving MCP \
-             tool definitions, changing role mappings and changing agents' permissions stay with \
-             people.",
+            "This needs the permission {}, which is never available to agents: changing role \
+             mappings and changing agents' permissions stay with people, so no agent can widen \
+             its own access.",
             permission.name()
         ),
         AdminRole::Agent if Permission::AGENT_SETS.contains(&permission) => format!(
             "This needs the permission {}, which this agent's permission sets do not include. A \
              platform admin can grant it.",
-            permission.name()
-        ),
-        AdminRole::Agent => format!(
-            "This needs the permission {}, which is not among the permission sets agents may \
-             hold.",
             permission.name()
         ),
         _ => return refusal(Refused::Forbidden),
@@ -941,6 +986,7 @@ fn failed(failure: StoreError) -> Response {
             json_answer(StatusCode::CONFLICT, &body)
         }
         StoreError::Invalid(message) => error(StatusCode::BAD_REQUEST, "invalid", &message),
+        StoreError::Refused(kind, message) => error(StatusCode::FORBIDDEN, kind, message),
         StoreError::TooLarge(message) => {
             error(StatusCode::UNPROCESSABLE_ENTITY, "too_large", &message)
         }
@@ -1603,6 +1649,20 @@ async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
+    /// the service grants, so schema-checking clients can grant every one.
+    #[test]
+    fn the_openapi_document_offers_every_agent_permission_set() {
+        let document: Value = serde_json::from_str(OPENAPI).expect("the document is JSON");
+        let offered = &document["paths"]["/api/v1/agents/{id}"]["patch"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["permission_sets"]["items"]["enum"];
+        let granted: Vec<&str> = operations::Permission::AGENT_SETS
+            .iter()
+            .map(|permission| permission.name())
+            .collect();
+        assert_eq!(*offered, json!(granted));
+    }
 
     /// The OpenAPI document describes exactly the operations in [`OPERATIONS`], each with its
     /// name and the permission it needs, and nothing else. Every change takes an

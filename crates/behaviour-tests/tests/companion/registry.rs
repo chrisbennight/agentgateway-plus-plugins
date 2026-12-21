@@ -159,11 +159,34 @@ impl Deployment {
 
     /// An admin's access token.
     fn admin(&self) -> String {
-        let mut claims = self.issuer.standard_claims("ada");
-        claims["roles"] = json!(["gateway-admin"]);
+        self.token("ada", &["gateway-admin"], None)
+    }
+
+    /// An access token of `subject` with the role claim values `roles`, issued to the client
+    /// `client` (its `azp` claim) if given, as a client credentials grant gives an agent's.
+    pub(crate) fn token(&self, subject: &str, roles: &[&str], client: Option<&str>) -> String {
+        let mut claims = self.issuer.standard_claims(subject);
+        claims["roles"] = json!(roles);
+        if let Some(client) = client {
+            claims["azp"] = json!(client);
+        }
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token")
+    }
+
+    /// The identity provider's issuer, which names everyone it signs in: `issuer#subject`.
+    pub(crate) fn issuer(&self) -> String {
+        self.issuer.issuer()
+    }
+
+    /// The address of instance `at`'s admin interface.
+    pub(crate) fn admin_url(&self, at: usize) -> String {
+        let admin = self.instances[at]
+            .started
+            .admin
+            .expect("an admin interface");
+        format!("http://127.0.0.1:{}", admin.port())
     }
 
     /// A caller's access token for the model APIs.
@@ -184,21 +207,25 @@ impl Deployment {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let admin = self.instances[at]
-            .started
-            .admin
-            .expect("an admin interface");
+        self.api_as(at, &self.admin(), method, path, body).await
+    }
+
+    /// Like [`Deployment::api`], with `token`.
+    pub(crate) async fn api_as(
+        &self,
+        at: usize,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let method = reqwest::Method::from_bytes(method.as_bytes()).expect("a method");
         let mut request = reqwest::Client::new()
             .request(
                 method,
-                format!(
-                    "http://127.0.0.1:{}{}{path}",
-                    admin.port(),
-                    companion::admin::API
-                ),
+                format!("{}{}{path}", self.admin_url(at), companion::admin::API),
             )
-            .bearer_auth(self.admin());
+            .bearer_auth(token);
         if let Some(body) = body {
             request = request.json(&body);
         }

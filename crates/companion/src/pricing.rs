@@ -407,6 +407,8 @@ mod tests {
             saved_at: String::new(),
             set_by: "ada".to_owned(),
             set_by_kind: "person".to_owned(),
+            approved_by: None,
+            proposal_id: None,
             source: json!({"kind": "person"}),
             rates,
         }

@@ -43,7 +43,8 @@ pub fn version_columns() -> String {
                        'kind', p.rate_kind, 'unit', k.unit, 'condition', p.condition,
                        'rate', p.rate::text) ORDER BY p.rate_kind, p.condition::text)
                    FROM price_rates p JOIN rate_kinds k ON k.name = p.rate_kind
-                   WHERE p.version_id = v.id), '[]')::text"
+                   WHERE p.version_id = v.id), '[]')::text,
+         v.approved_by, v.proposal_id"
     )
 }
 
@@ -79,6 +80,10 @@ pub struct Version {
     /// Where the price came from: kind, address, when read, evidence digest.
     pub source: Value,
     pub rates: Vec<Rate>,
+    /// Who approved it (`issuer#subject`), when it was saved by approving a proposal.
+    pub approved_by: Option<String>,
+    /// The proposal it was saved from, if any.
+    pub proposal_id: Option<i64>,
 }
 
 /// Where a version stands at a moment.
@@ -129,6 +134,8 @@ impl Version {
                 "evidence_sha256": row.try_get::<_, Option<String>>(13)?,
             }),
             rates,
+            approved_by: row.try_get(15)?,
+            proposal_id: row.try_get(16)?,
         })
     }
 
@@ -146,6 +153,8 @@ impl Version {
             "set_by_kind": self.set_by_kind,
             "source": self.source,
             "rates": self.rates_json(),
+            "approved_by": self.approved_by,
+            "proposal_id": self.proposal_id,
             "standing": standing.name(),
         })
     }
@@ -424,6 +433,8 @@ mod tests {
                     rate: "1.00".to_owned(),
                 })
                 .collect(),
+            approved_by: None,
+            proposal_id: None,
         }
     }
 
