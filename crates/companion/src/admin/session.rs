@@ -551,7 +551,7 @@ async fn start(state: &AdminState, return_to: String) -> Response {
         .append_pair("response_type", "code")
         .append_pair("client_id", &sign_in.settings.client_id)
         .append_pair("redirect_uri", &sign_in.settings.callback_url())
-        .append_pair("scope", "openid")
+        .append_pair("scope", &sign_in.settings.scope())
         .append_pair("state", &login_state)
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &challenge)
@@ -959,6 +959,7 @@ mod tests {
     fn changes_need_the_public_origin_and_the_csrf_token() {
         let sign_in = SignIn {
             settings: BrowserSignIn {
+                additional_scopes: Vec::new(),
                 public_url: "https://admin.example.test".to_owned(),
                 issuer: "https://id.example.test".to_owned(),
                 client_id: "dashboard".to_owned(),
