@@ -18,6 +18,8 @@
 //! - [`models`]: the model list, filtered by policy.
 //! - [`prices`] and [`pricing`]: the price catalog, and pricing a request from its usage counts.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
+//! - [`rollups`]: spending totals per hour, day, week and month, and how long spending data is
+//!   kept.
 //! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
@@ -44,6 +46,7 @@ pub mod prices;
 pub mod pricing;
 pub mod reconcile;
 pub mod revisions;
+pub mod rollups;
 pub mod server;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is

@@ -171,13 +171,15 @@ pub const BUDGET_READ: &str = concat!(
 );
 
 /// The admin interface's budget list: the budgets of owner kind `$1` (all kinds when empty) and
-/// owner `$2` (all owners when empty), with id above `$3`, at most `$9` of them, by id; each with
-/// its usage row for the current period (see `budgets_with_usage`).
+/// owner `$2` (all owners when empty), only of the teams `$10` when given, with id above `$3`, at
+/// most `$9` of them, by id; each with its usage row for the current period (see
+/// `budgets_with_usage`).
 pub const BUDGET_LIST: &str = concat!(
     budgets_with_usage!(),
     "
  WHERE ($1::text IS NULL OR b.owner_kind = $1::text)
    AND ($2::text IS NULL OR b.owner_id = $2::text)
+   AND ($10::text[] IS NULL OR (b.owner_kind = 'team' AND b.owner_id = ANY($10::text[])))
    AND b.id > $3::bigint
  ORDER BY b.id
  LIMIT $9::bigint"
@@ -468,20 +470,29 @@ pub const CHARGE_READ: &str = "SELECT i.request_id,
 
 /// Inserts the charges `$1` (request ids) with costs `$2`, routes `$3`, price versions `$4`,
 /// served models `$5` and counts `$6` (JSON text), each started when its gateway check allowed
-/// it, unless already there; returns the request ids inserted now.
-const CHARGE_INSERT: &str =
-    "INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
-                          price_version_id, served_model, counts)
-     SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id, t.version_id,
-            t.served_model, t.counts::jsonb
-     FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[])
-          AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
-     JOIN audit_log a
-       ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
-     -- Overlapping batches insert in the same order, so they cannot deadlock.
-     ORDER BY t.request_id
-     ON CONFLICT (request_id) DO NOTHING
-     RETURNING request_id";
+/// it and counted toward the user, team, organization, model and group that check recorded,
+/// unless already there; queues each charge inserted now for the roll-ups (see
+/// [`crate::rollups`]); returns the request ids inserted now.
+const CHARGE_INSERT: &str = "WITH inserted AS (
+         INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
+                              price_version_id, served_model, counts, user_id, team_id, org_id,
+                              model, model_group)
+         SELECT t.request_id, t.cost_nanos, a.recorded_at, 'price_list', t.route_id,
+                t.version_id, t.served_model, t.counts::jsonb, a.user_id, a.team_id, a.org_id,
+                a.model, a.model_group
+         FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[],
+                     $6::text[])
+              AS t(request_id, cost_nanos, route_id, version_id, served_model, counts)
+         JOIN audit_log a
+           ON a.request_id = t.request_id AND a.point = 'gateway' AND a.allowed
+         -- Overlapping batches insert in the same order, so they cannot deadlock.
+         ORDER BY t.request_id
+         ON CONFLICT (request_id) DO NOTHING
+         RETURNING request_id
+     ), queued AS (
+         INSERT INTO rollup_queue (request_id) SELECT request_id FROM inserted
+     )
+     SELECT request_id FROM inserted";
 
 /// A request read by [`CHARGE_READ`] and priced, not charged yet.
 struct Pending<'a> {

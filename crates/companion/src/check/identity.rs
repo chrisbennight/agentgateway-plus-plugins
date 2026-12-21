@@ -26,7 +26,7 @@
 //! claim value listed in the role mappings (see [`crate::admin::roles`]) for the token's issuer
 //! grants one, so by default no token does, and an API key never does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -294,11 +294,25 @@ impl IdentityStage for SignInRule {
     }
 }
 
-/// Which role in the admin interface a verified token grants, from the role mappings.
+/// Which roles in the admin interface a verified token grants, from the role mappings.
 #[derive(Clone, Debug, Default)]
 pub struct AdminAccess {
     allowed: Vec<AdminClaim>,
 }
+
+/// The roles a verified token holds, and the teams its team lead mappings name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    /// Every role granted, in the order of [`AdminRole::ALL`], without repeats.
+    pub roles: Vec<AdminRole>,
+    /// The teams whose data the team lead role reads: those its mappings name, and the values of
+    /// the claims they name. Empty without the team lead role.
+    pub teams: BTreeSet<String>,
+}
+
+/// The most teams one person's team lead mappings may name, through their claims; more are left
+/// out.
+pub const MAX_TEAMS: usize = 1_000;
 
 impl AdminAccess {
     pub fn new(settings: &SignIn) -> Self {
@@ -310,31 +324,65 @@ impl AdminAccess {
         Self { allowed }
     }
 
-    /// The role listed claim values grant to a token with these verified `claims`: the entry's
+    /// Every role listed claim values grant to a token with these verified `claims`: an entry's
     /// issuer must equal the token's `iss`, and its claim must hold the entry's value as its text
-    /// or as one entry of its list. A token any matching entry marks as an agent's is an agent,
-    /// whatever else matches, so a mapping meant for people never widens an agent's reach.
-    /// Otherwise the highest role matched. `None` when no entry matches.
-    pub fn role_of(&self, claims: &Map<String, Value>) -> Option<AdminRole> {
+    /// or as one entry of its list. A token any matching entry marks as an agent's is an agent
+    /// and nothing else, so a mapping meant for people never widens an agent's reach. `None` when
+    /// no entry matches.
+    pub fn access_of(&self, claims: &Map<String, Value>) -> Option<Access> {
         let issuer = text(claims, "iss")?;
-        let matched: Vec<AdminRole> = self
+        let matched: Vec<&AdminClaim> = self
             .allowed
             .iter()
             .filter(|entry| entry.issuer == issuer)
-            .filter(|entry| match claims.get(&entry.claim) {
-                Some(Value::String(value)) => *value == entry.value,
-                Some(Value::Array(values)) => values
-                    .iter()
-                    .any(|value| value.as_str() == Some(entry.value.as_str())),
-                _ => false,
-            })
-            .map(|entry| entry.role)
+            .filter(|entry| values(claims, &entry.claim).any(|value| value == entry.value))
             .collect();
-        if matched.contains(&AdminRole::Agent) {
-            return Some(AdminRole::Agent);
+        if matched.is_empty() {
+            return None;
         }
-        matched.into_iter().max()
+        if matched.iter().any(|entry| entry.role == AdminRole::Agent) {
+            return Some(Access {
+                roles: vec![AdminRole::Agent],
+                teams: BTreeSet::new(),
+            });
+        }
+        let mut teams = BTreeSet::new();
+        for entry in matched
+            .iter()
+            .filter(|entry| entry.role == AdminRole::TeamLead)
+        {
+            let named = entry.teams.iter().flatten().map(String::as_str);
+            let claimed = entry
+                .team_claim
+                .iter()
+                .flat_map(|claim| values(claims, claim))
+                .filter(|team| team.len() <= MAX_IDENTITY_BYTES && !team.contains('\0'));
+            for team in named.chain(claimed) {
+                if teams.len() < MAX_TEAMS {
+                    teams.insert(team.to_owned());
+                }
+            }
+        }
+        let roles = AdminRole::ALL
+            .into_iter()
+            .filter(|role| matched.iter().any(|entry| entry.role == *role))
+            .collect();
+        Some(Access { roles, teams })
     }
+}
+
+/// The text values of claim `name`: its text, or each text entry of its list; nothing for any
+/// other kind of value, and no empty text.
+fn values<'a>(claims: &'a Map<String, Value>, name: &str) -> impl Iterator<Item = &'a str> {
+    let listed: &[Value] = match claims.get(name) {
+        Some(Value::Array(items)) => items,
+        Some(value @ Value::String(_)) => std::slice::from_ref(value),
+        _ => &[],
+    };
+    listed
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|value| !value.is_empty())
 }
 
 fn refused(reason: &str) -> Identified {
@@ -661,11 +709,8 @@ mod tests {
     }
 
     fn admin_access() -> AdminAccess {
-        let entry = |issuer: &str, claim: &str, value: &str, role| AdminClaim {
-            issuer: issuer.to_owned(),
-            claim: claim.to_owned(),
-            value: value.to_owned(),
-            role,
+        let entry = |issuer: &str, claim: &str, value: &str, role| {
+            AdminClaim::new(issuer, claim, value, role)
         };
         AdminAccess::new(&SignIn {
             admin_claims: vec![
@@ -673,43 +718,73 @@ mod tests {
                 entry("https://issuer", "groups", "auditors", AdminRole::Viewer),
                 entry("https://other", "roles", "everything", AdminRole::Admin),
                 entry("https://issuer", "roles", "gateway-agent", AdminRole::Agent),
+                AdminClaim {
+                    teams: Some(vec!["blue".to_owned(), "green".to_owned()]),
+                    ..entry("https://issuer", "roles", "leads", AdminRole::TeamLead)
+                },
+                AdminClaim {
+                    team_claim: Some("team".to_owned()),
+                    ..entry(
+                        "https://issuer",
+                        "roles",
+                        "own-team-lead",
+                        AdminRole::TeamLead,
+                    )
+                },
+                entry(
+                    "https://issuer",
+                    "roles",
+                    "finance",
+                    AdminRole::FinanceViewer,
+                ),
+                entry("https://issuer", "roles", "dev", AdminRole::Developer),
             ],
             ..SignIn::default()
         })
     }
 
+    fn access(claims: Value) -> Option<Access> {
+        match claims {
+            Value::Object(claims) => admin_access().access_of(&claims),
+            _ => panic!("an object"),
+        }
+    }
+
+    fn roles(claims: Value) -> Option<Vec<AdminRole>> {
+        access(claims).map(|access| access.roles)
+    }
+
     #[test]
     fn only_a_listed_claim_value_from_its_issuer_grants_an_admin_role() {
-        let role = |claims: Value| match claims {
-            Value::Object(claims) => admin_access().role_of(&claims),
-            _ => panic!("an object"),
-        };
         assert_eq!(
-            role(json!({"iss": "https://issuer", "roles": ["analyst", "gateway-admin"]})),
-            Some(AdminRole::Admin)
+            roles(json!({"iss": "https://issuer", "roles": ["analyst", "gateway-admin"]})),
+            Some(vec![AdminRole::Admin])
         );
         assert_eq!(
-            role(json!({"iss": "https://issuer", "roles": "gateway-admin"})),
-            Some(AdminRole::Admin)
+            roles(json!({"iss": "https://issuer", "roles": "gateway-admin"})),
+            Some(vec![AdminRole::Admin])
         );
         assert_eq!(
-            role(json!({"iss": "https://issuer", "groups": ["auditors"]})),
-            Some(AdminRole::Viewer)
+            roles(json!({"iss": "https://issuer", "groups": ["auditors"]})),
+            Some(vec![AdminRole::Viewer])
         );
-        // Both: the higher role.
+        // Both: every role granted.
         assert_eq!(
-            role(json!({"iss": "https://issuer", "groups": "auditors",
-                        "roles": ["gateway-admin"]})),
-            Some(AdminRole::Admin)
+            roles(json!({"iss": "https://issuer", "groups": "auditors",
+                         "roles": ["gateway-admin"]})),
+            Some(vec![AdminRole::Admin, AdminRole::Viewer])
         );
         // A token marked as an agent's is an agent, even when a mapping for people matches too.
         assert_eq!(
-            role(json!({"iss": "https://issuer", "roles": ["gateway-agent"]})),
-            Some(AdminRole::Agent)
+            roles(json!({"iss": "https://issuer", "roles": ["gateway-agent"]})),
+            Some(vec![AdminRole::Agent])
         );
         assert_eq!(
-            role(json!({"iss": "https://issuer", "roles": ["gateway-admin", "gateway-agent"]})),
-            Some(AdminRole::Agent)
+            roles(
+                json!({"iss": "https://issuer", "roles": ["gateway-admin", "gateway-agent",
+                                                            "leads"]})
+            ),
+            Some(vec![AdminRole::Agent])
         );
         for none in [
             // Another issuer's value, or the value under another claim.
@@ -722,14 +797,60 @@ mod tests {
             json!({"iss": "https://issuer", "roles": [{"gateway-admin": true}]}),
             json!({"iss": "https://issuer", "roles": {"gateway-admin": "gateway-admin"}}),
         ] {
-            assert_eq!(role(none.clone()), None, "{none}");
+            assert_eq!(roles(none.clone()), None, "{none}");
         }
         // With nothing listed, which is the default, no token has any role.
         let claims = json!({"iss": "https://issuer", "roles": ["gateway-admin"]});
         let Value::Object(claims) = claims else {
             panic!("an object")
         };
-        assert_eq!(AdminAccess::default().role_of(&claims), None);
+        assert_eq!(AdminAccess::default().access_of(&claims), None);
+    }
+
+    #[test]
+    fn every_role_is_granted_and_team_leads_get_the_named_and_claimed_teams() {
+        let teams = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(
+            access(json!({"iss": "https://issuer", "roles": ["leads", "finance", "dev"]})),
+            Some(Access {
+                roles: vec![
+                    AdminRole::FinanceViewer,
+                    AdminRole::TeamLead,
+                    AdminRole::Developer
+                ],
+                teams: teams(&["blue", "green"]),
+            })
+        );
+        // Teams from the person's own claim, added to the named ones; values that are not text
+        // are left out.
+        assert_eq!(
+            access(
+                json!({"iss": "https://issuer", "roles": ["leads", "own-team-lead"],
+                          "team": ["red", 7, "", "blue"]})
+            ),
+            Some(Access {
+                roles: vec![AdminRole::TeamLead],
+                teams: teams(&["blue", "green", "red"]),
+            })
+        );
+        // A team lead whose claim holds no team reads no team.
+        assert_eq!(
+            access(json!({"iss": "https://issuer", "roles": "own-team-lead"})),
+            Some(Access {
+                roles: vec![AdminRole::TeamLead],
+                teams: BTreeSet::new(),
+            })
+        );
+        // Teams belong only to the team lead role.
+        assert_eq!(
+            access(json!({"iss": "https://issuer", "roles": ["dev"], "team": "red"})),
+            Some(Access {
+                roles: vec![AdminRole::Developer],
+                teams: BTreeSet::new(),
+            })
+        );
     }
 
     #[test]

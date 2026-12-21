@@ -340,6 +340,19 @@ pub async fn start_with_indexes(
         }
         watcher.poll().await?;
         tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
+        // The roll-up and retention jobs have connections of their own, so neither can take
+        // those the checks or the charges need.
+        let jobs_pool = crate::db::pool(config.database_connection()?, 2)?;
+        tokio::spawn(crate::rollups::keep_rolling_up(
+            jobs_pool.clone(),
+            budgets.zone.clone(),
+            stopped(stop.clone()),
+        ));
+        tokio::spawn(crate::rollups::keep_applying_retention(
+            jobs_pool,
+            config.retention,
+            stopped(stop.clone()),
+        ));
         if let Some(settings) = reconciliation {
             let reconciler =
                 crate::reconcile::Reconciler::new(charge_pool.clone(), settings, metrics.clone())?;

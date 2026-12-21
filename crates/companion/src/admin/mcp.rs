@@ -434,7 +434,7 @@ fn initialized(params: &Value) -> Value {
 fn listed(admin: &Admin) -> Vec<Value> {
     tools()
         .iter()
-        .filter(|tool| admin.permits(tool.operation.permission))
+        .filter(|tool| admin.scope_for(tool.operation).is_some())
         .map(|tool| tool.definition.clone())
         .collect()
 }
@@ -495,6 +495,12 @@ async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Val
         Err(never) => match never {},
     };
     let status = response.status();
+    // A CSV export is returned as the text it is, not as JSON.
+    let csv = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/csv"));
     let Ok(body) = axum::body::to_bytes(response.into_body(), MAX_ANSWER_BYTES).await else {
         let recorded = record(&state.admin, &call, admin, status, Some("answer_too_large")).await;
         if let Err(error) = recorded {
@@ -506,6 +512,18 @@ async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Val
             "the operation's answer is too large to return; ask for a smaller page",
         );
     };
+    if csv && status.is_success() {
+        if let Err(error) = record(&state.admin, &call, admin, status, None).await {
+            return unrecorded(id, &error);
+        }
+        return success(
+            id,
+            json!({
+                "content": [{"type": "text", "text": String::from_utf8_lossy(&body)}],
+                "isError": false,
+            }),
+        );
+    }
     let answered: Value = if body.is_empty() {
         json!({})
     } else {
@@ -899,14 +917,31 @@ mod tests {
                 .map(|tool| tool["name"].as_str().expect("name").to_owned())
                 .collect()
         };
-        let admin = |role, granted: &[Permission]| Admin {
-            id: "https://issuer#x".to_owned(),
-            role,
-            granted: granted.to_vec(),
+        let admin = |role, granted: &[Permission]| match role {
+            AdminRole::Agent => Admin::agent("https://issuer#x".to_owned(), granted.to_vec()),
+            role => Admin::person(
+                "https://issuer#x".to_owned(),
+                vec![role],
+                ["blue".to_owned()].into(),
+            ),
         };
         assert_eq!(names(&admin(AdminRole::Admin, &[])).len(), OPERATIONS.len());
         let reader = names(&admin(AdminRole::Agent, &[Permission::Read]));
         let viewer = names(&admin(AdminRole::Viewer, &[]));
+        // A team lead sees only the team scoped reads and its own usage.
+        let lead = names(&admin(AdminRole::TeamLead, &[]));
+        for name in &lead {
+            let operation = OPERATIONS
+                .iter()
+                .find(|operation| operation.name == name)
+                .expect("an operation");
+            assert!(
+                operation.team_scoped || operation.permission == Permission::ReadOwnUsage,
+                "{name}"
+            );
+        }
+        assert!(lead.iter().any(|name| name == "show_spending"));
+        assert!(!lead.iter().any(|name| name == "list_prices"));
         let access = ["list_role_mappings", "list_agents"];
         assert!(
             access

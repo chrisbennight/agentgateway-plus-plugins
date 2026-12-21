@@ -237,14 +237,16 @@ fn budget_json(state: &BudgetState, version: i64, zone: &Zone) -> Value {
     value
 }
 
-/// Budgets with their spending, by id: of owner kind `kind` and owner `owner` when given, with id
-/// above `after`, at most `limit`.
+/// Budgets with their spending, by id: of owner kind `kind` and owner `owner` when given, only
+/// the budgets of the teams `teams` when given, with id above `after`, at most `limit`.
+#[allow(clippy::too_many_arguments)]
 pub async fn budgets(
     pool: &Pool,
     zone: &Zone,
     now: i64,
     kind: Option<OwnerKind>,
     owner: Option<&str>,
+    teams: Option<&[String]>,
     after: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
@@ -263,6 +265,7 @@ pub async fn budgets(
                 &week,
                 &month,
                 &limit,
+                &teams,
             ],
         )
         .await?;
@@ -276,7 +279,7 @@ pub async fn budgets(
 
 /// One budget with its spending.
 pub async fn budget(pool: &Pool, zone: &Zone, now: i64, id: i64) -> Result<Value> {
-    let found = budgets(pool, zone, now, None, None, id.saturating_sub(1), 1).await?;
+    let found = budgets(pool, zone, now, None, None, None, id.saturating_sub(1), 1).await?;
     found
         .into_iter()
         .find(|budget| budget["id"] == id)
@@ -888,6 +891,7 @@ pub async fn record(
         now,
         Some(records.owner_kind()),
         Some(id),
+        None,
         0,
         MAX_PAGE,
     )
@@ -1003,7 +1007,8 @@ pub async fn decisions_of_request(pool: &Pool, request_id: &str) -> Result<Vec<V
 }
 
 /// Page by the first record of each request. A tool list has one record per tool and
-/// no gateway check, so only the first tool counts towards the page size.
+/// no gateway check, so only the first tool counts towards the page size. Only records of the
+/// teams `$4` count when it is not null.
 fn latest_requests_of(caller: &Caller) -> (String, &str) {
     let (column, id) = match caller {
         Caller::User(id) => ("user_id", id),
@@ -1012,6 +1017,7 @@ fn latest_requests_of(caller: &Caller) -> (String, &str) {
     let statement = format!(
         "SELECT a.id, a.request_id FROM audit_log a
          WHERE a.{column} = $1 AND a.id < $2
+           AND ($4::text[] IS NULL OR a.team_id = ANY($4::text[]))
            AND a.point IN ('gateway', 'mcp', 'mcp_list')
            AND (a.point <> 'mcp_list' OR NOT EXISTS (
                SELECT 1 FROM audit_log earlier
@@ -1023,10 +1029,12 @@ fn latest_requests_of(caller: &Caller) -> (String, &str) {
 }
 
 /// Every decision of a caller's latest `limit` requests whose first record has an id below
-/// `before`, newest request first, each request's decisions oldest first.
+/// `before`, newest request first, each request's decisions oldest first; only requests of the
+/// teams `teams` when given.
 pub async fn decisions_of_caller(
     pool: &Pool,
     caller: &Caller,
+    teams: Option<&[String]>,
     before: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
@@ -1041,17 +1049,19 @@ pub async fn decisions_of_caller(
                    ON a.id = l.id OR (l.request_id IS NOT NULL AND a.request_id = l.request_id)
                  ORDER BY l.id DESC, a.id"
             ),
-            &[&id, &before, &limit],
+            &[&id, &before, &limit, &teams],
         )
         .await?;
     rows.iter().map(decision_json).collect()
 }
 
-/// A caller's latest requests, newest first. Each model request starts with a gateway
-/// check. MCP decisions stand alone. Hiding a model or tool leaves the list status at 200.
+/// A caller's latest requests, newest first; only requests of the teams `teams` when given. Each
+/// model request starts with a gateway check. MCP decisions stand alone. Hiding a model or tool
+/// leaves the list status at 200.
 pub async fn requests_of_caller(
     pool: &Pool,
     caller: &Caller,
+    teams: Option<&[String]>,
     before: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
@@ -1085,7 +1095,7 @@ pub async fn requests_of_caller(
                  ) c ON true
                  ORDER BY g.id DESC"
             ),
-            &[&id, &before, &limit],
+            &[&id, &before, &limit, &teams],
         )
         .await?;
     rows.iter()

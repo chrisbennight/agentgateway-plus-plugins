@@ -22,7 +22,6 @@ use tokio_postgres::Transaction;
 use super::auth::{Admin, Verified};
 use super::operations::Permission;
 use super::store::{Actor, StoreError};
-use crate::config::AdminRole;
 
 /// The longest display name kept, in characters.
 const MAX_DISPLAY_NAME_CHARACTERS: usize = 200;
@@ -76,11 +75,7 @@ pub async fn sign_in(
         )
         .await?;
     let sets: Vec<String> = row.try_get(0)?;
-    Ok(Admin {
-        id: verified.id,
-        role: AdminRole::Agent,
-        granted: granted(&sets),
-    })
+    Ok(Admin::agent(verified.id, granted(&sets)))
 }
 
 /// The permissions the permission sets `names` grant. Only the agent permission sets grant
@@ -252,10 +247,9 @@ mod tests {
 
     #[test]
     fn data_grants_known_permissions_but_never_the_reserved_ones() {
-        let agent = Admin {
-            id: "https://issuer#agent".to_owned(),
-            role: AdminRole::Agent,
-            granted: granted(&names(&[
+        let agent = Admin::agent(
+            "https://issuer#agent".to_owned(),
+            granted(&names(&[
                 "read",
                 "manage_budgets",
                 "review_tool_definitions",
@@ -263,12 +257,13 @@ mod tests {
                 "manage_agents",
                 "from_a_newer_release",
             ])),
-        };
+        );
         for permission in Permission::ALL {
+            // Reading everything includes the narrower reads.
             let expected = matches!(
                 permission,
                 Permission::Read | Permission::ManageBudgets | Permission::ReviewToolDefinitions
-            );
+            ) || permission.included_in_read();
             assert_eq!(agent.permits(permission), expected, "{permission:?}");
         }
     }

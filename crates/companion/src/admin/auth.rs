@@ -33,7 +33,7 @@
 //! Tokens are never logged or stored; only the admin's `issuer#user` is recorded with each
 //! change.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,9 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
-use super::operations::Permission;
+use super::operations::{Grant, Permission, Scope};
 use super::roles::RoleMappings;
-use crate::check::identity::{Api, MAX_IDENTITY_BYTES, SignInRule};
+use crate::check::identity::{Access, Api, MAX_IDENTITY_BYTES, SignInRule};
 use crate::config::{AdminIssuer, AdminRole, Config};
 
 /// Clock difference allowed when checking `exp` and `nbf`.
@@ -79,32 +79,91 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 pub struct Admin {
     /// `issuer#user`, as recorded with each change.
     pub id: String,
-    pub role: AdminRole,
+    /// Every role the role mappings grant, in the order of [`AdminRole::ALL`]. An agent holds
+    /// the agent role alone.
+    pub roles: Vec<AdminRole>,
+    /// The teams the team lead role reads; empty without it.
+    pub teams: BTreeSet<String>,
     /// For an agent, the permissions its data grants it now (see [`super::agents`]); empty for a
     /// person.
     pub granted: Vec<Permission>,
 }
 
 impl Admin {
-    /// Whether this admin or agent holds `permission`. An agent holds what its data grants among
-    /// the agent permission sets, and never an action reserved for people, whatever the data
-    /// says.
+    /// A person holding `roles`, with the team lead role over `teams`.
+    pub fn person(id: String, roles: Vec<AdminRole>, teams: BTreeSet<String>) -> Self {
+        Self {
+            id,
+            roles,
+            teams,
+            granted: Vec::new(),
+        }
+    }
+
+    /// An agent holding the permission sets `granted`.
+    pub fn agent(id: String, granted: Vec<Permission>) -> Self {
+        Self {
+            id,
+            roles: vec![AdminRole::Agent],
+            teams: BTreeSet::new(),
+            granted,
+        }
+    }
+
+    /// Whether this is an agent.
+    pub fn is_agent(&self) -> bool {
+        self.roles.contains(&AdminRole::Agent)
+    }
+
+    /// The role shown first: the widest the person holds.
+    pub fn main_role(&self) -> Option<AdminRole> {
+        self.roles.first().copied()
+    }
+
+    /// Where this admin or agent holds `permission`, if anywhere: the widest scope any of its
+    /// roles grants it at (see [`super::operations`]). An agent holds what its data grants among
+    /// the agent permission sets, with [`Permission::Read`] including the narrower reads, over
+    /// everything; and never an action reserved for people, whatever the data says.
+    pub fn scope(&self, permission: Permission) -> Option<Scope> {
+        if self.is_agent() {
+            let held = !permission.reserved_for_people()
+                && Permission::AGENT_SETS.contains(&permission)
+                && (self.granted.contains(&permission)
+                    || (permission.included_in_read() && self.granted.contains(&Permission::Read)));
+            return held.then_some(Scope::All);
+        }
+        self.roles
+            .iter()
+            .filter_map(|role| role.grants(permission))
+            .map(|grant| match grant {
+                Grant::All => Scope::All,
+                Grant::Teams => Scope::Teams(self.teams.clone()),
+            })
+            .reduce(Scope::widest)
+    }
+
+    /// Whether this admin or agent holds `permission` over everything.
     pub fn permits(&self, permission: Permission) -> bool {
-        match self.role {
-            AdminRole::Agent => {
-                !permission.reserved_for_people()
-                    && Permission::AGENT_SETS.contains(&permission)
-                    && self.granted.contains(&permission)
-            }
-            role => role.permits(permission),
+        self.scope(permission) == Some(Scope::All)
+    }
+
+    /// Where this admin or agent may call `operation`: where it holds the operation's
+    /// permission, if the operation applies that scope. A permission held over teams reaches only
+    /// the operations marked as team scoped.
+    pub fn scope_for(&self, operation: &super::Operation) -> Option<Scope> {
+        match self.scope(operation.permission)? {
+            Scope::All => Some(Scope::All),
+            teams @ Scope::Teams(_) if operation.team_scoped => Some(teams),
+            Scope::Teams(_) => None,
         }
     }
 
     /// What kind of actor this is, as change records say.
     pub fn kind(&self) -> super::store::ActorKind {
-        match self.role {
-            AdminRole::Agent => super::store::ActorKind::Agent,
-            _ => super::store::ActorKind::Person,
+        if self.is_agent() {
+            super::store::ActorKind::Agent
+        } else {
+            super::store::ActorKind::Person
         }
     }
 }
@@ -238,9 +297,11 @@ impl Verifier {
         Ok(Verified { claims, id })
     }
 
-    /// The role the current role mappings grant to verified `claims`, if any.
-    pub fn role_of(&self, claims: &Map<String, Value>) -> Result<Option<AdminRole>, Refused> {
-        self.roles.role_of(claims).map_err(|_| Refused::Unavailable)
+    /// The roles the current role mappings grant to verified `claims`, if any.
+    pub fn access_of(&self, claims: &Map<String, Value>) -> Result<Option<Access>, Refused> {
+        self.roles
+            .access_of(claims)
+            .map_err(|_| Refused::Unavailable)
     }
 
     /// Every issuer of `admin.issuers`, in order of name.
@@ -255,28 +316,19 @@ impl Verifier {
         self.issuers.contains_key(issuer)
     }
 
-    /// The admin `id` with verified `claims` is, if the role the current mappings grant holds
-    /// `needed`. An agent holds nothing here: its permissions are data (see
-    /// [`super::agents::sign_in`]).
-    pub fn admin_with(
-        &self,
-        id: String,
-        claims: &Map<String, Value>,
-        needed: Permission,
-    ) -> Result<Admin, Refused> {
-        let role = self
+    /// The person `id` with verified `claims` is, with every role the current mappings grant;
+    /// refused when none matches. An agent's token is refused here: its permissions are data
+    /// (see [`super::agents::sign_in`]), and browser sessions are for people.
+    pub fn person(&self, id: String, claims: &Map<String, Value>) -> Result<Admin, Refused> {
+        let access = self
             .roles
-            .role_of(claims)
+            .access_of(claims)
             .map_err(|_| Refused::Unavailable)?
             .ok_or(Refused::Forbidden)?;
-        if !role.permits(needed) {
+        if access.roles.contains(&AdminRole::Agent) {
             return Err(Refused::Forbidden);
         }
-        Ok(Admin {
-            id,
-            role,
-            granted: Vec::new(),
-        })
+        Ok(Admin::person(id, access.roles, access.teams))
     }
 
     /// Verifies an ID token from browser sign-in: issued by `issuer`, for the client

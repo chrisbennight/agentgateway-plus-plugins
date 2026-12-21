@@ -47,11 +47,12 @@ use tokio_postgres::Transaction;
 
 use crate::config::{AdminRole, BudgetEntry};
 use crate::http::Readiness;
+use crate::ledger::OwnerKind;
 use crate::period::Zone;
 use auth::{Admin, Refused, Verifier};
 use idempotency::{Claim, RequestKey};
 use mcp::Delegated;
-use operations::Permission;
+use operations::{Permission, Scope};
 use store::{Actor, Caller, Interface, LimitChange, Records, StoreError};
 
 /// Where the API is.
@@ -80,6 +81,7 @@ macro_rules! answer {
 pub mod prices;
 pub mod proposals;
 pub mod registry;
+pub mod spending;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
 /// [`API`] in OpenAPI's form, the permission it needs, and its handler.
@@ -88,6 +90,10 @@ pub struct Operation {
     pub method: &'static str,
     pub path: &'static str,
     pub permission: Permission,
+    /// Whether the handler applies a team scope: a permission held over a team lead's teams
+    /// reaches only these operations, which read only within the scope and refuse with 403 a
+    /// request naming anything outside it (see [`operations::Scope`]).
+    pub team_scoped: bool,
     /// The handler, answering requests of the given method.
     handler: fn(MethodFilter) -> MethodRouter<AdminState>,
 }
@@ -99,7 +105,8 @@ pub const OPERATIONS: &[Operation] = &[
         name: "show_me",
         method: "GET",
         path: "/me",
-        permission: Permission::Read,
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
         handler: |method| on(method, me),
     },
     Operation {
@@ -107,6 +114,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/overview",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, overview),
     },
     Operation {
@@ -114,6 +122,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/users",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, list_users),
     },
     Operation {
@@ -121,6 +130,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/users/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, show_user),
     },
     Operation {
@@ -128,6 +138,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/users/{id}/block",
         permission: Permission::BlockCallers,
+        team_scoped: false,
         handler: |method| on(method, block_user),
     },
     Operation {
@@ -135,6 +146,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/users/{id}/unblock",
         permission: Permission::BlockCallers,
+        team_scoped: false,
         handler: |method| on(method, unblock_user),
     },
     Operation {
@@ -142,6 +154,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/teams",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, list_teams),
     },
     Operation {
@@ -149,6 +162,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/teams/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, show_team),
     },
     Operation {
@@ -156,6 +170,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/teams/{id}/block",
         permission: Permission::BlockCallers,
+        team_scoped: false,
         handler: |method| on(method, block_team),
     },
     Operation {
@@ -163,6 +178,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/teams/{id}/unblock",
         permission: Permission::BlockCallers,
+        team_scoped: false,
         handler: |method| on(method, unblock_team),
     },
     Operation {
@@ -170,6 +186,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/organizations",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, list_organizations),
     },
     Operation {
@@ -177,6 +194,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/organizations/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, show_organization),
     },
     Operation {
@@ -184,6 +202,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/budgets",
         permission: Permission::Read,
+        team_scoped: true,
         handler: |method| on(method, list_budgets),
     },
     Operation {
@@ -191,6 +210,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/budgets",
         permission: Permission::ManageBudgets,
+        team_scoped: false,
         handler: |method| on(method, create_budget),
     },
     Operation {
@@ -198,6 +218,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/budgets/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, show_budget),
     },
     Operation {
@@ -205,6 +226,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "PATCH",
         path: "/budgets/{id}",
         permission: Permission::ManageBudgets,
+        team_scoped: false,
         handler: |method| on(method, change_budget),
     },
     Operation {
@@ -212,6 +234,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "DELETE",
         path: "/budgets/{id}",
         permission: Permission::RemoveBudgets,
+        team_scoped: false,
         handler: |method| on(method, remove_budget),
     },
     Operation {
@@ -219,6 +242,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/default-budgets",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, list_defaults),
     },
     Operation {
@@ -226,6 +250,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/default-budgets",
         permission: Permission::ManageBudgets,
+        team_scoped: false,
         handler: |method| on(method, create_default),
     },
     Operation {
@@ -233,6 +258,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "PATCH",
         path: "/default-budgets/{id}",
         permission: Permission::ManageBudgets,
+        team_scoped: false,
         handler: |method| on(method, change_default),
     },
     Operation {
@@ -240,6 +266,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "DELETE",
         path: "/default-budgets/{id}",
         permission: Permission::RemoveBudgets,
+        team_scoped: false,
         handler: |method| on(method, remove_default),
     },
     Operation {
@@ -247,6 +274,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/requests",
         permission: Permission::Read,
+        team_scoped: true,
         handler: |method| on(method, requests),
     },
     Operation {
@@ -254,6 +282,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/decisions",
         permission: Permission::Read,
+        team_scoped: true,
         handler: |method| on(method, decisions),
     },
     Operation {
@@ -261,6 +290,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/tool-reviews",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, pending_tools),
     },
     Operation {
@@ -268,6 +298,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/tool-reviews/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, tool_review),
     },
     Operation {
@@ -275,6 +306,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/tool-reviews/{id}/approve",
         permission: Permission::ReviewToolDefinitions,
+        team_scoped: false,
         handler: |method| on(method, approve_tool),
     },
     Operation {
@@ -282,6 +314,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/tool-reviews/{id}/reject",
         permission: Permission::ReviewToolDefinitions,
+        team_scoped: false,
         handler: |method| on(method, reject_tool),
     },
     Operation {
@@ -289,6 +322,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/model-groups",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, registry::list_groups),
     },
     Operation {
@@ -296,6 +330,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/model-groups",
         permission: Permission::ManageModels,
+        team_scoped: false,
         handler: |method| on(method, registry::create_group_handler),
     },
     Operation {
@@ -303,6 +338,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "PATCH",
         path: "/model-groups/{name}",
         permission: Permission::ManageModels,
+        team_scoped: false,
         handler: |method| on(method, registry::change_group_handler),
     },
     Operation {
@@ -310,6 +346,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "DELETE",
         path: "/model-groups/{name}",
         permission: Permission::RemoveModels,
+        team_scoped: false,
         handler: |method| on(method, registry::remove_group_handler),
     },
     Operation {
@@ -317,6 +354,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/models",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, registry::list_models),
     },
     Operation {
@@ -324,6 +362,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/models",
         permission: Permission::ManageModels,
+        team_scoped: false,
         handler: |method| on(method, registry::propose_model_handler),
     },
     Operation {
@@ -331,6 +370,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/models/{name}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, registry::show_model),
     },
     Operation {
@@ -338,6 +378,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "PATCH",
         path: "/models/{name}",
         permission: Permission::ManageModels,
+        team_scoped: false,
         handler: |method| on(method, registry::change_model_handler),
     },
     Operation {
@@ -345,6 +386,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/models/{name}/approve",
         permission: Permission::ApproveModels,
+        team_scoped: false,
         handler: |method| on(method, registry::approve_model),
     },
     Operation {
@@ -352,6 +394,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/models/{name}/disable",
         permission: Permission::ApproveModels,
+        team_scoped: false,
         handler: |method| on(method, registry::disable_model),
     },
     Operation {
@@ -359,6 +402,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/models/{name}/routes",
         permission: Permission::ManageModels,
+        team_scoped: false,
         handler: |method| on(method, registry::add_route_handler),
     },
     Operation {
@@ -366,6 +410,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "DELETE",
         path: "/provider-routes/{id}",
         permission: Permission::RemoveModels,
+        team_scoped: false,
         handler: |method| on(method, registry::remove_route_handler),
     },
     Operation {
@@ -373,6 +418,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/unregistered-models",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, registry::list_unregistered),
     },
     Operation {
@@ -380,34 +426,39 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/unrouted-labels",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, registry::list_unrouted),
     },
     Operation {
         name: "list_rate_kinds",
         method: "GET",
         path: "/rate-kinds",
-        permission: Permission::Read,
+        permission: Permission::ReadPrices,
+        team_scoped: false,
         handler: |method| on(method, prices::list_rate_kinds),
     },
     Operation {
         name: "list_prices",
         method: "GET",
         path: "/prices",
-        permission: Permission::Read,
+        permission: Permission::ReadPrices,
+        team_scoped: false,
         handler: |method| on(method, prices::list_prices),
     },
     Operation {
         name: "list_scheduled_prices",
         method: "GET",
         path: "/scheduled-prices",
-        permission: Permission::Read,
+        permission: Permission::ReadPrices,
+        team_scoped: false,
         handler: |method| on(method, prices::list_scheduled_prices),
     },
     Operation {
         name: "show_route_prices",
         method: "GET",
         path: "/provider-routes/{id}/prices",
-        permission: Permission::Read,
+        permission: Permission::ReadPrices,
+        team_scoped: false,
         handler: |method| on(method, prices::show_route_prices),
     },
     Operation {
@@ -415,6 +466,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/provider-routes/{id}/prices",
         permission: Permission::SetPrices,
+        team_scoped: false,
         handler: |method| on(method, prices::save_price_handler),
     },
     Operation {
@@ -422,6 +474,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/price-proposals",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, proposals::list_proposals),
     },
     Operation {
@@ -429,6 +482,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/price-proposals",
         permission: Permission::ProposePrices,
+        team_scoped: false,
         handler: |method| on(method, proposals::propose_handler),
     },
     Operation {
@@ -436,6 +490,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/price-proposals/{id}",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, proposals::show_proposal),
     },
     Operation {
@@ -443,6 +498,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/price-proposals/{id}/approve",
         permission: Permission::ApprovePrices,
+        team_scoped: false,
         handler: |method| on(method, proposals::approve_handler),
     },
     Operation {
@@ -450,6 +506,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/price-proposals/{id}/reject",
         permission: Permission::ApprovePrices,
+        team_scoped: false,
         handler: |method| on(method, proposals::reject_handler),
     },
     Operation {
@@ -457,6 +514,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/price-proposal-approvals",
         permission: Permission::ApprovePrices,
+        team_scoped: false,
         handler: |method| on(method, proposals::approve_all_handler),
     },
     Operation {
@@ -464,6 +522,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/price-proposal-imports",
         permission: Permission::ProposePrices,
+        team_scoped: false,
         handler: |method| on(method, proposals::import_handler),
     },
     Operation {
@@ -471,6 +530,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/role-mappings",
         permission: Permission::ReadAccess,
+        team_scoped: false,
         handler: |method| on(method, list_role_mappings),
     },
     Operation {
@@ -478,6 +538,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/role-mappings",
         permission: Permission::ManageRoleMappings,
+        team_scoped: false,
         handler: |method| on(method, create_role_mapping),
     },
     Operation {
@@ -485,6 +546,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "DELETE",
         path: "/role-mappings/{id}",
         permission: Permission::ManageRoleMappings,
+        team_scoped: false,
         handler: |method| on(method, remove_role_mapping),
     },
     Operation {
@@ -492,6 +554,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/agents",
         permission: Permission::ReadAccess,
+        team_scoped: false,
         handler: |method| on(method, list_agents),
     },
     Operation {
@@ -499,6 +562,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "PATCH",
         path: "/agents/{id}",
         permission: Permission::ManageAgents,
+        team_scoped: false,
         handler: |method| on(method, change_agent),
     },
     Operation {
@@ -506,6 +570,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/changes",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, changes),
     },
     Operation {
@@ -513,6 +578,7 @@ pub const OPERATIONS: &[Operation] = &[
         method: "GET",
         path: "/export",
         permission: Permission::Read,
+        team_scoped: false,
         handler: |method| on(method, export),
     },
     Operation {
@@ -520,7 +586,64 @@ pub const OPERATIONS: &[Operation] = &[
         method: "POST",
         path: "/import",
         permission: Permission::RemoveBudgets,
+        team_scoped: false,
         handler: |method| on(method, import),
+    },
+    Operation {
+        name: "show_spending",
+        method: "GET",
+        path: "/spending",
+        permission: Permission::ReadSpending,
+        team_scoped: true,
+        handler: |method| on(method, spending::spending),
+    },
+    Operation {
+        name: "export_spending",
+        method: "GET",
+        path: "/spending/export",
+        permission: Permission::ReadSpending,
+        team_scoped: true,
+        handler: |method| on(method, spending::export_spending),
+    },
+    Operation {
+        name: "list_spending_requests",
+        method: "GET",
+        path: "/spending/requests",
+        permission: Permission::ReadSpending,
+        team_scoped: true,
+        handler: |method| on(method, spending::spending_requests),
+    },
+    Operation {
+        name: "show_my_spending",
+        method: "GET",
+        path: "/my/spending",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, spending::my_spending),
+    },
+    Operation {
+        name: "export_my_spending",
+        method: "GET",
+        path: "/my/spending/export",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, spending::export_my_spending),
+    },
+    Operation {
+        name: "list_my_requests",
+        method: "GET",
+        path: "/my/requests",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, my_requests),
+    },
+    Operation {
+        name: "list_my_budgets",
+        method: "GET",
+        path: "/my/budgets",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, my_budgets),
     },
 ];
 
@@ -681,10 +804,7 @@ async fn authorize(
                  interface, with the session's CSRF token.",
             );
         }
-        match state
-            .verifier
-            .admin_with(session.admin, &session.claims, operation.permission)
-        {
+        match state.verifier.person(session.admin, &session.claims) {
             Ok(admin) => (admin, Interface::Dashboard, None),
             Err(refused) => return refusal(refused),
         }
@@ -694,9 +814,9 @@ async fn authorize(
             Err(response) => return response,
         }
     };
-    if !admin.permits(operation.permission) {
-        return forbidden(&admin, operation.permission);
-    }
+    let Some(scope) = admin.scope_for(operation) else {
+        return forbidden(&admin, operation);
+    };
     if !state.readiness.is_migrated() {
         return starting();
     }
@@ -715,6 +835,7 @@ async fn authorize(
         ..Actor::person(admin.id.clone())
     });
     request.extensions_mut().insert(admin);
+    request.extensions_mut().insert(scope);
     next.run(request).await
 }
 
@@ -728,17 +849,13 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
         .bearer(authorization)
         .await
         .map_err(refusal)?;
-    let role = state
+    let access = state
         .verifier
-        .role_of(&verified.claims)
+        .access_of(&verified.claims)
         .map_err(refusal)?
         .ok_or_else(|| refusal(Refused::Forbidden))?;
-    if role != AdminRole::Agent {
-        return Ok(Admin {
-            id: verified.id,
-            role,
-            granted: Vec::new(),
-        });
+    if !access.roles.contains(&AdminRole::Agent) {
+        return Ok(Admin::person(verified.id, access.roles, access.teams));
     }
     if !state.readiness.is_migrated() {
         return Err(starting());
@@ -748,21 +865,29 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
         .map_err(failed)
 }
 
-/// The refusal of an operation needing `permission` to `admin`, who does not hold it.
-fn forbidden(admin: &Admin, permission: Permission) -> Response {
-    let message = match admin.role {
-        AdminRole::Agent if permission.reserved_for_people() => format!(
+/// The refusal of `operation` to `admin`, who does not hold its permission, or holds it only over
+/// teams and the operation is not team scoped.
+fn forbidden(admin: &Admin, operation: &Operation) -> Response {
+    let permission = operation.permission;
+    let agent = admin.is_agent();
+    let message = match () {
+        () if agent && permission.reserved_for_people() => format!(
             "This needs the permission {}, which is never available to agents: changing role \
              mappings and changing agents' permissions stay with people, so no agent can widen \
              its own access.",
             permission.name()
         ),
-        AdminRole::Agent if Permission::AGENT_SETS.contains(&permission) => format!(
+        () if agent && Permission::AGENT_SETS.contains(&permission) => format!(
             "This needs the permission {}, which this agent's permission sets do not include. A \
              platform admin can grant it.",
             permission.name()
         ),
-        _ => return refusal(Refused::Forbidden),
+        () if !agent && admin.scope(permission).is_some() => format!(
+            "Your roles grant the permission {} only for your teams, and this operation is not \
+             limited to teams.",
+            permission.name()
+        ),
+        () => return refusal(Refused::Forbidden),
     };
     error(StatusCode::FORBIDDEN, "forbidden", &message)
 }
@@ -1121,18 +1246,17 @@ fn id_of(text: &str) -> Result<i64, Response> {
         .map_err(|_| error(StatusCode::NOT_FOUND, "not_found", "no budget has this id"))
 }
 
-/// A role's name, as the API writes it.
-fn role_name(role: AdminRole) -> &'static str {
-    match role {
-        AdminRole::Admin => "admin",
-        AdminRole::Viewer => "viewer",
-        AdminRole::Agent => "agent",
-    }
-}
-
 async fn me(axum::Extension(admin): axum::Extension<Admin>) -> Response {
-    let mut body = json!({"admin": admin.id, "role": role_name(admin.role)});
-    if admin.role == AdminRole::Agent {
+    let roles: Vec<&str> = admin.roles.iter().map(|role| role.name()).collect();
+    let mut body = json!({
+        "admin": admin.id,
+        "role": admin.main_role().map(AdminRole::name),
+        "roles": roles,
+    });
+    if admin.roles.contains(&AdminRole::TeamLead) {
+        body["teams"] = json!(admin.teams);
+    }
+    if admin.is_agent() {
         let held: Vec<&str> = Permission::ALL
             .into_iter()
             .filter(|permission| admin.permits(*permission))
@@ -1327,7 +1451,30 @@ async fn show_organization(State(state): State<AdminState>, Path(id): Path<Strin
     show_record(&state, Records::Organizations, &id).await
 }
 
-async fn list_budgets(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+/// The refusal of a request naming something outside a team lead's teams (TL-4: a refusal, not
+/// empty data).
+fn outside_teams() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "This names something outside the teams your roles let you read.",
+    )
+}
+
+/// The teams a team scoped list is limited to: none for a scope over everything, and the
+/// scope's teams otherwise.
+fn scope_teams(scope: &Scope) -> Option<Vec<String>> {
+    match scope {
+        Scope::All => None,
+        Scope::Teams(teams) => Some(teams.iter().cloned().collect()),
+    }
+}
+
+async fn list_budgets(
+    State(state): State<AdminState>,
+    axum::Extension(scope): axum::Extension<Scope>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let parameters = answer!(query(raw, &["owner", "owner_id", "after", "limit"]));
     let kind = match parameters.get("owner") {
         None => None,
@@ -1337,9 +1484,29 @@ async fn list_budgets(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
         None => None,
         Some(id) => Some(answer!(store::checked_id(id).map_err(failed))),
     };
+    // A team lead reads the budgets of its teams: naming another kind of owner or another team
+    // is refused.
+    let teams = scope_teams(&scope);
+    if teams.is_some()
+        && (kind.is_some_and(|kind| kind != OwnerKind::Team)
+            || owner.is_some_and(|owner| !scope.covers(owner)))
+    {
+        return outside_teams();
+    }
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let after = answer!(number(&parameters, "after")).unwrap_or(0);
-    match store::budgets(&state.pool, &state.zone, now(), kind, owner, after, limit).await {
+    match store::budgets(
+        &state.pool,
+        &state.zone,
+        now(),
+        kind,
+        owner,
+        teams.as_deref(),
+        after,
+        limit,
+    )
+    .await
+    {
         Ok(items) => {
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))
@@ -1486,12 +1653,36 @@ fn caller_of(parameters: &HashMap<String, String>) -> Result<Caller, Response> {
     }
 }
 
-async fn requests(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+/// The teams a list of a caller's requests or decisions is limited to, within `scope`: a team
+/// lead names one of its teams, or a user whose requests are listed only within its teams.
+fn caller_teams(scope: &Scope, caller: &Caller) -> Result<Option<Vec<String>>, Response> {
+    match caller {
+        Caller::Team(team) if !scope.covers(team) => Err(outside_teams()),
+        _ => Ok(scope_teams(scope)),
+    }
+}
+
+async fn requests(
+    State(state): State<AdminState>,
+    axum::Extension(scope): axum::Extension<Scope>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let parameters = answer!(query(raw, &["user", "team", "before", "limit"]));
     let caller = answer!(caller_of(&parameters));
+    let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    match store::requests_of_caller(&state.pool, &caller, before, limit).await {
+    answer_requests(&state, &caller, teams.as_deref(), before, limit).await
+}
+
+async fn answer_requests(
+    state: &AdminState,
+    caller: &Caller,
+    teams: Option<&[String]>,
+    before: i64,
+    limit: i64,
+) -> Response {
+    match store::requests_of_caller(&state.pool, caller, teams, before, limit).await {
         Ok(items) => {
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))
@@ -1502,7 +1693,55 @@ async fn requests(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> R
     }
 }
 
-async fn decisions(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+/// `GET /my/requests`: the signed-in person's own latest requests, with their decisions and
+/// cost.
+async fn my_requests(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let parameters = answer!(query(raw, &["before", "limit"]));
+    let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
+    let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
+    answer_requests(&state, &Caller::User(admin.id), None, before, limit).await
+}
+
+/// `GET /my/budgets`: the budgets of the signed-in person, with their spending.
+async fn my_budgets(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let parameters = answer!(query(raw, &["after", "limit"]));
+    let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
+    let after = answer!(number(&parameters, "after")).unwrap_or(0);
+    match store::budgets(
+        &state.pool,
+        &state.zone,
+        now(),
+        Some(OwnerKind::User),
+        Some(&admin.id),
+        None,
+        after,
+        limit,
+    )
+    .await
+    {
+        Ok(items) => {
+            let next = (items.len() as i64 == limit)
+                .then(|| items.last().map(|item| item["id"].clone()))
+                .flatten();
+            ok(json!({"items": items, "next_after": next}))
+        }
+        Err(error) => failed(error),
+    }
+}
+
+async fn decisions(
+    State(state): State<AdminState>,
+    axum::Extension(scope): axum::Extension<Scope>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let parameters = answer!(query(
         raw,
         &["request_id", "user", "team", "before", "limit"]
@@ -1519,14 +1758,28 @@ async fn decisions(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> 
             return ok(json!({"items": []}));
         }
         return match store::decisions_of_request(&state.pool, request_id).await {
+            // A team lead reads a request's trail only when every decision with a team names one
+            // of its teams.
+            Ok(items)
+                if items.iter().any(|item| {
+                    item["team"]
+                        .as_str()
+                        .is_some_and(|team| !scope.covers(team))
+                }) || (scope != Scope::All
+                    && items.iter().all(|item| item["team"].is_null())
+                    && !items.is_empty()) =>
+            {
+                outside_teams()
+            }
             Ok(items) => ok(json!({"items": items})),
             Err(error) => failed(error),
         };
     }
     let caller = answer!(caller_of(&parameters));
+    let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    match store::decisions_of_caller(&state.pool, &caller, before, limit).await {
+    match store::decisions_of_caller(&state.pool, &caller, teams.as_deref(), before, limit).await {
         Ok(items) => ok(json!({"items": items})),
         Err(error) => failed(error),
     }
@@ -1725,11 +1978,24 @@ mod tests {
         for operation in OPERATIONS {
             assert_eq!(
                 operation.method == "GET",
-                matches!(
-                    operation.permission,
-                    Permission::Read | Permission::ReadAccess
-                ),
+                operation.permission.reads_only(),
                 "{}",
+                operation.name
+            );
+        }
+        // The document marks exactly the operations that apply a team scope.
+        for operation in OPERATIONS {
+            let described = &document["paths"][format!("{API}{}", operation.path)]
+                [operation.method.to_lowercase()];
+            assert_eq!(
+                described["x-team-scoped"] == json!(true),
+                operation.team_scoped,
+                "{}",
+                operation.name
+            );
+            assert!(
+                !operation.team_scoped || operation.method == "GET",
+                "only reads are team scoped: {}",
                 operation.name
             );
         }

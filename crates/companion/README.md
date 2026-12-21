@@ -121,6 +121,12 @@ idle_minutes = 30             # optional: a session ends after this long without
 max_hours = 12                # optional: and this long after signing in, at most 720
 # The client secret is read from COMPANION_SIGN_IN_CLIENT_SECRET, never from this file.
 
+[retention]                   # optional: how long spending data is kept (see "Spending" below)
+detail_days = 7               # each charged request's detail; at least 2
+daily_months = 14             # daily totals
+weekly_months = 27            # weekly totals
+monthly_months = 38           # monthly totals
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
@@ -263,7 +269,9 @@ mappings](#role-mappings)). Each mapping names the issuer, the claim, and the va
 matches when it is that text or a list containing it. A role is a set of permissions, and every
 operation of the admin API needs one permission, listed with it in the operation table
 (`OPERATIONS` in [`src/admin/mod.rs`](src/admin/mod.rs), and `x-permission` in the OpenAPI
-document): the viewer role holds only `read`, and the admin role holds every permission (see
+document): the viewer role holds only the read permissions, the finance viewer, team lead and
+developer narrower reads (a team lead's limited to its teams), and the admin role holds every
+permission (see
 [The admin interface](#the-admin-interface)). No claim grants anything unless a mapping names it,
 and an API key never does. `sign_in.admin_claims` in the settings only seeds the role mappings, at
 the first start with an admin interface; after that it is ignored. With an admin interface
@@ -909,14 +917,22 @@ itself.
 **Signing in.**
 
 The admin API requires `Authorization: Bearer <token>` (or a browser session, see [Browser
-sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
+sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A **finance viewer** reads spending and prices of everyone. A **team lead** reads the spending, budgets, requests and refusals of its teams only. A **developer** reads only their own usage. A person may hold several roles and holds the permissions of each. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
-  OpenAPI document (`x-permission`). The viewer role holds only `read` and `read_access`; the
-  admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
+  OpenAPI document (`x-permission`). The viewer role holds only the read permissions (`read`,
+  `read_access`, `read_spending`, `read_prices`, `read_own_usage`). The finance viewer holds
+  `read_spending`, `read_prices` and `read_own_usage`. The team lead holds `read` and
+  `read_spending` over its teams only, and `read_own_usage`. The developer holds only
+  `read_own_usage`. The admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `review_tool_definitions`,
-  `manage_role_mappings`, `manage_agents`).
+  `manage_role_mappings`, `manage_agents`, and the read permissions above).
+- **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
+  marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
+  teams: a list holds only their rows, and naming another team, another kind of budget owner, or
+  a request with a decision of another team is refused with 403. Every other operation is
+  refused with 403.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
   any change): 403. Both are decided before anything else in the request is read.
@@ -936,12 +952,12 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 
 | Method and path | Permission | What it does |
 |---|---|---|
-| `GET /me` | `read` | Who is signed in, and with which role. |
+| `GET /me` | `read_own_usage` | Who is signed in, with their roles (`role` is the first), a team lead's teams, and an agent's permissions. |
 | `GET /overview` | `read` | How many users, teams, organizations, and budgets there are, and how many are blocked. |
 | `GET /users`, `/teams`, `/organizations` | `read` | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
 | `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | `read` | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
 | `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
-| `GET /budgets` | `read` | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. |
+| `GET /budgets` | `read` | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. A team lead sees its teams' budgets. |
 | `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
 | `GET /budgets/{id}` | `read` | One budget with its spending. |
 | `PATCH /budgets/{id}` | `manage_budgets` | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
@@ -965,10 +981,10 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /models/{name}/approve`, `/disable` | `approve_models` | Approve a model, so every instance serves it within about a second, or disable it: `{"version": 1}`. |
 | `POST /models/{name}/routes` | `manage_models` | Add a provider route: `{"server_label": "general-primary", "upstream_provider": "openai", "upstream_model": "gpt-4o"}` (the upstream model defaults to the model's name). |
 | `DELETE /provider-routes/{id}?version=1` | `remove_models` | Remove a provider route. A route with prices is kept, with its price history (409). |
-| `GET /rate-kinds` | `read` | The kinds of usage a price can have a rate for, each with its unit. |
-| `GET /prices` | `read` | Every provider route, by id, with its price version in effect now, or at `at` (a time in RFC 3339 such as `2026-06-01T00:00:00Z`, for the price on a past date), or null; filter by `model`, page with `after` and `limit`. Each version shows its rates, effective time, who set it and its source. |
-| `GET /scheduled-prices` | `read` | Price versions whose effective time has not come yet, soonest first. |
-| `GET /provider-routes/{id}/prices` | `read` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
+| `GET /rate-kinds` | `read_prices` | The kinds of usage a price can have a rate for, each with its unit. |
+| `GET /prices` | `read_prices` | Every provider route, by id, with its price version in effect now, or at `at` (a time in RFC 3339 such as `2026-06-01T00:00:00Z`, for the price on a past date), or null; filter by `model`, page with `after` and `limit`. Each version shows its rates, effective time, who set it and its source. |
+| `GET /scheduled-prices` | `read_prices` | Price versions whose effective time has not come yet, soonest first. |
+| `GET /provider-routes/{id}/prices` | `read_prices` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
 | `GET /role-mappings` | `read_access` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
@@ -978,6 +994,11 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `PATCH /agents/{id}` | `manage_agents` | Replace an agent's permission sets: `{"version": 1, "permission_sets": ["read", "manage_budgets"]}`. A stale version is refused with 409, a set agents may not hold with 400. Applies from the agent's next request. |
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
+| `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), for periods starting from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
+| `GET /spending/export` | `read_spending` | The same report as CSV, every row, up to 100,000 (422 beyond). |
+| `GET /spending/requests` | `read_spending` | The charged requests behind a figure, newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
+| `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
+| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and their own budgets with spending. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
@@ -1067,6 +1088,27 @@ content security policy that allows only this address, so the page can load noth
 cannot be framed. An end-to-end test drives the page in a headless browser against the
 Compose stack, as an admin and as a viewer, and checks that it requests nothing from elsewhere.
 
+### Spending
+
+Every charge is added, by a job each instance runs every two seconds, to totals by hour, day,
+week and month in the budgets' time zone, for every combination of user, team, organization,
+model, provider route and model group (`spend_rollups`). The charge itself queues the request
+in the same transaction (`rollup_queue`), and an instance claims queued requests so that no other
+instance adds them too, so a charge shows in the reports within a few seconds and counts exactly
+once. A request counts in the period in which it started, even when its usage report arrives
+later. Totals equal the sum of the charges exactly.
+
+Retention runs hourly on one instance at a time (an advisory lock decides which), with the
+lengths in `[retention]`: each request's detail (`charges`, its items and unpriced usage) for 7
+days, hourly totals for as long as the detail, daily totals for 14 months, weekly for 27 and
+monthly for 38. A total is removed once its whole period is older than its retention, and never
+changed before that, so removing detail leaves every kept total as it was. A request not yet
+added to the totals is kept until it is.
+
+Limits: a usage report delivered again after its request's detail was removed would be charged
+again, since the record that it was charged is gone (collectors retry for minutes, not days);
+totals already made keep their periods if the time zone changes.
+
 ### Browser sign-in
 
 With `[admin.browser_sign_in]`, people sign in to the admin interface in a browser with the
@@ -1113,9 +1155,13 @@ the provider must be listed there too; plain http is allowed only when that entr
 ### Role mappings
 
 Which claim values grant which role are data, in the `role_mappings` table: an issuer, a claim
-name, a value (the claim's text, or one entry of its list), and a role (`admin`, `viewer`, or
-`agent`, which marks the token as an agent's; a token any `agent` mapping matches is an agent even
-if a mapping for people matches too). The
+name, a value (the claim's text, or one entry of its list), and a role (`admin`, `viewer`,
+`finance_viewer`, `team_lead`, `developer`, or `agent`, which marks the token as an agent's; a
+token any `agent` mapping matches is an agent even if a mapping for people matches too). A
+`team_lead` mapping names its teams, either as a list (`"teams": ["blue", "green"]`) or as a claim
+of the token that holds them (`"team_claim": "team"`, its text or list of texts); no other role
+names teams. A person holds the role of every mapping that matches, and a team lead the teams of
+all of them. The
 settings' `sign_in.admin_claims` are written there at the first start with an admin interface;
 after that the settings' list is ignored (the log says so at startup), and the role mappings are
 changed through `/api/v1/role-mappings`, recorded like every other change. Every instance applies
@@ -1173,7 +1219,10 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 
 | Set | Lets the agent | New agents |
 |---|---|---|
-| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history | Yes |
+| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history; holds `read_spending`, `read_prices` and `read_own_usage` too | Yes |
+| `read_spending` | Read spending reports, their CSV export and the charged requests behind them | No |
+| `read_prices` | Read the rate kinds and prices | No |
+| `read_own_usage` | Read its own spending, requests and budgets | No |
 | `propose_prices` | Submit price proposals, and import agentgateway's price lists as proposals | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |

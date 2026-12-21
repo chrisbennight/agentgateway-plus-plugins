@@ -63,6 +63,9 @@ pub struct Config {
     /// Comparing the ledger with agentgateway's cost metric (see [`crate::reconcile`]). Without
     /// it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
+    /// How long spending data is kept at each level of detail (see [`crate::rollups`]).
+    #[serde(default)]
+    pub retention: crate::rollups::RetentionSettings,
     /// The admin interface. Left out, the service runs without one.
     pub admin: Option<AdminSettings>,
     #[serde(default)]
@@ -471,19 +474,79 @@ pub struct AdminClaim {
     pub value: String,
     /// The role granted.
     pub role: AdminRole,
+    /// For a team lead, the teams whose data the role reads. A team lead's mapping names either
+    /// its teams or a [`team_claim`](Self::team_claim); no other role's mapping has either.
+    #[serde(default)]
+    pub teams: Option<Vec<String>>,
+    /// For a team lead, the claim of the person's token whose values (its text, or each entry of
+    /// its list) are the teams the role reads.
+    #[serde(default)]
+    pub team_claim: Option<String>,
 }
 
-/// A role in the admin interface.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
+impl AdminClaim {
+    /// A mapping granting `role` to tokens of `issuer` whose `claim` holds `value`, with no team
+    /// scope.
+    pub fn new(issuer: &str, claim: &str, value: &str, role: AdminRole) -> Self {
+        Self {
+            issuer: issuer.to_owned(),
+            claim: claim.to_owned(),
+            value: value.to_owned(),
+            role,
+            teams: None,
+            team_claim: None,
+        }
+    }
+}
+
+/// A role in the admin interface. A person may hold several, granted by several mappings, and
+/// holds every permission any of them grants (see [`crate::admin::operations`]).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
 pub enum AdminRole {
-    /// May only read.
+    /// May read everything and change nothing.
     Viewer,
     /// May read and make changes.
     Admin,
     /// An agent: a program whose permissions are the permission sets a platform admin grants it
     /// (see [`crate::admin::agents`]), never the actions reserved for people.
     Agent,
+    /// Reads the spending, budgets, requests and refusals of the teams its mapping names, and
+    /// changes nothing.
+    TeamLead,
+    /// Reads spending of everything, prices, and exports, and changes nothing.
+    FinanceViewer,
+    /// Reads their own usage, budgets and requests.
+    Developer,
+}
+
+impl AdminRole {
+    /// Every role.
+    pub const ALL: [Self; 6] = [
+        Self::Admin,
+        Self::Viewer,
+        Self::FinanceViewer,
+        Self::TeamLead,
+        Self::Developer,
+        Self::Agent,
+    ];
+
+    /// The role's name, as the settings, the database and the API write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Viewer => "viewer",
+            Self::Agent => "agent",
+            Self::TeamLead => "team_lead",
+            Self::FinanceViewer => "finance_viewer",
+            Self::Developer => "developer",
+        }
+    }
+
+    /// The role named `name`, if there is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.name() == name)
+    }
 }
 
 /// Top-level claim names shared across issuers. API key metadata uses the same names except for the user.
@@ -788,11 +851,14 @@ impl Config {
                 crate::admin::roles::check_text(name, text)
                     .map_err(|error| format!("sign_in.admin_claims[{index}]: {error}"))?;
             }
+            crate::admin::roles::check_scope(entry)
+                .map_err(|error| format!("sign_in.admin_claims[{index}]: {error}"))?;
         }
         crate::budgets::Budgets::from_settings(&self.budgets)?;
         if let Some(reconciliation) = &self.reconciliation {
             reconciliation.checked()?;
         }
+        self.retention.check()?;
         if let Some(admin) = &self.admin {
             self.check_admin(admin)?;
         }
@@ -1037,12 +1103,12 @@ mod tests {
             .expect("valid");
         assert_eq!(
             config.sign_in.admin_claims,
-            vec![AdminClaim {
-                issuer: "https://issuer".to_owned(),
-                claim: "roles".to_owned(),
-                value: "gateway-admin".to_owned(),
-                role: AdminRole::Admin,
-            }]
+            vec![AdminClaim::new(
+                "https://issuer",
+                "roles",
+                "gateway-admin",
+                AdminRole::Admin
+            )]
         );
         let viewer =
             Config::parse(&entry("https://issuer", "groups", "auditors", "viewer")).expect("valid");
@@ -1409,6 +1475,58 @@ mod tests {
                 .ignored_sections()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn team_lead_mappings_name_their_teams_or_a_team_claim_and_no_other_role_does() {
+        let entry = |role: &str, scope: &str| {
+            format!(
+                "{MINIMAL}\n[[sign_in.admin_claims]]\nissuer = \"https://issuer\"\nclaim = \"roles\"\n\
+                 value = \"x\"\nrole = \"{role}\"\n{scope}\n"
+            )
+        };
+        let named =
+            Config::parse(&entry("team_lead", "teams = [\"blue\", \"green\"]")).expect("valid");
+        assert_eq!(named.sign_in.admin_claims[0].role, AdminRole::TeamLead);
+        assert_eq!(
+            named.sign_in.admin_claims[0].teams,
+            Some(vec!["blue".to_owned(), "green".to_owned()])
+        );
+        let claimed = Config::parse(&entry("team_lead", "team_claim = \"team\"")).expect("valid");
+        assert_eq!(
+            claimed.sign_in.admin_claims[0].team_claim.as_deref(),
+            Some("team")
+        );
+        for role in ["finance_viewer", "developer"] {
+            Config::parse(&entry(role, "")).expect("valid");
+        }
+        for broken in [
+            entry("team_lead", ""),
+            entry("team_lead", "teams = []"),
+            entry("team_lead", "teams = [\"blue\"]\nteam_claim = \"team\""),
+            entry("team_lead", "teams = [\"\"]"),
+            entry("viewer", "teams = [\"blue\"]"),
+            entry("developer", "team_claim = \"team\""),
+        ] {
+            assert!(Config::parse(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn retention_defaults_and_refuses_a_detail_window_under_two_days() {
+        let defaults = Config::parse(MINIMAL).expect("valid");
+        assert_eq!(
+            defaults.retention,
+            crate::rollups::RetentionSettings::default()
+        );
+        let set = Config::parse(&format!(
+            "{MINIMAL}\n[retention]\ndetail_days = 3\nmonthly_months = 60\n"
+        ))
+        .expect("valid");
+        assert_eq!(set.retention.detail_days, 3);
+        assert_eq!(set.retention.daily_months, 14);
+        assert_eq!(set.retention.monthly_months, 60);
+        assert!(Config::parse(&format!("{MINIMAL}\n[retention]\ndetail_days = 1\n")).is_err());
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod prices;
 mod proposals;
 mod registry;
 mod role_mappings;
+mod spending;
 mod support;
 mod upgrade;
 mod usage_charges;
