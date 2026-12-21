@@ -11,8 +11,8 @@
 //!   proposal: the service refuses it, and a check in the database too. Any new version of a
 //!   route marks its other pending proposals superseded, since they were compared with an older
 //!   price.
-//! - **Importing**: agentgateway's built-in price list of the pinned release (kept in
-//!   `catalog/agentgateway-model-catalog.json`, its checksum pinned in `deploy/`) and the
+//! - **Importing**: agentgateway's built-in price list of the pinned release (kept compressed in
+//!   `catalog/agentgateway-model-catalog.json.gz`, its checksum pinned in `deploy/`) and the
 //!   deployment's own `modelCatalog` entries become proposals for the routes that have no price
 //!   and no pending proposal, matched by the route's upstream provider and upstream model. The
 //!   deployment's entries come first. Proposals from the built-in list are proposed by the list
@@ -46,8 +46,20 @@ type Result<T> = std::result::Result<T, StoreError>;
 /// checksum against `deploy/agentgateway-model-catalog.sha256`.
 pub const BUILT_IN_RELEASE: &str = "v1.8.1";
 
-/// agentgateway's built-in price list (`catalog/model-catalog.json` at [`BUILT_IN_RELEASE`]).
-const BUILT_IN_CATALOG: &[u8] = include_bytes!("../../catalog/agentgateway-model-catalog.json");
+/// agentgateway's built-in price list (`catalog/model-catalog.json` at [`BUILT_IN_RELEASE`]),
+/// compressed with gzip.
+const BUILT_IN_CATALOG: &[u8] = include_bytes!("../../catalog/agentgateway-model-catalog.json.gz");
+
+/// The built-in price list's text, as published.
+fn built_in_text() -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(BUILT_IN_CATALOG),
+        &mut text,
+    )
+    .map_err(|_| StoreError::Database("agentgateway's built-in price list is unreadable".into()))?;
+    Ok(text)
+}
 
 /// The longest evidence text a proposal may carry, in bytes.
 const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
@@ -589,7 +601,7 @@ pub struct Import {
 
 /// The built-in price list as the service holds it.
 fn built_in() -> Result<GatewayCatalog> {
-    serde_json::from_slice(BUILT_IN_CATALOG).map_err(|_| {
+    serde_json::from_slice(&built_in_text()?).map_err(|_| {
         StoreError::Database("agentgateway's built-in price list is unreadable".into())
     })
 }
@@ -945,7 +957,7 @@ mod tests {
             std::fs::read_to_string(format!("{root}/deploy/agentgateway-model-catalog.sha256"))
                 .expect("the pinned checksum");
         let (digest, release) = pinned.trim().split_once("  ").expect("digest and release");
-        let actual: String = Sha256::digest(BUILT_IN_CATALOG)
+        let actual: String = Sha256::digest(built_in_text().expect("readable"))
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();

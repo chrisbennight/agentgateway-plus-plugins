@@ -17,8 +17,8 @@ upgrades it automatically.
   `deploy/agentgateway.image`.
 - The companion keeps the release's built-in price list, which a new deployment can import as
   price proposals (see [Price proposals](../crates/companion/README.md#price-proposals)), in
-  [`crates/companion/catalog/agentgateway-model-catalog.json`](../crates/companion/catalog/agentgateway-model-catalog.json),
-  with its SHA-256 checksum and release tag in
+  [`crates/companion/catalog/agentgateway-model-catalog.json.gz`](../crates/companion/catalog/agentgateway-model-catalog.json.gz)
+  (compressed with gzip), with the published file's SHA-256 checksum and release tag in
   [`deploy/agentgateway-model-catalog.sha256`](../deploy/agentgateway-model-catalog.sha256). A unit
   test fails if the file does not match the checksum or the tag differs from the pinned image's.
 
@@ -116,10 +116,12 @@ Run each command from the repository root. `NEW` is the release tag being consid
    checksum, and set `BUILT_IN_RELEASE` in `crates/companion/src/admin/proposals.rs` to `$NEW`:
 
    ```sh
-   curl -fsSL -o crates/companion/catalog/agentgateway-model-catalog.json \
+   list="$(mktemp -d)/model-catalog.json"
+   curl -fsSL -o "$list" \
      "https://raw.githubusercontent.com/agentgateway/agentgateway/$NEW/catalog/model-catalog.json"
-   printf '%s  %s\n' "$(shasum -a 256 crates/companion/catalog/agentgateway-model-catalog.json | cut -d' ' -f1)" "$NEW" \
+   printf '%s  %s\n' "$(shasum -a 256 "$list" | cut -d' ' -f1)" "$NEW" \
      > deploy/agentgateway-model-catalog.sha256
+   gzip -9 -n -c "$list" > crates/companion/catalog/agentgateway-model-catalog.json.gz
    ```
 
 5. **Run the behaviour tests**, which start the pinned image against fake servers:

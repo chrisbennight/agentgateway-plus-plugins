@@ -705,9 +705,9 @@ proposal, from the entry for the route's upstream provider and upstream model:
   `inline` part of a `modelCatalog` in agentgateway's configuration, as JSON (for example
   `yq -o json '.config.modelCatalog[0].inline' config.yaml`); these come first and are proposed
   by the caller, so someone else approves them;
-- else in the built-in price list of the pinned agentgateway release, kept in
-  [`catalog/agentgateway-model-catalog.json`](catalog/agentgateway-model-catalog.json) with its
-  checksum pinned in [`deploy/agentgateway-model-catalog.sha256`](../../deploy/agentgateway-model-catalog.sha256).
+- else in the built-in price list of the pinned agentgateway release, kept compressed in
+  [`catalog/agentgateway-model-catalog.json.gz`](catalog/agentgateway-model-catalog.json.gz), the
+  checksum of the published file pinned in [`deploy/agentgateway-model-catalog.sha256`](../../deploy/agentgateway-model-catalog.sha256).
   These are proposed by the list itself (`agentgateway v1.8.1 built-in price list`, actor kind
   `source`), so whoever imported them may approve them.
 
