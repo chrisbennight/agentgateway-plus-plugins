@@ -67,7 +67,20 @@ pub async fn system_health(pool: &Pool) -> Result<Value> {
         )
         .await?
         .try_get(0)?;
+    drop(client);
+    let price_sources: Vec<_> = super::sources::sources(pool)
+        .await?
+        .into_iter()
+        .map(|source| {
+            json!({
+                "name": source["name"],
+                "standing": source["standing"],
+                "running": source["running"],
+            })
+        })
+        .collect();
     Ok(json!({
+        "price_sources": price_sources,
         "instances": instances,
         "up_within_seconds": UP_WITHIN_SECONDS,
         "last_charged_at": last_charged,

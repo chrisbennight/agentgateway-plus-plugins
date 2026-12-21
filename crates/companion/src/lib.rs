@@ -21,6 +21,8 @@
 //! - [`prices`] and [`pricing`]: the price catalog, and pricing a request from its usage counts.
 //! - [`reconcile`]: comparing the recorded usage counts with agentgateway's request and token
 //!   counters.
+//! - [`sources`]: trusted upstream price lists, read on a schedule and applied to their own
+//!   provider's routes.
 //! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
@@ -49,6 +51,7 @@ pub mod pricing;
 pub mod reconcile;
 pub mod revisions;
 pub mod server;
+pub mod sources;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is
 /// enough.

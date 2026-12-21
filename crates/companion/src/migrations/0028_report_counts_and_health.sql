@@ -30,4 +30,3 @@ CREATE TABLE companion_instances (
     state jsonb NOT NULL DEFAULT '{}'
 );
 CREATE INDEX companion_instances_by_seen ON companion_instances (seen_at);
-

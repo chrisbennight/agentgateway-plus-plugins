@@ -56,6 +56,12 @@ timeout_ms = 150
 # [reconciliation]
 # gateways = ["http://agentgateway:15020/metrics"]
 
+# Read OpenRouter's public model listing every hour and apply its prices, without review, to
+# provider routes whose upstream provider is "openrouter" (see "Trusted price sources" in the
+# companion's README). Left out here so the example stack reaches nothing outside it.
+# [price_sources.openrouter]
+# kind = "openrouter"
+
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
 # mcp_resource = "https://mcp.example.test/mcp"

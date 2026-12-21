@@ -81,6 +81,7 @@ macro_rules! answer {
 pub mod prices;
 pub mod proposals;
 pub mod registry;
+pub mod sources;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
 /// [`API`] in OpenAPI's form, the permission it needs, and its handler.
@@ -459,6 +460,20 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/price-proposal-approvals",
         permission: Permission::ApprovePrices,
         handler: |method| on(method, proposals::approve_all_handler),
+    },
+    Operation {
+        name: "list_price_sources",
+        method: "GET",
+        path: "/price-sources",
+        permission: Permission::Read,
+        handler: |method| on(method, sources::list_sources),
+    },
+    Operation {
+        name: "list_price_source_runs",
+        method: "GET",
+        path: "/price-source-runs",
+        permission: Permission::Read,
+        handler: |method| on(method, sources::list_runs),
     },
     Operation {
         name: "import_price_proposals",

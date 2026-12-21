@@ -63,6 +63,10 @@ pub struct Config {
     /// Comparing the recorded usage counts with agentgateway's request and token counters (see
     /// [`crate::reconcile`]). Without it, no comparison is made.
     pub reconciliation: Option<crate::reconcile::ReconciliationSettings>,
+    /// Trusted upstream price lists, by name, read on a schedule and applied to their own
+    /// provider's routes without review (see [`crate::sources`]). None by default.
+    #[serde(default)]
+    pub price_sources: BTreeMap<String, crate::sources::SourceSettings>,
     /// The admin interface. Left out, the service runs without one.
     pub admin: Option<AdminSettings>,
     #[serde(default)]
@@ -792,6 +796,11 @@ impl Config {
         crate::budgets::Budgets::from_settings(&self.budgets)?;
         if let Some(reconciliation) = &self.reconciliation {
             reconciliation.checked()?;
+        }
+        for (name, source) in &self.price_sources {
+            source
+                .checked(name)
+                .map_err(|error| format!("price_sources.{name}: {error}"))?;
         }
         if let Some(admin) = &self.admin {
             self.check_admin(admin)?;
