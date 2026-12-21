@@ -62,4 +62,5 @@ ALTER TABLE admin_changes ADD COLUMN mcp_call text;
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check
     CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team', 'organization', 'mcp_tool',
-                           'unpriced_model', 'role_mapping', 'agent'));
+                           'unpriced_model', 'role_mapping', 'model', 'model_group',
+                           'provider_route', 'agent'));

@@ -292,7 +292,7 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let second_gateway = stack.published("agentgateway-2", "3000");
     let provider = IdentityProvider::discover(&stack).await;

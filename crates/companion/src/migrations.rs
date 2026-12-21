@@ -148,8 +148,13 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 20,
+        name: "model_registry",
+        sql: include_str!("migrations/0020_model_registry.sql"),
+    },
+    Migration {
+        version: 23,
         name: "agents",
-        sql: include_str!("migrations/0020_agents.sql"),
+        sql: include_str!("migrations/0023_agents.sql"),
     },
 ];
 
@@ -178,7 +183,24 @@ impl IndexStep {
 
 /// Every index built after startup, in the order they are built. Append new ones; never edit or
 /// remove one that has been released.
-pub const INDEXES: &[IndexStep] = &[];
+pub const INDEXES: &[IndexStep] = &[
+    // The gateway refusals of models the registry lacks, for the list of models callers asked
+    // for that are not registered. Its condition must match the refusal's recorded reason,
+    // [`crate::check::routing::NOT_REGISTERED_REASON`], which a test checks.
+    IndexStep {
+        version: 21,
+        name: "audit_log_unregistered_models",
+        on: "audit_log (recorded_at) WHERE point = 'gateway' AND NOT allowed \
+             AND reason = 'the model is not registered'",
+    },
+    // Each server label and model seen at a server check, for the list of labels with no
+    // provider route.
+    IndexStep {
+        version: 22,
+        name: "audit_log_server_labels",
+        on: "audit_log (server_label, model, recorded_at) WHERE point = 'server'",
+    },
+];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.

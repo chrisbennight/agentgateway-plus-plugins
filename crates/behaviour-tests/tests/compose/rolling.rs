@@ -144,7 +144,7 @@ fn start(stack: &mut Stack) -> (String, String) {
     );
     stack.gateway_config = Some(write_config(&stack.project, "gateway", &configured));
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     (stack.published("agentgateway", "3000"), key)
 }
 

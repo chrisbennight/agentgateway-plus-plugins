@@ -7,26 +7,28 @@
 //! is allowed when its role or agent holds the operation's permission.
 //!
 //! Some actions are never available to agents, whatever the data grants (see
-//! [`Permission::reserved_for_people`]): approving MCP tool definitions, changing role mappings,
-//! and changing agents' permissions. So an agent can never widen its own reach, or approve the
-//! tools agents call.
+//! [`Permission::reserved_for_people`]): approving models, approving MCP tool definitions,
+//! changing role mappings, and changing agents' permissions. So an agent can never widen its own
+//! reach, approve the tools agents call, or decide which models are served.
 
 use crate::config::AdminRole;
 
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals, role mappings, agents
-    /// and the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry,
+    /// role mappings, agents and the change history.
     Read,
     /// Submit price proposals. No operation needs it yet: price proposals arrive in a later
     /// release.
     ProposePrices,
     /// Create, change, remove and import budgets and default budgets.
     ManageBudgets,
-    /// Propose models and change model groups. No operation needs it yet: the model registry
-    /// arrives in a later release.
+    /// Propose models, change them and their provider routes, and add, change and remove model
+    /// groups.
     ManageModels,
+    /// Approve models so they are served, and disable them.
+    ApproveModels,
     /// Approve or reject others' price proposals. No operation needs it yet.
     ApprovePrices,
     /// Block and unblock users and teams.
@@ -43,11 +45,12 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Read,
         Self::ProposePrices,
         Self::ManageBudgets,
         Self::ManageModels,
+        Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
         Self::LiftPriceRefusals,
@@ -78,6 +81,7 @@ impl Permission {
             Self::ProposePrices => "propose_prices",
             Self::ManageBudgets => "manage_budgets",
             Self::ManageModels => "manage_models",
+            Self::ApproveModels => "approve_models",
             Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
             Self::LiftPriceRefusals => "lift_price_refusals",
@@ -95,12 +99,15 @@ impl Permission {
     }
 
     /// Whether agents are refused this permission whatever their data grants. This is decided
-    /// here, in code, so that no change to data can let an agent approve the tools agents call or
-    /// widen any agent's reach.
+    /// here, in code, so that no change to data can let an agent approve a model, approve the
+    /// tools agents call, or widen any agent's reach.
     pub fn reserved_for_people(self) -> bool {
         matches!(
             self,
-            Self::ReviewToolDefinitions | Self::ManageRoleMappings | Self::ManageAgents
+            Self::ApproveModels
+                | Self::ReviewToolDefinitions
+                | Self::ManageRoleMappings
+                | Self::ManageAgents
         )
     }
 }
@@ -151,6 +158,7 @@ mod tests {
         assert_eq!(
             reserved,
             [
+                Permission::ApproveModels,
                 Permission::ReviewToolDefinitions,
                 Permission::ManageRoleMappings,
                 Permission::ManageAgents

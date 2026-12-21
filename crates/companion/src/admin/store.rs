@@ -91,6 +91,17 @@ impl Actor {
             call: None,
         }
     }
+
+    /// The settings file, imported at the first start of a new deployment.
+    pub fn settings() -> Self {
+        Self {
+            id: "settings".to_owned(),
+            kind: ActorKind::Settings,
+            interface: Interface::Settings,
+            key: None,
+            call: None,
+        }
+    }
 }
 
 /// What kind of actor made a change.
@@ -99,6 +110,8 @@ pub enum ActorKind {
     Person,
     /// A program with the permission sets granted to it (see [`super::agents`]).
     Agent,
+    /// The settings file.
+    Settings,
 }
 
 impl ActorKind {
@@ -106,6 +119,7 @@ impl ActorKind {
         match self {
             Self::Person => "person",
             Self::Agent => "agent",
+            Self::Settings => "settings",
         }
     }
 }
@@ -115,6 +129,8 @@ impl ActorKind {
 pub enum Interface {
     /// The admin API, with an access token.
     Api,
+    /// The settings file, read at startup.
+    Settings,
     /// The admin interface in a browser, with a session from browser sign-in.
     Dashboard,
     /// The MCP interface, with an access token (see [`super::mcp`]).
@@ -125,6 +141,7 @@ impl Interface {
     pub fn name(self) -> &'static str {
         match self {
             Self::Api => "api",
+            Self::Settings => "settings",
             Self::Dashboard => "dashboard",
             Self::Mcp => "mcp",
         }
@@ -934,7 +951,7 @@ const DECISION_COLUMNS: &str = "a.id, a.decision_id::text,
     a.policy_reason, a.roles::text, a.budget_ids, a.tool";
 
 /// A JSON column read as text; null when empty.
-fn json_column(row: &tokio_postgres::Row, index: usize) -> Result<Value> {
+pub(crate) fn json_column(row: &tokio_postgres::Row, index: usize) -> Result<Value> {
     match row.try_get::<_, Option<String>>(index)? {
         None => Ok(Value::Null),
         Some(text) => serde_json::from_str(&text)

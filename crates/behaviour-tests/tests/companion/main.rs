@@ -18,9 +18,9 @@ mod mcp;
 #[path = "../behaviour/mcp_client.rs"]
 mod mcp_client;
 mod migrations;
-mod model_groups;
 mod model_list;
 mod policy;
+mod registry;
 mod role_mappings;
 mod support;
 mod unpriced;

@@ -8,8 +8,9 @@ These are the settings the Compose stack ([`compose.yaml`](../../compose.yaml)) 
 companion service ([`crates/companion`](../../crates/companion/README.md)):
 
 - [`companion.toml`](companion.toml): the service's settings. It names the model groups of the
-  [example agentgateway configuration](../agentgateway/README.md) (read again whenever the file
-  changes), asks the Cedar policy service
+  [example agentgateway configuration](../agentgateway/README.md) (imported at the first start,
+  with their models pending until an admin approves them; see
+  [Model groups](../../crates/companion/README.md#model-groups)), asks the Cedar policy service
   loaded with [the example policies](../cedar/README.md), turns on the admin interface for the
   demo admins of [the example Keycloak realm](../keycloak/README.md), and gives the `ml-platform`
   team its demo budget.

@@ -1,6 +1,6 @@
-//! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, and models
-//! refused for having no price, and a small web page built on it, served on a port of
-//! its own (`admin.listen`).
+//! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, the model
+//! registry, and models refused for having no price, and a small web page built on it, served on
+//! a port of its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]). [`OPERATIONS`]
 //! lists every operation with its name, method, path, the permission it needs (see
@@ -15,9 +15,9 @@
 //! interface, when, and the target before and after, in the same transaction as the change (see
 //! [`store`]). Every change accepts an `Idempotency-Key`, so a retried request does not apply
 //! twice (see [`idempotency`]). Changes to budgets and blocks apply from the next
-//! check that starts after the API answers, at every instance. Lifted refusals are held in memory by each
-//! instance and read again every second (see [`crate::unpriced`]), so they apply at every instance
-//! within about a second. No change needs
+//! check that starts after the API answers, at every instance. Lifted refusals and the model
+//! registry are held in memory by each instance and read again when their data revision moves (see
+//! [`crate::revisions`]), so they apply at every instance within about a second. No change needs
 //! a restart.
 
 pub mod agents;
@@ -76,6 +76,8 @@ macro_rules! answer {
         }
     };
 }
+
+pub mod registry;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
 /// [`API`] in OpenAPI's form, the permission it needs, and its handler.
@@ -293,6 +295,104 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/unpriced-models/{model}/lift",
         permission: Permission::LiftPriceRefusals,
         handler: |method| on(method, lift_unpriced),
+    },
+    Operation {
+        name: "list_model_groups",
+        method: "GET",
+        path: "/model-groups",
+        permission: Permission::Read,
+        handler: |method| on(method, registry::list_groups),
+    },
+    Operation {
+        name: "create_model_group",
+        method: "POST",
+        path: "/model-groups",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::create_group_handler),
+    },
+    Operation {
+        name: "change_model_group",
+        method: "PATCH",
+        path: "/model-groups/{name}",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::change_group_handler),
+    },
+    Operation {
+        name: "remove_model_group",
+        method: "DELETE",
+        path: "/model-groups/{name}",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::remove_group_handler),
+    },
+    Operation {
+        name: "list_models",
+        method: "GET",
+        path: "/models",
+        permission: Permission::Read,
+        handler: |method| on(method, registry::list_models),
+    },
+    Operation {
+        name: "propose_model",
+        method: "POST",
+        path: "/models",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::propose_model_handler),
+    },
+    Operation {
+        name: "show_model",
+        method: "GET",
+        path: "/models/{name}",
+        permission: Permission::Read,
+        handler: |method| on(method, registry::show_model),
+    },
+    Operation {
+        name: "change_model",
+        method: "PATCH",
+        path: "/models/{name}",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::change_model_handler),
+    },
+    Operation {
+        name: "approve_model",
+        method: "POST",
+        path: "/models/{name}/approve",
+        permission: Permission::ApproveModels,
+        handler: |method| on(method, registry::approve_model),
+    },
+    Operation {
+        name: "disable_model",
+        method: "POST",
+        path: "/models/{name}/disable",
+        permission: Permission::ApproveModels,
+        handler: |method| on(method, registry::disable_model),
+    },
+    Operation {
+        name: "add_provider_route",
+        method: "POST",
+        path: "/models/{name}/routes",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::add_route_handler),
+    },
+    Operation {
+        name: "remove_provider_route",
+        method: "DELETE",
+        path: "/provider-routes/{id}",
+        permission: Permission::ManageModels,
+        handler: |method| on(method, registry::remove_route_handler),
+    },
+    Operation {
+        name: "list_unregistered_models",
+        method: "GET",
+        path: "/unregistered-models",
+        permission: Permission::Read,
+        handler: |method| on(method, registry::list_unregistered),
+    },
+    Operation {
+        name: "list_unrouted_labels",
+        method: "GET",
+        path: "/unrouted-labels",
+        permission: Permission::Read,
+        handler: |method| on(method, registry::list_unrouted),
     },
     Operation {
         name: "list_role_mappings",
