@@ -195,7 +195,10 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         );
     }
     let me = api(&admin, &erin, "GET", "/me", None, StatusCode::OK).await;
-    assert_eq!(me, json!({"admin": erin_id, "role": "admin"}));
+    assert_eq!(
+        me,
+        json!({"admin": erin_id, "role": "admin", "roles": ["admin"]})
+    );
     assert_eq!(
         by_people(&api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await),
         Vec::<Value>::new(),

@@ -171,13 +171,15 @@ pub const BUDGET_READ: &str = concat!(
 );
 
 /// The admin interface's budget list: the budgets of owner kind `$1` (all kinds when empty) and
-/// owner `$2` (all owners when empty), with id above `$3`, at most `$9` of them, by id; each with
-/// its usage row for the current period (see `budgets_with_usage`).
+/// owner `$2` (all owners when empty), only of the teams `$10` when given, with id above `$3`, at
+/// most `$9` of them, by id; each with its usage row for the current period (see
+/// `budgets_with_usage`).
 pub const BUDGET_LIST: &str = concat!(
     budgets_with_usage!(),
     "
  WHERE ($1::text IS NULL OR b.owner_kind = $1::text)
    AND ($2::text IS NULL OR b.owner_id = $2::text)
+   AND ($10::text[] IS NULL OR (b.owner_kind = 'team' AND b.owner_id = ANY($10::text[])))
    AND b.id > $3::bigint
  ORDER BY b.id
  LIMIT $9::bigint"

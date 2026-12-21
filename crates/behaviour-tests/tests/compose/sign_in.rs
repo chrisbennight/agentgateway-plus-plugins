@@ -347,7 +347,7 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     for admin in [&first, &second] {
         assert_eq!(
             me(admin, &erin).await,
-            Ok(json!({"admin": erin_id, "role": "admin"}))
+            Ok(json!({"admin": erin_id, "role": "admin", "roles": ["admin"]}))
         );
     }
 
@@ -447,7 +447,7 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     other.go(&format!("{PUBLIC}/dashboard")).await;
     assert_eq!(
         signed_in(&other).await,
-        format!("Signed in as {frank_id} (admin).")
+        format!("Signed in as {frank_id} (admin, viewer).")
     );
     pages.push(html(&other).await);
     let (status, body) = with_session(
@@ -600,7 +600,10 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert_eq!(answer, Ok(json!({"admin": erin_id, "role": "admin"})));
+        assert_eq!(
+            answer,
+            Ok(json!({"admin": erin_id, "role": "admin", "roles": ["admin"]}))
+        );
     }
     // Session cookies are compared here, never put into SQL: a failed database command prints
     // its arguments, and a cookie there would be a working credential in the test output.

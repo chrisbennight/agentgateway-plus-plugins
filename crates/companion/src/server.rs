@@ -184,6 +184,7 @@ pub async fn start_with_indexes(
                     role_mappings.clone(),
                 )?),
                 zone: budgets.zone.clone(),
+                retention: config.retention,
                 readiness: readiness.clone(),
                 sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
                 resource: config
@@ -342,6 +343,20 @@ pub async fn start_with_indexes(
         }
         watcher.poll().await?;
         tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
+        // The roll-up and retention jobs have connections of their own, so neither can take
+        // those the checks or the charges need.
+        let jobs_pool = crate::db::pool(config.database_connection()?, 2)?;
+        tokio::spawn(crate::rollups::keep_rolling_up(
+            jobs_pool.clone(),
+            budgets.zone.clone(),
+            stopped(stop.clone()),
+        ));
+        tokio::spawn(crate::rollups::keep_applying_retention(
+            jobs_pool,
+            config.retention,
+            budgets.zone.clone(),
+            stopped(stop.clone()),
+        ));
         // Trusted price sources run on every instance; each due run is claimed by one. Sources
         // the settings no longer name stop.
         let named: Vec<String> = config.price_sources.keys().cloned().collect();

@@ -23,6 +23,8 @@
 //!   counters.
 //! - [`sources`]: trusted upstream price lists, read on a schedule and applied to their own
 //!   provider's routes.
+//! - [`rollups`]: spending totals per hour, day, week and month, and how long spending data is
+//!   kept.
 //! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
@@ -50,6 +52,7 @@ pub mod prices;
 pub mod pricing;
 pub mod reconcile;
 pub mod revisions;
+pub mod rollups;
 pub mod server;
 pub mod sources;
 

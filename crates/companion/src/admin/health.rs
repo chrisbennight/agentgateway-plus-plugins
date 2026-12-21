@@ -60,13 +60,14 @@ pub async fn system_health(pool: &Pool) -> Result<Value> {
         }
         instances.push(Value::Object(instance));
     }
-    let last_charged: Option<String> = client
+    let activity = client
         .query_one(
-            &format!("SELECT to_char(max(charged_at) AT TIME ZONE 'UTC', {TIME}) FROM charges"),
+            &format!("SELECT to_char(max(charged_at) AT TIME ZONE 'UTC', {TIME}), (SELECT greatest(0, floor(extract(epoch FROM now() - min(queued_at))))::bigint FROM rollup_queue) FROM charges"),
             &[],
         )
-        .await?
-        .try_get(0)?;
+        .await?;
+    let last_charged: Option<String> = activity.try_get(0)?;
+    let lag: i64 = activity.try_get(1)?;
     drop(client);
     let price_sources: Vec<_> = super::sources::sources(pool)
         .await?
@@ -84,6 +85,7 @@ pub async fn system_health(pool: &Pool) -> Result<Value> {
         "instances": instances,
         "up_within_seconds": UP_WITHIN_SECONDS,
         "last_charged_at": last_charged,
+        "rollup_lag_seconds": lag,
     }))
 }
 
