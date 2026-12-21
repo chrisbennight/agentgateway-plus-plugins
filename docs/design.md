@@ -81,7 +81,7 @@ the other items, such as token exchange and custom prices.
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges the actual cost from agentgateway's cost reports afterward (see [Budgets](#budgets)). |
-| Prices | agentgateway's model catalog (`config.modelCatalog` in its configuration, under version control) is the only price list: entries keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`) replace agentgateway's built-in price for each model they name, and give self-hosted models their prices. The companion service charges exactly the cost agentgateway reports and keeps no prices of its own, so there is nothing to keep in step. agentgateway reloads its configuration while running, so a price changes without a restart (tested). |
+| Prices | agentgateway's model catalog (`config.modelCatalog` in its configuration, under version control) is the price list requests are charged by: entries keyed by provider and model name (the provider names agentgateway uses for price lookup, such as `openai` or `custom`) replace agentgateway's built-in price for each model they name, and give self-hosted models their prices. The companion service charges exactly the cost agentgateway reports. It also keeps a price catalog of its own per provider route, with versions, history and scheduled changes, changed through its admin API, which charging does not use yet. agentgateway reloads its configuration while running, so a price changes without a restart (tested). |
 | Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, the model registry and models refused for having no price), on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | Model registry | Models, their groups and their provider routes are data in the companion's database, changed through the admin API. A model is served only once an admin approves it; every instance applies an approval within about a second, without a restart or a change to agentgateway's configuration when the model's group already has its route (tested). A new deployment imports the settings file's groups once, with their models pending approval. Models callers asked for that the registry lacks, and server labels with no provider route, are listed so the registry and agentgateway's configuration cannot drift apart silently. |
@@ -207,7 +207,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
 5. After the response, agentgateway reports the request; the access log copies the request id from
    the header. The companion service charges the cost to every budget that applies and links it to
    the audit records by that id. The cost is exactly the one the report gives, for every API; the
-   companion service has no prices of its own. KServe calls carry no cost in the report, because
+   companion service's own price catalog is not used for charging yet. KServe calls carry no cost in the report, because
    agentgateway passes them through without reading them, so they are checked but not charged
    ([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156); tested
    end to end).
@@ -232,7 +232,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   (tested end to end). After that the database holds the budgets: admins change them in
   [the admin interface](#paths-around-the-checks), and later starts ignore the settings' budgets,
   so they neither overwrite a change nor add back a budget an admin removed. Budgets can be exported to a file and imported
-  again. Prices are not managed there; they live in agentgateway's reviewed configuration.
+  again. Requests are charged at the prices in agentgateway's reviewed configuration; the
+  companion's own price catalog, managed in the admin interface, is not used for charging yet.
 - **Check first, charge after.** A request is refused with a 429 when any budget that applies is
   used up. Nothing is reserved in advance, so requests need no output limit, and the budget check
   does not depend on the request's content (the gateway check reads the model and any billing units). Budgets are therefore approximate: a caller can go over by the cost of their requests

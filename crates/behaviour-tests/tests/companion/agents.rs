@@ -190,6 +190,10 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         .call_tool("list_budgets", json!({"owner": "team"}))
         .await;
     assert!(answer.result()["structuredContent"]["items"].is_array());
+    let (is_error, prices) = outcome(&second.call_tool("list_prices", json!({})).await);
+    assert!(!is_error, "{prices}");
+    assert!(prices["items"].is_array(), "{prices}");
+    assert!(prices["at"].is_string(), "{prices}");
 
     // Refused, with a clear reason, and the same through the admin API.
     let message = refused(
@@ -242,17 +246,50 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
             "PATCH",
             &path,
             Some("grant-1"),
-            Some(json!({"version": 1, "permission_sets": ["manage_budgets", "read"]})),
+            Some(json!({"version": 1, "permission_sets": ["manage_budgets", "read", "manage_models"]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["permission_sets"], json!(["read", "manage_budgets"]));
+    assert_eq!(
+        body["permission_sets"],
+        json!(["read", "manage_budgets", "manage_models"])
+    );
     assert_eq!(body["version"], 2);
     let listed = tool_names(&second.list_tools().await);
     assert_eq!(
         listed,
-        operations_needing(&[Permission::Read, Permission::ManageBudgets])
+        operations_needing(&[
+            Permission::Read,
+            Permission::ManageBudgets,
+            Permission::ManageModels
+        ])
     );
+
+    // A permitted change to the model registry, recorded under the agent.
+    let (is_error, group) = outcome(
+        &first
+            .call_tool(
+                "create_model_group",
+                json!({"body": {"name": "agent-group", "description": "added by an agent"}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{group}");
+    let (status, changes) = pair
+        .send(
+            0,
+            &admin,
+            "GET",
+            "/changes?target_kind=model_group",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    let added = &changes["items"][0];
+    assert_eq!(added["target_id"], "agent-group", "{changes}");
+    assert_eq!(added["actor_kind"], "agent", "{changes}");
+    assert_eq!(added["interface"], "mcp", "{changes}");
 
     // The agent makes the change it may make, under its own identity, safe to repeat at either
     // instance.
@@ -346,7 +383,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     assert_eq!(grant["items"][0]["interface"], "api");
     assert_eq!(
         grant["items"][0]["after"]["permission_sets"],
-        json!(["read", "manage_budgets"])
+        json!(["read", "manage_budgets", "manage_models"])
     );
 
     // Reserved actions, and every permission outside the agent sets, are refused even when the

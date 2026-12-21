@@ -96,6 +96,8 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         ("list_teams", json!({})),
         ("list_decisions", json!({"team": "ml-platform"})),
         ("list_changes", json!({})),
+        ("list_models", json!({})),
+        ("list_prices", json!({})),
     ] {
         let (is_error, body) = outcome(&one.call_tool(tool, arguments).await);
         assert!(!is_error, "{tool}: {body}");

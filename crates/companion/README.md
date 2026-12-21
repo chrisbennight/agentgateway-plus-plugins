@@ -266,13 +266,18 @@ already seen costs one round trip to Postgres that writes nothing. A first reque
 with another's record not yet committed waits for it and then finds it: every connection of the
 service runs its transactions at read committed, whatever the database's or the role's default.
 
-**Admin rights from claims.** `sign_in.admin_claims` lists the token claim values that grant a
-role in the admin interface: `admin` (may make changes) or `viewer` (may only read). Each entry
-names the issuer, the claim, and the value; a claim matches when it is that text or a list
-containing it. The list is empty by default, so no claim grants anything unless named, and an API
-key never does. `AdminAccess` in [`src/check/identity.rs`](src/check/identity.rs) applies it in
-[the admin interface](#the-admin-interface). With an admin interface configured, every issuer
-named here must be in `admin.issuers`, since only those issuers' tokens are verified.
+**Admin rights from claims.** Which token claim values grant a role in the admin interface,
+`admin` or `viewer`, is data: the role mappings, changed through the admin API (see [Role
+mappings](#role-mappings)). Each mapping names the issuer, the claim, and the value; a claim
+matches when it is that text or a list containing it. A role is a set of permissions, and every
+operation of the admin API needs one permission, listed with it in the operation table
+(`OPERATIONS` in [`src/admin/mod.rs`](src/admin/mod.rs), and `x-permission` in the OpenAPI
+document): the viewer role holds only `read`, and the admin role holds every permission (see
+[The admin interface](#the-admin-interface)). No claim grants anything unless a mapping names it,
+and an API key never does. `sign_in.admin_claims` in the settings only seeds the role mappings, at
+the first start with an admin interface; after that it is ignored. With an admin interface
+configured, every issuer named there must be in `admin.issuers`, since only those issuers' tokens
+are verified.
 
 ```toml
 [[sign_in.admin_claims]]
@@ -402,7 +407,10 @@ ORDER BY a.id;
 
 `GET /v1/models` and `GET /models` ([`src/models.rs`](src/models.rs)) answer with the models
 the caller may use, in OpenAI's list format (`{"object": "list", "data": [{"id": ...,
-"object": "model", "created": 0, "owned_by": <group>}]}`), chat and KServe models alike.
+"object": "model", "created": 0, "owned_by": <group>, "prices": [...]}]}`), chat and KServe
+models alike. `prices` lists the price in effect now of each of the model's provider routes that
+has one, from the [price catalog](#the-price-catalog): its server label, upstream provider,
+effective time and rates.
 agentgateway sends both paths here through exact-path routes, after the gateway check has
 allowed them. The gateway has removed the caller's token by then, so the service finds the
 caller by the request id the gateway check set: that check's audit record names the caller and
@@ -582,7 +590,8 @@ frontendPolicies:
 ```
 
 - The service charges exactly the cost agentgateway reports, whatever the API (chat,
-  embeddings, images, audio, and the rest): it has no prices of its own (see [Prices](#prices)).
+  embeddings, images, audio, and the rest), not from its own price catalog, which charging does
+  not use yet (see [Prices](#prices)).
   A cost of zero is a free model's price, charged as nothing.
 - A whole export is charged in one transaction, and the receiver answers only after it commits.
   If charging fails it answers `UNAVAILABLE`, which the collector retries; it never answers with
@@ -615,13 +624,56 @@ frontendPolicies:
 
 ## Prices
 
-agentgateway's model catalog (`config.modelCatalog` in its configuration) is the only price list.
+### The price catalog
+
+The companion keeps its own price catalog, data in its database
+([`src/prices.rs`](src/prices.rs), [`src/admin/prices.rs`](src/admin/prices.rs)). **Charging
+does not use it yet**: until a later release charges from usage counts, requests are charged the
+cost agentgateway reports, as described below. The catalog is read and changed through the
+[admin API](#the-admin-interface).
+
+- **Per provider route.** A price belongs to a provider route of the model registry (a model
+  served through one server label), so the same model from two providers has two prices.
+- **Rates.** A price is a set of rates in US dollars, each for one rate kind (`GET
+  /api/v1/rate-kinds`): `input_text`, `cache_read`, `cache_write`, `input_image`, `input_audio`,
+  `output`, `reasoning`, `output_image` and `output_audio` per million tokens; `images` per
+  image, `requests` per request, `characters` per character, `audio_seconds` per second and
+  `web_searches` per search. A new kind is a row in `rate_kinds`, not a schema change. Rates are
+  exact decimals written as strings (`"3.00"`); zero means free. A rate may be narrowed to a
+  condition: `{"service_tier": "priority"}`, `{"min_input_tokens": 272000}`, or both; `{}` (the
+  default) applies to every request.
+- **Versions.** Each save is a new, complete version with an effective time; versions are never
+  changed or removed (triggers refuse it, even with SQL), and a route with versions cannot be
+  removed. A route's price at a moment is its version with the latest effective time at or before
+  it; of versions with the same effective time, the one saved last. So a scheduled version is
+  replaced by saving another at the same time (with the old rates, to cancel it).
+- **Effective times.** A version takes effect no earlier than two seconds after it is saved:
+  leaving out `effective_at` means two seconds from now, and an earlier time is refused. Every
+  instance has read the version by then. A version with a later effective time is listed as
+  scheduled until it applies; nothing has to run for it to apply.
+- **Provenance.** Each version records who set it (`issuer#subject`) and what kind of actor, when
+  it was saved, and its source: a person, a provider's pricing page, or a provider's price list,
+  with the source's address, when it was read, and the SHA-256 digest of the evidence (all three
+  needed for a pricing page or a price list; an address may not carry a user name or password).
+- **Completeness warnings.** A model's reads (`GET /api/v1/models`) show each route's price now
+  and, for an approved model, `price_warnings`: no provider route (`no_route`), a route with no
+  price now (`no_price`), or a price without a rate for every request of a usage kind the model
+  is expected to report (`no_rate`). A warning never stops a model being served.
+- **Applying everywhere.** Each instance holds the whole catalog, history included, in memory and
+  reads it again when the `prices` data revision moves (see [Data held in
+  memory](#data-held-in-memory)), so a saved version is held by every instance within about a
+  second, before it takes effect, with no restart.
+
+### Prices agentgateway reports
+
+agentgateway's model catalog (`config.modelCatalog` in its configuration) is the price list
+requests are charged by.
 Hosted models agentgateway knows keep its built-in prices; every other model, including
 self-hosted ones served through a `custom` provider, needs an entry there, with tiers that replace
 agentgateway's built-in price tiers so only its own rates apply (see the
 [example](../../examples/agentgateway/config.yaml)). The service charges exactly the cost
-agentgateway reports for each request ([Cost reports](#cost-reports)); it has no prices of its
-own. agentgateway reloads its configuration file while running when it is written in place, so a
+agentgateway reports for each request ([Cost reports](#cost-reports)), not the prices of its own
+catalog. agentgateway reloads its configuration file while running when it is written in place, so a
 price added or changed there applies to the next request, with no restart anywhere (see
 [Applying gateway changes](../../docs/operating.md#applying-gateway-changes)).
 
@@ -732,8 +784,8 @@ first.
 ## Data held in memory
 
 Each instance holds some data in memory so that checks never wait for the database for it: the
-model registry's models, with their groups and status, the models refused for having no price,
-and the admin interface's role mappings. The `data_revisions` table has one row per area of such
+model registry's models, with their groups and status, the price catalog, the models refused for
+having no price, and the admin interface's role mappings. The `data_revisions` table has one row per area of such
 data, with a number that every transaction changing the area raises. Every instance reads that
 table every half second (one small query) and reads an area again when its number has moved, so
 a change made through any instance applies at every instance within about a second, with no
@@ -787,7 +839,8 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 ## The admin interface
 
 With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
-users, teams, organizations, and models refused for having no price on `admin.listen` (127.0.0.1:9200 by default), described in
+users, teams, organizations, the model registry, the price catalog, and models refused for having
+no price on `admin.listen` (127.0.0.1:9200 by default), described in
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), a small
 web page on it at `/` ([`src/admin`](src/admin/mod.rs)), and the same operations as tools of an
 MCP interface for agents at `/mcp` (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). It is not agentgateway's admin port
@@ -803,8 +856,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   OpenAPI document (`x-permission`). The viewer role holds only `read` and `read_access`; the
   admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
-  `block_callers`, `lift_price_refusals`, `review_tool_definitions`, `manage_role_mappings`,
-  `manage_agents`). No operation needs `propose_prices` or
+  `set_prices`, `block_callers`, `lift_price_refusals`, `review_tool_definitions`,
+  `manage_role_mappings`, `manage_agents`). No operation needs `propose_prices` or
   `approve_prices` yet; they are there so agents can be granted them.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
@@ -849,13 +902,18 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |
 | `DELETE /model-groups/{name}?version=1` | `remove_models` | Remove a group with no models. |
-| `GET /models` | `read` | Models with their status, group, expected usage kinds, who proposed them, and their provider routes, by name; filter by `status`, page with `after` and `limit`. |
+| `GET /models` | `read` | Models with their status, group, expected usage kinds, who proposed them, and their provider routes with each route's price now (`price`), by name, and an approved model's completeness warnings (`price_warnings`, see [The price catalog](#the-price-catalog)); filter by `status`, page with `after` and `limit`. |
 | `GET /models/{name}` | `read` | One model. Names are percent-encoded (`/` as `%2F`). |
 | `POST /models` | `manage_models` | Propose a model in an existing group: `{"name": "model-c", "group": "group-a", "usage_kinds": ["input_text", "output"]}`. It is refused at the gateway until approved. |
 | `PATCH /models/{name}` | `manage_models` | Move a model to another group, or change its usage kinds: `{"version": 2, "group": "group-b"}`. |
 | `POST /models/{name}/approve`, `/disable` | `approve_models` | Approve a model, so every instance serves it within about a second, or disable it: `{"version": 1}`. |
 | `POST /models/{name}/routes` | `manage_models` | Add a provider route: `{"server_label": "general-primary", "upstream_provider": "openai", "upstream_model": "gpt-4o"}` (the upstream model defaults to the model's name). |
-| `DELETE /provider-routes/{id}?version=1` | `remove_models` | Remove a provider route. |
+| `DELETE /provider-routes/{id}?version=1` | `remove_models` | Remove a provider route. A route with prices is kept, with its price history (409). |
+| `GET /rate-kinds` | `read` | The kinds of usage a price can have a rate for, each with its unit. |
+| `GET /prices` | `read` | Every provider route, by id, with its price version in effect now, or at `at` (a time in RFC 3339 such as `2026-06-01T00:00:00Z`, for the price on a past date), or null; filter by `model`, page with `after` and `limit`. Each version shows its rates, effective time, who set it and its source. |
+| `GET /scheduled-prices` | `read` | Price versions whose effective time has not come yet, soonest first. |
+| `GET /provider-routes/{id}/prices` | `read` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
+| `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
 | `GET /role-mappings` | `read_access` | Which claim values grant which role (see [Role mappings](#role-mappings)). |
 | `POST /role-mappings` | `manage_role_mappings` | Add one: `{"issuer": "https://issuer.example", "claim": "roles", "value": "gateway-admin", "role": "admin"}`. The same mapping twice is refused with 409. |
@@ -880,7 +938,8 @@ stores nothing, so its repeat is decided again. Keys belong to whoever sent them
 with a key.
 
 A budget, default budget, model group, model, or provider route answer includes its `version`,
-which counts its changes.
+which counts its changes. A new price version gives instead, as `based_on`, the id of the route's
+latest version it read.
 A change or removal must give the version it read, and is refused with 409 (with the target as it
 is now) if it has changed since, so each change record says exactly what it replaced.
 
@@ -903,7 +962,8 @@ on every request, and the server check reads every budget of the caller on every
 budget or block change applies from the first check that starts after the API has answered, at
 every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
 when their data revision moves (see [Data held in memory](#data-held-in-memory)), so they apply
-at every instance within about a second; so do role mapping changes. No change
+at every instance within about a second; so do role mapping and model registry changes. A new
+price version reaches every instance the same way, and applies at its effective time. No change
 needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
 change applies from its next server check.
@@ -1022,8 +1082,8 @@ records. Each audit record written therefore updates up to three more indexes. S
 **Where to run it.** Keep the admin port off the gateway's path and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
 uses a small connection pool of its own (four connections, ten seconds per statement), so it can
-never take the connections checks need. Prices are not managed here: they live in agentgateway's
-`modelCatalog` (see [Prices](#prices)).
+never take the connections checks need. The price catalog is managed here, but requests are still
+charged at agentgateway's `modelCatalog` prices until a later release (see [Prices](#prices)).
 
 ### Agents and the MCP interface
 
@@ -1056,7 +1116,7 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 
 | Set | Lets the agent | New agents |
 |---|---|---|
-| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry and the change history | Yes |
+| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history | Yes |
 | `propose_prices` | Submit price proposals (no operation needs it yet) | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
@@ -1065,7 +1125,8 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 
 An agent holds only these sets. Every other permission stays with people: reading who has
 access (`read_access`), removing or importing budgets (`remove_budgets`), removing provider
-routes and model groups (`remove_models`), and lifting price refusals (`lift_price_refusals`); a
+routes and model groups (`remove_models`), saving prices directly (`set_prices`; agents propose
+prices instead), and lifting price refusals (`lift_price_refusals`); a
 name outside these sets in an agent's row grants nothing. Approving models (`approve_models`),
 approving MCP tool definitions (`review_tool_definitions`), changing role mappings
 (`manage_role_mappings`) and changing agents' permission sets (`manage_agents`) are never

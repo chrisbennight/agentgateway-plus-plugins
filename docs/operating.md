@@ -65,7 +65,10 @@ agentgateway loads its configuration file directly. Nothing checks an edit befor
 review every change against the
 [rules for editing it](../examples/agentgateway/README.md#rules-for-editing-this-file): every route
 keeps the companion's checks, and a failed check refuses the request. Its `modelCatalog` is the
-deployment's only price list: the companion charges exactly the cost agentgateway reports.
+price list requests are charged by: the companion charges exactly the cost agentgateway reports.
+The companion's own [price catalog](../crates/companion/README.md#the-price-catalog) is changed
+through its admin API, applies at every instance without a restart, and is not yet used for
+charging.
 
 agentgateway watches the file and reloads it within seconds when it is written in place, with no
 restart: a price added or changed there applies to the next request. Because a half-finished edit

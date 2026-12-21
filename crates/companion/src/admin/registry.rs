@@ -12,6 +12,9 @@
 //!   server labels with no route for the model they served from the server checks, both of the
 //!   last [`DRIFT_DAYS`] days.
 //!
+//! - A model's reads show each route's price now and the model's completeness warnings (see
+//!   [`super::prices`]). A route with prices cannot be removed, since its price history is kept.
+//!
 //! Every change runs in the transaction the caller opens (see [`super::change`]), records itself
 //! in `admin_changes`, and is made only at the version the admin read. A change to which models
 //! are served raises the registry's data revision in the same transaction (see
@@ -50,7 +53,7 @@ const PROPOSAL_LOCK: i64 = 0x6167_7770_6c75_7333;
 
 /// A short lowercase name, such as a usage kind or an upstream provider: 1 to 64 bytes of
 /// lowercase letters, digits, `_` and `-`.
-fn is_short_name(name: &str) -> bool {
+pub(super) fn is_short_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -750,6 +753,20 @@ pub async fn remove_route(
             before,
         ));
     }
+    // Price versions are never removed, and each names its route, so a priced route stays.
+    let priced = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM price_versions WHERE route_id = $1)",
+            &[&id],
+        )
+        .await?
+        .try_get::<_, bool>(0)?;
+    if priced {
+        return Err(StoreError::Conflict(
+            "the provider route has prices, whose history is kept, so it cannot be removed",
+            before,
+        ));
+    }
     transaction
         .execute("DELETE FROM provider_routes WHERE id = $1", &[&id])
         .await?;
@@ -952,7 +969,12 @@ pub(super) async fn list_models(
     let limit = answer!(page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let after = parameters.get("after").map(String::as_str);
     match models(&state.pool, status, after, limit).await {
-        Ok(items) => {
+        Ok(mut items) => {
+            let catalog = state.prices.current();
+            let now = crate::prices::micros(std::time::SystemTime::now());
+            for item in &mut items {
+                super::prices::add_prices(&catalog, item, now);
+            }
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["name"].clone()))
                 .flatten();
@@ -967,7 +989,11 @@ pub(super) async fn show_model(
     Path(name): Path<String>,
 ) -> Response {
     match model(&state.pool, &name).await {
-        Ok(value) => ok(value),
+        Ok(mut value) => {
+            let now = crate::prices::micros(std::time::SystemTime::now());
+            super::prices::add_prices(&state.prices.current(), &mut value, now);
+            ok(value)
+        }
         Err(error) => failed(error),
     }
 }

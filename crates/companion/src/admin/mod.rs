@@ -1,6 +1,6 @@
 //! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, the model
-//! registry, and models refused for having no price, and a small web page built on it, served on
-//! a port of its own (`admin.listen`).
+//! registry, the price catalog, and models refused for having no price, and a small web page
+//! built on it, served on a port of its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]). [`OPERATIONS`]
 //! lists every operation with its name, method, path, the permission it needs (see
@@ -15,8 +15,8 @@
 //! interface, when, and the target before and after, in the same transaction as the change (see
 //! [`store`]). Every change accepts an `Idempotency-Key`, so a retried request does not apply
 //! twice (see [`idempotency`]). Changes to budgets and blocks apply from the next
-//! check that starts after the API answers, at every instance. Lifted refusals and the model
-//! registry are held in memory by each instance and read again when their data revision moves (see
+//! check that starts after the API answers, at every instance. Lifted refusals, the model
+//! registry and the price catalog are held in memory by each instance and read again when their data revision moves (see
 //! [`crate::revisions`]), so they apply at every instance within about a second. No change needs
 //! a restart.
 
@@ -77,6 +77,7 @@ macro_rules! answer {
     };
 }
 
+pub mod prices;
 pub mod registry;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
@@ -395,6 +396,41 @@ pub const OPERATIONS: &[Operation] = &[
         handler: |method| on(method, registry::list_unrouted),
     },
     Operation {
+        name: "list_rate_kinds",
+        method: "GET",
+        path: "/rate-kinds",
+        permission: Permission::Read,
+        handler: |method| on(method, prices::list_rate_kinds),
+    },
+    Operation {
+        name: "list_prices",
+        method: "GET",
+        path: "/prices",
+        permission: Permission::Read,
+        handler: |method| on(method, prices::list_prices),
+    },
+    Operation {
+        name: "list_scheduled_prices",
+        method: "GET",
+        path: "/scheduled-prices",
+        permission: Permission::Read,
+        handler: |method| on(method, prices::list_scheduled_prices),
+    },
+    Operation {
+        name: "show_route_prices",
+        method: "GET",
+        path: "/provider-routes/{id}/prices",
+        permission: Permission::Read,
+        handler: |method| on(method, prices::show_route_prices),
+    },
+    Operation {
+        name: "save_route_price",
+        method: "POST",
+        path: "/provider-routes/{id}/prices",
+        permission: Permission::SetPrices,
+        handler: |method| on(method, prices::save_price_handler),
+    },
+    Operation {
         name: "list_role_mappings",
         method: "GET",
         path: "/role-mappings",
@@ -469,6 +505,8 @@ pub struct AdminState {
     /// The admin API's public URL (`admin.resource`): the audience its tokens carry, and the
     /// resource the MCP interface's protected resource metadata names.
     pub resource: String,
+    /// The price catalog as this instance holds it (see [`crate::prices`]).
+    pub prices: Arc<crate::prices::PriceCatalog>,
 }
 
 /// The pool the admin interface uses: a few connections of its own, with a time limit on every

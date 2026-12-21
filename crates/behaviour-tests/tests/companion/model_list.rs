@@ -100,12 +100,14 @@ async fn a_request_id_serves_one_attempt_and_only_shortly_after_its_gateway_chec
     let failing = ModelList::new(
         database.pool.clone(),
         models(),
+        Arc::default(),
         unreachable_policy().await,
         audit.clone(),
     );
     let working = ModelList::new(
         database.pool.clone(),
         models(),
+        Arc::default(),
         ConfiguredPolicy::AllowSignedIn(AllowSignedIn),
         audit.clone(),
     );
@@ -245,6 +247,7 @@ async fn attempts_at_the_same_time_with_one_id_get_one_list_and_recorded_refusal
     let list = Arc::new(ModelList::new(
         service.clone(),
         models(),
+        Arc::default(),
         ConfiguredPolicy::AllowSignedIn(AllowSignedIn),
         audit.clone(),
     ));

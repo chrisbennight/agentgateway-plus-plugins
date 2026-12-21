@@ -17,8 +17,8 @@ use crate::config::AdminRole;
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry and
-    /// the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry, the
+    /// price catalog and the change history.
     Read,
     /// Read who has access: the role mappings and the agents with their permission sets.
     ReadAccess,
@@ -47,11 +47,13 @@ pub enum Permission {
     ManageRoleMappings,
     /// Change the permission sets granted to agents.
     ManageAgents,
+    /// Save a provider route's price as a new version directly, without a proposal.
+    SetPrices,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Read,
         Self::ReadAccess,
         Self::ProposePrices,
@@ -66,6 +68,7 @@ impl Permission {
         Self::ReviewToolDefinitions,
         Self::ManageRoleMappings,
         Self::ManageAgents,
+        Self::SetPrices,
     ];
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
@@ -100,6 +103,7 @@ impl Permission {
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageRoleMappings => "manage_role_mappings",
             Self::ManageAgents => "manage_agents",
+            Self::SetPrices => "set_prices",
         }
     }
 
