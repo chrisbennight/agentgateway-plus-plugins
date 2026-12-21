@@ -209,6 +209,10 @@ names no server labels, so provider routes are added through the API. The regist
 The `[model_groups]` section must still list at least one group, but changing it after the first
 start has no effect.
 
+**Existing deployments are not upgraded.** A deployment from before the registry that starts
+this version imports its settings file's models pending, like a new one, and serves none of them
+until an admin approves each; the steps below do not change that.
+
 **Upgrading to this version.** Do it in this order:
 
 1. Make sure agentgateway's `modelCatalog` prices every model the price list priced by tokens;

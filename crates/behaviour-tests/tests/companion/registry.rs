@@ -544,8 +544,8 @@ async fn the_drift_lists_show_unregistered_models_and_labels_without_a_route() {
 }
 
 /// The registry holds at most 1000 pending and approved models. A full registry refuses a new
-/// proposal, and disabling a model makes room for one; a disabled model is not approved again
-/// while the registry is full.
+/// proposal, and disabling a model makes room for one; a disabled model can be approved again
+/// while fewer than 1000 models are served.
 #[tokio::test(flavor = "multi_thread")]
 async fn disabling_models_makes_room_in_a_full_registry() {
     let deployment = Deployment::start().await;
@@ -582,8 +582,8 @@ async fn disabling_models_makes_room_in_a_full_registry() {
     let (status, proposed) = propose().await;
     assert_eq!(status, StatusCode::CREATED, "{proposed}");
 
-    // Full again: the disabled model cannot come back until another makes room.
-    let (status, refused) = deployment
+    // Re-approving the disabled model counts only the served models, which are far fewer.
+    let (status, approved) = deployment
         .api(
             0,
             "POST",
@@ -591,7 +591,7 @@ async fn disabling_models_makes_room_in_a_full_registry() {
             Some(json!({"version": disabled["version"]})),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(status, StatusCode::OK, "{approved}");
 }
 
 /// Groups are data: one is added and described; one with models cannot be removed; a model moves

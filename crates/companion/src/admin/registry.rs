@@ -347,13 +347,16 @@ pub async fn model(pool: &Pool, name: &str) -> Result<Value> {
 
 /// A model, locked for an update for the rest of the transaction.
 async fn locked_model(transaction: &Transaction<'_>, name: &str) -> Result<Option<Value>> {
-    let row = transaction
-        .query_opt(
-            &format!("SELECT {MODEL_COLUMNS} FROM models m WHERE m.name = $1 FOR UPDATE OF m"),
-            &[&name],
-        )
+    // The lock is taken first and the model read after it, by a separate statement: a statement
+    // that waits for the lock would otherwise read the routes as they were before the change it
+    // waited for.
+    let locked = transaction
+        .query_opt("SELECT 1 FROM models WHERE name = $1 FOR UPDATE", &[&name])
         .await?;
-    row.as_ref().map(model_json).transpose()
+    if locked.is_none() {
+        return Ok(None);
+    }
+    model_in(transaction, name).await.map(Some)
 }
 
 /// A model as it is now, within the transaction.
@@ -547,23 +550,20 @@ pub async fn set_status(
     if before["status"] == status.name() {
         return Ok((before, false));
     }
-    // Re-approving a disabled model must not take the served models past the limit; the lock
-    // keeps two approvals from both passing the count.
+    // Re-approving a disabled model must not take the served models past the policy service's
+    // limit; the lock keeps two approvals from both passing the count. A pending model was
+    // counted when it was proposed.
     if approve && before["status"] == Status::Disabled.name() {
         transaction
             .execute("SELECT pg_advisory_xact_lock($1)", &[&PROPOSAL_LOCK])
             .await?;
         let count = transaction
-            .query_one(
-                "SELECT count(*) FROM models WHERE status <> 'disabled'",
-                &[],
-            )
+            .query_one("SELECT count(*) FROM models WHERE status = 'approved'", &[])
             .await?
             .try_get::<_, i64>(0)?;
         if count >= MAX_MODELS as i64 {
             return Err(StoreError::Conflict(
-                "the registry holds as many pending and approved models as it may (1000); \
-                 disable some first",
+                "the registry serves as many models as it may (1000); disable some first",
                 before,
             ));
         }

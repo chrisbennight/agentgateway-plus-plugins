@@ -415,7 +415,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     let mut stack = Stack::new("admin-page");
     attach_browser(&mut stack, "admin-edge");
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
     let admin = stack.published("companion-1", "9200");
@@ -583,9 +583,8 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
 
     // erin's changes, made on the page, are recorded under her name.
     let changes = api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await;
-    let actions: Vec<(&str, &str)> = changes["items"]
-        .as_array()
-        .expect("changes")
+    let changes = super::by_people(&changes);
+    let actions: Vec<(&str, &str)> = changes
         .iter()
         .map(|change| {
             assert_eq!(change["admin"], erin_id, "{change}");
@@ -606,7 +605,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
             ("budget.create", "budget"),
             ("budget.create", "budget"),
         ],
-        "{changes}"
+        "{changes:?}"
     );
 
     // frank (viewer) signs in on a fresh page: he sees the lists, but no control that changes
@@ -670,7 +669,11 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     .await;
     page.close().await;
     let after = api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await;
-    assert_eq!(after, changes, "the viewer changed nothing");
+    assert_eq!(
+        super::by_people(&after),
+        changes,
+        "the viewer changed nothing"
+    );
 
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
     for kind in ["ps", "network", "volume"] {
