@@ -1087,7 +1087,7 @@ async fn answer_requests(
 fn decoded_request_cursor(text: &str) -> Option<(i64, String)> {
     let bytes = base64ct::Base64UrlUnpadded::decode_vec(text).ok()?;
     let (micros, id): (i64, String) = serde_json::from_slice(&bytes).ok()?;
-    crate::is_request_id(&id).then_some((micros, id))
+    crate::is_charge_id(&id).then_some((micros, id))
 }
 
 /// Reads the charges of the requests within `range` (seconds since 1970, start included, no end

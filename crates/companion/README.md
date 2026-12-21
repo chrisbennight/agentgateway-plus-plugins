@@ -142,14 +142,67 @@ these categories: invalid syntax, wrong type, unknown
 setting, missing setting, or invalid value (or, for the checks the service adds, the rule
 broken). It never repeats the file's text, the parser's message, or a configured value.
 
+## Live voice
+
+To enable OpenAI Realtime, configure the same model and private endpoint on each instance.
+
+```toml
+[live_voice]
+model = "gpt-realtime"
+endpoint = "ws://voice-backend:9010/v1/realtime"
+max_seconds = 3600
+```
+
+1. Send `/v1/realtime` to the companion HTTP service as in the example gateway configuration.
+   Keep the normal sign-in and gateway check. Approve the model in the registry and allow the
+   `realtime` action for its group in Cedar. Set rates on the model's `realtime` server label.
+2. On the same gateway, configure a separate internal listener for the private endpoint above.
+   Set `bindAddress` to its IP on a network shared only with companion instances. Do not publish
+   that port. Route only `/v1/realtime` on that listener to `api.openai.com:443` using the
+   gateway's TLS verification, upstream host rewrite and provider authentication. Use an
+   ordinary HTTP backend that passes WebSocket frames unchanged. Keep provider credentials
+   in the gateway. Anyone who could reach the internal listener could bypass the checks.
+3. Connect over WebSocket through the public gateway using
+   `GET /v1/realtime?model=gpt-realtime` with the usual sign-in header. Use a secure connection
+   outside the private network. The only query parameter is `model`. The companion makes a
+   fresh upstream connection with that model. It does not forward the caller's headers.
+
+The relay supports text WebSocket frames for audio buffer append, commit and clear,
+conversation item creation, response creation and cancellation. Use one explicit response
+at a time. It also reads responses initiated by the provider. Other client events, including
+session reconfiguration, close the socket. Missing or unreadable completion usage closes the
+session because there is no reliable count to charge.
+
+Each `response.done` is priced at the version in effect when the session was allowed. The
+response ID prevents repeat charges within the session. Unknown rates produce unpriced
+usage as usual. If a mixed input has cached tokens without a full breakdown, the ledger
+charges only the quantities that can be assigned to a rate with certainty. It records the
+uncertain input remainder as unpriced (`input_text`, `inconsistent_counts`).
+The gateway's end-of-session log cannot charge the session again. The
+gateway counter comparison excludes relay responses because the gateway does not count
+them individually.
+
+The relay checks budgets before opening the upstream connection, before each response
+request, after each completion and once a second during all sessions. A response
+can carry spending over the limit. Its completion is returned and the session closes with
+an audit record. A changed budget assignment or period also requires reconnecting. The
+session ends after `max_seconds` even if it still has budget. A refusal includes an error event
+with the reason and, if the budget was spent, when it resets.
+
+If the database is unavailable for five seconds, the connection closes and the writer keeps
+retrying the response in memory. A process failure or an outage that lasts beyond the shutdown
+deadline can still lose an uncommitted response. Only completions received from the provider
+can be charged. The relay allows up to five seconds for queued completion frames on closure.
+
 ## Connections
 
 Each instance opens up to `pool_size` + 2 × `audit_writers` + `charge_pool_size` connections,
-plus 4 for the admin interface and 2 for spending jobs, each pool only as it needs them.
-With the defaults that is 48 + 8 + 4 + 4 + 2 = 66. Add this up over every instance that uses the
-database, during a rolling upgrade too, and keep the total below Postgres's `max_connections`
-(100 by default, 3 of them reserved for superusers) with room left for administration and
-migrations. The example settings run two instances with `pool_size = 16`: 40 each, 80 together.
+plus 4 for the admin interface, 2 for spending jobs and up to 6 for live voice. Pools open
+connections only as needed. The defaults without live voice use up to 48 + 8 + 4 + 4 + 2 =
+66. Add this up over every instance during rolling upgrades too, and keep the total below
+Postgres's `max_connections` (100 by default, 3 of them reserved for superusers) with room
+for administration and migrations. The example with `pool_size = 16` needs 34 per instance
+or 40 with live voice enabled.
 
 ## Stopping
 
@@ -177,7 +230,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 |---|---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
 | Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. A request asking to switch protocols (an `upgrade` header, such as WebSocket) is refused with 400 (`upgrade_not_supported`) at both checks. The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
@@ -391,14 +444,18 @@ end, run a job such as this once a day, with a longer interval to keep records l
 ```sql
 DELETE FROM audit_log WHERE recorded_at < now() - interval '6 months';
 DELETE FROM model_list_claims WHERE claimed_at < now() - interval '1 day';
+DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 ```
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
+The `realtime_sessions` claim must stay until the session and its charge writes finish.
+The daily example assumes that takes under a day. Allow longer for longer sessions or
+delayed writes.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
-the request id. Charges made by the realtime relay, which is gone, appended a colon and a digest
-to the request id; the query below adds those up too.
+the request id. Live voice appends a colon and the digest of the response ID to the session
+request ID for each response. The query below adds those charges up too.
 
 ```sql
 SELECT a.decision_id, a.recorded_at, a.point, a.server_label, a.action, a.allowed, a.status,

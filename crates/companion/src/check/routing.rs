@@ -24,8 +24,8 @@
 //!   413 at the gateway check, before any server is reached.
 //! - A server check is refused unless its model, which agentgateway parsed from the request, is
 //!   the model the gateway check routed on (the routed model header that check set).
-//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused.
-//!   A server that accepted the switch would turn the connection into a tunnel whose later traffic
+//! - A request asking to switch protocols (an `upgrade` header, such as for WebSocket) is refused
+//!   except on the configured live voice path. A server that accepted the switch would turn the connection into a tunnel whose later traffic
 //!   no check sees and nothing charges.
 //!
 //! The mapping is the model registry held in memory (see [`crate::groups`]), which follows the
@@ -87,6 +87,7 @@ pub enum Route {
 #[derive(Clone, Debug, Default)]
 pub struct ModelRouting {
     groups: Arc<ModelGroups>,
+    pub(crate) live_voice: Option<String>,
 }
 
 impl ModelRouting {
@@ -97,12 +98,24 @@ impl ModelRouting {
 
     /// Routing by the groups held in `groups`, which may change while the service runs.
     pub fn live(groups: Arc<ModelGroups>) -> Self {
-        Self { groups }
+        Self {
+            groups,
+            live_voice: None,
+        }
     }
 
     /// The route of a gateway check.
     pub fn route_gateway_check(&self, check: &CheckInput) -> Route {
-        if check.upgrade {
+        if check.path == "/v1/realtime" {
+            if !check.upgrade || self.live_voice.is_none() || check.model != self.live_voice {
+                return Route::Refuse(Refusal::new(
+                    404,
+                    "unsupported_path",
+                    "This voice session is unavailable.",
+                    "live voice is disabled or the upgrade does not name its model",
+                ));
+            }
+        } else if check.upgrade {
             return Route::Refuse(upgrade_refusal());
         }
         if check.body_too_large {

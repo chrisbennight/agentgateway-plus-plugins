@@ -1936,9 +1936,12 @@ async fn decisions(
                 "look up decisions by request_id alone, or by user or team",
             );
         }
-        if !crate::is_request_id(request_id) {
+        if !crate::is_charge_id(request_id) {
             return ok(json!({"items": []}));
         }
+        let request_id = request_id
+            .split_once(':')
+            .map_or(request_id.as_str(), |(session, _)| session);
         return match store::decisions_of_request(&state.pool, request_id).await {
             // A team lead reads a request's trail only when every decision with a team names one
             // of its teams.
