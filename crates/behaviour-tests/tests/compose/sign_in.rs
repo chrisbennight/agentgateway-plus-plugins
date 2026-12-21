@@ -97,6 +97,28 @@ async fn me(admin: &str, cookie: &str) -> Result<Value, StatusCode> {
     }
 }
 
+pub(crate) fn attach_dashboard(stack: &mut Stack, settings: &std::path::Path) {
+    let override_text = format!(
+        "services:\n\
+         \x20 browser:\n\
+         \x20   image: {image}\n\
+         \x20   shm_size: 2gb\n\
+         \x20   environment:\n\
+         \x20     SE_START_VNC: \"false\"\n\
+         \x20     SE_OFFLINE: \"true\"\n\
+         \x20     VIDEO_READY_PORT: \"9099\"\n\
+         \x20     SE_NODE_MAX_SESSIONS: \"2\"\n\
+         \x20     SE_NODE_OVERRIDE_MAX_SESSIONS: \"true\"\n\
+         \x20   network_mode: \"service:agentgateway\"\n\
+         \x20 agentgateway:\n\
+         \x20   ports:\n\
+         \x20     - 127.0.0.1:0:4444\n{companions}",
+        image = BROWSER_IMAGE.trim(),
+        companions = companion_settings_override(settings),
+    );
+    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+}
+
 /// A browser at the admin interface, with a fresh profile, logging every network request.
 async fn browser(driver: &str) -> Browser {
     Browser::start_with(
@@ -132,7 +154,7 @@ async fn wait_for(page: &Browser, what: &str, script: &str) -> Value {
 }
 
 /// Waits until the page at the admin interface's address shows who is signed in, and returns it.
-async fn signed_in(page: &Browser) -> String {
+pub(crate) async fn signed_in(page: &Browser) -> String {
     wait_for(
         page,
         "the signed-in page",
@@ -148,7 +170,7 @@ async fn signed_in(page: &Browser) -> String {
 }
 
 /// Waits until the browser shows Keycloak's sign-in form, and signs in as the demo user `user`.
-async fn keycloak_sign_in(page: &Browser, user: &str) {
+pub(crate) async fn keycloak_sign_in(page: &Browser, user: &str) {
     wait_for(
         page,
         "Keycloak's sign-in form",
@@ -275,25 +297,7 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
         provider::companion_config().contains(&format!("public_url = \"{PUBLIC}\"")),
         "the example's public address"
     );
-    let override_text = format!(
-        "services:\n\
-         \x20 browser:\n\
-         \x20   image: {image}\n\
-         \x20   shm_size: 2gb\n\
-         \x20   environment:\n\
-         \x20     SE_START_VNC: \"false\"\n\
-         \x20     SE_OFFLINE: \"true\"\n\
-         \x20     VIDEO_READY_PORT: \"9099\"\n\
-         \x20     SE_NODE_MAX_SESSIONS: \"2\"\n\
-         \x20     SE_NODE_OVERRIDE_MAX_SESSIONS: \"true\"\n\
-         \x20   network_mode: \"service:agentgateway\"\n\
-         \x20 agentgateway:\n\
-         \x20   ports:\n\
-         \x20     - 127.0.0.1:0:4444\n{companions}",
-        image = BROWSER_IMAGE.trim(),
-        companions = companion_settings_override(&settings),
-    );
-    stack.override_file = Some(write_config(&stack.project, "override", &override_text));
+    attach_dashboard(&mut stack, &settings);
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let provider = IdentityProvider::discover(&stack).await;
@@ -523,6 +527,7 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     )
     .await;
     assert_eq!(message, "You are signed out.");
+    page.capture("sign-in").await;
     pages.push(html(&page).await);
     assert!(
         session_cookie(&page).await.is_none(),
