@@ -755,15 +755,18 @@ version a source saved for a route of another provider. Each source is named in 
   `image_output` → `output_image`; and per unit: `request` → `requests`, `web_search` →
   `web_searches`. `prompt` and `completion` must be given. Every known field given is applied,
   zero included (free), except a zero `internal_reasoning`: OpenRouter writes that for models
-  that bill reasoning tokens as output, and a zero reasoning rate would make them free. Each `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates
-  for `{"min_input_tokens": n + 1}` (OpenRouter applies it above `n`). Fields with a price the
+  that bill reasoning tokens as output, and a zero reasoning rate would make them free. Each
+  `overrides` entry whose only condition is `min_prompt_tokens: n` becomes rates for
+  `{"min_input_tokens": n + 1}` (OpenRouter applies it above `n`), mapped like the base prices;
+  an entry that prices a kind already priced above the same threshold is not applied. Fields with a price the
   mapping does not know (such as `image`, per input image, and 1-hour cache writes), a discount,
   and overrides with any other condition (such as a time window) are listed in the run's
   `not_mapped` and never applied. An entry with no price of its own (`-1`, as routers such as
   `openrouter/auto` list) applies nothing to its route.
-- **Applying.** When a route's mapped rates differ from its version in effect two seconds ahead
-  (when a new version would apply; a version scheduled for later is not compared), a new version is
-  saved, taking effect two seconds later as every saved version does, with `set_by` the source's
+- **Applying.** Every version a run saves takes effect at one time: two seconds after the run
+  starts saving, plus 50 milliseconds for each of the source's routes, so a run with many changes
+  commits before they apply. When a route's mapped rates differ from its version in effect at
+  that time (a version scheduled for later is not compared), a new version is saved, with `set_by` the source's
   name, actor kind `source`, source kind `provider_list`, the listing's address, when it was read,
   and the SHA-256 digest of the entry's `id` and `pricing` (whose text the run keeps). It is in the
   change history under the source, through the interface `source_job`, and supersedes the route's
@@ -773,8 +776,8 @@ version a source saved for a route of another provider. Each source is named in 
   when it differs from the listing.
 - **Failures.** A listing that cannot be reached, answers other than 2xx (redirects are not
   followed), takes over a minute, is over 64 MiB, is not a JSON object with a `data` array, or
-  has an entry for one of the source's routes whose prices cannot be read fails the run, and
-  nothing is applied. A route of an approved model that the listing no longer has is flagged as
+  has an entry for one of the source's routes whose prices, base or long-prompt, cannot be read
+  fails the run, naming those routes, and nothing is applied. A route of an approved model that the listing no longer has is flagged as
   dropped. Either way, routes keep their last price.
 - **Health.** `GET /api/v1/price-sources` shows each source with when it last succeeded (read
   and applied its list with every served route listed) and failed, its last error, how many

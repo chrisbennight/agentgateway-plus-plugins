@@ -67,6 +67,15 @@ pub async fn register(pool: &Pool, name: &str, settings: &SourceSettings) -> Res
 pub async fn retire_others(pool: &Pool, names: &[String]) -> Result<()> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
+    // The sources are locked first, as a claim and a finishing run lock them before their runs,
+    // so a run claimed meanwhile is either seen here or not claimed at all.
+    transaction
+        .execute(
+            "SELECT name FROM price_sources WHERE active AND NOT (name = ANY($1))
+             ORDER BY name FOR UPDATE",
+            &[&names],
+        )
+        .await?;
     transaction
         .execute(
             "UPDATE price_source_runs
@@ -200,17 +209,21 @@ struct Outcome {
     dropped: Vec<Value>,
 }
 
-/// The id of the version of `route` that will be in effect two seconds from now, when a version
-/// saved now would take effect: of those effective by then, the latest effective, and of those
-/// the one saved last. A version scheduled for later is not compared, so it cannot hide a
-/// difference from the listing.
-async fn version_compared(transaction: &Transaction<'_>, route: i64) -> Result<Option<i64>> {
+/// The id of the version of `route` that will be in effect at `effective_at`, when the run's
+/// versions take effect: of those effective by then, the latest effective, and of those the one
+/// saved last. A version scheduled for later is not compared, so it cannot hide a difference from
+/// the listing.
+async fn version_compared(
+    transaction: &Transaction<'_>,
+    route: i64,
+    effective_at: &str,
+) -> Result<Option<i64>> {
     Ok(transaction
         .query_opt(
             "SELECT id FROM price_versions
-             WHERE route_id = $1 AND effective_at <= clock_timestamp() + interval '2 seconds'
+             WHERE route_id = $1 AND effective_at <= $2::text::timestamptz
              ORDER BY effective_at DESC, id DESC LIMIT 1",
-            &[&route],
+            &[&route, &effective_at],
         )
         .await?
         .map(|row| row.try_get(0))
@@ -243,8 +256,20 @@ async fn apply(
             &[&name],
         )
         .await?;
+    // Every version the run saves takes effect at one time, with the two-second lead plus time
+    // to save each of the source's routes, so a run with many changes still commits before its
+    // versions apply.
+    let routes = i32::try_from(rows.len()).unwrap_or(i32::MAX);
+    let effective_at: String = transaction
+        .query_one(
+            "SELECT (clock_timestamp() + interval '2 seconds'
+                     + $1::int4 * interval '50 milliseconds')::text",
+            &[&routes],
+        )
+        .await?
+        .try_get(0)?;
     let mut outcome = Outcome::default();
-    let mut unreadable = 0;
+    let mut unreadable = Vec::new();
     for row in rows {
         let route = Route {
             id: row.try_get(0)?,
@@ -264,7 +289,7 @@ async fn apply(
             Ok(mapped) => mapped,
             Err(reason) => {
                 if reason == UNREADABLE_PRICE {
-                    unreadable += 1;
+                    unreadable.push(format!("{} ({})", route.model, route.upstream_model));
                 }
                 let mut item = route.json();
                 item["reason"] = reason.into();
@@ -277,7 +302,7 @@ async fn apply(
             item["fields"] = json!(mapped.not_applied);
             outcome.not_mapped.push(item);
         }
-        if let Some(compared) = version_compared(transaction, route.id).await?
+        if let Some(compared) = version_compared(transaction, route.id, &effective_at).await?
             && same_rates(&version_in(transaction, compared).await?, &mapped.rates)
         {
             outcome.unchanged += 1;
@@ -303,7 +328,7 @@ async fn apply(
             &actor,
             route.id,
             latest_version(transaction, route.id).await?,
-            None,
+            Some(&effective_at),
             &rates,
             &Provenance {
                 set_by: name,
@@ -323,14 +348,15 @@ async fn apply(
         item["evidence"] = evidence.into();
         outcome.changed.push(item);
     }
-    if unreadable > 0 {
+    if !unreadable.is_empty() {
         return Ok(Err(format!(
-            "the listing's prices for {unreadable} of the source's routes cannot be read; \
-             nothing was applied"
+            "the listing's prices cannot be read for {} of the source's routes ({}); nothing \
+             was applied",
+            unreadable.len(),
+            unreadable.join(", ")
         )));
     }
-    // Each version was given its lead when it was saved; a long run must not use up the lead of
-    // its first versions before it commits.
+    // A run slower than the time it allowed itself must not commit versions that already apply.
     let saved: Vec<i64> = outcome
         .changed
         .iter()

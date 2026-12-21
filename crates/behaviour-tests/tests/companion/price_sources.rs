@@ -268,9 +268,17 @@ impl Setup {
     }
 
     /// Makes the listing answer `status` with `body`, and waits for the first run that reads
-    /// it to finish; returns that run. Every run claimed before the change may have read the
-    /// listing before it; one claimed later reads it after.
+    /// it to finish; returns that run. A run under way could read either answer, so the change
+    /// waits for it to end first; every run claimed after the change reads the new answer.
     async fn change(&self, status: u16, body: String) -> Value {
+        let started = Instant::now();
+        while self.running_count().await > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "a run is still under way after 20 seconds"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let since = self.newest().await.unwrap_or(0);
         self.fake.set(status, body);
         self.run_after(since).await
@@ -656,8 +664,22 @@ async fn an_unreadable_listing_or_a_dropped_route_is_flagged_and_the_last_price_
                 ),
             ])
             .to_string(),
-            "the listing's prices for 1 of the source's routes cannot be read; nothing was \
-             applied",
+            "the listing's prices cannot be read for 1 of the source's routes (model-a \
+             (acme/chat)); nothing was applied",
+        ),
+        (
+            200,
+            listing(&[(
+                "acme/chat",
+                json!({
+                    "prompt": "0.000001",
+                    "completion": "0.00001",
+                    "overrides": [{"min_prompt_tokens": 200000, "prompt": "cheap"}],
+                }),
+            )])
+            .to_string(),
+            "the listing's prices cannot be read for 1 of the source's routes (model-a \
+             (acme/chat)); nothing was applied",
         ),
     ] {
         let run = setup.change(status, body).await;

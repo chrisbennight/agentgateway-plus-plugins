@@ -20,7 +20,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use deadpool_postgres::Pool;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
@@ -275,7 +275,7 @@ fn fits(rate: &str) -> bool {
 /// range.
 fn field_rate(field: &Field, value: &Value) -> Result<String, &'static str> {
     let text = price_text(value).ok_or(UNREADABLE_PRICE)?;
-    if text.starts_with('-') && field.per_token && ["prompt", "completion"].contains(&field.name) {
+    if text == "-1" && field.per_token && ["prompt", "completion"].contains(&field.name) {
         // Routers such as openrouter/auto list -1: they bill at the prices of the models they
         // call, so they have no price of their own.
         return Err(NO_FIXED_PRICE);
@@ -341,10 +341,19 @@ pub fn map_pricing(pricing: &Value) -> Result<Mapped, &'static str> {
         Some(Value::Array(overrides)) => overrides,
         Some(_) => return Err(UNREADABLE_PRICE),
     };
-    let mut tiers = BTreeSet::new();
+    // Several entries may give different prices above one threshold; an entry that prices a
+    // kind already priced above the same threshold is not applied.
+    let mut priced = BTreeSet::new();
     for (index, entry) in overrides.iter().enumerate() {
-        match override_rates(entry) {
-            Some((threshold, rates)) if tiers.insert(threshold) => mapped.rates.extend(rates),
+        match override_rates(entry)? {
+            Some((threshold, rates))
+                if rates
+                    .iter()
+                    .all(|rate| !priced.contains(&(threshold, rate.kind))) =>
+            {
+                priced.extend(rates.iter().map(|rate| (threshold, rate.kind)));
+                mapped.rates.extend(rates);
+            }
             _ => mapped.not_applied.push(format!("overrides[{index}]")),
         }
     }
@@ -356,26 +365,44 @@ pub fn map_pricing(pricing: &Value) -> Result<Mapped, &'static str> {
 }
 
 /// The rates of one `overrides` entry and its threshold, if its only condition is
-/// `min_prompt_tokens` and every other field is a price the mapping knows. OpenRouter applies an
-/// entry to requests with strictly more prompt tokens than the threshold; a rate's
-/// `min_input_tokens` is the fewest a request must have, so it is one more.
-fn override_rates(entry: &Value) -> Option<(i64, Vec<MappedRate>)> {
-    let entry: &Map<String, Value> = entry.as_object()?;
-    let threshold = entry.get("min_prompt_tokens")?.as_i64()?;
-    let least = threshold.checked_add(1).filter(|least| *least >= 1)?;
+/// `min_prompt_tokens` and every other field is a price the mapping knows; `Err` when such an
+/// entry has a price that cannot be read, as for the base prices. OpenRouter applies an entry to
+/// requests with strictly more prompt tokens than the threshold; a rate's `min_input_tokens` is
+/// the fewest a request must have, so it is one more. A zero `internal_reasoning` is left out,
+/// as it is from the base prices.
+fn override_rates(entry: &Value) -> Result<Option<(i64, Vec<MappedRate>)>, &'static str> {
+    let Some(entry) = entry.as_object() else {
+        return Ok(None);
+    };
+    let Some(threshold) = entry.get("min_prompt_tokens").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let Some(least) = threshold.checked_add(1).filter(|least| *least >= 1) else {
+        return Ok(None);
+    };
     let mut rates = Vec::new();
     for (name, value) in entry {
         if name == "min_prompt_tokens" {
             continue;
         }
-        let field = FIELDS.iter().find(|field| field.name == name)?;
+        let Some(field) = FIELDS.iter().find(|field| field.name == name) else {
+            return Ok(None);
+        };
+        let rate = match field_rate(field, value) {
+            Ok(rate) => rate,
+            Err(UNREADABLE_PRICE) => return Err(UNREADABLE_PRICE),
+            Err(_) => return Ok(None),
+        };
+        if field.name == "internal_reasoning" && rate == "0" {
+            continue;
+        }
         rates.push(MappedRate {
             kind: field.kind,
             condition: json!({"min_input_tokens": least}),
-            rate: field_rate(field, value).ok()?,
+            rate,
         });
     }
-    (!rates.is_empty()).then_some((threshold, rates))
+    Ok((!rates.is_empty()).then_some((threshold, rates)))
 }
 
 /// A listing as read: its digest, and each listed model's id with the part of its entry the
@@ -475,6 +502,8 @@ impl Runner {
             }
             match crate::admin::sources::last_successes(&self.pool).await {
                 Ok(successes) => {
+                    // A source retired since the last reading is no longer exported.
+                    self.metrics.price_source_last_success.clear();
                     for (source, seconds) in successes {
                         self.metrics
                             .price_source_last_success
@@ -669,6 +698,8 @@ mod tests {
                 {"utc_start": 1630, "utc_end": 30, "prompt": "0.000001"},
                 {"min_prompt_tokens": 500000, "prompt": "0.00001", "image_token": "0.1"},
                 {"min_prompt_tokens": 200000, "prompt": "0.000007"},
+                {"min_prompt_tokens": 200000, "input_cache_read": "0.000001",
+                 "internal_reasoning": "0"},
             ],
         }))
         .expect("maps");
@@ -679,6 +710,7 @@ mod tests {
                 rate("output", json!({}), "10"),
                 rate("output", json!({"min_input_tokens": 200001}), "20"),
                 rate("input_text", json!({"min_input_tokens": 200001}), "5"),
+                rate("cache_read", json!({"min_input_tokens": 200001}), "1"),
             ])
         );
         assert_eq!(
@@ -701,6 +733,9 @@ mod tests {
             json!({"prompt": "1e-6", "completion": "0"}),
             json!({"prompt": "0.0000000000000000001", "completion": "0"}),
             json!({"prompt": "0", "completion": "0", "overrides": {}}),
+            json!({"prompt": "-bad", "completion": "0"}),
+            json!({"prompt": "0", "completion": "0",
+                   "overrides": [{"min_prompt_tokens": 200000, "prompt": "cheap"}]}),
         ] {
             assert_eq!(map_pricing(&pricing), Err(UNREADABLE_PRICE), "{pricing}");
         }
