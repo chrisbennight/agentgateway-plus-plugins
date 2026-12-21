@@ -36,11 +36,11 @@ the [Python example](examples/clients/python-examples.py) on the quick start bel
   message: The user budget of $0.00 per hour is used up. It resets at 2026-12-18T16:00:00Z.
 ```
 
-Each decision is in the audit log before the caller gets an answer. Only the allowed request
-is charged, here 1,000 billionths of a dollar:
+Each decision is in the audit log before the caller gets an answer. The demo has no prices
+configured, so the allowed call records unpriced usage at zero cost. Refusals have no charge row.
 
 ```text
-server|fraud-detector|200|allowed|1000
+server|fraud-detector|200|allowed|0
 gateway|fraud-detector|403|the policy does not allow the request|
 server|general-chat|429|budget 2 is used up|
 ```
@@ -104,9 +104,9 @@ maintainer.
 
 ## Status
 
-- **v0.1.0**, released December 2026. The two service images are signed, with build provenance
+- **v1.0.0**, released December 2026. The two service images are signed, with build provenance
   and a software bill of materials, and tested against [agentgateway v1.8.1](deploy/agentgateway.image).
-- **Docker Compose on Linux.** The images are built for x86-64. Kubernetes and Helm are out of scope.
+- **Docker Compose on Linux.** The images are built for x86-64 and ARM64. Kubernetes and Helm are out of scope.
 - **Approximate budgets.** Requests still running or waiting for their cost report can take
   spending over a limit.
 - **Refuses when unsure.** If the companion service or PostgreSQL is down, every model call is
@@ -122,38 +122,38 @@ test models.
 
 **Local demo only.** It uses public demo passwords and plain HTTP, and the Compose project name
 `agw-plus`; use a separate Docker environment if you already have a project with that name. The
-example removes any zero-dollar hourly budget Alice has, including one you set yourself.
+example approves all pending models and removes any zero-dollar hourly budget Alice has,
+including one you set yourself.
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
+git clone --branch v1.0.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 cp .env.example .env
-export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:ef5726f0f8cbd74c81e1c7937e544abc21dd0f53f55e10d1f80aeea4a9585643
-export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:b3c64df208fda85bc84766e655f91f94643aa02d683ad233a8d05c563e2a8450
+export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:69dff0416d3728d80b73c1e3c315f78c7a30cca0b6396d49e9167d82f6073fa6
+export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:6f92a6b5ae4edfffa2251c9271bda9855a8449343c1785a35f1c367d25504999
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml up --wait
 python3 examples/clients/python-examples.py
 ```
 
-The image digests come from the [v0.1.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v0.1.0);
+The image digests come from the [v1.0.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.0.0);
 [verify their signatures](RELEASING.md#verify-a-release) first if you like. The first start
-builds the small test images and takes a few minutes. On an ARM machine, Docker must be
-able to run x86-64 images, as Docker Desktop and Colima can; otherwise build from source as below.
+builds the small test images and takes a few minutes.
 
 Expect the 403 and 429 above and, at the end, `Every step gave the expected answer.` To see
-the decisions yourself, wait a few seconds for cost reports, then run:
+the decisions yourself, wait a few seconds for usage reports, then run:
 
 ```sh
 docker compose exec -T postgres psql -U companion -d companion -At -c "
-  SELECT point, model, status, reason, cost_nanos
-  FROM audit_log LEFT JOIN charges USING (request_id)
-  WHERE point = 'server' OR NOT allowed ORDER BY id"
+  SELECT a.point, a.model, a.status, a.reason, c.cost_nanos
+  FROM audit_log a LEFT JOIN charges c USING (request_id)
+  WHERE a.point = 'server' OR NOT a.allowed ORDER BY a.id"
 ```
 
-The admin web page is at <http://127.0.0.1:9200/>. Stop the demo and delete its data with
-`docker compose down -v`. To build the images from source instead, leave out the two `export`
-lines and run `docker compose up --wait`. Built from the `main` branch, the demo also lets you
-sign in with Keycloak in a browser: open <http://127.0.0.1:9200/dashboard> after adding
-`127.0.0.1 keycloak` to your hosts file (see [docs/operating.md](docs/operating.md#ports-and-access)).
+To sign in to the dashboard, add `127.0.0.1 keycloak` to your hosts file and open
+<http://127.0.0.1:9200/dashboard> (see [ports and access](docs/operating.md#ports-and-access)).
+
+Stop the demo and delete its data with `docker compose down -v`. To build the images from
+source instead, leave out the two `export` lines and run `docker compose up --wait`.
 
 ## How it works
 
