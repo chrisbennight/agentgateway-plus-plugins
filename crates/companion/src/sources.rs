@@ -374,11 +374,16 @@ fn override_rates(entry: &Value) -> Result<Option<(i64, Vec<MappedRate>)>, &'sta
     let Some(entry) = entry.as_object() else {
         return Ok(None);
     };
-    let Some(threshold) = entry.get("min_prompt_tokens").and_then(Value::as_i64) else {
+    let Some(threshold) = entry.get("min_prompt_tokens") else {
         return Ok(None);
     };
-    let Some(least) = threshold.checked_add(1).filter(|least| *least >= 1) else {
-        return Ok(None);
+    // A threshold that is given but is not a token count makes the entry unreadable.
+    let Some((threshold, least)) = threshold
+        .as_i64()
+        .and_then(|threshold| Some((threshold, threshold.checked_add(1)?)))
+        .filter(|(_, least)| *least >= 1)
+    else {
+        return Err(UNREADABLE_PRICE);
     };
     let mut rates = Vec::new();
     for (name, value) in entry {
@@ -736,6 +741,8 @@ mod tests {
             json!({"prompt": "-bad", "completion": "0"}),
             json!({"prompt": "0", "completion": "0",
                    "overrides": [{"min_prompt_tokens": 200000, "prompt": "cheap"}]}),
+            json!({"prompt": "0", "completion": "0",
+                   "overrides": [{"min_prompt_tokens": -5, "prompt": "0.000001"}]}),
         ] {
             assert_eq!(map_pricing(&pricing), Err(UNREADABLE_PRICE), "{pricing}");
         }

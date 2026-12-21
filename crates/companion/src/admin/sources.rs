@@ -211,8 +211,8 @@ struct Outcome {
 
 /// The id of the version of `route` that will be in effect at `effective_at`, when the run's
 /// versions take effect: of those effective by then, the latest effective, and of those the one
-/// saved last. A version scheduled for later is not compared, so it cannot hide a difference from
-/// the listing.
+/// saved last. A version scheduled for later is not compared, so it cannot hide a
+/// difference from the listing.
 async fn version_compared(
     transaction: &Transaction<'_>,
     route: i64,
@@ -256,19 +256,21 @@ async fn apply(
             &[&name],
         )
         .await?;
-    // Every version the run saves takes effect at one time, with the two-second lead plus time
-    // to save each of the source's routes, so a run with many changes still commits before its
-    // versions apply.
+    // Every version the run saves takes effect at one time: the two-second lead plus a quarter
+    // of a second for each of the source's routes, time enough to save each, so the run commits
+    // before they apply. The routes are compared with the versions in effect then, so a later
+    // run, whose time is later, sees the versions this one saved.
     let routes = i32::try_from(rows.len()).unwrap_or(i32::MAX);
     let effective_at: String = transaction
         .query_one(
             "SELECT (clock_timestamp() + interval '2 seconds'
-                     + $1::int4 * interval '50 milliseconds')::text",
+                     + $1::int4 * interval '250 milliseconds')::text",
             &[&routes],
         )
         .await?
         .try_get(0)?;
     let mut outcome = Outcome::default();
+    let mut changes = Vec::new();
     let mut unreadable = Vec::new();
     for row in rows {
         let route = Route {
@@ -308,6 +310,17 @@ async fn apply(
             outcome.unchanged += 1;
             continue;
         }
+        changes.push((route, entry, mapped));
+    }
+    if !unreadable.is_empty() {
+        return Ok(Err(format!(
+            "the listing's prices cannot be read for {} of the source's routes ({}); nothing \
+             was applied",
+            unreadable.len(),
+            unreadable.join(", ")
+        )));
+    }
+    for (route, entry, mapped) in changes {
         let evidence = entry.to_string();
         let digest = crate::sources::sha256_hex(evidence.as_bytes());
         let rates = (
@@ -347,14 +360,6 @@ async fn apply(
         item["price_version_id"] = saved["id"].clone();
         item["evidence"] = evidence.into();
         outcome.changed.push(item);
-    }
-    if !unreadable.is_empty() {
-        return Ok(Err(format!(
-            "the listing's prices cannot be read for {} of the source's routes ({}); nothing \
-             was applied",
-            unreadable.len(),
-            unreadable.join(", ")
-        )));
     }
     // A run slower than the time it allowed itself must not commit versions that already apply.
     let saved: Vec<i64> = outcome

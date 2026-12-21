@@ -271,15 +271,19 @@ impl Setup {
     /// it to finish; returns that run. A run under way could read either answer, so the change
     /// waits for it to end first; every run claimed after the change reads the new answer.
     async fn change(&self, status: u16, body: String) -> Value {
+        // A run claimed while this waits is newer than `since`, so it is caught by the recheck.
         let started = Instant::now();
-        while self.running_count().await > 0 {
+        let since = loop {
+            let since = self.newest().await.unwrap_or(0);
+            if self.running_count().await == 0 && self.newest().await.unwrap_or(0) == since {
+                break since;
+            }
             assert!(
                 started.elapsed() < Duration::from_secs(20),
                 "a run is still under way after 20 seconds"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let since = self.newest().await.unwrap_or(0);
+        };
         self.fake.set(status, body);
         self.run_after(since).await
     }

@@ -764,9 +764,10 @@ version a source saved for a route of another provider. Each source is named in 
   `not_mapped` and never applied. An entry with no price of its own (`-1`, as routers such as
   `openrouter/auto` list) applies nothing to its route.
 - **Applying.** Every version a run saves takes effect at one time: two seconds after the run
-  starts saving, plus 50 milliseconds for each of the source's routes, so a run with many changes
-  commits before they apply. When a route's mapped rates differ from its version in effect at
-  that time (a version scheduled for later is not compared), a new version is saved, with `set_by` the source's
+  starts saving, plus a quarter of a second for each of the source's routes, so a run with many
+  changes commits before they apply. When a route's mapped rates differ from its version in
+  effect at that time (a version scheduled for later is not compared), a new version is saved.
+  Each has `set_by` the source's
   name, actor kind `source`, source kind `provider_list`, the listing's address, when it was read,
   and the SHA-256 digest of the entry's `id` and `pricing` (whose text the run keeps). It is in the
   change history under the source, through the interface `source_job`, and supersedes the route's
