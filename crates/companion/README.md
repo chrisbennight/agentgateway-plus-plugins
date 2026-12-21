@@ -1061,10 +1061,11 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `PATCH /agents/{id}` | `manage_agents` | Replace an agent's permission sets: `{"version": 1, "permission_sets": ["read", "manage_budgets"]}`. A stale version is refused with 409, a set agents may not hold with 400. Applies from the agent's next request. |
 | `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
 | `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
-| `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), for periods starting from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
+| `GET /spending` | `read_spending` | Spending totals by `period` (`hour`, `day` (the default), `week` or `month`) and the dimensions in `by` (comma-separated: `user`, `team`, `organization`, `model`, `route`, `group`), from `from` (the start of this month by default) to before `to`; filter by any dimension; `usage=true` adds the quantities by usage kind, priced and unpriced. Rows page with `after` (the answer's `next_after`) and `limit`; `totals` covers the whole report. See [Spending](#spending). |
 | `GET /spending/export` | `read_spending` | The same report as CSV, up to 100,000 rows at once (422 beyond). For a larger report export each page using the same `limit` and `after` as that page. |
 | `GET /spending/requests` | `read_spending` | The charged requests behind a figure (use `missing=route,user` for a group with neither route nor user), newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
+| `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
 | `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and their own budgets with spending. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
@@ -1157,6 +1158,12 @@ Compose stack, as an admin and as a viewer, and checks that it requests nothing 
 
 ### Spending
 
+A report uses the requested periods for complete intervals. For partial weeks and months it
+uses daily totals while they are retained, and for partial days it uses available hourly totals.
+At the finest retained level it includes buckets whose start falls in the requested range.
+For example, a weekly report starting on the first of the current month includes that month's
+share of the opening week. The request list accepts precise times within the detail window.
+
 Every charge is added, by a job each instance runs every two seconds, to totals by hour, day,
 week and month in the budgets' time zone, for every combination of user, team, organization,
 model, provider route and model group (`spend_rollups`). The charge itself queues the request
@@ -1219,6 +1226,11 @@ the provider must be listed there too; plain http is allowed only when that entr
   http address.
 
 ### Role mappings
+
+When upgrading, complete the rollout on every instance before granting a new role. An older
+instance cannot read mappings with an unfamiliar role and keeps its previous grants, including
+grants revoked since its last successful refresh. Confirm all instances have updated before
+editing mappings.
 
 Which claim values grant which role are data, in the `role_mappings` table: an issuer, a claim
 name, a value (the claim's text, or one entry of its list), and a role (`admin`, `viewer`,

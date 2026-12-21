@@ -183,6 +183,7 @@ pub async fn start_with_indexes(
                     role_mappings.clone(),
                 )?),
                 zone: budgets.zone.clone(),
+                retention: config.retention,
                 readiness: readiness.clone(),
                 sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
                 resource: config
@@ -351,6 +352,7 @@ pub async fn start_with_indexes(
         tokio::spawn(crate::rollups::keep_applying_retention(
             jobs_pool,
             config.retention,
+            budgets.zone.clone(),
             stopped(stop.clone()),
         ));
         // Trusted price sources run on every instance; each due run is claimed by one. Sources

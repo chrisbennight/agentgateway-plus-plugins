@@ -63,6 +63,15 @@ impl Zone {
         Ok(Timestamp::from_second(time)?.to_zoned_datetime(self.zone.clone()))
     }
 
+    /// The same local time a number of calendar months earlier.
+    pub fn months_ago(&self, time: i64, months: u32) -> Result<i64, Error> {
+        Ok(self
+            .local(time)?
+            .checked_sub(Span::new().months(i64::from(months)))?
+            .timestamp()
+            .as_second())
+    }
+
     /// `time` written in RFC 3339 form with this time zone's offset at that moment, for example
     /// `2026-12-08T00:00:00+05:30`, or with `Z` where the offset is zero.
     pub fn show(&self, time: i64) -> String {

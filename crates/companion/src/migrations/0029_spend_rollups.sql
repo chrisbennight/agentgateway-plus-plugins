@@ -19,11 +19,6 @@ ALTER TABLE charges
     ADD COLUMN org_id text,
     ADD COLUMN model text,
     ADD COLUMN model_group text;
--- The requests behind a figure, newest first, and the detail past its retention.
-CREATE INDEX charges_by_start ON charges (started_at);
-CREATE INDEX charges_by_team ON charges (team_id, started_at);
-CREATE INDEX charges_by_user ON charges (user_id, started_at);
-
 -- The charges not yet added to the roll-ups. A charge adds its row in its own transaction; the
 -- roll-up job adds a batch to the totals and removes it from here in one transaction. A charge
 -- still queued is never removed by retention.

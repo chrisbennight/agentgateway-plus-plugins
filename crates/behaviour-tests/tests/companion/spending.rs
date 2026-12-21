@@ -305,7 +305,10 @@ async fn rollups_and_reports_match_the_ledger_exactly_and_late_reports_land_in_t
 
     // The admin API, at an instance that reads these roll-ups.
     let issuer = TokenIssuer::start().await.expect("issuer");
-    let instance = Instance::start(config_with(&database.url, &admin_settings(&issuer)), &[]).await;
+    // Keep the full hundred-day ledger while paging through reports and checking drill-down.
+    let mut config = config_with(&database.url, &admin_settings(&issuer));
+    config.retention.detail_days = 110;
+    let instance = Instance::start(config, &[]).await;
     let token = viewer(&issuer);
     let from = end - span - 40 * 86_400;
     let to = end + 86_400;
@@ -537,7 +540,7 @@ async fn retention_removes_expired_data_and_keeps_every_kept_total() {
         .await;
     let kept_before = rollup_rows(&database).await;
 
-    let removed = apply_retention(&database.pool, &RetentionSettings::default())
+    let removed = apply_retention(&database.pool, &RetentionSettings::default(), &Zone::utc())
         .await
         .expect("retention runs");
     assert_eq!(removed.charges, 300);
@@ -593,7 +596,7 @@ async fn retention_removes_expired_data_and_keeps_every_kept_total() {
 
     // Retention again finds nothing more to remove, except the queued charge once rolled up.
     roll_up_all(&database, 1).await;
-    let again = apply_retention(&database.pool, &RetentionSettings::default())
+    let again = apply_retention(&database.pool, &RetentionSettings::default(), &Zone::utc())
         .await
         .expect("retention runs");
     assert_eq!(again.charges, 1);
@@ -902,6 +905,7 @@ async fn each_scoped_role_reads_only_its_scope_and_is_refused_outside_it() {
         .iter()
         .map(|item| item["team"].as_str().expect("a team"))
         .collect();
+    teams.sort_unstable();
     teams.dedup();
     assert_eq!(teams, ["t3", "t4"]);
     let (status, _) = get(&instance, &own_lead, &format!("/spending?team=t1&{window}")).await;
@@ -1285,7 +1289,7 @@ async fn generate(database: &Database, shape: &Shape) {
              -- This fixture inserts the completed roll-ups separately, without audit records.
              ALTER TABLE charges DISABLE TRIGGER claim_charge;
              ALTER TABLE charges DISABLE TRIGGER queue_charges;
-             DROP INDEX charges_by_start, charges_by_team, charges_by_user;
+
              INSERT INTO charges (request_id, cost_nanos, started_at, price_source, route_id,
                                   user_id, team_id, org_id, model, model_group)
              SELECT lpad(to_hex(i), 32, '0'), 1000 + (i * 7919) % 100000,

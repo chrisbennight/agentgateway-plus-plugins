@@ -225,6 +225,22 @@ pub const INDEXES: &[IndexStep] = &[
         name: "audit_log_server_labels",
         on: "audit_log (server_label, model, recorded_at) WHERE point = 'server'",
     },
+    // Charges may already be arriving when spending reports are first enabled.
+    IndexStep {
+        version: 30,
+        name: "charges_by_start",
+        on: "charges (started_at)",
+    },
+    IndexStep {
+        version: 31,
+        name: "charges_by_team",
+        on: "charges (team_id, started_at)",
+    },
+    IndexStep {
+        version: 32,
+        name: "charges_by_user",
+        on: "charges (user_id, started_at)",
+    },
 ];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose

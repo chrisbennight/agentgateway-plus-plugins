@@ -49,12 +49,11 @@ pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const RETENTION_BATCH: i64 = 10_000;
 
 /// The key of the transaction advisory lock held while removing expired spending data:
-/// "agwplus3" in ASCII.
+/// "agwplus4" in ASCII.
 pub const RETENTION_LOCK: i64 = 0x6167_7770_6c75_7334;
 
 /// The shortest request detail window accepted, in days: the detail must outlast the longest
-/// delay of a usage report, or a report delivered again after its charge was removed would be
-/// charged twice.
+/// delay of a usage report so users can inspect the requests behind recent totals.
 pub const MIN_DETAIL_DAYS: u32 = 2;
 
 /// The longest any level may be kept, in months (a hundred years), so every duration fits the
@@ -296,6 +295,7 @@ async fn remove_rollups(
     level: &str,
     months: i32,
     days: i32,
+    zone: &Zone,
     limit: i64,
 ) -> Result<u64, Error> {
     Ok(transaction
@@ -303,14 +303,13 @@ async fn remove_rollups(
             "DELETE FROM spend_rollups WHERE ctid = ANY(ARRAY(
                  SELECT ctid FROM spend_rollups
                  WHERE level = $1
-                   AND period_start < now() - make_interval(months => $2, days => $3)
-                       - CASE $1 WHEN 'hour' THEN interval '1 hour'
-                                 WHEN 'day' THEN interval '1 day'
-                                 WHEN 'week' THEN interval '7 days'
-                                 ELSE interval '1 month' END
+                   AND period_start < CASE $1 WHEN 'hour'
+                       THEN now() - make_interval(days => $3) - interval '1 hour'
+                       ELSE date_trunc($1, (now() AT TIME ZONE $5) - make_interval(months => $2))
+                            AT TIME ZONE $5 END
                  LIMIT $4
              ))",
-            &[&level, &months, &days, &limit],
+            &[&level, &months, &days, &limit, &zone.name()],
         )
         .await?)
 }
@@ -318,7 +317,11 @@ async fn remove_rollups(
 /// Removes expired spending data (see the module documentation), batch after batch, each batch
 /// in a transaction of its own that first tries [`RETENTION_LOCK`]; stops when nothing expired is
 /// left, or when another instance holds the lock.
-pub async fn apply_retention(pool: &Pool, settings: &RetentionSettings) -> Result<Removed, Error> {
+pub async fn apply_retention(
+    pool: &Pool,
+    settings: &RetentionSettings,
+    zone: &Zone,
+) -> Result<Removed, Error> {
     let detail_days = i32::try_from(settings.detail_days)?;
     let levels = [
         ("hour", 0, detail_days),
@@ -349,7 +352,8 @@ pub async fn apply_retention(pool: &Pool, settings: &RetentionSettings) -> Resul
                 _ => {
                     let (level, months, days) = levels[step - 1];
                     let count =
-                        remove_rollups(&transaction, level, months, days, RETENTION_BATCH).await?;
+                        remove_rollups(&transaction, level, months, days, zone, RETENTION_BATCH)
+                            .await?;
                     removed.rollups += count;
                     count
                 }
@@ -368,6 +372,7 @@ pub async fn apply_retention(pool: &Pool, settings: &RetentionSettings) -> Resul
 pub async fn keep_applying_retention(
     pool: Pool,
     settings: RetentionSettings,
+    zone: Zone,
     stop: impl std::future::Future<Output = ()>,
 ) {
     let start = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -380,7 +385,7 @@ pub async fn keep_applying_retention(
             () = &mut stop => return,
             _ = ticks.tick() => {}
         }
-        match apply_retention(&pool, &settings).await {
+        match apply_retention(&pool, &settings, &zone).await {
             Ok(removed) if removed.charges > 0 || removed.rollups > 0 => tracing::info!(
                 charges = removed.charges,
                 rollup_rows = removed.rollups,

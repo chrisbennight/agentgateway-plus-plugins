@@ -1891,7 +1891,6 @@
                       "type": "string"
                     },
                     "minItems": 1,
-                    "maxItems": 100,
                     "description": "For a team lead: the teams it reads. A team lead mapping names either `teams` or `team_claim`."
                   },
                   "team_claim": {
@@ -4307,7 +4306,7 @@
             "name": "from",
             "in": "query",
             "required": false,
-            "description": "Periods starting at or after this time, in RFC 3339 with an offset; the start of the current month by default.",
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
             "schema": {
               "type": "string"
             }
@@ -4316,7 +4315,7 @@
             "name": "to",
             "in": "query",
             "required": false,
-            "description": "Periods starting before this time, in RFC 3339 with an offset; now by default.",
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
             "schema": {
               "type": "string"
             }
@@ -4482,7 +4481,7 @@
             "name": "from",
             "in": "query",
             "required": false,
-            "description": "Periods starting at or after this time, in RFC 3339 with an offset; the start of the current month by default.",
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
             "schema": {
               "type": "string"
             }
@@ -4491,7 +4490,7 @@
             "name": "to",
             "in": "query",
             "required": false,
-            "description": "Periods starting before this time, in RFC 3339 with an offset; now by default.",
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
             "schema": {
               "type": "string"
             }
@@ -4803,7 +4802,7 @@
             "name": "from",
             "in": "query",
             "required": false,
-            "description": "Periods starting at or after this time, in RFC 3339 with an offset; the start of the current month by default.",
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
             "schema": {
               "type": "string"
             }
@@ -4812,7 +4811,7 @@
             "name": "to",
             "in": "query",
             "required": false,
-            "description": "Periods starting before this time, in RFC 3339 with an offset; now by default.",
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
             "schema": {
               "type": "string"
             }
@@ -4949,7 +4948,7 @@
             "name": "from",
             "in": "query",
             "required": false,
-            "description": "Periods starting at or after this time, in RFC 3339 with an offset; the start of the current month by default.",
+            "description": "Include spending from this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to the start of the current month.",
             "schema": {
               "type": "string"
             }
@@ -4958,7 +4957,7 @@
             "name": "to",
             "in": "query",
             "required": false,
-            "description": "Periods starting before this time, in RFC 3339 with an offset; now by default.",
+            "description": "Include spending before this time in RFC 3339 with an offset, using finer retained periods at the edges. Defaults to now.",
             "schema": {
               "type": "string"
             }
@@ -5164,6 +5163,134 @@
             }
           }
         ]
+      }
+    },
+    "/api/v1/my/spending/requests": {
+      "get": {
+        "summary": "The signed-in person's own charged requests behind a spending figure",
+        "operationId": "list_my_spending_requests",
+        "x-permission": "read_own_usage",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The requests.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ChargedRequest"
+                      }
+                    },
+                    "next_before": {
+                      "description": "Pass as `before` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Requests started at or after this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Requests started before this time, in RFC 3339 with an offset.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model, as callers name it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "description": "Only this provider route, by its number.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "Only this model group.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The `next_before` of the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "missing",
+            "in": "query",
+            "required": false,
+            "description": "Only requests with no value for these dimensions, separated by commas.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "A team lead lists only requests of its teams; naming another team is refused with 403."
       }
     }
   },
@@ -5882,7 +6009,6 @@
               "type": "string"
             },
             "minItems": 1,
-            "maxItems": 100,
             "description": "For a team lead: the teams it reads. A team lead mapping names either `teams` or `team_claim`."
           },
           "team_claim": {

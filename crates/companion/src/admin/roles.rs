@@ -29,9 +29,6 @@ use crate::revisions::{Area, Reload};
 /// them.
 const MAX_TEXT_CHARACTERS: usize = 512;
 
-/// The most teams one team lead mapping may name.
-pub const MAX_MAPPING_TEAMS: usize = 100;
-
 /// The role mappings this instance holds, read from the database.
 #[derive(Default)]
 pub struct RoleMappings {
@@ -222,15 +219,13 @@ pub fn check_text(name: &str, text: &str) -> Result<(), String> {
 }
 
 /// Refuses a mapping whose team scope does not fit its role: a team lead's mapping names either
-/// teams (1 to [`MAX_MAPPING_TEAMS`], each like a claim value) or a team claim, and no other
+/// teams (at least one, each like a claim value) or a team claim, and no other
 /// role's mapping names either.
 pub fn check_scope(entry: &AdminClaim) -> Result<(), String> {
     match (entry.role, &entry.teams, &entry.team_claim) {
         (AdminRole::TeamLead, Some(teams), None) => {
-            if teams.is_empty() || teams.len() > MAX_MAPPING_TEAMS {
-                return Err(format!(
-                    "a team lead mapping names 1 to {MAX_MAPPING_TEAMS} teams"
-                ));
+            if teams.is_empty() {
+                return Err("a team lead mapping names at least one team".to_owned());
             }
             teams
                 .iter()

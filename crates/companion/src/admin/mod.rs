@@ -647,6 +647,14 @@ pub const OPERATIONS: &[Operation] = &[
         handler: |method| on(method, spending::export_my_spending),
     },
     Operation {
+        name: "list_my_spending_requests",
+        method: "GET",
+        path: "/my/spending/requests",
+        permission: Permission::ReadOwnUsage,
+        team_scoped: false,
+        handler: |method| on(method, spending::my_spending_requests),
+    },
+    Operation {
         name: "list_my_requests",
         method: "GET",
         path: "/my/requests",
@@ -675,6 +683,7 @@ pub struct AdminState {
     pub pool: Pool,
     pub verifier: Arc<Verifier>,
     pub zone: Zone,
+    pub retention: crate::rollups::RetentionSettings,
     pub readiness: Arc<Readiness>,
     /// Browser sign-in, if configured (see [`session`]).
     pub sign_in: Option<Arc<session::SignIn>>,
@@ -1680,7 +1689,7 @@ async fn check_user(state: &AdminState, scope: &Scope, user: Option<&str>) -> Re
     let member = async {
         let client = state.pool.get().await?;
         let row = client.query_one(
-            "SELECT EXISTS (SELECT FROM audit_log WHERE point = 'gateway' AND user_id = $1 AND team_id = ANY($2))
+            "SELECT EXISTS (SELECT FROM audit_log WHERE point IN ('gateway', 'mcp', 'mcp_list') AND user_id = $1 AND team_id = ANY($2))
              OR EXISTS (SELECT FROM spend_rollups WHERE level IN ('hour','day','week','month') AND user_id = $1 AND team_id = ANY($2))",
             &[&user, &teams]).await?;
         Ok::<bool,StoreError>(row.try_get(0)?)

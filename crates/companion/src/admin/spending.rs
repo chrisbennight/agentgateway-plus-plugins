@@ -8,8 +8,7 @@
 //! hold only the signed-in person's own usage.
 //!
 //! Periods are those of the roll-ups: hours, days, weeks starting on Monday, and calendar
-//! months, in the budgets' time zone. A period is in a report when it starts within the range
-//! asked for. Amounts are exact: whole nano-dollars, also written as dollars with every digit,
+//! months, in the budgets' time zone. Partial periods use finer totals while retained. Amounts are exact: whole nano-dollars, also written as dollars with every digit,
 //! and usage quantities as exact decimal text.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,6 +116,7 @@ type Filters = BTreeMap<Dimension, Filter>;
 /// A spending report, as a request asks for it.
 #[derive(Clone, Debug)]
 struct Report {
+    parts: Vec<Part>,
     level: &'static str,
     by: Vec<Dimension>,
     filters: Filters,
@@ -250,6 +250,7 @@ fn report(
         return Err(invalid("from must be before to"));
     }
     Ok(Report {
+        parts: Vec::new(),
         level,
         by,
         filters,
@@ -258,6 +259,95 @@ fn report(
         to,
         usage,
     })
+}
+
+/// An interval read at one retained level. A boundary piece contributes to
+/// the same output bucket as the rest of the requested period.
+#[derive(Clone, Debug)]
+struct Part {
+    level: Period,
+    from: i64,
+    to: i64,
+    bucket: Option<i64>,
+}
+
+fn planned_report(
+    parameters: &std::collections::HashMap<String, String>,
+    scope: &Scope,
+    state: &AdminState,
+) -> Result<Report, Response> {
+    let time = now();
+    let mut report = report(parameters, scope, &state.zone, time)?;
+    let level = Period::from_parts(report.level, None, None).expect("a report level");
+    let range = Part {
+        level,
+        from: report.from,
+        to: report.to,
+        bucket: None,
+    };
+    range
+        .split(&mut report.parts, state, time)
+        .map_err(|cause| failed(StoreError::Database(cause)))?;
+    Ok(report)
+}
+
+impl Part {
+    /// Use complete periods in the middle and split only incomplete edges.
+    /// The current period is already complete up to the present instant.
+    fn split(
+        mut self,
+        parts: &mut Vec<Self>,
+        state: &AdminState,
+        time: i64,
+    ) -> Result<(), crate::Error> {
+        let zone = &state.zone;
+        let (child, oldest) = match self.level {
+            Period::Week | Period::Month => (
+                Period::Day,
+                zone.months_ago(time, state.retention.daily_months)?,
+            ),
+            Period::Day => (
+                Period::Hour,
+                time - i64::from(state.retention.detail_days) * 86400,
+            ),
+            _ => {
+                parts.push(self);
+                return Ok(());
+            }
+        };
+        let start = self.level.start(self.from, zone)?;
+        if self.from > start && self.from >= oldest {
+            let end = self.level.end(start, zone)?.min(self.to);
+            Self {
+                level: child,
+                from: self.from,
+                to: end,
+                bucket: self.bucket.or(Some(start)),
+            }
+            .split(parts, state, time)?;
+            self.from = end;
+            if self.from == self.to {
+                return Ok(());
+            }
+        }
+        if self.to < time {
+            let last = self.level.start(self.to, zone)?;
+            if self.to > last && last >= oldest && last >= self.from {
+                Self {
+                    level: child,
+                    from: last,
+                    to: self.to,
+                    bucket: self.bucket.or(Some(last)),
+                }
+                .split(parts, state, time)?;
+                self.to = last;
+            }
+        }
+        if self.from < self.to {
+            parts.push(self)
+        }
+        Ok(())
+    }
 }
 
 /// The statement of `report` and its parameters: one row per period and combination of its
@@ -269,12 +359,8 @@ fn rows_statement(
     after: Option<&[Value]>,
     limit: i64,
 ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>) {
-    let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![
-        Box::new(report.level.to_owned()),
-        Box::new(report.from),
-        Box::new(report.to),
-    ];
-    let conditions = conditions(report, &mut parameters);
+    let mut parameters = Vec::new();
+    let source = report_source(report, &mut parameters);
     let grouped: Vec<String> = report
         .by
         .iter()
@@ -286,8 +372,7 @@ fn rows_statement(
     let mut statement = format!(
         "SELECT floor(extract(epoch FROM period_start))::bigint{columns},
                 sum(cost_nanos)::bigint, sum(requests)::bigint{usage}
-         FROM spend_rollups
-         WHERE {conditions}
+         FROM {source}
          GROUP BY period_start{group}",
         columns = grouped
             .iter()
@@ -329,14 +414,36 @@ fn rows_statement(
     (statement, parameters)
 }
 
-/// The conditions of `report`'s rows, adding their values to `parameters` after the level, the
-/// start and the end (`$1` to `$3`).
-fn conditions(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Send>>) -> String {
-    let mut conditions = vec![
-        "level = $1".to_owned(),
-        "period_start >= to_timestamp($2::bigint)".to_owned(),
-        "period_start < to_timestamp($3::bigint)".to_owned(),
-    ];
+/// Combine the non-overlapping ranges before grouping and paging.
+fn report_source(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Send>>) -> String {
+    let default = [Part {
+        level: Period::from_parts(report.level, None, None).expect("a report level"),
+        from: report.from,
+        to: report.to,
+        bucket: None,
+    }];
+    let parts = if report.parts.is_empty() {
+        &default[..]
+    } else {
+        &report.parts
+    };
+    let mut queries = Vec::new();
+    for part in parts {
+        let n = parameters.len();
+        parameters.push(Box::new(part.level.name().to_owned()));
+        parameters.push(Box::new(part.from));
+        parameters.push(Box::new(part.to));
+        let period = if let Some(bucket) = part.bucket {
+            parameters.push(Box::new(bucket));
+            format!("to_timestamp(${}::bigint)", parameters.len())
+        } else {
+            "period_start".to_owned()
+        };
+        queries.push(format!("SELECT {period} AS period_start,user_id,team_id,org_id,model,route_id,model_group,cost_nanos,requests,priced,unpriced
+            FROM spend_rollups WHERE level = ${} AND period_start >= to_timestamp(${}::bigint)
+                AND period_start < to_timestamp(${}::bigint)",n+1,n+2,n+3));
+    }
+    let mut conditions = Vec::new();
     for (dimension, filter) in &report.filters {
         parameters.push(filter.parameter());
         conditions.push(format!("{} = ${}", dimension.column(), parameters.len()));
@@ -345,20 +452,21 @@ fn conditions(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Send>
         parameters.push(Box::new(teams.clone()));
         conditions.push(format!("team_id = ANY(${}::text[])", parameters.len()));
     }
-    conditions.join(" AND ")
+    let mut source = format!("({}) AS report_rows", queries.join(" UNION ALL "));
+    if !conditions.is_empty() {
+        source.push_str(" WHERE ");
+        source.push_str(&conditions.join(" AND "));
+    }
+    source
 }
 
 /// The statement of `report`'s totals over every row it holds.
 fn totals_statement(report: &Report) -> (String, Vec<Box<dyn ToSql + Sync + Send>>) {
-    let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![
-        Box::new(report.level.to_owned()),
-        Box::new(report.from),
-        Box::new(report.to),
-    ];
-    let conditions = conditions(report, &mut parameters);
+    let mut parameters = Vec::new();
+    let source = report_source(report, &mut parameters);
     let statement = format!(
         "SELECT coalesce(sum(cost_nanos), 0)::bigint, coalesce(sum(requests), 0)::bigint{usage}
-         FROM spend_rollups WHERE {conditions}",
+         FROM {source}",
         usage = usage_columns(report),
     );
     (statement, parameters)
@@ -375,7 +483,10 @@ fn usage_columns(report: &Report) -> String {
         .map(|column| {
             format!(
                 ", (SELECT coalesce(jsonb_object_agg(kind, quantity), '{{}}')::text
-                    FROM jsonb_each_text(spend_quantities_sum({column})) AS each_kind (kind, quantity))"
+                    FROM (SELECT kind, sum(amount::numeric)::text AS quantity
+                          FROM unnest(array_agg({column})) AS entries(parts)
+                          CROSS JOIN LATERAL jsonb_each_text(parts) AS items(kind, amount)
+                          GROUP BY kind) AS sums)"
             )
         })
         .concat()
@@ -520,7 +631,7 @@ async fn answer_report(
     {
         return response;
     }
-    let mut report = match report(&parameters, scope, &state.zone, now()) {
+    let mut report = match planned_report(&parameters, scope, state) {
         Ok(report) => report,
         Err(response) => return response,
     };
@@ -703,7 +814,7 @@ async fn answer_export(
     {
         return response;
     }
-    let mut report = match report(&parameters, scope, &state.zone, now()) {
+    let mut report = match planned_report(&parameters, scope, state) {
         Ok(report) => report,
         Err(response) => return response,
     };
@@ -815,7 +926,28 @@ pub async fn spending_requests(
     axum::Extension(scope): axum::Extension<Scope>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let parameters = match query(raw, &REQUEST_PARAMETERS) {
+    answer_requests(state, scope, raw, None).await
+}
+
+pub async fn my_spending_requests(
+    State(state): State<AdminState>,
+    axum::Extension(admin): axum::Extension<Admin>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    answer_requests(state, Scope::All, raw, Some(admin.id)).await
+}
+
+async fn answer_requests(
+    state: AdminState,
+    scope: Scope,
+    raw: Option<String>,
+    me: Option<String>,
+) -> Response {
+    let mut allowed = REQUEST_PARAMETERS.to_vec();
+    if me.is_some() {
+        allowed.retain(|name| !matches!(*name, "user" | "team" | "organization"));
+    }
+    let parameters = match query(raw, &allowed) {
         Ok(parameters) => parameters,
         Err(response) => return response,
     };
@@ -828,6 +960,9 @@ pub async fn spending_requests(
         Ok(found) => found,
         Err(response) => return response,
     };
+    if let Some(me) = me {
+        filters.insert(Dimension::User, Filter::Text(me));
+    }
     if let Some(names) = parameters.get("missing") {
         for name in names.split(',') {
             let Some(dimension) = Dimension::named(name) else {
