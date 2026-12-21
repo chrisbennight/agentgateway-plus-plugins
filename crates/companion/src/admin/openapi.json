@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals, role mapping changes and changes to the model registry apply at every instance within about a second. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, the price catalog, and models refused for having no price, of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals, role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -3083,7 +3083,8 @@
                 "role_mapping",
                 "model",
                 "model_group",
-                "provider_route"
+                "provider_route",
+                "price_version"
               ]
             }
           },
@@ -3212,6 +3213,323 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BudgetFile"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/rate-kinds": {
+      "get": {
+        "summary": "The kinds of usage a price can have a rate for, each with its unit",
+        "operationId": "list_rate_kinds",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every rate kind, by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RateKind"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/prices": {
+      "get": {
+        "summary": "Every provider route with its price in effect at a time, now by default",
+        "operationId": "list_prices",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of routes, by id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "at",
+                    "items",
+                    "next_after"
+                  ],
+                  "properties": {
+                    "at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "The time the prices are in effect at."
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RoutePrice"
+                      }
+                    },
+                    "next_after": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Pass as `after` for the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "description": "The time, in RFC 3339 with an offset, such as `2026-06-01T00:00:00Z`; now when left out.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only this model's routes.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Only routes whose id is greater, for the next page.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/scheduled-prices": {
+      "get": {
+        "summary": "Price versions whose effective time has not come yet, soonest first",
+        "operationId": "list_scheduled_prices",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The scheduled versions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/PriceVersion"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/provider-routes/{id}/prices": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A provider route's price history: every version, with where each stands now",
+        "operationId": "show_route_prices",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The route and its versions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutePriceHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "summary": "Save a provider route's price as a new version, directly. It takes effect at its effective time, at least two seconds after it is saved, at every instance, with no restart",
+        "operationId": "save_route_price",
+        "x-permission": "set_prices",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The version as saved, scheduled until its effective time.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PriceVersion"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPrice"
               }
             }
           }
@@ -3618,7 +3936,8 @@
               "role_mapping",
               "model",
               "model_group",
-              "provider_route"
+              "provider_route",
+              "price_version"
             ]
           },
           "target_id": {
@@ -4001,6 +4320,13 @@
           "changed": {
             "type": "boolean",
             "description": "Only in a change's answer: whether anything changed."
+          },
+          "price_warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PriceWarning"
+            },
+            "description": "In a model's reads: what an approved model's routes lack to be priced. A warning never stops a model being served."
           }
         }
       },
@@ -4108,6 +4434,17 @@
           },
           "version": {
             "type": "integer"
+          },
+          "price": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PriceVersion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In a model's reads: the route's price now, or null."
           }
         }
       },
@@ -4170,6 +4507,350 @@
             "type": "string"
           },
           "last_seen": {
+            "type": "string"
+          }
+        }
+      },
+      "RateKind": {
+        "type": "object",
+        "required": [
+          "name",
+          "unit",
+          "description"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "examples": [
+              "input_text",
+              "cache_read",
+              "output",
+              "images"
+            ]
+          },
+          "unit": {
+            "enum": [
+              "per_million_tokens",
+              "per_image",
+              "per_request",
+              "per_character",
+              "per_second",
+              "per_search"
+            ],
+            "description": "What a rate of this kind is per."
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "PriceCondition": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The requests a rate is narrowed to; `{}` for every request.",
+        "properties": {
+          "service_tier": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "description": "The service tier the request was served at, such as `priority`."
+          },
+          "min_input_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The fewest input tokens a request must have."
+          }
+        }
+      },
+      "Rate": {
+        "type": "object",
+        "required": [
+          "kind",
+          "unit",
+          "condition",
+          "rate"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "A rate kind (`/rate-kinds`)."
+          },
+          "unit": {
+            "type": "string"
+          },
+          "condition": {
+            "$ref": "#/components/schemas/PriceCondition"
+          },
+          "rate": {
+            "type": "string",
+            "description": "US dollars per the kind's unit, as an exact decimal, such as `3.00`. Zero means free."
+          }
+        }
+      },
+      "PriceSource": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "person",
+              "pricing_page",
+              "provider_list"
+            ],
+            "description": "Where the price came from: a person, a provider's pricing page, or a provider's published price list."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2048,
+            "description": "The source's http or https address, without a user name or password; needed unless the kind is `person`. Untrusted text."
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the source was read; needed unless the kind is `person`."
+          },
+          "evidence_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The SHA-256 digest of the evidence, in hexadecimal; needed unless the kind is `person`."
+          }
+        }
+      },
+      "PriceVersion": {
+        "type": "object",
+        "required": [
+          "id",
+          "route_id",
+          "model",
+          "server_label",
+          "upstream_provider",
+          "effective_at",
+          "saved_at",
+          "set_by",
+          "set_by_kind",
+          "source",
+          "rates",
+          "standing"
+        ],
+        "description": "A complete price of one provider route from its effective time until the route's next version takes effect. Versions are never changed or removed.",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "route_id": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "server_label": {
+            "type": "string"
+          },
+          "upstream_provider": {
+            "type": "string"
+          },
+          "effective_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it takes effect. Of a route's versions with the same effective time, the one saved last applies."
+          },
+          "saved_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "set_by": {
+            "type": "string",
+            "description": "Who or what set it: `issuer#subject` of a person or agent, or a source's name."
+          },
+          "set_by_kind": {
+            "enum": [
+              "person",
+              "agent",
+              "source",
+              "settings"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/PriceSource"
+          },
+          "rates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Rate"
+            }
+          },
+          "standing": {
+            "enum": [
+              "scheduled",
+              "in_effect",
+              "superseded"
+            ],
+            "description": "Where it stands now (in `/prices`, at the time asked about): not in effect yet, the route's price, or replaced by a later version."
+          }
+        }
+      },
+      "RoutePrice": {
+        "type": "object",
+        "required": [
+          "route_id",
+          "model",
+          "server_label",
+          "upstream_provider",
+          "upstream_model",
+          "price"
+        ],
+        "properties": {
+          "route_id": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "server_label": {
+            "type": "string"
+          },
+          "upstream_provider": {
+            "type": "string"
+          },
+          "upstream_model": {
+            "type": "string"
+          },
+          "price": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PriceVersion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The version in effect; null if the route had no price then."
+          }
+        }
+      },
+      "RoutePriceHistory": {
+        "type": "object",
+        "required": [
+          "route_id",
+          "model",
+          "server_label",
+          "upstream_provider",
+          "upstream_model",
+          "versions"
+        ],
+        "properties": {
+          "route_id": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "server_label": {
+            "type": "string"
+          },
+          "upstream_provider": {
+            "type": "string"
+          },
+          "upstream_model": {
+            "type": "string"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PriceVersion"
+            },
+            "description": "Every version, latest effective time first."
+          }
+        }
+      },
+      "NewRate": {
+        "type": "object",
+        "required": [
+          "kind",
+          "rate"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "A rate kind (`/rate-kinds`)."
+          },
+          "rate": {
+            "type": "string",
+            "pattern": "^[0-9]{1,9}(\\.[0-9]{1,12})?$",
+            "description": "US dollars per the kind's unit, as a decimal in a string."
+          },
+          "condition": {
+            "$ref": "#/components/schemas/PriceCondition"
+          }
+        }
+      },
+      "NewPrice": {
+        "type": "object",
+        "required": [
+          "rates"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "based_on": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The id of the route's most recently saved version, as read; null or left out if it had none. A stale one is refused with 409."
+          },
+          "effective_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it takes effect, at least two seconds from now; two seconds from now when left out."
+          },
+          "rates": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/NewRate"
+            },
+            "description": "The complete price: one rate per kind and condition."
+          },
+          "source": {
+            "$ref": "#/components/schemas/PriceSource",
+            "description": "Where the price came from; a person when left out."
+          }
+        }
+      },
+      "PriceWarning": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "enum": [
+              "no_route",
+              "no_price",
+              "no_rate"
+            ],
+            "description": "The approved model has no provider route; a route has no price now; or a route's price has no rate for every request of a usage kind the model is expected to report."
+          },
+          "route_id": {
+            "type": "integer"
+          },
+          "server_label": {
+            "type": "string"
+          },
+          "usage_kind": {
             "type": "string"
           }
         }

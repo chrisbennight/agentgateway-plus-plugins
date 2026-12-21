@@ -121,6 +121,7 @@ pub async fn start_with_indexes(
     let role_mappings = Arc::new(crate::admin::roles::RoleMappings::default());
     // Empty until read from the database, before the first check.
     let groups = Arc::new(ModelGroups::default());
+    let prices = Arc::new(crate::prices::PriceCatalog::default());
     let reconciliation = config
         .reconciliation
         .as_ref()
@@ -189,6 +190,7 @@ pub async fn start_with_indexes(
                 zone: budgets.zone.clone(),
                 readiness: readiness.clone(),
                 sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
+                prices: prices.clone(),
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))
@@ -329,9 +331,11 @@ pub async fn start_with_indexes(
         // revision moves, so changes made at any instance apply here without a restart.
         let (area, reload) = unpriced.reload(&pool, &metrics);
         let (registry, reload_registry) = groups.reload(&pool);
+        let (price_area, reload_prices) = prices.reload(&pool);
         let mut watcher = crate::revisions::Watcher::new(pool.clone())
             .with(area, reload)
-            .with(registry, reload_registry);
+            .with(registry, reload_registry)
+            .with(price_area, reload_prices);
         if config.admin.is_some() {
             let (area, reload) = role_mappings.reload(&pool);
             watcher = watcher.with(area, reload);
@@ -349,6 +353,7 @@ pub async fn start_with_indexes(
         let _ = models.set(ModelList::new(
             pool.clone(),
             groups.clone(),
+            prices.clone(),
             pipeline.policy.clone(),
             pipeline.audit.clone(),
         ));

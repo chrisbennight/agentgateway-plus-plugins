@@ -10,8 +10,8 @@ use crate::config::AdminRole;
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry and
-    /// the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry, the
+    /// price catalog and the change history.
     Read,
     /// Create, change, remove and import budgets and default budgets.
     ManageBudgets,
@@ -28,11 +28,13 @@ pub enum Permission {
     ApproveModels,
     /// Add and remove role mappings: which identity-provider claims grant which role.
     ManageRoleMappings,
+    /// Save a provider route's price as a new version directly, without a proposal.
+    SetPrices,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
@@ -41,6 +43,7 @@ impl Permission {
         Self::ManageModels,
         Self::ApproveModels,
         Self::ManageRoleMappings,
+        Self::SetPrices,
     ];
 
     /// The permission's name, as the OpenAPI document gives it in `x-permission`.
@@ -54,6 +57,7 @@ impl Permission {
             Self::ManageModels => "manage_models",
             Self::ApproveModels => "approve_models",
             Self::ManageRoleMappings => "manage_role_mappings",
+            Self::SetPrices => "set_prices",
         }
     }
 }
