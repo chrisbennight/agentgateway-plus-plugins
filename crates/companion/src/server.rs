@@ -347,6 +347,13 @@ pub async fn start_with_indexes(
         }
         watcher.poll().await?;
         tokio::spawn(watcher.keep_polling(stopped(stop.clone())));
+        // Trusted price sources run on every instance; each due run is claimed by one.
+        if !config.price_sources.is_empty() {
+            let runner =
+                crate::sources::Runner::new(pool.clone(), &config.price_sources, metrics.clone())?;
+            runner.register().await?;
+            tokio::spawn(runner.run(stopped(stop.clone())));
+        }
         if let Some(settings) = reconciliation {
             let reconciler =
                 crate::reconcile::Reconciler::new(charge_pool.clone(), settings, metrics.clone())?;

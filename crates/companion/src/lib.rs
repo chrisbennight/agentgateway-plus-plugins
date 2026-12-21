@@ -17,6 +17,8 @@
 //!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
 //! - [`unpriced`]: the models refused because agentgateway has no price for them.
+//! - [`sources`]: trusted upstream price lists, read on a schedule and applied to their own
+//!   provider's routes.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
 //! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
@@ -44,6 +46,7 @@ pub mod prices;
 pub mod reconcile;
 pub mod revisions;
 pub mod server;
+pub mod sources;
 pub mod unpriced;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is

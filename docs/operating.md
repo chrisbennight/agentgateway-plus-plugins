@@ -101,6 +101,11 @@ are added, import agentgateway's built-in price list (and the deployment's own `
 entries) as proposals for review with `POST /api/v1/price-proposal-imports`, and approve them
 (see [Price proposals](../crates/companion/README.md#price-proposals)); nobody approves a price
 they proposed themselves.
+Routes served through OpenRouter can instead take their prices from OpenRouter's model listing
+automatically, by naming it in the companion's settings (`[price_sources.openrouter]`, see
+[Trusted price sources](../crates/companion/README.md#trusted-price-sources)); watch
+`GET /api/v1/price-sources` or `companion_price_source_last_success_timestamp` for a listing that
+cannot be read or no longer lists a served route.
 
 Models and model groups live in the companion's database and are changed through its
 [admin API](../crates/companion/README.md#model-groups): a model approved there is routed by

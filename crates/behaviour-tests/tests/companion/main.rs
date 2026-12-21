@@ -20,6 +20,7 @@ mod mcp_client;
 mod migrations;
 mod model_list;
 mod policy;
+mod price_sources;
 mod prices;
 mod proposals;
 mod registry;
