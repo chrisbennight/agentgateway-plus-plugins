@@ -43,6 +43,7 @@ pub const RECONCILIATION_JOB: &str = "reconciliation";
 /// How one background job last went.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Job {
+    last_started: Option<SystemTime>,
     last_success: Option<SystemTime>,
     last_failure: Option<SystemTime>,
     last_error: Option<String>,
@@ -120,6 +121,11 @@ impl Health {
         self.state().reconciliation = Some(reconciliation);
     }
 
+    /// Show the current attempt even while it is waiting for a result.
+    pub fn job_started(&self, name: &'static str) {
+        self.state().jobs.entry(name).or_default().last_started = Some(SystemTime::now());
+    }
+
     /// Records that the job `name` ran successfully at `at`.
     pub fn job_succeeded(&self, name: &'static str, at: SystemTime) {
         self.state().jobs.entry(name).or_default().last_success = Some(at);
@@ -138,7 +144,11 @@ impl Health {
         let mut state = self.state();
         prune(&mut state.delays, now);
         let seconds = |delay: Duration| (delay.as_secs_f64() * 1_000.0).round() / 1_000.0;
-        let latest = state.delays.back().map(|(_, delay)| seconds(*delay));
+        let latest = state
+            .delays
+            .back()
+            .filter(|(at, _)| Some(*at) == state.last_charged)
+            .map(|(_, delay)| seconds(*delay));
         let largest = state
             .delays
             .iter()
@@ -151,6 +161,7 @@ impl Health {
             .map(|(name, job)| {
                 json!({
                     "name": name,
+                    "last_started_at": job.last_started.map(time_text),
                     "last_success_at": job.last_success.map(time_text),
                     "last_failure_at": job.last_failure.map(time_text),
                     "last_error": job.last_error,
@@ -277,8 +288,12 @@ mod tests {
 
         health.export_charged(at(10), Some(at(7)));
         health.export_charged(at(20), Some(at(19) + Duration::from_millis(500)));
-        // Records without a time leave the delay alone; a record from the future is no delay.
+        // Records without a time have no known delay; a record from the future is no delay.
         health.export_charged(at(30), None);
+        assert_eq!(
+            health.snapshot(at(30))["usage_reports"]["latest_delay_seconds"],
+            Value::Null
+        );
         health.export_charged(at(40), Some(at(41)));
         let snapshot = health.snapshot(at(40));
         assert_eq!(snapshot["usage_reports"]["latest_delay_seconds"], 0.0);
@@ -299,6 +314,7 @@ mod tests {
             snapshot["jobs"],
             json!([{
                 "name": RELOAD_JOB,
+                "last_started_at": null,
                 "last_success_at": time_text(at(60)),
                 "last_failure_at": time_text(at(50)),
                 "last_error": "down",

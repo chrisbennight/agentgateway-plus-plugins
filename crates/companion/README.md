@@ -663,7 +663,8 @@ through the [admin API](#the-admin-interface).
   generation `{"image_size": "1024x1024"}` and `{"image_quality": "hd"}` (the size and quality the
   request asked for, as it wrote them, `auto` when it gave none), or any of these together; `{}`
   (the default) applies to every request. Of the rates that match a request, the one with the
-  most conditions applies, then the one with the highest input token threshold.
+  most conditions applies, then the one with the highest input token threshold. Remaining ties
+  favor a matching image size, then a matching image quality.
 - **Versions.** Each save is a new, complete version with an effective time; versions are never
   changed or removed (triggers refuse it, even with SQL), and a route with versions cannot be
   removed. A route's price at a moment is its version with the latest effective time at or before
@@ -842,7 +843,7 @@ of every gateway in `[reconciliation] gateways`. Each charge records the token c
 gave (`charges.reported_*`). For the same requests, the histogram's sum of each token type equals
 the recorded sum, and the number of successful model calls matches the number of
 charges with a request count. For this comparison, give model routes names starting with
-`group-` as in the example and reserve that prefix for model routes. The companion reads
+`group-` as in the example and reserve that prefix for model routes. A route may also use the exact name of a group with approved models. The companion reads
 `agentgateway_requests_total` for POST requests with a 2xx status on those routes, including
 calls with no token counts, such as speech and KServe inference. Dollars are not compared: the companion prices usage itself, and agentgateway's cost
 figure is neither read nor compared. The OpenTelemetry Collector's disk-backed queue, which keeps
@@ -914,7 +915,7 @@ answers for all of them. For each instance:
   is set: the compared time, each counter's counted and recorded totals with the shortfall or
   excess, whether the alert is raised, and how many intervals a gateway restart left out.
 - `jobs`: when reading changed data into memory (`reload_data`) and the reconciliation last
-  succeeded and failed, with the last error.
+  started, succeeded and failed, with the last error.
 
 The view also gives when the newest charge was recorded, at any instance.
 
@@ -1017,8 +1018,8 @@ The admin API requires `Authorization: Bearer <token>` (or a browser session, se
 sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
-  OpenAPI document (`x-permission`). The viewer role holds only `read` and `read_access`; the
-  admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
+  OpenAPI document (`x-permission`). The viewer role holds only `read`, `read_access` and `read_health`; the
+  admin role holds every permission (`read`, `read_access`, `read_health`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `review_tool_definitions`,
   `manage_role_mappings`, `manage_agents`).
@@ -1076,7 +1077,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /provider-routes/{id}/prices` | `read` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
 | `GET /unpriced-usage` | `read` | Usage that could not be priced, newest first, with its reason, route and model (see [Usage without a price](#usage-without-a-price)); filter by `reason`, `model`, `route_id` and `usage_kind`, page with `cursor` (the previous page's `next_cursor`) and `limit`. |
-| `GET /health` | `read` | The [system health](#system-health): every companion instance, how late usage reports arrive, the reconciliation of report counts, and background jobs. |
+| `GET /health` | `read_health` | The [system health](#system-health): every companion instance, how late usage reports arrive, the reconciliation of report counts, and background jobs. |
 | `GET /price-sources` | `read` | The [trusted price sources](#trusted-price-sources), each with its settings, health and last finished run. |
 | `GET /price-source-runs` | `read` | The sources' runs, newest first, with what each read, the versions it saved, what it could not map and the routes it dropped; filter by `source`, page with `before` and `limit`. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
@@ -1288,6 +1289,7 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
 | `approve_prices` | Approve or reject others' price proposals, never its own | No |
 | `block_callers` | Block and unblock users and teams | No |
+| `read_health` | Inspect system health, including host names and job results | No |
 | `read_access` | Read the role mappings and the agents with their permission sets | No |
 | `remove_budgets` | Remove budgets and default budgets, and import budgets | No |
 | `remove_models` | Remove provider routes and model groups | No |

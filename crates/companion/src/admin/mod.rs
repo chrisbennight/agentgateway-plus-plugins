@@ -528,7 +528,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "show_system_health",
         method: "GET",
         path: "/health",
-        permission: Permission::Read,
+        permission: Permission::ReadHealth,
         handler: |method| on(method, health::show_health),
     },
     Operation {
@@ -1757,7 +1757,7 @@ mod tests {
                 operation.method == "GET",
                 matches!(
                     operation.permission,
-                    Permission::Read | Permission::ReadAccess
+                    Permission::Read | Permission::ReadAccess | Permission::ReadHealth
                 ),
                 "{}",
                 operation.name

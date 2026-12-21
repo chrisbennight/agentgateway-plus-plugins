@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read` and `read_access`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the viewer role holds only `read`, `read_access` and `read_health`, the admin role holds every permission, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -3539,6 +3539,7 @@
                       "enum": [
                         "read",
                         "read_access",
+                        "read_health",
                         "propose_prices",
                         "manage_budgets",
                         "remove_budgets",
@@ -4328,7 +4329,7 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "At most this many items, 1 to 500; 100 by default.",
+            "description": "At most this many items, 1 to 500; 50 by default.",
             "schema": {
               "type": "integer"
             }
@@ -4341,7 +4342,7 @@
         "summary": "The system's health: every companion instance, how late usage reports arrive, and whether reports were lost or counted twice",
         "description": "Lists every companion instance seen in the last day as it last wrote itself (every few seconds): whether it is up, the delay of the usage reports it charged, its reconciliation of the usage counts it recorded against agentgateway's request and token counters (when `[reconciliation]` is set), and its background jobs.",
         "operationId": "show_system_health",
-        "x-permission": "read",
+        "x-permission": "read_health",
         "security": [
           {
             "bearer": []
@@ -6832,6 +6833,7 @@
         "type": "object",
         "required": [
           "name",
+          "last_started_at",
           "last_success_at",
           "last_failure_at",
           "last_error"
@@ -6840,6 +6842,13 @@
           "name": {
             "type": "string",
             "description": "`reload_data` (reading changed data into memory) or `reconciliation`."
+          },
+          "last_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "last_success_at": {
             "type": [

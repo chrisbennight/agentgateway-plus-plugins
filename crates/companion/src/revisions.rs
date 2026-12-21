@@ -139,6 +139,9 @@ impl Watcher {
                 () = &mut stop => return,
                 _ = ticks.tick() => {}
             }
+            if let Some(health) = &self.health {
+                health.job_started(crate::health::RELOAD_JOB);
+            }
             let polled = self.poll().await;
             if let Some(health) = &self.health {
                 let now = std::time::SystemTime::now();

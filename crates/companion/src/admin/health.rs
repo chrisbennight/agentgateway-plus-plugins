@@ -230,7 +230,7 @@ fn unpriced_filter(raw: Option<String>) -> std::result::Result<UnpricedFilter, R
             .map(|cursor| read_cursor(cursor))
             .transpose()
             .map_err(failed)?,
-        limit: page_size(number(&parameters, "limit")?).map_err(failed)?,
+        limit: page_size(number(&parameters, "limit")?.or(Some(50))).map_err(failed)?,
     })
 }
 

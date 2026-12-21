@@ -63,6 +63,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Error;
+use crate::groups::{Groups, ModelGroups};
 use crate::health::{Health, RECONCILIATION_JOB, time_text};
 use crate::metrics::{CounterLabels, Metrics};
 
@@ -243,7 +244,7 @@ impl ReconciliationSettings {
 pub type Reading = BTreeMap<(Counter, String), i64>;
 
 /// Count successful model calls independently of whether the gateway observed any tokens.
-pub fn usage_series(page: &str) -> Result<Reading, Error> {
+fn usage_series(page: &str, groups: &Groups) -> Result<Reading, Error> {
     let mut series = BTreeMap::new();
     for line in page.lines() {
         let (request, rest) = if let Some(rest) = line.strip_prefix("agentgateway_requests_total") {
@@ -272,9 +273,10 @@ pub fn usage_series(page: &str) -> Result<Reading, Error> {
             if label_value(labels, "method").as_deref() != Some("POST")
                 || !label_value(labels, "status").is_some_and(|s| s.starts_with('2'))
                 || !label_value(labels, "route").is_some_and(|s| {
-                    s.rsplit('/')
-                        .next()
-                        .is_some_and(|name| name.starts_with("group-"))
+                    s.rsplit('/').next().is_some_and(|name| {
+                        name.starts_with("group-")
+                            || groups.models().iter().any(|(_, group)| group == name)
+                    })
                 })
             {
                 continue;
@@ -576,6 +578,7 @@ pub struct Reconciler {
     metrics: Arc<Metrics>,
     health: Arc<Health>,
     tracker: Tracker,
+    groups: Arc<ModelGroups>,
     /// Intervals left out since this instance started.
     not_compared: u64,
 }
@@ -586,6 +589,7 @@ impl Reconciler {
         settings: Checked,
         metrics: Arc<Metrics>,
         health: Arc<Health>,
+        groups: Arc<ModelGroups>,
     ) -> Result<Self, Error> {
         Ok(Self {
             pool,
@@ -594,6 +598,7 @@ impl Reconciler {
             metrics,
             health,
             tracker: Tracker::default(),
+            groups,
             not_compared: 0,
         })
     }
@@ -613,6 +618,7 @@ impl Reconciler {
                 () = &mut stop => return,
                 _ = ticks.tick() => {}
             }
+            self.health.job_started(RECONCILIATION_JOB);
             match self.round().await {
                 Ok(()) => self
                     .health
@@ -715,7 +721,7 @@ impl Reconciler {
                 })?
                 .text()
                 .await?;
-            readings.push(usage_series(&page)?);
+            readings.push(usage_series(&page, &self.groups.current())?);
         }
         Ok(readings)
     }
@@ -819,7 +825,7 @@ agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"reasoning\"} 9
 agentgateway_gen_ai_client_token_usage_sum 5
 agentgateway_gen_ai_client_token_usage_other 7
 agentgateway_gen_ai_client_cost_usd_total{gen_ai_request_model=\"a\"} 1.5
-agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/group-a\"} 4
+agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/kserve-fraud\"} 4
 agentgateway_requests_total{method=\"GET\",status=\"200\",route=\"default/group-a\"} 2
 agentgateway_requests_total{method=\"POST\",status=\"403\",route=\"default/group-a\"} 1
 agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/check-relay\"} 9
@@ -827,12 +833,16 @@ agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/check
 ";
         let route = "gen_ai_token_type=\"input\",gen_ai_request_model=\"a\",route=\"x}\\\"y\"";
         assert_eq!(
-            usage_series(page).expect("readable"),
+            usage_series(
+                page,
+                &Groups::new([("fraud".into(), "kserve-fraud".into())].into())
+            )
+            .expect("readable"),
             BTreeMap::from([
                 (
                     (
                         Counter::Reports,
-                        "method=\"POST\",status=\"200\",route=\"default/group-a\"".to_owned()
+                        "method=\"POST\",status=\"200\",route=\"default/kserve-fraud\"".to_owned()
                     ),
                     4
                 ),
@@ -860,14 +870,18 @@ agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"default/check
                 ),
             ])
         );
-        assert!(usage_series("").expect("readable").is_empty());
+        assert!(
+            usage_series("", &Groups::default())
+                .expect("readable")
+                .is_empty()
+        );
         for bad in [
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\" 1\n",
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"} NaN\n",
             "agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"} -1\n",
             "agentgateway_requests_total{method=\"POST\",status=\"200\",route=\"group-a\"}\n",
         ] {
-            assert!(usage_series(bad).is_err(), "{bad}");
+            assert!(usage_series(bad, &Groups::default()).is_err(), "{bad}");
         }
     }
 

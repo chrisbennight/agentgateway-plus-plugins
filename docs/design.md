@@ -256,7 +256,7 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
     `companion_unpriced_usage_total`, and never charged later, even once a price is added.
 - **Reconciliation.** The usage counts each charge recorded are compared with agentgateway's
   token usage sums (`agentgateway_gen_ai_client_token_usage`) and successful POST requests on
-  `group-` model routes (`agentgateway_requests_total`). A shortfall means lost reports, an excess usage
+  model routes named after their group or starting with `group-` (`agentgateway_requests_total`). A shortfall means lost reports, an excess usage
   recorded twice, and an interval in which a gateway restarted is left out. A report delivered
   twice is still charged once (tested end to end, with the collector delivering every report
   twice).

@@ -360,6 +360,7 @@ pub async fn start_with_indexes(
                 settings,
                 metrics.clone(),
                 health.clone(),
+                groups.clone(),
             )?;
             tokio::spawn(reconciler.run(stopped(stop.clone())));
         }

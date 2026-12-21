@@ -133,7 +133,9 @@ impl LogsService for Receiver {
                     let oldest = outcome
                         .requests
                         .iter()
-                        .filter_map(|request| parsed.written.get(&request.request_id).copied())
+                        .filter_map(|request| {
+                            parsed.written.get(&request.request_id).copied().flatten()
+                        })
                         .min();
                     health.export_charged(std::time::SystemTime::now(), oldest);
                 }
@@ -197,7 +199,7 @@ pub struct Parsed {
     /// charged.
     pub rejected: u64,
     /// When the gateway wrote the first report for each request.
-    written: std::collections::HashMap<String, std::time::SystemTime>,
+    written: std::collections::HashMap<String, Option<std::time::SystemTime>>,
 }
 
 pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
@@ -222,13 +224,12 @@ pub fn parse_records(records: impl IntoIterator<Item = LogRecord>) -> Parsed {
                     0 => record.observed_time_unix_nano,
                     nanos => nanos,
                 };
-                if nanos > 0 {
-                    let written = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos);
-                    parsed
-                        .written
-                        .entry(request_id.to_owned())
-                        .or_insert(written);
-                }
+                let written = (nanos > 0)
+                    .then(|| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos));
+                parsed
+                    .written
+                    .entry(request_id.to_owned())
+                    .or_insert(written);
                 parsed.reports.push(Report {
                     request_id: request_id.to_owned(),
                     usage,

@@ -335,7 +335,12 @@ fn matching_rate<'a>(version: &'a Version, kind: &str, request: &Matched<'_>) ->
                     _ => return None,
                 }
             }
-            Some(((condition.len(), threshold), rate))
+            // Resolve otherwise equal image matches independently of database collation.
+            let image = (
+                condition.contains_key("image_size"),
+                condition.contains_key("image_quality"),
+            );
+            Some(((condition.len(), threshold, image), rate))
         })
         .max_by_key(|(specificity, _)| *specificity)
         .map(|(_, rate)| rate)
@@ -730,6 +735,7 @@ mod tests {
         assert_eq!(rate_of(&priced_at("auto", "auto")), "0.04");
         assert_eq!(rate_of(&priced_at("1024x1024", "standard")), "0.05");
         assert_eq!(rate_of(&priced_at("1024x1536", "hd")), "0.07");
+        assert_eq!(rate_of(&priced_at("1024x1024", "hd")), "0.05");
         let wide_hd = priced_at("1792x1024", "hd");
         assert_eq!(rate_of(&wide_hd), "0.12");
         assert_eq!(wide_hd.cost_nanos, 240_000_000);

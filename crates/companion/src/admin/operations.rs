@@ -1,8 +1,8 @@
 //! Permissions, and what each role and agent holds.
 //!
 //! Every admin API operation declares one [`Permission`] (see [`super::OPERATIONS`]). A role is a
-//! set of permissions: the viewer role holds only [`Permission::Read`] and
-//! [`Permission::ReadAccess`], and the admin role holds
+//! set of permissions: the viewer role holds only [`Permission::Read`],
+//! [`Permission::ReadAccess`] and [`Permission::ReadHealth`], and the admin role holds
 //! every permission. An agent holds the permission sets a platform admin granted it, stored as
 //! data (see [`super::agents`]); each set is named after the one permission it grants. A request
 //! is allowed when its role or agent holds the operation's permission.
@@ -22,6 +22,8 @@ pub enum Permission {
     Read,
     /// Read who has access: the role mappings and the agents with their permission sets.
     ReadAccess,
+    /// Inspect system health and deployment details.
+    ReadHealth,
     /// Submit price proposals, and import agentgateway's price lists as proposals.
     ProposePrices,
     /// Create and change budgets and default budgets.
@@ -50,9 +52,10 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Read,
         Self::ReadAccess,
+        Self::ReadHealth,
         Self::ProposePrices,
         Self::ManageBudgets,
         Self::RemoveBudgets,
@@ -69,9 +72,10 @@ impl Permission {
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 12] = [
+    pub const AGENT_SETS: [Self; 13] = [
         Self::Read,
         Self::ReadAccess,
+        Self::ReadHealth,
         Self::ProposePrices,
         Self::ManageBudgets,
         Self::RemoveBudgets,
@@ -93,6 +97,7 @@ impl Permission {
         match self {
             Self::Read => "read",
             Self::ReadAccess => "read_access",
+            Self::ReadHealth => "read_health",
             Self::ProposePrices => "propose_prices",
             Self::ManageBudgets => "manage_budgets",
             Self::RemoveBudgets => "remove_budgets",
@@ -129,7 +134,10 @@ impl AdminRole {
     pub fn permits(self, permission: Permission) -> bool {
         match self {
             Self::Admin => true,
-            Self::Viewer => matches!(permission, Permission::Read | Permission::ReadAccess),
+            Self::Viewer => matches!(
+                permission,
+                Permission::Read | Permission::ReadAccess | Permission::ReadHealth
+            ),
             Self::Agent => false,
         }
     }
@@ -145,7 +153,10 @@ mod tests {
             assert!(AdminRole::Admin.permits(permission), "{permission:?}");
             assert_eq!(
                 AdminRole::Viewer.permits(permission),
-                matches!(permission, Permission::Read | Permission::ReadAccess),
+                matches!(
+                    permission,
+                    Permission::Read | Permission::ReadAccess | Permission::ReadHealth
+                ),
                 "{permission:?}"
             );
             assert!(!AdminRole::Agent.permits(permission), "{permission:?}");
