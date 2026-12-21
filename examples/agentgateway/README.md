@@ -205,7 +205,10 @@ Each keeps a request from getting around the companion service's checks:
   `requestMirror`, gateway `listeners`, TCP or TLS protocols, or top-level sections other than
   `config`, `frontendPolicies`, `gateways`, `routes`, and the `services` and `workloads` that
   describe the companion instances.
-- The check relay is the only other gateway. It keeps `bindAddress: 127.0.0.1`, carries only the
+- If [live voice](../../crates/companion/README.md#live-voice) is enabled, the private voice
+  gateway binds only to the companion network and serves only the fixed TLS backend on the
+  realtime path. No caller can connect to it directly.
+- The check relay keeps `bindAddress: 127.0.0.1`, carries only the
   `check-relay` route, which sends to the companion service and nothing else, has no sign-in,
   checks, or other policies, and retries only failed connections (`codes: []`). No route of the
   model gateway leads to it, and the companion `service` lists only companion instances.

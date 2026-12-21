@@ -64,20 +64,32 @@
   }
 
   register({path:'overview', title:'Overview', icon:'layout-dashboard', group:'Spending', roles:spending,
-    async render({me}) {
-      const by = lead(me) ? 'user' : 'team';
+    async render({me,query}) {
+      const teams = me.teams || [];
+      const team = query.get('team') || (lead(me) ? teams[0] : null);
+      if (team && !teams.includes(team)) throw new Error('Your roles do not allow this team.');
+      const by = team || lead(me) ? 'user' : 'team';
+      const filter = team ? {team} : {};
+      const selector = teams.length ? `<label class="field">Team<select class="input" id="overview-team">
+        ${full(me)?'<option value="">All teams</option>':''}
+        ${teams.map(t=>`<option ${t===team?'selected':''} value="${esc(t)}">${esc(t)}</option>`).join('')}
+      </select></label>` : '';
       const [people,models,alerts] = await Promise.all([
-        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,limit:500}))), attention(me)
+        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,...filter,limit:500}))), attention(me)
       ]);
       function panel(items,dimension) {
         const rows = items.map(r=>({name:r[dimension] || 'Unknown',value:+r.cost, sub:count(r.requests)+(r.requests===1?' request':' requests')}))
           .sort((a,b)=>b.value-a.value).slice(0,8);
-        return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?by='+dimension,'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
+        return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?'+new URLSearchParams({by:dimension,...filter}),'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
       }
-      return pageHeader('Overview','This month so far') +
+      const html = pageHeader('Overview','This month so far',selector) +
         certificate(models.reduce((sum,m)=>sum+Number(m.cost),0),
           models.reduce((n,m)=>n+m.requests,0),models.filter(m=>m.model).length,'Used this month') +
         `<div class="grid cols-2 section-gap">${panel(people,by)}${panel(models,'model')}</div>` + alerts;
+      return {html,bind(root) {
+        const picker = $('#overview-team',root);
+        if (picker) picker.onchange = ()=>{ location.hash = '/overview?team='+encode(picker.value); };
+      }};
     }});
 
   async function charged(query) {
@@ -316,7 +328,7 @@
         api('/my/spending?period=month'),all('/my/budgets'),api('/my/requests'),api('/my/models')
       ]);
       return pageHeader('My usage','This month so far',
-        '<a class="btn" download href="/api/v1/my/spending/export?period=month&by=model">Export CSV</a>') +
+        `<a class="btn" download href="/api/v1/my/spending/export?${esc(new URLSearchParams({period:'month',by:'model',from:report.from,to:report.to}))}">Export CSV</a>`) +
         certificate(report.totals.cost,report.totals.requests,models.data.length,'Available to you now') +
         budgetTable(budgets,false) + requests(recent.items) +
         table('Available models',['Model','Group','Current prices'],models.data.map(m=>[esc(m.id),esc(m.owned_by),prices(m.prices)]));

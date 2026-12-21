@@ -8,6 +8,7 @@ permit (
     Action::"chat",
     Action::"responses",
     Action::"speech",
+    Action::"realtime",
     Action::"generate_image",
     Action::"edit_image",
     Action::"transcribe",
