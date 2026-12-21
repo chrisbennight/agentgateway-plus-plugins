@@ -84,7 +84,7 @@
           const details = new URLSearchParams(query);
           details.set('view','decisions');
           details.set('outcome','refused');
-          details.set('reason',r.reason);
+          if (!details.has('reason')) details.set('reason',r.reason);
           const end = new Date(Date.parse(r.day)+86400000).toISOString().slice(0,16);
           if (!details.get('from') || details.get('from')<r.day) details.set('from',r.day+'T00:00');
           if (!details.get('until') || details.get('until')>end) details.set('until',end);
@@ -231,7 +231,7 @@
   const seconds = n => n == null ? '—' : Number(n).toLocaleString('en-US')+' s';
   function reconciliation(r) {
     if (!r) return status('neutral','No comparison reported');
-    if (!r.counters) return status('pending','Awaiting comparison');
+    if (!r.counters || !r.compared_from || !r.compared_until) return status('pending','Awaiting comparison');
     const reports = r.counters.reports;
     const over = Object.entries(r.counters).some(([name,c])=>
       Math.max(c.shortfall,c.excess)>(name==='reports'?r.tolerance_reports:r.tolerance_tokens));
