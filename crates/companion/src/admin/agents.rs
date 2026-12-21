@@ -9,8 +9,9 @@
 //! from the table on each of the agent's requests, so a change applies from its next request, at
 //! every instance.
 //!
-//! Each permission set is named after the one permission it grants. The actions reserved for
-//! people ([`Permission::reserved_for_people`]) are refused to agents in code, whatever the table
+//! Each permission set is named after the one permission it grants; every permission can be
+//! granted except changing role mappings and changing agents' permissions
+//! ([`Permission::reserved_for_people`]), which are refused to agents in code, whatever the table
 //! holds, so no change to data can grant them; the API also refuses to grant them.
 
 use deadpool_postgres::Pool;
@@ -130,9 +131,8 @@ fn checked_sets(names: &[String]) -> Result<Vec<&'static str>, StoreError> {
             Some(permission) if Permission::AGENT_SETS.contains(&permission) => {}
             Some(permission) if permission.reserved_for_people() => {
                 return Err(StoreError::Invalid(format!(
-                    "{name} is never available to agents: approving models and MCP tool \
-                     definitions, changing role mappings and changing agents' permissions stay \
-                     with people"
+                    "{name} is never available to agents: changing role mappings and changing \
+                     agents' permissions stay with people, so no agent can widen its own access"
                 )));
             }
             _ => {
@@ -229,18 +229,23 @@ mod tests {
             ["read", "block_callers"]
         );
         assert_eq!(checked_sets(&[]).expect("valid"), Vec::<&str>::new());
-        for reserved in [
-            "review_tool_definitions",
-            "manage_role_mappings",
-            "manage_agents",
-        ] {
+        assert_eq!(
+            checked_sets(&names(&[
+                "set_prices",
+                "approve_models",
+                "review_tool_definitions"
+            ]))
+            .expect("valid"),
+            ["approve_models", "review_tool_definitions", "set_prices"]
+        );
+        for reserved in ["manage_role_mappings", "manage_agents"] {
             let Err(StoreError::Invalid(message)) = checked_sets(&names(&["read", reserved]))
             else {
                 panic!("{reserved} is refused");
             };
             assert!(message.contains("never available to agents"), "{message}");
         }
-        for other in ["lift_price_refusals", "everything", ""] {
+        for other in ["everything", ""] {
             assert!(checked_sets(&names(&[other])).is_err(), "{other:?}");
         }
     }
@@ -260,7 +265,10 @@ mod tests {
             ])),
         };
         for permission in Permission::ALL {
-            let expected = matches!(permission, Permission::Read | Permission::ManageBudgets);
+            let expected = matches!(
+                permission,
+                Permission::Read | Permission::ManageBudgets | Permission::ReviewToolDefinitions
+            );
             assert_eq!(agent.permits(permission), expected, "{permission:?}");
         }
     }

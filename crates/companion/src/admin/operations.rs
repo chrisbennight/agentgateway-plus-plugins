@@ -7,10 +7,10 @@
 //! data (see [`super::agents`]); each set is named after the one permission it grants. A request
 //! is allowed when its role or agent holds the operation's permission.
 //!
-//! Some actions are never available to agents, whatever the data grants (see
-//! [`Permission::reserved_for_people`]): approving models, approving MCP tool definitions,
-//! changing role mappings, and changing agents' permissions. So an agent can never widen its own
-//! reach, approve the tools agents call, or decide which models are served.
+//! A platform admin may grant an agent any permission except two, which are never available to
+//! agents whatever the data grants (see [`Permission::reserved_for_people`]): changing role
+//! mappings and changing agents' permissions. So an agent can never widen its own access, or
+//! another agent's.
 
 use crate::config::AdminRole;
 
@@ -22,8 +22,7 @@ pub enum Permission {
     Read,
     /// Read who has access: the role mappings and the agents with their permission sets.
     ReadAccess,
-    /// Submit price proposals. No operation needs it yet: price proposals arrive in a later
-    /// release.
+    /// Submit price proposals, and import agentgateway's price lists as proposals.
     ProposePrices,
     /// Create and change budgets and default budgets.
     ManageBudgets,
@@ -35,7 +34,7 @@ pub enum Permission {
     RemoveModels,
     /// Approve models so they are served, and disable them.
     ApproveModels,
-    /// Approve or reject others' price proposals. No operation needs it yet.
+    /// Approve or reject others' price proposals (nobody decides their own).
     ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,
@@ -72,14 +71,21 @@ impl Permission {
     ];
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
-    /// it grants.
-    pub const AGENT_SETS: [Self; 6] = [
+    /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
+    pub const AGENT_SETS: [Self; 13] = [
         Self::Read,
+        Self::ReadAccess,
         Self::ProposePrices,
         Self::ManageBudgets,
+        Self::RemoveBudgets,
         Self::ManageModels,
+        Self::RemoveModels,
+        Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
+        Self::LiftPriceRefusals,
+        Self::ReviewToolDefinitions,
+        Self::SetPrices,
     ];
 
     /// The permission sets a new agent is granted.
@@ -114,17 +120,11 @@ impl Permission {
             .find(|permission| permission.name() == name)
     }
 
-    /// Whether agents are refused this permission whatever their data grants. This is decided
-    /// here, in code, so that no change to data can let an agent approve a model, approve the
-    /// tools agents call, or widen any agent's reach.
+    /// Whether agents are refused this permission whatever their data grants: changing role
+    /// mappings and changing agents' permissions. This is decided here, in code, so that no
+    /// change to data can let an agent widen its own access or any agent's.
     pub fn reserved_for_people(self) -> bool {
-        matches!(
-            self,
-            Self::ApproveModels
-                | Self::ReviewToolDefinitions
-                | Self::ManageRoleMappings
-                | Self::ManageAgents
-        )
+        matches!(self, Self::ManageRoleMappings | Self::ManageAgents)
     }
 }
 
@@ -173,12 +173,15 @@ mod tests {
             .collect();
         assert_eq!(
             reserved,
-            [
-                Permission::ApproveModels,
-                Permission::ReviewToolDefinitions,
-                Permission::ManageRoleMappings,
-                Permission::ManageAgents
-            ]
+            [Permission::ManageRoleMappings, Permission::ManageAgents]
         );
+        // Every other permission can be granted.
+        for permission in Permission::ALL {
+            assert_eq!(
+                Permission::AGENT_SETS.contains(&permission),
+                !permission.reserved_for_people(),
+                "{permission:?}"
+            );
+        }
     }
 }

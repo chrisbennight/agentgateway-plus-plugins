@@ -651,10 +651,13 @@ cost agentgateway reports, as described below. The catalog is read and changed t
   leaving out `effective_at` means two seconds from now, and an earlier time is refused. Every
   instance has read the version by then. A version with a later effective time is listed as
   scheduled until it applies; nothing has to run for it to apply.
-- **Provenance.** Each version records who set it (`issuer#subject`) and what kind of actor, when
-  it was saved, and its source: a person, a provider's pricing page, or a provider's price list,
-  with the source's address, when it was read, and the SHA-256 digest of the evidence (all three
+- **Provenance.** Each version records who set it (`issuer#subject`, or a price list's name) and
+  what kind of actor, when it was saved, and its source: a person, a provider's pricing page, a
+  provider's price list, or agentgateway's price list (`gateway_catalog`, from an import), with
+  the source's address, when it was read, and the SHA-256 digest of the evidence (all three
   needed for a pricing page or a price list; an address may not carry a user name or password).
+  A version saved by approving a [proposal](#price-proposals) also records who approved it
+  (`approved_by`) and the proposal (`proposal_id`); `set_by` is then the proposer.
 - **Completeness warnings.** A model's reads (`GET /api/v1/models`) show each route's price now
   and, for an approved model, `price_warnings`: no provider route (`no_route`), a route with no
   price now (`no_price`), or a price without a rate for every request of a usage kind the model
@@ -663,6 +666,67 @@ cost agentgateway reports, as described below. The catalog is read and changed t
   reads it again when the `prices` data revision moves (see [Data held in
   memory](#data-held-in-memory)), so a saved version is held by every instance within about a
   second, before it takes effect, with no restart.
+
+### Price proposals
+
+Prices that need review arrive as proposals ([`src/admin/proposals.rs`](src/admin/proposals.rs)):
+from a person or an agent reading a pricing page, for a self-hosted model, or as a correction. A
+proposal is never in effect; only its approval saves it as a price version.
+
+- **Proposing** (`propose_prices`): `POST /api/v1/price-proposals` with `{"route_id": 7,
+  "based_on": 12, "rates": [...], "source": {...}, "evidence": "..."}`: a complete price as for a
+  direct save, compared with the route's latest version (`based_on`, left out if it has none; a
+  stale one is refused with 409), with optional `effective_at` and evidence text of at most
+  16 KiB. Evidence is shown as plain text and never interpreted.
+- **Reviewing:** `GET /api/v1/price-proposals?status=pending` lists them;
+  `GET /api/v1/price-proposals/{id}` adds the price in effect now (`current`) and the difference
+  from it rate by rate (`added`, `removed`, `changed` or `unchanged`).
+- **Deciding** (`approve_prices`): `POST /api/v1/price-proposals/{id}/approve` with
+  `{"version": 1}` saves it as a version in the same transaction, effective at `effective_at` if
+  the approver gives one, else the proposal's time, else two seconds from now (the same
+  two-second rule as a direct save); until then it is listed in `/scheduled-prices`.
+  `POST /api/v1/price-proposals/{id}/reject` rejects it. `POST /api/v1/price-proposal-approvals`
+  with `{"proposals": [{"id": 1, "version": 1}, ...], "effective_at": "..."}` approves up to 100
+  at once, all or none; a batch that takes so long that its first prices would apply before it
+  commits is refused, so approve fewer or give a later `effective_at`.
+- **Nobody decides their own proposal,** neither a person nor an agent: the service refuses it
+  with 403 and the type `own_proposal` (a bulk approval holding one approves none), and a check in
+  the database refuses it too.
+- **Superseded:** any new version of a route, approved or saved directly, marks the route's other
+  pending proposals `superseded`, since they were compared with an older price; propose again
+  against the new one.
+- A route with versions cannot be removed; removing an unpriced route removes its proposals.
+  Every proposal, decision and version is in the change history (`price_proposal.create`,
+  `.approve`, `.reject`, `.supersede`).
+
+**Importing agentgateway's price lists (new deployments).** `POST /api/v1/price-proposal-imports`
+(`propose_prices`) makes a proposal for every provider route with no price and no pending
+proposal, from the entries for the route's upstream provider and upstream model. As agentgateway
+does, the deployment's entry is laid over the built-in one: its base rates replace the built-in
+ones field by field, keeping those it does not give, and its tiers for a service tier replace
+every built-in tier for that service tier (a tier with no rates leaves those requests at the base
+rates). A tier whose condition cannot be read skips the route as `unreadable_rates`.
+
+- the deployment's own entries, if given as `{"deployment_catalog": {"providers": ...}}`: the
+  `inline` part of a `modelCatalog` in agentgateway's configuration, as JSON (for example
+  `yq -o json '.config.modelCatalog[0].inline' config.yaml`); a proposal with any rate from these
+  is proposed by the caller, so someone else approves it;
+- the built-in price list of the pinned agentgateway release, kept compressed in
+  [`catalog/agentgateway-model-catalog.json.gz`](catalog/agentgateway-model-catalog.json.gz), the
+  checksum of the published file pinned in [`deploy/agentgateway-model-catalog.sha256`](../../deploy/agentgateway-model-catalog.sha256).
+  Proposals from this list alone are proposed by the list itself (`agentgateway v1.8.1 built-in price list`, actor kind
+  `source`), so whoever imported them may approve them.
+
+agentgateway's rates per million tokens become the rate kinds of the same meaning (`input` →
+`input_text`, `cacheRead` → `cache_read`, `cacheWrite` → `cache_write`, `inputAudio`,
+`outputAudio`, `reasoning`, `output`), `perAudioMinute` becomes `audio_seconds` (divided by 60),
+and each tier becomes rates under a condition (`serviceTier` → `service_tier`, `contextOver: n` →
+`min_input_tokens: n + 1`). Fields with no rate kind (the 1-hour cache write rate, per-page rates)
+are left out. The answer lists the proposals made and, for every other route, why none was:
+`priced`, `proposal_pending`, `not_in_catalog`, `no_rates` or `unreadable_rates`. Importing
+again adds nothing for routes already priced or with a pending proposal. Upstream provider names
+in the registry are lowercase letters, digits, `_` and `-`, so the list's providers with a dot in
+their name (`aws.bedrock`, `gcp.gemini`, ...) are not matched.
 
 ### Prices agentgateway reports
 
@@ -857,8 +921,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `lift_price_refusals`, `review_tool_definitions`,
-  `manage_role_mappings`, `manage_agents`). No operation needs `propose_prices` or
-  `approve_prices` yet; they are there so agents can be granted them.
+  `manage_role_mappings`, `manage_agents`).
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
   any change): 403. Both are decided before anything else in the request is read.
@@ -1117,22 +1180,26 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 | Set | Lets the agent | New agents |
 |---|---|---|
 | `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history | Yes |
-| `propose_prices` | Submit price proposals (no operation needs it yet) | Yes |
+| `propose_prices` | Submit price proposals, and import agentgateway's price lists as proposals | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
-| `approve_prices` | Approve or reject others' price proposals (no operation needs it yet) | No |
+| `approve_prices` | Approve or reject others' price proposals, never its own | No |
 | `block_callers` | Block and unblock users and teams | No |
+| `read_access` | Read the role mappings and the agents with their permission sets | No |
+| `remove_budgets` | Remove budgets and default budgets, and import budgets | No |
+| `remove_models` | Remove provider routes and model groups | No |
+| `approve_models` | Approve models so they are served, and disable them | No |
+| `set_prices` | Save a route's price directly, without a proposal, as people with the permission do | No |
+| `lift_price_refusals` | Lift the refusal of a model agentgateway had no price for | No |
+| `review_tool_definitions` | Approve or reject MCP tool definitions | No |
 
-An agent holds only these sets. Every other permission stays with people: reading who has
-access (`read_access`), removing or importing budgets (`remove_budgets`), removing provider
-routes and model groups (`remove_models`), saving prices directly (`set_prices`; agents propose
-prices instead), and lifting price refusals (`lift_price_refusals`); a
-name outside these sets in an agent's row grants nothing. Approving models (`approve_models`),
-approving MCP tool definitions (`review_tool_definitions`), changing role mappings
-(`manage_role_mappings`) and changing agents' permission sets (`manage_agents`) are never
-available to agents. The service refuses them to every agent in code,
-even if the `agents` table is edited to grant them, and the API refuses to grant them, so an agent
-can never widen its own reach, approve the tools agents call, or decide which models are served. An agent may also call the admin API directly with the
+A platform admin may grant an agent any of these sets; a name outside them in an agent's row
+grants nothing. Only two permissions are never available to agents: changing role mappings
+(`manage_role_mappings`) and changing agents' permission sets (`manage_agents`). The service
+refuses them to every agent in code, even if the `agents` table is edited to grant them, and the
+API refuses to grant them, so an agent can never widen its own access or another agent's. An
+agent with `set_prices` edits prices directly; one without it proposes them, and nobody, person
+or agent, approves their own proposal. An agent may also call the admin API directly with the
 same token and the same permissions.
 
 **The MCP interface.**

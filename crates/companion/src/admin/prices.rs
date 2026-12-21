@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Transaction;
 
+use super::proposals::proposal_in;
 use super::registry::is_short_name;
 use super::store::{Actor, StoreError, page_size, record_change};
 use super::{AdminState, Answer, body, change, error, failed, number, ok, query};
@@ -51,7 +52,7 @@ fn is_rate(text: &str) -> bool {
 }
 
 /// A time written in RFC 3339 with an offset, such as `2027-01-01T00:00:00Z`.
-fn checked_time(text: &str, field: &str) -> Result<jiff::Timestamp> {
+pub(super) fn checked_time(text: &str, field: &str) -> Result<jiff::Timestamp> {
     text.parse().map_err(|_| {
         StoreError::Invalid(format!(
             "{field} must be a time in RFC 3339 with an offset, such as 2027-01-01T00:00:00Z"
@@ -134,10 +135,10 @@ fn is_source_url(url: &str) -> bool {
 }
 
 /// A source checked: its kind, address, when read (in RFC 3339) and evidence digest.
-type CheckedSource = (String, Option<String>, Option<String>, Option<String>);
+pub(super) type CheckedSource = (String, Option<String>, Option<String>, Option<String>);
 
 impl Source {
-    fn checked(&self) -> Result<CheckedSource> {
+    pub(super) fn checked(&self) -> Result<CheckedSource> {
         if !["person", "pricing_page", "provider_list"].contains(&self.kind.as_str()) {
             return Err(StoreError::Invalid(
                 "source.kind must be person, pricing_page, or provider_list".to_owned(),
@@ -196,8 +197,11 @@ pub struct NewPrice {
     pub source: Option<Source>,
 }
 
+/// Rates as stored: kinds, conditions (JSON text) and rates, in the same order.
+pub(super) type CheckedRates = (Vec<String>, Vec<String>, Vec<String>);
+
 /// The rates as stored: kind, condition (JSON text) and rate, each kind and condition once.
-fn checked_rates(rates: &[NewRate]) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+pub(super) fn checked_rates(rates: &[NewRate]) -> Result<CheckedRates> {
     if rates.is_empty() || rates.len() > MAX_RATES {
         return Err(StoreError::Invalid(format!(
             "rates must list 1 to {MAX_RATES} rates"
@@ -231,7 +235,7 @@ fn checked_rates(rates: &[NewRate]) -> Result<(Vec<String>, Vec<String>, Vec<Str
 }
 
 /// A version as it is now, within the transaction.
-async fn version_in(transaction: &Transaction<'_>, id: i64) -> Result<Version> {
+pub(super) async fn version_in(transaction: &Transaction<'_>, id: i64) -> Result<Version> {
     let row = transaction
         .query_one(
             &format!(
@@ -253,16 +257,59 @@ pub async fn save_price(
     route: i64,
     price: &NewPrice,
 ) -> Result<Value> {
-    let (kinds, conditions, amounts) = checked_rates(&price.rates)?;
-    let (source_kind, url, read_at, digest) = match &price.source {
+    let rates = checked_rates(&price.rates)?;
+    let source = match &price.source {
         Some(source) => source.checked()?,
         None => ("person".to_owned(), None, None, None),
     };
-    let effective_at = price
-        .effective_at
-        .as_deref()
-        .map(|text| checked_time(text, "effective_at").map(|time| time.to_string()))
-        .transpose()?;
+    let effective_at = checked_effective_at(price.effective_at.as_deref())?;
+    insert_version(
+        transaction,
+        actor,
+        route,
+        price.based_on,
+        effective_at.as_deref(),
+        &rates,
+        &Provenance {
+            set_by: &actor.id,
+            set_by_kind: actor.kind.name(),
+            source,
+            approval: None,
+        },
+    )
+    .await
+}
+
+/// An effective time given in RFC 3339, as the database reads it.
+pub(super) fn checked_effective_at(text: Option<&str>) -> Result<Option<String>> {
+    text.map(|text| checked_time(text, "effective_at").map(|time| time.to_string()))
+        .transpose()
+}
+
+/// Who or what set a new version, where its price came from, and, for a version saved by
+/// approving a proposal, who approved it and the proposal's id.
+pub(super) struct Provenance<'a> {
+    pub set_by: &'a str,
+    pub set_by_kind: &'a str,
+    pub source: CheckedSource,
+    pub approval: Option<(&'a str, i64)>,
+}
+
+/// Saves a version of `route` with `rates` (as [`checked_rates`] gives them), if the route's
+/// latest version is still `based_on`, taking effect at `effective_at` or, when none is given,
+/// two seconds from now. The route's other pending proposals are marked superseded. `actor` made
+/// the change and is recorded.
+pub(super) async fn insert_version(
+    transaction: &Transaction<'_>,
+    actor: &Actor,
+    route: i64,
+    based_on: Option<i64>,
+    effective_at: Option<&str>,
+    rates: &CheckedRates,
+    provenance: &Provenance<'_>,
+) -> Result<Value> {
+    let (kinds, conditions, amounts) = rates;
+    let (source_kind, url, read_at, digest) = &provenance.source;
     // The route is locked, so it cannot be removed meanwhile and versions of one route are saved
     // one at a time.
     let found = transaction
@@ -274,14 +321,8 @@ pub async fn save_price(
     if found.is_none() {
         return Err(StoreError::NotFound("no provider route has this id"));
     }
-    let latest: Option<i64> = transaction
-        .query_one(
-            "SELECT max(id) FROM price_versions WHERE route_id = $1",
-            &[&route],
-        )
-        .await?
-        .try_get(0)?;
-    if latest != price.based_on {
+    let latest = latest_version(transaction, route).await?;
+    if latest != based_on {
         let mut current = match latest {
             Some(id) => version_in(transaction, id)
                 .await?
@@ -298,17 +339,39 @@ pub async fn save_price(
             current,
         ));
     }
-    let known: i64 = transaction
-        .query_one(
-            "SELECT count(DISTINCT name) FROM rate_kinds WHERE name = ANY($1)",
-            &[&kinds],
+    check_kinds(transaction, kinds).await?;
+    let (approved_by, proposal) = provenance.approval.unzip();
+    // The route's other pending proposals were compared with the version this one follows, so
+    // they are superseded, each recorded in the change history.
+    let pending = transaction
+        .query(
+            "SELECT id FROM price_proposals
+             WHERE route_id = $1 AND status = 'pending' AND id IS DISTINCT FROM $2
+             ORDER BY id FOR UPDATE",
+            &[&route, &proposal],
         )
-        .await?
-        .try_get(0)?;
-    if known != kinds.iter().collect::<BTreeSet<_>>().len() as i64 {
-        return Err(StoreError::Invalid(
-            "a rate's kind must be one of the rate kinds (GET /rate-kinds)".to_owned(),
-        ));
+        .await?;
+    for row in pending {
+        let superseded: i64 = row.try_get(0)?;
+        let before = proposal_in(transaction, superseded).await?;
+        transaction
+            .execute(
+                "UPDATE price_proposals
+                 SET status = 'superseded', decided_at = now(), version = version + 1
+                 WHERE id = $1",
+                &[&superseded],
+            )
+            .await?;
+        let after = proposal_in(transaction, superseded).await?;
+        record_change(
+            transaction,
+            actor,
+            "price_proposal.supersede",
+            ("price_proposal", &superseded.to_string()),
+            Some(&before),
+            Some(&after),
+        )
+        .await?;
     }
     // The revision is raised first, so its row lock is held before the clock is read and the
     // rest of the transaction only inserts rows: the version commits well within its two-second
@@ -320,9 +383,10 @@ pub async fn save_price(
         .query_opt(
             "WITH saved AS (SELECT clock_timestamp() AS at)
              INSERT INTO price_versions (route_id, effective_at, saved_at, set_by, set_by_kind,
-                                         source_kind, source_url, source_read_at, evidence_sha256)
+                                         source_kind, source_url, source_read_at, evidence_sha256,
+                                         approved_by, proposal_id)
              SELECT $1, COALESCE($2::text::timestamptz, saved.at + interval '2 seconds'),
-                    saved.at, $3, $4, $5, $6, $7::text::timestamptz, $8
+                    saved.at, $3, $4, $5, $6, $7::text::timestamptz, $8, $9, $10
              FROM saved
              WHERE COALESCE($2::text::timestamptz, saved.at + interval '2 seconds')
                    >= saved.at + interval '2 seconds'
@@ -330,12 +394,14 @@ pub async fn save_price(
             &[
                 &route,
                 &effective_at,
-                &actor.id,
-                &actor.kind.name(),
-                &source_kind,
-                &url,
-                &read_at,
-                &digest,
+                &provenance.set_by,
+                &provenance.set_by_kind,
+                source_kind,
+                url,
+                read_at,
+                digest,
+                &approved_by,
+                &proposal,
             ],
         )
         .await?;
@@ -352,7 +418,7 @@ pub async fn save_price(
             "INSERT INTO price_rates (version_id, rate_kind, condition, rate)
              SELECT $1, kind, condition::jsonb, rate::numeric
              FROM unnest($2::text[], $3::text[], $4::text[]) AS given (kind, condition, rate)",
-            &[&id, &kinds, &conditions, &amounts],
+            &[&id, kinds, conditions, amounts],
         )
         .await?;
     let after = version_in(transaction, id).await?.json(Standing::Scheduled);
@@ -366,6 +432,37 @@ pub async fn save_price(
     )
     .await?;
     Ok(after)
+}
+
+/// The id of the route's most recently saved version, if it has one.
+pub(super) async fn latest_version(
+    transaction: &Transaction<'_>,
+    route: i64,
+) -> Result<Option<i64>> {
+    Ok(transaction
+        .query_one(
+            "SELECT max(id) FROM price_versions WHERE route_id = $1",
+            &[&route],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+/// Refuses rates of a kind that is not a rate kind.
+pub(super) async fn check_kinds(transaction: &Transaction<'_>, kinds: &[String]) -> Result<()> {
+    let known: i64 = transaction
+        .query_one(
+            "SELECT count(DISTINCT name) FROM rate_kinds WHERE name = ANY($1)",
+            &[&kinds],
+        )
+        .await?
+        .try_get(0)?;
+    if known != kinds.iter().collect::<BTreeSet<_>>().len() as i64 {
+        return Err(StoreError::Invalid(
+            "a rate's kind must be one of the rate kinds (GET /rate-kinds)".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Every rate kind, by name.
@@ -726,6 +823,8 @@ mod tests {
                 condition: json!({}),
                 rate: "1".to_owned(),
             }],
+            approved_by: None,
+            proposal_id: None,
         }]);
         let mut model = json!({
             "status": "approved",

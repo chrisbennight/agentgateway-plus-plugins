@@ -753,7 +753,7 @@ pub async fn remove_route(
             before,
         ));
     }
-    // Price versions are never removed, and each names its route, so a priced route stays.
+    // Price versions are kept, and each names its route, so a priced route stays.
     let priced = transaction
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM price_versions WHERE route_id = $1)",
@@ -767,6 +767,11 @@ pub async fn remove_route(
             before,
         ));
     }
+    // An unpriced route has no approved proposal, so its proposals only ever proposed a price
+    // for it and go with it; the change history still records them.
+    transaction
+        .execute("DELETE FROM price_proposals WHERE route_id = $1", &[&id])
+        .await?;
     transaction
         .execute("DELETE FROM provider_routes WHERE id = $1", &[&id])
         .await?;

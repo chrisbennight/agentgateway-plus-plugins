@@ -96,6 +96,12 @@ docker run --rm --network none \
 To confirm an edit is in use, send a request and check the cost it is charged, or agentgateway's
 access log.
 
+The companion's own price catalog starts empty. On a new deployment, once the provider routes
+are added, import agentgateway's built-in price list (and the deployment's own `modelCatalog`
+entries) as proposals for review with `POST /api/v1/price-proposal-imports`, and approve them
+(see [Price proposals](../crates/companion/README.md#price-proposals)); nobody approves a price
+they proposed themselves.
+
 Models and model groups live in the companion's database and are changed through its
 [admin API](../crates/companion/README.md#model-groups): a model approved there is routed by
 every companion instance within about a second, without a restart, and needs no change to

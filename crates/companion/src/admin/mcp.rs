@@ -128,9 +128,13 @@ fn tool(document: &Value, operation: &'static Operation) -> Tool {
             continue;
         };
         let mut schema = parameter["schema"].clone();
-        if let (Some(fields), Some(description)) =
-            (schema.as_object_mut(), parameter.get("description"))
-        {
+        // A tool percent-encodes its path arguments itself (see [`path_segment`]), so where the
+        // API tells callers to encode a value, the tool's own description, telling them not to,
+        // is shown instead.
+        let description = parameter
+            .get("x-tool-description")
+            .or_else(|| parameter.get("description"));
+        if let (Some(fields), Some(description)) = (schema.as_object_mut(), description) {
             fields.insert("description".to_owned(), description.clone());
         }
         let name = match parameter["in"].as_str() {
@@ -808,6 +812,27 @@ mod tests {
             request.uri().path(),
             "/api/v1/users/https%3A%2F%2Fissuer%23a%20b%2Fc"
         );
+        // A model name holding `/` is given as it is and reaches the model, encoded once; the
+        // argument's description says not to encode it.
+        let request = super::request(
+            find("show_model"),
+            json!({"name": "acme/chat"}).as_object().expect("object"),
+        )
+        .expect("valid");
+        assert_eq!(request.uri().path(), "/api/v1/models/acme%2Fchat");
+        for tool in tools() {
+            for name in &tool.path_parameters {
+                let description = tool.definition["inputSchema"]["properties"][name]["description"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    !description.contains("percent-encoded")
+                        || description.contains("not percent-encoded"),
+                    "{}: {name}: {description}",
+                    tool.operation.name
+                );
+            }
+        }
         let request = super::request(
             find("change_budget"),
             json!({"id": 7, "body": {"version": 1, "limit": "2.00"}, "idempotency_key": "k-1"})
@@ -896,23 +921,21 @@ mod tests {
         assert!(reader.iter().any(|name| name == "list_budgets"));
         assert!(!reader.iter().any(|name| name == "create_budget"));
         let everything = names(&admin(AdminRole::Agent, &Permission::ALL));
-        for reserved in [
-            "approve_tool_review",
-            "create_role_mapping",
-            "change_agent",
-            "approve_model",
-            "list_role_mappings",
-            "remove_budget",
-            "import_budgets",
-            "remove_provider_route",
-            "lift_unpriced_model",
-        ] {
+        for reserved in ["create_role_mapping", "remove_role_mapping", "change_agent"] {
             assert!(
                 !everything.iter().any(|name| name == reserved),
                 "{reserved}"
             );
         }
-        assert!(everything.iter().any(|name| name == "create_budget"));
+        for granted in [
+            "create_budget",
+            "approve_tool_review",
+            "approve_model",
+            "save_route_price",
+            "list_role_mappings",
+        ] {
+            assert!(everything.iter().any(|name| name == granted), "{granted}");
+        }
     }
 
     #[test]

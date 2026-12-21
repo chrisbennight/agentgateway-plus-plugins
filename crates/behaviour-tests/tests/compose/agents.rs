@@ -48,8 +48,9 @@ fn outcome(answer: &Answer) -> (bool, Value) {
 /// permission sets (read and propose prices), reads budgets, spending and the audit log, and is
 /// refused a budget change with a clear reason. An admin grants it managing budgets; it then
 /// creates a budget through one instance and repeats the call through the other, and the one
-/// change is recorded under its own identity with the interface `mcp`. Actions reserved for people
-/// are refused, and not listed, even after the database grants them.
+/// change is recorded under its own identity with the interface `mcp`. It proposes a price through
+/// MCP, which a person approves. Changing role mappings and agents' permissions is refused, and
+/// not listed, even after the database grants it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak() {
@@ -84,9 +85,12 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert!(answer.header("mcp-session-id").is_none(), "stateless");
 
-    // The default permission sets: the reading tools only.
+    // The default permission sets: reading and proposing prices.
     let listed = two.list_tools().await.tool_names();
-    assert_eq!(listed, operations_needing(&[Permission::Read]));
+    assert_eq!(
+        listed,
+        operations_needing(&[Permission::Read, Permission::ProposePrices])
+    );
     let (is_error, me) = outcome(&two.call_tool("show_me", json!({})).await);
     assert!(!is_error, "{me}");
     assert_eq!(me["admin"], agent_id);
@@ -102,6 +106,57 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         let (is_error, body) = outcome(&one.call_tool(tool, arguments).await);
         assert!(!is_error, "{tool}: {body}");
     }
+    // The agent proposes a price through one instance; it is not in effect until a person
+    // approves it at the other, and the version records both.
+    let route = api(
+        &first,
+        &erin,
+        "POST",
+        "/models/general-chat/routes",
+        Some(json!({"server_label": "agent-test-route", "upstream_provider": "custom"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let proposal_body = json!({"route_id": route["id"],
+                               "rates": [{"kind": "input_text", "rate": "0.15"},
+                                         {"kind": "output", "rate": "0.60"}],
+                               "evidence": "general-chat: $0.15 in, $0.60 out"});
+    let (is_error, proposal) = outcome(
+        &one.call_tool(
+            "propose_price",
+            json!({"body": proposal_body, "idempotency_key": "compose-proposal-1"}),
+        )
+        .await,
+    );
+    assert!(!is_error, "{proposal}");
+    assert_eq!(proposal["status"], "pending");
+    assert_eq!(proposal["proposed_by"], agent_id);
+    let prices = api(
+        &second,
+        &erin,
+        "GET",
+        "/prices?model=general-chat",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(prices["items"][0]["price"], Value::Null, "{prices}");
+    let approved = api(
+        &second,
+        &erin,
+        "POST",
+        &format!("/price-proposals/{}/approve", proposal["id"]),
+        Some(json!({"version": proposal["version"]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(approved["price_version"]["set_by"], agent_id);
+    assert_eq!(approved["price_version"]["proposal_id"], proposal["id"]);
+    assert_eq!(
+        approved["price_version"]["approved_by"],
+        provider.user_id(&erin)
+    );
+
     let budget = json!({"owner": "team", "id": "agent-team", "period": "day", "limit": "3.00"});
     let (is_error, body) = outcome(
         &one.call_tool("create_budget", json!({"body": budget.clone()}))
@@ -172,8 +227,8 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         "create_budget|201"
     );
 
-    // Reserved actions, and every permission outside the agent sets, stay refused when the
-    // database grants them.
+    // Any permission but changing role mappings and agents' permissions can be granted; those two
+    // stay refused when the database grants them.
     stack.sql(
         "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions, \
          manage_role_mappings, manage_agents, approve_models, read_access, remove_budgets, \
@@ -182,14 +237,18 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     let listed = one.list_tools().await.tool_names();
     assert_eq!(
         listed,
-        operations_needing(&[Permission::Read, Permission::ManageBudgets])
+        operations_needing(&[
+            Permission::Read,
+            Permission::ManageBudgets,
+            Permission::ReviewToolDefinitions,
+            Permission::ApproveModels,
+            Permission::ReadAccess,
+            Permission::RemoveBudgets,
+            Permission::RemoveModels,
+            Permission::LiftPriceRefusals,
+        ])
     );
     for (tool, arguments) in [
-        ("approve_tool_review", json!({"id": 1})),
-        (
-            "approve_model",
-            json!({"name": "model-a", "body": {"version": 1}}),
-        ),
         (
             "create_role_mapping",
             json!({"body": {"issuer": provider.issuer(), "claim": "roles",
