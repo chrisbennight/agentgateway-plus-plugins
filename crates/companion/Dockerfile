@@ -1,6 +1,8 @@
 # Container image for the companion service. Build from the repository root:
 #   docker build -f crates/companion/Dockerfile -t companion .
 
+ARG BINARY_SOURCE=binary
+
 # The builder uses Debian 13 (trixie) so the binary links against the same C library as the
 # runtime image. rust-toolchain.toml is not copied: the image already provides the pinned Rust
 # version, and the file would make rustup download development-only components.
@@ -25,9 +27,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cargo auditable build --release --locked -p companion \
     && cp target/release/companion /companion
 
+# Local builds compile here. Release builds supply the binaries built on native runners
+# as a named build context, with a directory for each architecture.
+FROM scratch AS binary
+ARG TARGETARCH
+COPY --from=build /companion /${TARGETARCH}/companion
+
+FROM ${BINARY_SOURCE} AS executables
+
 # Minimal runtime: C runtime libraries only, no shell, running as an unprivileged user.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
-COPY --from=build /companion /usr/local/bin/companion
+ARG TARGETARCH
+COPY --chmod=755 --from=executables /${TARGETARCH}/companion /usr/local/bin/companion
 USER nonroot:nonroot
 # Mount the settings file here, or point COMPANION_CONFIG elsewhere. The file must set the listen
 # addresses to 0.0.0.0 to be reachable from outside the container; keep the container itself on a

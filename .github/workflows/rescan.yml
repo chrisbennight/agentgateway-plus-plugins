@@ -75,14 +75,11 @@ jobs:
                 continue
                 ;;
             esac
-            if ! docker pull --quiet "$image"; then
-              echo "could not pull ${image}" >&2
-              not_scanned="${not_scanned} ${service}"
-              continue
-            fi
             # 1 means blocking findings; anything else means the scan could not run.
             status=0
-            deploy/scan-image.sh "$image" "scan/${service}" || status=$?
+            deploy/scan-platforms.sh "$image" "scan/${service}" allow-single || status=$?
+            # A failed scan of one platform must not hide findings from the other.
+            if [ -s "scan/${service}/blocking.md" ]; then blocked=1; fi
             case "$status" in
               0) ;;
               1) blocked=1 ;;

@@ -1112,7 +1112,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /spending/requests` | `read_spending` | The charged requests behind a figure (use `missing=route,user` for a group with neither route nor user), newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
-| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and their personal, team and organization budgets with spending. |
+| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
 | `GET /my/models` | `read_own_usage` | The signed-in person's policy-filtered model list and current prices. |
 | `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
@@ -1250,7 +1250,11 @@ completed on the server ([`src/admin/session.rs`](src/admin/session.rs)). Regist
 at the provider as a confidential client with the redirect address `<public_url>/auth/callback`
 and, if the provider asks for one, the address after signing out `<public_url>/auth/signed-out`;
 its ID tokens must carry the user claim (`sign_in.claims.user`) and the claims the role mappings
-read. Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
+read. By default the companion requests only `openid`. If the provider needs another scope
+to include those claims, set `additional_scopes = ["profile"]` (or the scopes the provider
+requires) under `[admin.browser_sign_in]`. This changes only browser sign-in.
+
+Put the client secret in `COMPANION_SIGN_IN_CLIENT_SECRET`; the service does not start
 without it. The provider's addresses are read from `<issuer>/.well-known/openid-configuration`
 at each sign-in, and its ID tokens are verified with the keys of its `admin.issuers` entry, so
 the provider must be listed there too; plain http is allowed only when that entry sets

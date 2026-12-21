@@ -111,6 +111,9 @@ pub struct BrowserSignIn {
     pub issuer: String,
     /// The companion's client at the identity provider.
     pub client_id: String,
+    /// Optional scopes needed to include the configured claims in the ID token.
+    #[serde(default)]
+    pub additional_scopes: Vec<String>,
     /// The provider's name as people know it, shown on the sign-in page as "Sign in with ...".
     pub display_name: String,
     /// A session ends after this many minutes without use.
@@ -133,6 +136,16 @@ fn default_max_hours() -> u32 {
 const MAX_SESSION_HOURS: u32 = 30 * 24;
 
 impl BrowserSignIn {
+    /// OpenID Connect always needs the openid scope.
+    pub(crate) fn scope(&self) -> String {
+        let mut scope = String::from("openid");
+        for name in &self.additional_scopes {
+            scope.push(' ');
+            scope.push_str(name);
+        }
+        scope
+    }
+
     /// The origin of [`Self::public_url`], such as `https://gateway-admin.example.com`, as
     /// browsers send it in the `Origin` header.
     pub fn public_origin(&self) -> String {
@@ -202,6 +215,13 @@ impl BrowserSignIn {
             return Err(
                 "admin.browser_sign_in: client_id and display_name must not be empty".into(),
             );
+        }
+        if self
+            .additional_scopes
+            .iter()
+            .any(|name| name.is_empty() || name == "openid" || name.contains(char::is_whitespace))
+        {
+            return Err("admin.browser_sign_in.additional_scopes must list individual scope names other than openid".into());
         }
         if self.display_name.chars().count() > 100 {
             return Err("admin.browser_sign_in.display_name must be at most 100 characters".into());
@@ -1299,10 +1319,13 @@ mod tests {
             sign_in.callback_url(),
             "https://admin.example.test/auth/callback"
         );
-        let longer = format!("{valid}\nidle_minutes = 5\nmax_hours = 24");
+        assert_eq!(sign_in.scope(), "openid");
+        let longer =
+            format!("{valid}\nidle_minutes = 5\nmax_hours = 24\nadditional_scopes = ['profile']");
         let config = Config::parse(&admin(issuer, &longer)).expect("valid");
         let sign_in = config.admin.expect("admin").browser_sign_in.expect("set");
         assert_eq!((sign_in.idle_minutes, sign_in.max_hours), (5, 24));
+        assert_eq!(sign_in.scope(), "openid profile");
         // A plain http provider only with its issuer's demo opt-in.
         let http_issuer = "issuer = \"http://issuer\"\njwks_url = \"http://issuer/keys\"\n\
                            allow_insecure_http_for_demo = true";
