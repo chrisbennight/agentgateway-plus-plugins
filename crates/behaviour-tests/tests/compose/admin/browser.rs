@@ -1,6 +1,8 @@
 //! Dashboard journeys against a fresh Keycloak Compose stack. The browser shares the
 //! gateway network namespace and opens the same public address as the example.
 
+mod catalog;
+
 use base64ct::{Base64, Encoding};
 use std::time::Duration;
 
@@ -314,9 +316,17 @@ impl Browser {
                 continue;
             }
             let url = event["params"]["request"]["url"].as_str().expect("a URL");
-            let path = url
-                .strip_prefix(PAGE_ORIGIN)
-                .unwrap_or_else(|| panic!("the page made a request to another address: {url}"));
+            // Chromium paints the built-in date picker with an inline SVG. A data URL
+            // has no destination server. Keep checking every network request.
+            if url.starts_with("data:image/svg+xml") {
+                continue;
+            }
+            let path = url.strip_prefix(PAGE_ORIGIN).unwrap_or_else(|| {
+                panic!(
+                    "unexpected browser origin {}",
+                    reqwest::Url::parse(url).expect("valid URL").scheme()
+                )
+            });
             assert!(path.starts_with('/'), "{url}");
             paths.push(path.to_owned());
         }
@@ -683,6 +693,16 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     page.heading("Unable to open this page").await;
     page.contains("roles").await;
     page.close().await;
+    let page = Browser::open(&driver, "erin").await;
+    catalog::check(&page, &stack, &provider).await;
+    page.assert_only_own_address(&[
+        "/api/v1/models",
+        "/api/v1/price-proposals",
+        "/api/v1/prices",
+    ])
+    .await;
+    page.close().await;
+
     let page = Browser::open(&driver, "carol").await;
     for by in ["team", "organization", "model"] {
         page.screen(
@@ -721,6 +741,7 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
             .await;
         assert_eq!(matches, true, "the finance CSV matches {by} spending");
     }
+    catalog::finance(&page).await;
     page.close().await;
     let page = Browser::open(&driver, "alice").await;
     page.screen("my-usage", "usage", "My usage").await;
