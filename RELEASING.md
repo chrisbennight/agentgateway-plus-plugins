@@ -9,7 +9,7 @@ Each release publishes two container images to GitHub Container Registry (GHCR):
 
 Each image is tagged with the release version, such as `0.2.0`, and with the release version and
 the agentgateway version it was tested against, such as `0.2.0-agentgateway-v1.8.1`. Images are
-built for `linux/amd64`. agentgateway itself is not rebuilt: the stack runs agentgateway's own
+built for `linux/amd64` and `linux/arm64`. agentgateway itself is not rebuilt: the stack runs agentgateway's own
 signed release image, pinned in [`deploy/agentgateway.image`](deploy/agentgateway.image).
 
 The release workflow is [`.github/workflows/release.yml`](.github/workflows/release.yml). Pushing
@@ -83,11 +83,12 @@ Nothing becomes the release until every check has passed:
    signature from agentgateway's own release workflow for that exact version (identity
    `https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/<version>`,
    issuer `https://token.actions.githubusercontent.com`).
-3. **Build once.** Both images are built and pushed to GHCR by digest only, without a tag, so
+3. **Build once.** Both services are compiled and run on native x86-64 and ARM64 runners.
+   Buildx assembles the binaries into two multi-platform indexes. Both indexes are pushed to GHCR by digest only, without a tag, so
    nobody can find them by version yet. Every later step uses these exact digests.
 4. **Vulnerability scan** ([`deploy/scan-image.sh`](deploy/scan-image.sh)), after
    [`deploy/verify-trivy-image.sh`](deploy/verify-trivy-image.sh) has checked that the pinned
-   Trivy image carries the signature of Trivy's own release workflow. It writes each image's
+   Trivy image carries the signature of Trivy's own release workflow. It checks that each index names exactly one Linux image for each architecture, then writes each platform image's
    SBOM (a list of everything inside the image, in CycloneDX format) and scans it with Trivy. Any
    critical finding, or any high finding that has a fix, fails the release unless
    [`.github/vulnerability-exceptions.trivyignore`](.github/vulnerability-exceptions.trivyignore)
@@ -98,10 +99,11 @@ Nothing becomes the release until every check has passed:
    [`deploy/compose/published-images.yaml`](deploy/compose/published-images.yaml) read after
    `compose.yaml`, so the stack pulls the images being released instead of building its own.
    The workflow first checks that the stack resolves to those digests and to the verified
-   agentgateway image.
+   agentgateway image. It repeats the authenticated request scenario with the same images
+   and the local Navikt provider in place of Keycloak.
    The [MCP sign-in test](crates/behaviour-tests/tests/compose/mcp.rs) uses Compose for the identity provider and the browser when needed. It runs the companion and Cedar from the test build. It checks the grants through the pinned gateway and does not test the release images for those two services.
 6. **Sign and attest.** Only after steps 4 and 5 pass: each image is signed with keyless cosign,
-   and gets a signed SLSA build provenance attestation and a signed SBOM attestation (GitHub
+   and gets a signed SLSA build provenance attestation and a signed SBOM attestation per platform (GitHub
    artifact attestations, also stored next to the image in GHCR). The workflow then runs
    `deploy/verify-release-image.sh` on each image, as described below, and stops if it fails.
 7. **Tag.** The images get their version tags; the workflow checks that each tag points to the
@@ -192,7 +194,7 @@ the latest release", "Run workflow".
 [`deploy/verify-release-image.sh`](deploy/verify-release-image.sh) checks one image. Run it from a
 checkout of this repository, which also holds the [`deploy/is-commit-id.sh`](deploy/is-commit-id.sh)
 helper it calls. It needs [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3
-or later, the [GitHub CLI](https://cli.github.com/) (signed in), git, and jq. Take the image
+or later, the [GitHub CLI](https://cli.github.com/) (signed in), git, Docker Buildx, and jq. Take the image
 references from the release's `images.json` (or its notes), which name each image by digest, and
 pass the release tag:
 
@@ -216,7 +218,7 @@ Each run exits 0 only when every check passes:
    https://github.com/chrisbennight/agentgateway-plus-plugins/.github/workflows/release.yml@refs/tags/<tag>`,
    `--certificate-oidc-issuer https://token.actions.githubusercontent.com`, and
    `--certificate-github-workflow-sha <commit>`.
-4. **SBOM.** `gh attestation verify` as in step 1, with `--source-digest <commit>` and
+4. **SBOM.** For each platform digest in the signed index, `gh attestation verify` as in step 1, with `--source-digest <commit>` and
    `--predicate-type https://cyclonedx.org/bom`. To save the SBOM itself, run that command with
    `--format json --jq '.[0].verificationResult.statement.predicate' > sbom.cdx.json`.
 
