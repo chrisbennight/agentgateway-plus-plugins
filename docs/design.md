@@ -254,11 +254,12 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
   - **Usage without a price.** Usage with no route, no price in effect or no rate is served,
     never refused: it is recorded in `unpriced_usage` with its reason, logged, and counted in
     `companion_unpriced_usage_total`, and never charged later, even once a price is added.
-- **Reconciliation.** The comparison of the ledger with agentgateway's cost metric
-  (`agentgateway_gen_ai_client_cost_usd_total`) counts only charges of agentgateway's reported
-  cost, which are no longer made, so it is left unset until it compares usage counts. A report
-  delivered twice is still charged once (tested end to end, with the collector delivering every
-  report twice).
+- **Reconciliation.** The usage counts each charge recorded are compared with agentgateway's
+  token usage sums (`agentgateway_gen_ai_client_token_usage`) and successful POST requests on
+  model routes named after their group or starting with `group-` (`agentgateway_requests_total`). A shortfall means lost reports, an excess usage
+  recorded twice, and an interval in which a gateway restarted is left out. A report delivered
+  twice is still charged once (tested end to end, with the collector delivering every report
+  twice).
 - **Availability.** Because the gateway denies when it cannot confirm a request is allowed, all
   model traffic is refused while Postgres or the companion service is unavailable. This is intended.
 

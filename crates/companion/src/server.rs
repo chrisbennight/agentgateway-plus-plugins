@@ -112,6 +112,7 @@ pub async fn start_with_indexes(
         );
     }
     let metrics = Arc::new(Metrics::default());
+    let health = Arc::new(crate::health::Health::new()?);
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let role_mappings = Arc::new(crate::admin::roles::RoleMappings::default());
     // Empty until read from the database, before the first check.
@@ -333,6 +334,7 @@ pub async fn start_with_indexes(
         let (registry, reload_registry) = groups.reload(&pool);
         let (price_area, reload_prices) = prices.reload(&pool);
         let mut watcher = crate::revisions::Watcher::new(pool.clone())
+            .with_health(health.clone())
             .with(registry, reload_registry)
             .with(price_area, reload_prices);
         if config.admin.is_some() {
@@ -368,10 +370,21 @@ pub async fn start_with_indexes(
             tokio::spawn(runner.run(stopped(stop.clone())));
         }
         if let Some(settings) = reconciliation {
-            let reconciler =
-                crate::reconcile::Reconciler::new(charge_pool.clone(), settings, metrics.clone())?;
+            let reconciler = crate::reconcile::Reconciler::new(
+                charge_pool.clone(),
+                settings,
+                metrics.clone(),
+                health.clone(),
+                groups.clone(),
+            )?;
             tokio::spawn(reconciler.run(stopped(stop.clone())));
         }
+        // Every instance writes what it knows about its own health for the system health view.
+        let heartbeat = tokio::spawn(
+            health
+                .clone()
+                .keep_beating(pool.clone(), stopped(stop.clone())),
+        );
 
         let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &groups)?);
         readiness.watch_audit(pipeline.audit.health());
@@ -409,6 +422,7 @@ pub async fn start_with_indexes(
             metrics: metrics.clone(),
             zone: budgets.zone.clone(),
             prices: prices.clone(),
+            health: Some(health.clone()),
         };
         let cost_reports_task = tokio::spawn(
             Server::builder()
@@ -491,11 +505,12 @@ pub async fn start_with_indexes(
             }
         };
         match tokio::time::timeout(DRAIN_LIMIT, async {
-            tokio::join!(http, checks, cost_reports, admin)
+            tokio::join!(http, checks, cost_reports, admin, heartbeat)
         })
         .await
         {
-            Ok((http, checks, cost_reports, admin)) => {
+            Ok((http, checks, cost_reports, admin, heartbeat)) => {
+                heartbeat?;
                 http?;
                 checks?;
                 cost_reports?;

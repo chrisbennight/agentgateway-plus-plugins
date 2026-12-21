@@ -27,6 +27,8 @@ CREATE TABLE rollup_queue (
     queued_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE INDEX rollup_queue_by_time ON rollup_queue (queued_at);
+
 -- Keep only the id of the gateway decision after request detail expires. The same
 -- decision can never fund two charges, even if an exporter retries after cleanup.
 -- Removing that decision also removes the marker and makes charging impossible.

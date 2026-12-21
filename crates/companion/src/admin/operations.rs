@@ -8,7 +8,7 @@
 //! | Role | Permissions |
 //! |---|---|
 //! | Admin | Every permission |
-//! | Viewer | Read, read access, read spending, read prices, read own usage |
+//! | Viewer | Read, read access, read health, read spending, read prices, read own usage |
 //! | Finance viewer | Read spending and prices |
 //! | Team lead | Read and read spending over its teams |
 //! | Developer | Read own usage |
@@ -78,6 +78,8 @@ pub enum Permission {
     Read,
     /// Read who has access: the role mappings and the agents with their permission sets.
     ReadAccess,
+    /// Inspect system health and deployment details.
+    ReadHealth,
     /// Submit price proposals, and import agentgateway's price lists as proposals.
     ProposePrices,
     /// Create and change budgets and default budgets.
@@ -116,9 +118,10 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Read,
         Self::ReadAccess,
+        Self::ReadHealth,
         Self::ProposePrices,
         Self::ManageBudgets,
         Self::RemoveBudgets,
@@ -139,9 +142,10 @@ impl Permission {
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 16] = [
+    pub const AGENT_SETS: [Self; 17] = [
         Self::Read,
         Self::ReadAccess,
+        Self::ReadHealth,
         Self::ProposePrices,
         Self::ManageBudgets,
         Self::RemoveBudgets,
@@ -167,6 +171,7 @@ impl Permission {
         match self {
             Self::Read => "read",
             Self::ReadAccess => "read_access",
+            Self::ReadHealth => "read_health",
             Self::ProposePrices => "propose_prices",
             Self::ManageBudgets => "manage_budgets",
             Self::RemoveBudgets => "remove_budgets",
@@ -206,6 +211,7 @@ impl Permission {
             self,
             Self::Read
                 | Self::ReadAccess
+                | Self::ReadHealth
                 | Self::ReadSpending
                 | Self::ReadPrices
                 | Self::ReadOwnUsage
@@ -227,12 +233,15 @@ impl AdminRole {
     /// reads (see [`AdminRole::grants`]). The agent role grants nothing by itself: an agent's
     /// permissions are its granted sets (see [`super::auth::Admin::scope`]).
     fn grants_directly(self, permission: Permission) -> Option<Grant> {
-        use Permission::{Read, ReadAccess, ReadIdentity, ReadOwnUsage, ReadPrices, ReadSpending};
+        use Permission::{
+            Read, ReadAccess, ReadHealth, ReadIdentity, ReadOwnUsage, ReadPrices, ReadSpending,
+        };
         match (self, permission) {
             (Self::Admin, _)
             | (
                 Self::Viewer,
-                ReadIdentity | Read | ReadAccess | ReadSpending | ReadPrices | ReadOwnUsage,
+                ReadIdentity | Read | ReadAccess | ReadHealth | ReadSpending | ReadPrices
+                | ReadOwnUsage,
             )
             | (Self::FinanceViewer, ReadSpending | ReadPrices | ReadIdentity)
             | (Self::TeamLead, ReadIdentity)

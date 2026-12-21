@@ -3560,6 +3560,7 @@
                       "enum": [
                         "read",
                         "read_access",
+                        "read_health",
                         "propose_prices",
                         "manage_budgets",
                         "remove_budgets",
@@ -5292,6 +5293,166 @@
         ],
         "description": "A team lead lists only requests of its teams; naming another team is refused with 403."
       }
+    },
+    "/api/v1/unpriced-usage": {
+      "get": {
+        "summary": "Usage that could not be priced, newest first, with its reason, route and model",
+        "description": "Each item is one usage kind of one request that had no provider route, no price in effect, no matching rate, or counts that contradict each other. It was never refused and is never charged later. Rows are kept as long as request detail is kept.",
+        "operationId": "list_unpriced_usage",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of unpriced usage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UnpricedUsage"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Pass as `cursor` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "description": "Only usage unpriced for this reason.",
+            "schema": {
+              "enum": [
+                "no_route",
+                "no_price",
+                "no_rate",
+                "inconsistent_counts"
+              ]
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Only usage of this model.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "route_id",
+            "in": "query",
+            "required": false,
+            "description": "Only usage of this provider route.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "usage_kind",
+            "in": "query",
+            "required": false,
+            "description": "Only usage of this kind (a rate kind, `/rate-kinds`).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Where the page starts: the `next_cursor` of the page before.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 50 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "summary": "The system's health: every companion instance, how late usage reports arrive, and whether reports were lost or counted twice",
+        "description": "Lists every companion instance seen in the last day as it last wrote itself (every few seconds): whether it is up, the delay of the usage reports it charged, its reconciliation of the usage counts it recorded against agentgateway's request and token counters (when `[reconciliation]` is set), and its background jobs.",
+        "operationId": "show_system_health",
+        "x-permission": "read_health",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The system's health.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemHealth"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6369,6 +6530,18 @@
             "type": "integer",
             "minimum": 1,
             "description": "The fewest input tokens a request must have."
+          },
+          "image_size": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Up to 128 bytes without control characters. The image size an image generation request asked for, as it wrote it, such as `1024x1024`; `auto` when it gave none."
+          },
+          "image_quality": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Up to 128 bytes without control characters. The image quality an image generation request asked for, as it wrote it, such as `hd`; `auto` when it gave none."
           }
         }
       },
@@ -7825,6 +7998,342 @@
               }
             ],
             "description": "Its last finished run."
+          }
+        }
+      },
+      "UnpricedUsage": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "recorded_at",
+          "model",
+          "server_label",
+          "route_id",
+          "usage_kind",
+          "quantity",
+          "reason"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model the request asked for."
+          },
+          "server_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server label of the attempt that answered."
+          },
+          "route_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The provider route, when there is one."
+          },
+          "usage_kind": {
+            "type": "string",
+            "description": "A rate kind (`/rate-kinds`)."
+          },
+          "quantity": {
+            "type": "string",
+            "description": "In the kind's unit, as an exact decimal; for inconsistent counts, how far the parts exceed the reported total."
+          },
+          "reason": {
+            "enum": [
+              "no_route",
+              "no_price",
+              "no_rate",
+              "inconsistent_counts"
+            ]
+          }
+        }
+      },
+      "ReconciledCount": {
+        "type": "object",
+        "required": [
+          "counted",
+          "recorded",
+          "shortfall",
+          "excess"
+        ],
+        "properties": {
+          "counted": {
+            "type": "integer",
+            "description": "What agentgateway's counters counted in the compared time."
+          },
+          "recorded": {
+            "type": "integer",
+            "description": "What the companion recorded in the same time."
+          },
+          "shortfall": {
+            "type": "integer",
+            "description": "Counted but not recorded: reports lost or late."
+          },
+          "excess": {
+            "type": "integer",
+            "description": "Recorded beyond what was counted: usage recorded twice."
+          }
+        }
+      },
+      "Reconciliation": {
+        "type": "object",
+        "required": [
+          "gateways",
+          "last_round_at",
+          "compared_from",
+          "compared_until",
+          "counters",
+          "alert",
+          "intervals_not_compared",
+          "tolerance_reports",
+          "tolerance_tokens"
+        ],
+        "properties": {
+          "gateways": {
+            "type": "integer",
+            "description": "How many agentgateway instances are read."
+          },
+          "last_round_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "compared_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The start of the compared time; null until an interval has settled."
+          },
+          "compared_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "counters": {
+            "description": "Each counter compared, by name (`reports`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`); null until an interval has settled.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ReconciledCount"
+            }
+          },
+          "alert": {
+            "type": "boolean",
+            "description": "Whether a difference has stayed beyond its tolerance for the settling time."
+          },
+          "intervals_not_compared": {
+            "type": "integer",
+            "description": "Intervals left out since the instance started because an agentgateway instance restarted in them."
+          },
+          "tolerance_reports": {
+            "type": "integer"
+          },
+          "tolerance_tokens": {
+            "type": "integer"
+          }
+        }
+      },
+      "InstanceJob": {
+        "type": "object",
+        "required": [
+          "name",
+          "last_started_at",
+          "last_success_at",
+          "last_failure_at",
+          "last_error"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "`reload_data` (reading changed data into memory) or `reconciliation`."
+          },
+          "last_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CompanionInstance": {
+        "type": "object",
+        "required": [
+          "id",
+          "host",
+          "version",
+          "started_at",
+          "seen_at",
+          "up",
+          "usage_reports",
+          "reconciliation",
+          "jobs"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "New at every start."
+          },
+          "host": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "up": {
+            "type": "boolean",
+            "description": "Seen within `up_within_seconds`."
+          },
+          "usage_reports": {
+            "type": "object",
+            "required": [
+              "last_charged_at",
+              "latest_delay_seconds",
+              "max_delay_seconds"
+            ],
+            "properties": {
+              "last_charged_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When this instance last charged usage reports."
+              },
+              "latest_delay_seconds": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "From agentgateway writing the oldest report of the latest export to this instance charging it."
+              },
+              "max_delay_seconds": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "The largest such delay in the last five minutes."
+              }
+            }
+          },
+          "reconciliation": {
+            "description": "Null when this instance has no `[reconciliation]` settings.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reconciliation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstanceJob"
+            }
+          }
+        }
+      },
+      "SystemHealth": {
+        "type": "object",
+        "required": [
+          "instances",
+          "up_within_seconds",
+          "last_charged_at",
+          "price_sources",
+          "rollup_lag_seconds"
+        ],
+        "properties": {
+          "instances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompanionInstance"
+            },
+            "description": "Every instance seen in the last day, oldest first."
+          },
+          "up_within_seconds": {
+            "type": "integer"
+          },
+          "last_charged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the newest charge was recorded, at any instance."
+          },
+          "price_sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "standing",
+                "running"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "standing": {
+                  "type": "string"
+                },
+                "running": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "rollup_lag_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Age of the oldest charge waiting for spending totals, or zero when caught up."
           }
         }
       }

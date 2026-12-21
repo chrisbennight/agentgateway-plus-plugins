@@ -68,6 +68,15 @@ pub struct Condition {
     pub service_tier: Option<String>,
     /// The fewest input tokens a request must have.
     pub min_input_tokens: Option<i64>,
+    /// The image size an image generation request asked for, such as `1024x1024`.
+    pub image_size: Option<String>,
+    /// The image quality an image generation request asked for, such as `hd`.
+    pub image_quality: Option<String>,
+}
+
+/// Match the options accepted by the gateway check.
+fn is_image_option(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 128 && !text.contains(char::is_control)
 }
 
 impl Condition {
@@ -91,6 +100,19 @@ impl Condition {
                 ));
             }
             condition.insert("min_input_tokens".to_owned(), tokens.into());
+        }
+        for (name, value) in [
+            ("image_size", &self.image_size),
+            ("image_quality", &self.image_quality),
+        ] {
+            if let Some(value) = value {
+                if !is_image_option(value) {
+                    return Err(StoreError::Invalid(format!(
+                        "{name} must be 1 to 128 bytes without control characters"
+                    )));
+                }
+                condition.insert(name.to_owned(), value.as_str().into());
+            }
         }
         Ok(Value::Object(condition))
     }
@@ -732,7 +754,7 @@ mod tests {
     fn each_kind_and_condition_appears_once_and_conditions_are_checked() {
         let tier = || Condition {
             service_tier: Some("priority".to_owned()),
-            min_input_tokens: None,
+            ..Condition::default()
         };
         let (kinds, conditions, _) = checked_rates(&[
             rate("input_text", Condition::default()),
@@ -740,29 +762,52 @@ mod tests {
             rate(
                 "input_text",
                 Condition {
-                    service_tier: None,
                     min_input_tokens: Some(272_000),
+                    ..Condition::default()
+                },
+            ),
+            rate(
+                "images",
+                Condition {
+                    image_size: Some("1024x1024".to_owned()),
+                    image_quality: Some("hd".to_owned()),
+                    ..Condition::default()
                 },
             ),
         ])
         .expect("valid");
-        assert_eq!(kinds, ["input_text"; 3]);
+        assert_eq!(kinds, ["input_text", "input_text", "input_text", "images"]);
+        // Key order in the text depends on how serde_json is built, so the
+        // conditions are compared as JSON values.
+        let parsed: Vec<serde_json::Value> = conditions
+            .iter()
+            .map(|text| serde_json::from_str(text).expect("JSON"))
+            .collect();
         assert_eq!(
-            conditions,
+            parsed,
             [
-                "{}",
-                r#"{"service_tier":"priority"}"#,
-                r#"{"min_input_tokens":272000}"#
+                serde_json::json!({}),
+                serde_json::json!({"service_tier": "priority"}),
+                serde_json::json!({"min_input_tokens": 272000}),
+                serde_json::json!({"image_quality": "hd", "image_size": "1024x1024"}),
             ]
         );
         assert!(checked_rates(&[rate("output", tier()), rate("output", tier())]).is_err());
         assert!(checked_rates(&[]).is_err());
         assert!(checked_rates(&[rate("Output", Condition::default())]).is_err());
         let zero = Condition {
-            service_tier: None,
             min_input_tokens: Some(0),
+            ..Condition::default()
         };
         assert!(checked_rates(&[rate("output", zero)]).is_err());
+        assert!(is_image_option("1024 x 1024"));
+        for bad in ["", "hd\n", &"x".repeat(129)] {
+            let size = Condition {
+                image_size: Some(bad.to_owned()),
+                ..Condition::default()
+            };
+            assert!(checked_rates(&[rate("images", size)]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

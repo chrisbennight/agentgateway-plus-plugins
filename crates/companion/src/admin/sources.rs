@@ -591,7 +591,7 @@ fn run_json(row: &tokio_postgres::Row) -> Result<Value> {
 /// finished run, and its standing: `inactive` when the settings no longer name it, `failing`
 /// when that run failed, `routes_dropped` when it succeeded but no longer lists a route of an
 /// approved model, `not_run_yet`, or `ok`.
-async fn sources(pool: &Pool) -> Result<Vec<Value>> {
+pub(super) async fn sources(pool: &Pool) -> Result<Vec<Value>> {
     let client = pool.get().await?;
     let rows = client
         .query(
