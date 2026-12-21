@@ -314,7 +314,8 @@ impl Part {
                 Some(Period::Day),
                 Period::Day.start(zone.months_ago(time, state.retention.daily_months)?, zone)?,
             ),
-            Period::Day => (Some(Period::Hour), detail_start),
+            // Retention keeps the whole boundary hour, but only the unexpired requests within it.
+            Period::Day => (Some(Period::Hour), Period::Hour.start(detail_start, zone)?),
             Period::Hour => (None, detail_start),
             Period::Custom { .. } => unreachable!("only calendar periods are reported"),
         };
