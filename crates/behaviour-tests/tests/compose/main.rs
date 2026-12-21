@@ -21,8 +21,8 @@
 //! service's log first.
 //!
 //! `AGW_PLUS_TEST_COMPOSE_FILE` names a Compose file every test reads right after `compose.yaml`.
-//! The release workflow sets it to `deploy/compose/published-images.yaml`, so the tests run the
-//! exact images it is about to publish instead of images built from this checkout.
+//! CI and the release workflow set it to `deploy/compose/published-images.yaml`, so the two
+//! providers exercise the same service images. CI builds them locally and releases use digests.
 
 mod admin;
 mod agents;
@@ -375,7 +375,8 @@ impl Stack {
     /// the test as such, with Compose's output, before anything starts.
     fn build_and_pull(&self) {
         self.compose_ok(&["build"]);
-        self.compose_ok(&["pull", "--ignore-buildable"]);
+        // CI builds the two service images once and uses them with both providers.
+        self.compose_ok(&["pull", "--ignore-buildable", "--policy", "missing"]);
     }
 
     /// The image a service of the stack runs, as Compose reads it, so a test that needs one of
