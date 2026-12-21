@@ -898,6 +898,7 @@ fn record_json(records: Records, row: &tokio_postgres::Row) -> Result<Value> {
     let mut value = json!({"id": id, "created_at": created});
     if records != Records::Organizations {
         value["blocked"] = row.try_get::<_, bool>(2)?.into();
+        value["version"] = row.try_get::<_, i64>(3)?.into();
     }
     Ok(value)
 }
@@ -913,7 +914,7 @@ pub async fn records(
     let blocked = if records == Records::Organizations {
         "false"
     } else {
-        "blocked"
+        "blocked, block_version"
     };
     // The table and column names are fixed text chosen above, never request input.
     let statement = format!(
@@ -942,7 +943,7 @@ pub async fn record(
     let blocked = if records == Records::Organizations {
         "false"
     } else {
-        "blocked"
+        "blocked, block_version"
     };
     let statement = format!(
         "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
@@ -979,6 +980,7 @@ pub async fn set_blocked(
     records: Records,
     id: &str,
     blocked: bool,
+    version: i64,
 ) -> Result<bool> {
     let target = records
         .target()
@@ -987,18 +989,27 @@ pub async fn set_blocked(
     let table = records.table();
     let row = transaction
         .query_opt(
-            &format!("SELECT blocked FROM {table} WHERE id = $1 FOR UPDATE"),
+            &format!("SELECT blocked, block_version FROM {table} WHERE id = $1 FOR UPDATE"),
             &[&id],
         )
         .await?
         .ok_or(StoreError::NotFound("no record has this id"))?;
     let was: bool = row.try_get(0)?;
+    let current: i64 = row.try_get(1)?;
+    if current != version {
+        return Err(StoreError::Conflict(
+            "The block status has changed. Refresh and try again.",
+            json!({"id":id,"blocked":was,"version":current}),
+        ));
+    }
     if was == blocked {
         return Ok(false);
     }
     transaction
         .execute(
-            &format!("UPDATE {table} SET blocked = $2 WHERE id = $1"),
+            &format!(
+                "UPDATE {table} SET blocked = $2, block_version = block_version + 1 WHERE id = $1"
+            ),
             &[&id, &blocked],
         )
         .await?;
@@ -1007,8 +1018,8 @@ pub async fn set_blocked(
         actor,
         &format!("{target}.{}", if blocked { "block" } else { "unblock" }),
         (target, id),
-        Some(&json!({"id": id, "blocked": was})),
-        Some(&json!({"id": id, "blocked": blocked})),
+        Some(&json!({"id": id, "blocked": was,"version":version})),
+        Some(&json!({"id": id, "blocked": blocked,"version":version + 1})),
     )
     .await?;
     Ok(true)
@@ -1061,6 +1072,115 @@ fn decision_json(row: &tokio_postgres::Row) -> Result<Value> {
         "budget_ids": row.try_get::<_, Option<Vec<i64>>>(19)?,
         "tool": row.try_get::<_, Option<String>>(20)?,
     }))
+}
+
+/// Search decisions directly, including checks with no request id. A scoped read
+/// always restricts the rows before counting refusals or applying the page limit.
+pub async fn search_decisions(
+    pool: &Pool,
+    filters: &std::collections::HashMap<String, String>,
+    teams: Option<Vec<String>>,
+    from: Option<i64>,
+    until: Option<i64>,
+    before: i64,
+    limit: i64,
+) -> Result<Value> {
+    let refusals = match filters.get("view").map(String::as_str) {
+        Some("refusals") => true,
+        Some("decisions") | None => false,
+        _ => return Err(StoreError::Invalid("Choose decisions or refusals.".into())),
+    };
+    let allowed = match filters.get("outcome").map(String::as_str) {
+        Some("allowed") if !refusals => Some(true),
+        Some("refused") => Some(false),
+        None => refusals.then_some(false),
+        _ => {
+            return Err(StoreError::Invalid(
+                "Choose an outcome that matches the selected view.".into(),
+            ));
+        }
+    };
+    if from.zip(until).is_some_and(|(start, end)| start >= end) {
+        return Err(StoreError::Invalid("The end must follow the start.".into()));
+    }
+    let conditions = "FROM audit_log a
+        WHERE ($1::text[] IS NULL OR a.team_id = ANY($1::text[]))
+        AND ($2::text IS NULL OR a.user_id=$2)
+        AND ($3::text IS NULL OR a.team_id=$3)
+        AND ($4::text IS NULL OR a.model=$4)
+        AND ($5::text IS NULL OR a.server_label=$5)
+        AND ($6::text IS NULL OR a.tool=$6)
+        AND ($7::boolean IS NULL OR a.allowed=$7)
+        AND ($8::text IS NULL OR a.reason=$8)
+        AND ($9::bigint IS NULL OR a.recorded_at >= to_timestamp($9::bigint))
+        AND ($10::bigint IS NULL OR a.recorded_at < to_timestamp($10::bigint))
+        AND a.id < $11";
+    let sql = if refusals {
+        format!(
+            "SELECT to_char(a.recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD'), a.reason,count(*)
+            {conditions} GROUP BY 1,2 ORDER BY 1 DESC,2 LIMIT $12"
+        )
+    } else {
+        format!("SELECT {DECISION_COLUMNS} {conditions} ORDER BY a.id DESC LIMIT $12")
+    };
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            &sql,
+            &[
+                &teams,
+                &filters.get("user"),
+                &filters.get("team"),
+                &filters.get("model"),
+                &filters.get("server"),
+                &filters.get("tool"),
+                &allowed,
+                &filters.get("reason"),
+                &from,
+                &until,
+                &before,
+                &if refusals { None } else { Some(limit) },
+            ],
+        )
+        .await?;
+    if refusals {
+        let counts = rows
+            .iter()
+            .map(|row| {
+                Ok(json!({"day":row.try_get::<_,String>(0)?,
+            "reason":row.try_get::<_,String>(1)?,"count":row.try_get::<_,i64>(2)?}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(json!({"items":[],"refusals":counts}));
+    }
+    let items = rows.iter().map(decision_json).collect::<Result<Vec<_>>>()?;
+    let next = (items.len() as i64 == limit).then(|| &items[items.len() - 1]["id"]);
+    Ok(json!({"items":items,"next_before":next}))
+}
+
+/// Charge details are available only while the individual charges are retained.
+pub async fn request_charges(
+    pool: &Pool,
+    id: &str,
+    teams: Option<Vec<String>>,
+) -> Result<Vec<Value>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT request_id,price_version_id,cost_nanos FROM charges
+         WHERE split_part(request_id, ':', 1)=$1 AND ($2::text[] IS NULL OR team_id=ANY($2))
+         ORDER BY started_at,request_id",
+            &[&id, &teams],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(json!({"request_id":row.try_get::<_,String>(0)?,
+       "price_version":row.try_get::<_,Option<i64>>(1)?,"cost":dollars(row.try_get(2)?)}))
+        })
+        .collect()
 }
 
 /// Every decision recorded under a request id, oldest first.
@@ -1222,6 +1342,7 @@ fn review_summary(row: &tokio_postgres::Row) -> Result<Value> {
         "tool": row.try_get::<_, &str>(2)?,
         "fingerprint": row.try_get::<_, &str>(3)?,
         "state": row.try_get::<_, &str>(4)?,
+        "first_seen_at":row.try_get::<_, Option<String>>(5)?,
     }))
 }
 
@@ -1230,7 +1351,8 @@ pub async fn pending_tools(pool: &Pool, before: i64, limit: i64) -> Result<Vec<V
         .get()
         .await?
         .query(
-            "SELECT id, server, tool, fingerprint, state FROM mcp_tool_reviews
+            "SELECT id, server, tool, fingerprint, state,
+                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM mcp_tool_reviews
              WHERE state = 'pending' AND id < $1 ORDER BY id DESC LIMIT $2",
             &[&before, &limit],
         )
@@ -1243,15 +1365,16 @@ pub async fn tool_review(pool: &Pool, id: i64) -> Result<Value> {
         .get()
         .await?
         .query_opt(
-            "SELECT id, server, tool, fingerprint, state, definition, last_approved
+            "SELECT id, server, tool, fingerprint, state,
+                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), definition, last_approved
              FROM mcp_tool_reviews WHERE id = $1",
             &[&id],
         )
         .await?
         .ok_or(StoreError::NotFound("no current tool review has this id"))?;
     let mut review = review_summary(&row)?;
-    review["definition"] = json_column(&row, 5)?;
-    review["last_approved"] = json_column(&row, 6)?;
+    review["definition"] = json_column(&row, 6)?;
+    review["last_approved"] = json_column(&row, 7)?;
     Ok(review)
 }
 
@@ -1271,7 +1394,8 @@ pub async fn decide_tool(
             "UPDATE mcp_tool_reviews SET state = $2,
                  last_approved = CASE WHEN $2 = 'approved' THEN definition ELSE last_approved END
              WHERE id = $1 AND state = 'pending'
-             RETURNING id, server, tool, fingerprint, state",
+             RETURNING id, server, tool, fingerprint, state,
+                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
             &[&id, &state],
         )
         .await?
@@ -1299,6 +1423,7 @@ pub async fn decide_tool(
 #[serde(deny_unknown_fields)]
 pub struct ChangeFilter {
     pub admin: Option<String>,
+    pub actor_kind: Option<String>,
     pub target_kind: Option<String>,
     pub target_id: Option<String>,
     pub before: Option<i64>,
@@ -1318,6 +1443,7 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
                     actor_kind, interface, idempotency_key, mcp_call
              FROM admin_changes
              WHERE ($1::text IS NULL OR admin = $1::text)
+               AND ($6::text IS NULL OR actor_kind = $6::text)
                AND ($2::text IS NULL OR target_kind = $2::text)
                AND ($3::text IS NULL OR target_id = $3::text)
                AND id < $4
@@ -1329,6 +1455,7 @@ pub async fn changes(pool: &Pool, filter: &ChangeFilter) -> Result<Vec<Value>> {
                 &filter.target_id,
                 &before,
                 &limit,
+                &filter.actor_kind,
             ],
         )
         .await?;

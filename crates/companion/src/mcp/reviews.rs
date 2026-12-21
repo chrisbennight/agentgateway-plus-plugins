@@ -62,7 +62,7 @@ impl Reviews for Records {
                  ORDER BY t.server, t.tool,
                      (t.definition IS DISTINCT FROM previous.last_approved) DESC, t.position DESC
                  ON CONFLICT (server, tool) DO UPDATE
-                 SET id = DEFAULT, fingerprint = EXCLUDED.fingerprint,
+                 SET id = DEFAULT, first_seen_at = DEFAULT, fingerprint = EXCLUDED.fingerprint,
                      definition = EXCLUDED.definition, state = 'pending'
                  WHERE current.fingerprint <> EXCLUDED.fingerprint",
                 &[&servers, &names, &fingerprints, &texts],

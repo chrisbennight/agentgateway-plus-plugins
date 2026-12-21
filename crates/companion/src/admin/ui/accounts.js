@@ -222,7 +222,7 @@
       $('#block',root).onclick = ()=>dialog(action+' '+owner,
         `<p>${esc(id)}</p><p>${block?'The next request will be refused.':'Policy and budget checks will still apply.'}</p>`,
         action, async ()=>{
-          await api(path+'/'+action.toLowerCase(),{method:'POST'});
+          await api(path+'/'+action.toLowerCase(),{method:'POST',body:{version:record.version}});
           return action+'ed '+id+'.';
         });
     }};

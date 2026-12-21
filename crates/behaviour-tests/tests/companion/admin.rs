@@ -591,11 +591,21 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
             &ada,
             "POST",
             "/users/https%3A%2F%2Fissuer%23bob/block",
-            None,
+            Some(json!({"version":1})),
             StatusCode::OK,
         )
         .await;
     assert_eq!(blocked["changed"], true);
+    assert_eq!(blocked["version"], 2);
+    admin
+        .api(
+            &ada,
+            "POST",
+            "/users/https%3A%2F%2Fissuer%23bob/unblock",
+            Some(json!({"version":1})),
+            StatusCode::CONFLICT,
+        )
+        .await;
     let standing = record_caller(&admin.database.pool, &bob)
         .await
         .expect("read");
@@ -606,7 +616,7 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
             &ada,
             "POST",
             "/users/https%3A%2F%2Fissuer%23bob/block",
-            None,
+            Some(json!({"version":2})),
             StatusCode::OK,
         )
         .await;
@@ -616,26 +626,38 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
             &ada,
             "POST",
             "/users/https%3A%2F%2Fissuer%23bob/unblock",
-            None,
+            Some(json!({"version":2})),
             StatusCode::OK,
         )
         .await;
     admin
-        .api(&ada, "POST", "/teams/blue/block", None, StatusCode::OK)
+        .api(
+            &ada,
+            "POST",
+            "/teams/blue/block",
+            Some(json!({"version":1})),
+            StatusCode::OK,
+        )
         .await;
     let standing = record_caller(&admin.database.pool, &bob)
         .await
         .expect("read");
     assert!(!standing.user_blocked && standing.team_blocked);
     admin
-        .api(&ada, "POST", "/teams/blue/unblock", None, StatusCode::OK)
+        .api(
+            &ada,
+            "POST",
+            "/teams/blue/unblock",
+            Some(json!({"version":2})),
+            StatusCode::OK,
+        )
         .await;
     let (status, _, _) = admin
         .send(
             "POST",
             &format!("{API}/teams/nobody/block"),
             Some(&ada),
-            None,
+            Some(json!({"version":1})),
         )
         .await;
     assert_eq!(
@@ -648,7 +670,7 @@ async fn admins_change_budgets_and_blocks_and_every_change_is_recorded() {
         .await;
     assert_eq!(
         teams["items"],
-        json!([{"id": "blue", "blocked": false,
+        json!([{"id": "blue", "blocked": false,"version":3,
                                         "created_at": teams["items"][0]["created_at"]}])
     );
 
@@ -975,6 +997,30 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
              VALUES ('{charged}', 5850, now());"
         ))
         .await;
+    let page = admin.api(&viewer,"GET","/decisions?view=decisions&user=https%3A%2F%2Fissuer%23alice&team=blue&model=model-a&outcome=refused&server=a-primary&reason=budget+1+is+used+up&from=0&until=4102444800",None,StatusCode::OK).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["request_id"], refused);
+    let grouped = admin
+        .api(
+            &viewer,
+            "GET",
+            "/decisions?view=refusals&team=blue",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(grouped["refusals"][0]["reason"], "budget 1 is used up");
+    assert_eq!(grouped["refusals"][0]["count"], 1);
+    let trail = admin
+        .api(
+            &viewer,
+            "GET",
+            &format!("/decisions?request_id={charged}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(trail["charges"][0]["request_id"], charged);
     let requests = admin
         .api(
             &viewer,

@@ -420,7 +420,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
             &erin,
             "POST",
             &format!("{path}/block"),
-            None,
+            Some(json!({"version":1})),
             StatusCode::OK,
         )
         .await;
@@ -436,7 +436,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
             &erin,
             "POST",
             &format!("{path}/unblock"),
-            None,
+            Some(json!({"version":2})),
             StatusCode::OK,
         )
         .await;

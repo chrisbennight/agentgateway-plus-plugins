@@ -229,7 +229,7 @@ impl Browser {
         assert_eq!(violations, json!([]), "accessibility on {name}");
     }
 
-    async fn heading(&self, heading: &str) {
+    pub(crate) async fn heading(&self, heading: &str) {
         self.wait_for(
             heading,
             "return document.querySelector('main h1')?.textContent===arguments[0]",
@@ -245,7 +245,7 @@ impl Browser {
         self.capture(name).await;
     }
 
-    async fn contains(&self, text: &str) {
+    pub(crate) async fn contains(&self, text: &str) {
         self.wait_for(
             text,
             "return document.querySelector('main').innerText.includes(arguments[0])",
@@ -648,8 +648,9 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
         .await;
     page.heading(&alice_id).await;
     page.contains("Refused").await;
-    page.contains("hour").await;
+    page.contains("used up").await;
     page.capture("member-refusal").await;
+    crate::operations_ui::team_refusal(&page, &alice_id).await;
     page.script("location.hash='/people/team/support'", json!([]))
         .await;
     page.heading("Unable to open this page").await;
@@ -688,6 +689,10 @@ async fn admins_and_viewers_use_the_admin_page_in_a_browser() {
     ] {
         page.contains(text).await;
     }
+    page.close().await;
+
+    let page = Browser::open(&driver, "erin").await;
+    crate::operations_ui::operations(&page, &stack, &erin_id).await;
     page.close().await;
 
     stack.compose_ok(&["down", "--volumes", "--remove-orphans"]);
