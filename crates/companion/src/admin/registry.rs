@@ -753,17 +753,20 @@ pub async fn remove_route(
             before,
         ));
     }
-    // Price versions are never removed, and each names its route, so a priced route stays.
+    // Price versions and proposals are kept, and each names its route, so a route with either
+    // stays.
     let priced = transaction
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM price_versions WHERE route_id = $1)",
+            "SELECT EXISTS (SELECT 1 FROM price_versions WHERE route_id = $1)
+                    OR EXISTS (SELECT 1 FROM price_proposals WHERE route_id = $1)",
             &[&id],
         )
         .await?
         .try_get::<_, bool>(0)?;
     if priced {
         return Err(StoreError::Conflict(
-            "the provider route has prices, whose history is kept, so it cannot be removed",
+            "the provider route has prices or price proposals, whose history is kept, so it \
+             cannot be removed",
             before,
         ));
     }

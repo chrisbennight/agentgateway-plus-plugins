@@ -15,6 +15,12 @@ upgrades it automatically.
   a file. The test `compose::compose_runs_the_pinned_agentgateway_image` fails if the two differ.
 - The behaviour tests, the ledger benchmark, and the CI signature check all read
   `deploy/agentgateway.image`.
+- The companion keeps the release's built-in price list, which a new deployment can import as
+  price proposals (see [Price proposals](../crates/companion/README.md#price-proposals)), in
+  [`crates/companion/catalog/agentgateway-model-catalog.json`](../crates/companion/catalog/agentgateway-model-catalog.json),
+  with its SHA-256 checksum and release tag in
+  [`deploy/agentgateway-model-catalog.sha256`](../deploy/agentgateway-model-catalog.sha256). A unit
+  test fails if the file does not match the checksum or the tag differs from the pinned image's.
 
 ## How upgrades arrive
 
@@ -105,6 +111,16 @@ Run each command from the repository root. `NEW` is the release tag being consid
 
    Write `ghcr.io/agentgateway/agentgateway:$NEW@<digest>` into `deploy/agentgateway.image` and
    the `agentgateway` service in `compose.yaml`, then verify the signature again (step 3).
+
+   In the same commit, replace the built-in price list with the new release's and pin its
+   checksum, and set `BUILT_IN_RELEASE` in `crates/companion/src/admin/proposals.rs` to `$NEW`:
+
+   ```sh
+   curl -fsSL -o crates/companion/catalog/agentgateway-model-catalog.json \
+     "https://raw.githubusercontent.com/agentgateway/agentgateway/$NEW/catalog/model-catalog.json"
+   printf '%s  %s\n' "$(shasum -a 256 crates/companion/catalog/agentgateway-model-catalog.json | cut -d' ' -f1)" "$NEW" \
+     > deploy/agentgateway-model-catalog.sha256
+   ```
 
 5. **Run the behaviour tests**, which start the pinned image against fake servers:
 

@@ -84,9 +84,12 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert!(answer.header("mcp-session-id").is_none(), "stateless");
 
-    // The default permission sets: the reading tools only.
+    // The default permission sets: reading and proposing prices.
     let listed = two.list_tools().await.tool_names();
-    assert_eq!(listed, operations_needing(&[Permission::Read]));
+    assert_eq!(
+        listed,
+        operations_needing(&[Permission::Read, Permission::ProposePrices])
+    );
     let (is_error, me) = outcome(&two.call_tool("show_me", json!({})).await);
     assert!(!is_error, "{me}");
     assert_eq!(me["admin"], agent_id);
@@ -102,6 +105,57 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
         let (is_error, body) = outcome(&one.call_tool(tool, arguments).await);
         assert!(!is_error, "{tool}: {body}");
     }
+    // The agent proposes a price through one instance; it is not in effect until a person
+    // approves it at the other, and the version records both.
+    let route = api(
+        &first,
+        &erin,
+        "POST",
+        "/models/general-chat/routes",
+        Some(json!({"server_label": "agent-test-route", "upstream_provider": "custom"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let proposal_body = json!({"route_id": route["id"],
+                               "rates": [{"kind": "input_text", "rate": "0.15"},
+                                         {"kind": "output", "rate": "0.60"}],
+                               "evidence": "general-chat: $0.15 in, $0.60 out"});
+    let (is_error, proposal) = outcome(
+        &one.call_tool(
+            "propose_price",
+            json!({"body": proposal_body, "idempotency_key": "compose-proposal-1"}),
+        )
+        .await,
+    );
+    assert!(!is_error, "{proposal}");
+    assert_eq!(proposal["status"], "pending");
+    assert_eq!(proposal["proposed_by"], agent_id);
+    let prices = api(
+        &second,
+        &erin,
+        "GET",
+        "/prices?model=general-chat",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(prices["items"][0]["price"], Value::Null, "{prices}");
+    let approved = api(
+        &second,
+        &erin,
+        "POST",
+        &format!("/price-proposals/{}/approve", proposal["id"]),
+        Some(json!({"version": proposal["version"]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(approved["price_version"]["set_by"], agent_id);
+    assert_eq!(approved["price_version"]["proposal_id"], proposal["id"]);
+    assert_eq!(
+        approved["price_version"]["approved_by"],
+        provider.user_id(&erin)
+    );
+
     let budget = json!({"owner": "team", "id": "agent-team", "period": "day", "limit": "3.00"});
     let (is_error, body) = outcome(
         &one.call_tool("create_budget", json!({"body": budget.clone()}))

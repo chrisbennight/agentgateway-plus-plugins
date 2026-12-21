@@ -78,6 +78,7 @@ macro_rules! answer {
 }
 
 pub mod prices;
+pub mod proposals;
 pub mod registry;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
@@ -429,6 +430,55 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/provider-routes/{id}/prices",
         permission: Permission::SetPrices,
         handler: |method| on(method, prices::save_price_handler),
+    },
+    Operation {
+        name: "list_price_proposals",
+        method: "GET",
+        path: "/price-proposals",
+        permission: Permission::Read,
+        handler: |method| on(method, proposals::list_proposals),
+    },
+    Operation {
+        name: "propose_price",
+        method: "POST",
+        path: "/price-proposals",
+        permission: Permission::ProposePrices,
+        handler: |method| on(method, proposals::propose_handler),
+    },
+    Operation {
+        name: "show_price_proposal",
+        method: "GET",
+        path: "/price-proposals/{id}",
+        permission: Permission::Read,
+        handler: |method| on(method, proposals::show_proposal),
+    },
+    Operation {
+        name: "approve_price_proposal",
+        method: "POST",
+        path: "/price-proposals/{id}/approve",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::approve_handler),
+    },
+    Operation {
+        name: "reject_price_proposal",
+        method: "POST",
+        path: "/price-proposals/{id}/reject",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::reject_handler),
+    },
+    Operation {
+        name: "approve_price_proposals",
+        method: "POST",
+        path: "/price-proposal-approvals",
+        permission: Permission::ApprovePrices,
+        handler: |method| on(method, proposals::approve_all_handler),
+    },
+    Operation {
+        name: "import_price_proposals",
+        method: "POST",
+        path: "/price-proposal-imports",
+        permission: Permission::ProposePrices,
+        handler: |method| on(method, proposals::import_handler),
     },
     Operation {
         name: "list_role_mappings",
@@ -955,6 +1005,7 @@ fn failed(failure: StoreError) -> Response {
             json_answer(StatusCode::CONFLICT, &body)
         }
         StoreError::Invalid(message) => error(StatusCode::BAD_REQUEST, "invalid", &message),
+        StoreError::Refused(kind, message) => error(StatusCode::FORBIDDEN, kind, message),
         StoreError::TooLarge(message) => {
             error(StatusCode::UNPROCESSABLE_ENTITY, "too_large", &message)
         }

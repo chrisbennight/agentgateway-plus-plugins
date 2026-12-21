@@ -164,10 +164,12 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         .expect("answers");
     assert_eq!(streamed.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // The default permission sets: read and propose prices. Proposing prices has no operation
-    // yet, so the agent sees exactly the reading tools.
+    // The default permission sets: read and propose prices.
     let listed = tool_names(&second.list_tools().await);
-    assert_eq!(listed, operations_needing(&[Permission::Read]));
+    assert_eq!(
+        listed,
+        operations_needing(&[Permission::Read, Permission::ProposePrices])
+    );
     let (status, agents) = pair.send(1, &admin, "GET", "/agents", None, None).await;
     assert_eq!(status, StatusCode::OK, "{agents}");
     let recorded = agents["items"][0].clone();

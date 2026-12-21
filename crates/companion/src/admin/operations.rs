@@ -22,8 +22,7 @@ pub enum Permission {
     Read,
     /// Read who has access: the role mappings and the agents with their permission sets.
     ReadAccess,
-    /// Submit price proposals. No operation needs it yet: price proposals arrive in a later
-    /// release.
+    /// Submit price proposals, and import agentgateway's price lists as proposals.
     ProposePrices,
     /// Create and change budgets and default budgets.
     ManageBudgets,
@@ -35,7 +34,7 @@ pub enum Permission {
     RemoveModels,
     /// Approve models so they are served, and disable them.
     ApproveModels,
-    /// Approve or reject others' price proposals. No operation needs it yet.
+    /// Approve or reject others' price proposals (nobody decides their own).
     ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,

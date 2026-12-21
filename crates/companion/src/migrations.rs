@@ -161,6 +161,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "agents",
         sql: include_str!("migrations/0024_agents.sql"),
     },
+    Migration {
+        version: 25,
+        name: "price_proposals",
+        sql: include_str!("migrations/0025_price_proposals.sql"),
+    },
 ];
 
 /// An index built after startup without blocking writes (see the module documentation).
