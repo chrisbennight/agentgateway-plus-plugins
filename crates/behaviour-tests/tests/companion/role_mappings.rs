@@ -99,7 +99,9 @@ async fn role_mappings_are_data_written_once_and_changed_at_every_instance() {
         .await;
     let since = Instant::now();
     assert_eq!(status, StatusCode::CREATED, "{added}");
-    status_within_two_seconds(&pair, 1, &auditor, StatusCode::OK, since).await;
+    for at in [1, 0] {
+        status_within_two_seconds(&pair, at, &auditor, StatusCode::OK, since).await;
+    }
     let (status, twice) = pair
         .send(1, &admin, "POST", "/role-mappings", None, Some(mapping))
         .await;
@@ -116,7 +118,9 @@ async fn role_mappings_are_data_written_once_and_changed_at_every_instance() {
         .await;
     let since = Instant::now();
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    status_within_two_seconds(&pair, 0, &auditor, StatusCode::FORBIDDEN, since).await;
+    for at in [0, 1] {
+        status_within_two_seconds(&pair, at, &auditor, StatusCode::FORBIDDEN, since).await;
+    }
 
     // The settings' viewer mapping is removed; a later start writes nothing again.
     let id = items[1]["id"].clone();
@@ -132,7 +136,9 @@ async fn role_mappings_are_data_written_once_and_changed_at_every_instance() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let since = Instant::now();
-    status_within_two_seconds(&pair, 1, &viewer, StatusCode::FORBIDDEN, since).await;
+    for at in [1, 0] {
+        status_within_two_seconds(&pair, at, &viewer, StatusCode::FORBIDDEN, since).await;
+    }
     let settings = config_with(&pair.database.url, &admin_settings(&pair.issuer));
     pair.instances[1] = Instance::start(settings, &[]).await;
     let (status, listed) = pair

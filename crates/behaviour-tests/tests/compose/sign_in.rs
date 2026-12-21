@@ -619,10 +619,12 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
             .iter()
             .any(|address| address.contains("/auth/callback?"))
     );
+    // A failure names only the page, never the address, which would hold what it found.
     for address in &addresses {
-        assert!(!holds_token(address), "a token in an address: {address}");
+        let page = address.split('?').next().unwrap_or_default();
+        assert!(!holds_token(address), "a token in an address of {page}");
         for name in ["access_token", "id_token", "refresh_token"] {
-            assert!(!address.contains(name), "{name} in an address: {address}");
+            assert!(!address.contains(name), "{name} in an address of {page}");
         }
         for cookie in &cookies {
             assert!(

@@ -21,8 +21,8 @@ use crate::check::identity::AdminAccess;
 use crate::config::{AdminClaim, AdminRole};
 use crate::revisions::{Area, Reload};
 
-/// The longest issuer, claim name or value accepted, in bytes.
-const MAX_TEXT_BYTES: usize = 512;
+/// The longest issuer, claim name or value accepted, in characters, as the table counts them.
+const MAX_TEXT_CHARACTERS: usize = 512;
 
 /// The role mappings this instance holds, read from the database.
 #[derive(Default)]
@@ -200,9 +200,9 @@ pub struct NewMapping {
 /// Refuses a mapping's issuer, claim name or claim value that the `role_mappings` table would
 /// not store, so settings that pass `--check` also seed.
 pub fn check_text(name: &str, text: &str) -> Result<(), String> {
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+    if text.is_empty() || text.chars().count() > MAX_TEXT_CHARACTERS || text.contains('\0') {
         return Err(format!(
-            "{name} must be 1 to {MAX_TEXT_BYTES} bytes without NUL characters"
+            "{name} must be 1 to {MAX_TEXT_CHARACTERS} characters without NUL characters"
         ));
     }
     Ok(())

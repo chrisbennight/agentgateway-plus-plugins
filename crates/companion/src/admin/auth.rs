@@ -208,6 +208,11 @@ impl Verifier {
         self.admin_with(admin, &claims, needed)
     }
 
+    /// Whether `issuer` is one of `admin.issuers`, whose tokens this interface accepts.
+    pub fn accepts_issuer(&self, issuer: &str) -> bool {
+        self.issuers.contains_key(issuer)
+    }
+
     /// The admin `id` with verified `claims` is, if the role the current mappings grant holds
     /// `needed`.
     pub fn admin_with(

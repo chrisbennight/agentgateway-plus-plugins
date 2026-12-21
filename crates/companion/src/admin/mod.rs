@@ -864,6 +864,13 @@ async fn create_role_mapping(
     bytes: Bytes,
 ) -> Response {
     let new: roles::NewMapping = answer!(body(&bytes));
+    // As for the settings' mappings: one for an issuer the admin interface does not accept
+    // could never match, and replacing a working mapping with it would lock people out.
+    if !state.verifier.accepts_issuer(&new.issuer) {
+        return failed(StoreError::Invalid(
+            "issuer is not one of admin.issuers, so its tokens are not accepted".to_owned(),
+        ));
+    }
     change(&state, &actor, async |transaction| {
         Ok(Answer::with(
             StatusCode::CREATED,

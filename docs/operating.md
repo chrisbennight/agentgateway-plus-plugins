@@ -16,7 +16,8 @@ Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
 back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
 the name the containers use, so add `127.0.0.1 keycloak` to your machine's hosts file once for
-your browser to reach it. See
+your browser to reach it. Browser sign-in uses 9200 only, the example's public address; 9201
+serves programs while the first instance restarts. See
 [Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs use a
 [separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin or Frank. For deployed clients, use
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).
@@ -36,7 +37,8 @@ Keep real credentials out of the checkout. Replace demo credentials and configur
 connections before using real accounts.
 
 If you have a Compose `.env` file from an earlier checkout, rename
-`KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value.
+`KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value,
+and copy the `DASHBOARD_CLIENT_SECRET` line from `.env.example`.
 Before restarting the stack, update any custom mounts and gateway file references from
 `keycloak-client-secret` to `token-exchange-client-secret`.
 

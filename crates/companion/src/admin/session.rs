@@ -46,6 +46,11 @@ use crate::config::BrowserSignIn;
 /// `Secure`, has `Path=/` and names no domain.
 pub const COOKIE: &str = "__Host-agwp_session";
 
+/// The cookie that ties a sign-in in progress to the browser that started it: it holds the
+/// sign-in's `state`, and the return from the provider must carry both. Without it, a return
+/// address taken from someone else's sign-in would sign this browser in as that person.
+const LOGIN_COOKIE: &str = "__Host-agwp_login";
+
 /// The header carrying the session's CSRF token with a change made through the API.
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
@@ -75,13 +80,35 @@ const MAX_FORM_BYTES: usize = 4 * 1024;
 /// Claims of the ID token not kept with the session: they only served its verification.
 const DROPPED_CLAIMS: [&str; 3] = ["nonce", "at_hash", "c_hash"];
 
-/// Whether a role mapping can match this claim value: text, or a list holding text. Only such
-/// claims are kept with the session; others, such as an address object, could grant no role.
+/// Whether a role mapping can match this claim value: text a mapping could hold, or a list
+/// holding such text. Only such claims are kept with the session; others, such as an address
+/// object or a long profile field, could grant no role.
 fn grants_roles(value: &Value) -> bool {
     match value {
-        Value::String(_) => true,
-        Value::Array(values) => values.iter().any(Value::is_string),
+        Value::String(text) => mappable(text),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| value.as_str().is_some_and(mappable)),
         _ => false,
+    }
+}
+
+/// Whether a role mapping could hold `text` as its value.
+fn mappable(text: &str) -> bool {
+    crate::admin::roles::check_text("value", text).is_ok()
+}
+
+/// The part of a claim kept with the session: the claim itself if it is text, or only the
+/// entries a role mapping could hold if it is a list.
+fn kept_for_roles(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .filter(|value| value.as_str().is_some_and(mappable))
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -267,19 +294,26 @@ pub fn change_allowed(sign_in: &SignIn, session: &Session, headers: &HeaderMap) 
 
 /// The session cookie's value, if the request carries a well-formed one.
 pub fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    named_cookie(headers, COOKIE)
+}
+
+/// The value of the cookie `name`, if the request carries a well-formed one: 64 hex digits, as
+/// [`random`] makes them.
+fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(found, _)| *found == name)
         .map(|(_, value)| value.to_owned())
         .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// The session the request's cookie names, if it has not expired; using it pushes its idle
-/// expiry back.
+/// The session the request's cookie names, if it has not expired and came from the provider
+/// configured now (a session from a provider since replaced no longer counts); using it pushes
+/// its idle expiry back.
 pub async fn find(
     pool: &Pool,
     sign_in: &SignIn,
@@ -295,9 +329,10 @@ pub async fn find(
             "UPDATE sessions
              SET last_used_at = now(),
                  idle_expires_at = least(now() + make_interval(secs => $2), expires_at)
-             WHERE id_digest = $1 AND idle_expires_at > now() AND expires_at > now()
+             WHERE id_digest = $1 AND issuer = $3
+               AND idle_expires_at > now() AND expires_at > now()
              RETURNING issuer, subject, claims::text, csrf_token",
-            &[&digest(&value), &idle],
+            &[&digest(&value), &idle, &sign_in.settings.issuer],
         )
         .await?;
     let Some(row) = row else {
@@ -521,7 +556,14 @@ async fn start(state: &AdminState, return_to: String) -> Response {
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
-    redirect(location.as_str())
+    let mut response = redirect(location.as_str());
+    let cookie = format!(
+        "{LOGIN_COOKIE}={login_state}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={LOGIN_SECONDS}"
+    );
+    if let Ok(cookie) = HeaderValue::try_from(cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// `GET /auth/login`: starts a sign-in, returning to the `return` path afterwards.
@@ -535,7 +577,11 @@ pub async fn login(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> 
 }
 
 /// `GET /auth/callback`: completes a sign-in and starts a session.
-pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+pub async fn callback(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let sign_in = configured(&state);
     if !state.readiness.is_migrated() {
         return starting_page(sign_in);
@@ -544,6 +590,13 @@ pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
     let Some(login_state) = parameters.get("state") else {
         return failed_page(sign_in);
     };
+    let started_here = named_cookie(&headers, LOGIN_COOKIE).is_some_and(|started| {
+        Sha256::digest(started.as_bytes()) == Sha256::digest(login_state.as_bytes())
+    });
+    if !started_here {
+        tracing::info!("browser sign-in: a return to a browser that did not start the sign-in");
+        return failed_page(sign_in);
+    }
     // The sign-in is taken, so it completes at most once, whatever happens next.
     let taken = async {
         let client = state.pool.get().await?;
@@ -594,7 +647,7 @@ pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
             return failed_page(sign_in);
         }
     };
-    let (mut claims, admin) = match state
+    let (claims, admin) = match state
         .verifier
         .id_token(
             &id_token,
@@ -613,7 +666,11 @@ pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
         Err(Refused::Forbidden) => return failed_page(sign_in),
     };
     drop(id_token);
-    claims.retain(|name, value| !DROPPED_CLAIMS.contains(&name.as_str()) && grants_roles(value));
+    let claims: Map<String, Value> = claims
+        .into_iter()
+        .filter(|(name, value)| !DROPPED_CLAIMS.contains(&name.as_str()) && grants_roles(value))
+        .map(|(name, value)| (name, kept_for_roles(value)))
+        .collect();
     let subject = admin
         .strip_prefix(&format!("{}#", sign_in.settings.issuer))
         .unwrap_or_default()
@@ -652,15 +709,21 @@ pub async fn callback(State(state): State<AdminState>, RawQuery(raw): RawQuery) 
         tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot store the session");
         return starting_page(sign_in);
     }
-    tracing::info!(admin = %admin, "browser sign-in: signed in");
+    tracing::info!("browser sign-in: signed in");
     let mut response = redirect(&return_to);
     let cookie = format!(
         "{COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
         u64::from(sign_in.settings.max_hours) * 3600
     );
     if let Ok(cookie) = HeaderValue::try_from(cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, cookie);
+        response.headers_mut().append(header::SET_COOKIE, cookie);
     }
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-agwp_login=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+        ),
+    );
     response
 }
 
@@ -825,7 +888,13 @@ mod tests {
         for kept in [json!("gateway-admin"), json!(["a", "b"]), json!(["a", 7])] {
             assert!(grants_roles(&kept), "{kept}");
         }
+        assert_eq!(
+            kept_for_roles(json!(["a", 7, {"b": "c"}, "", "x".repeat(513)])),
+            json!(["a"])
+        );
         for dropped in [
+            json!(""),
+            json!("x".repeat(513)),
             json!({"street_address": "1 Main St"}),
             json!(1_800_000_000),
             json!(true),
