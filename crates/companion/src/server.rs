@@ -119,7 +119,8 @@ pub async fn start_with_indexes(
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let unpriced = Arc::new(Unpriced::new());
     let role_mappings = Arc::new(crate::admin::roles::RoleMappings::default());
-    let groups = Arc::new(ModelGroups::new(config.model_routes()?));
+    // Empty until read from the database, before the first check.
+    let groups = Arc::new(ModelGroups::default());
     let reconciliation = config
         .reconciliation
         .as_ref()
@@ -297,14 +298,40 @@ pub async fn start_with_indexes(
             }
         }
 
-        // The data held in memory is read before the first check, and again whenever its data
-        // revision moves, so changes made at any instance apply here without a restart. The
-        // model groups follow the settings file, read again every second.
-        if let Some(path) = config.source.clone() {
-            tokio::spawn(groups.clone().keep_reloaded(path, stopped(stop.clone())));
+        // A new deployment imports the settings file's model groups once, as models pending
+        // approval.
+        let seeded = {
+            let mut client = pool.get().await?;
+            let cancel = client.cancel_token();
+            match until_stopped(
+                &stop,
+                crate::groups::seed(&mut client, &config.model_groups),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => {
+                    cancel_in_postgres(cancel, "the model groups' import").await;
+                    drop(client);
+                    stopped_during_startup(&pool, "importing the settings' model groups");
+                    return Ok(());
+                }
+            }
+        };
+        if seeded {
+            tracing::info!(
+                "the settings' model groups are imported, with their models pending approval; \
+                 from now on the database holds them"
+            );
         }
+
+        // The data held in memory is read before the first check, and again whenever its data
+        // revision moves, so changes made at any instance apply here without a restart.
         let (area, reload) = unpriced.reload(&pool, &metrics);
-        let mut watcher = crate::revisions::Watcher::new(pool.clone()).with(area, reload);
+        let (registry, reload_registry) = groups.reload(&pool);
+        let mut watcher = crate::revisions::Watcher::new(pool.clone())
+            .with(area, reload)
+            .with(registry, reload_registry);
         if config.admin.is_some() {
             let (area, reload) = role_mappings.reload(&pool);
             watcher = watcher.with(area, reload);

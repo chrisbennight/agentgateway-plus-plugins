@@ -462,9 +462,16 @@ where
             Point::Gateway => self.routing.route_gateway_check(input),
             Point::Server { .. } => self.routing.route_server_check(input),
         };
-        if let Route::Group { model, group } = &route {
-            record.model = Some(model.clone());
-            record.model_group = Some(group.clone());
+        match &route {
+            Route::Group { model, group } => {
+                record.model = Some(model.clone());
+                record.model_group = Some(group.clone());
+            }
+            Route::RefuseModel { model, group, .. } => {
+                record.model = Some(model.clone());
+                record.model_group.clone_from(group);
+            }
+            Route::WithoutModel | Route::Refuse(_) => {}
         }
         if let Some(refusal) = blocked {
             return Ok(Answer::Refuse(refusal));
@@ -472,7 +479,9 @@ where
         let (model, group) = match route {
             Route::Group { model, group } => (Some(model), Some(group)),
             Route::WithoutModel => (None, None),
-            Route::Refuse(refusal) => return Ok(Answer::Refuse(refusal)),
+            Route::Refuse(refusal) | Route::RefuseModel { refusal, .. } => {
+                return Ok(Answer::Refuse(refusal));
+            }
         };
         let target = Target {
             image: input.image.as_ref(),

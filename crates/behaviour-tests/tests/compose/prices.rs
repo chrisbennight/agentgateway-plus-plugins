@@ -293,7 +293,7 @@ async fn prices_come_from_agentgateway_and_change_without_a_restart() {
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway_address = stack.published("agentgateway", "3000");
     let admin = stack.published("companion-1", "9200");
     let provider = IdentityProvider::discover(&stack).await;

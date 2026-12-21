@@ -152,7 +152,7 @@ async fn keycloak_key_rotation_is_picked_up_without_a_restart() {
     assert_compose_runs_the_pinned_agentgateway_image();
     let stack = Stack::new("rotation");
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
     let admin = provider.keycloak_admin().expect(

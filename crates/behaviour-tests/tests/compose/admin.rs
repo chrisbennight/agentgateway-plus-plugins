@@ -43,6 +43,18 @@ pub(crate) async fn send(
     (status, body)
 }
 
+/// The changes listed in `changes` that people made, leaving out the settings file's import of
+/// the model groups at the first start.
+fn by_people(changes: &Value) -> Vec<Value> {
+    changes["items"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .filter(|change| change["actor_kind"] != "settings")
+        .cloned()
+        .collect()
+}
+
 /// An API request that must answer `expected`; returns the body.
 pub(crate) async fn api(
     admin: &str,
@@ -93,7 +105,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let stack = Stack::new("admin");
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;
     let admin = stack.published("companion-1", "9200");
@@ -185,8 +197,8 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     let me = api(&admin, &erin, "GET", "/me", None, StatusCode::OK).await;
     assert_eq!(me, json!({"admin": erin_id, "role": "admin"}));
     assert_eq!(
-        api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await["items"],
-        json!([]),
+        by_people(&api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await),
+        Vec::<Value>::new(),
         "nothing was changed"
     );
 
@@ -431,7 +443,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
 
     // Every change, newest first: by erin, with the values before and after.
     let changes = api(&admin, &frank, "GET", "/changes", None, StatusCode::OK).await;
-    let items = changes["items"].as_array().expect("changes");
+    let items = by_people(&changes);
     let summary: Vec<String> = items
         .iter()
         .map(|change| {
@@ -465,7 +477,10 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
     assert_eq!(items[9]["before"], Value::Null);
     assert_eq!(items[9]["after"]["period"], "hour");
     // The same records are in the database, which refuses to change them.
-    let stored = stack.sql("SELECT count(*), count(DISTINCT admin) FROM admin_changes");
+    let stored = stack.sql(
+        "SELECT count(*), count(DISTINCT admin) FROM admin_changes \
+         WHERE actor_kind <> 'settings'",
+    );
     assert_eq!(stored.trim(), "10|1");
 
     // The budgets export, and importing the file again changes nothing.

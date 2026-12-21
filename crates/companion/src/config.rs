@@ -29,8 +29,9 @@ pub const DEFAULT_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
 /// The longest model or group name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
 
-/// The most models `model_groups` may list: the model list asks the policy service about every
-/// model in one batch request, and the policy service accepts at most this many questions in one.
+/// The most models `model_groups` may list, and the registry may hold: the model list asks the
+/// policy service about every approved model in one batch request, and the policy service accepts
+/// at most this many questions in one.
 pub const MAX_MODELS: usize = 1_000;
 
 /// Every setting.
@@ -43,7 +44,9 @@ pub struct Config {
     #[serde(default)]
     pub sign_in: SignIn,
     /// Each server group and the models it serves: `group = ["model", ...]`. A model belongs to
-    /// at most one group. Read again whenever the settings file changes (see [`crate::groups`]).
+    /// at most one group. Imported once, at the first start of a new deployment, as groups and as
+    /// models pending approval; after that the registry is changed through the admin API (see
+    /// [`crate::groups`]).
     pub model_groups: BTreeMap<String, Vec<String>>,
     pub policy: Policy,
     #[serde(default)]
@@ -64,10 +67,6 @@ pub struct Config {
     pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
-    /// The file the settings were loaded from, if any: the service reads its model groups again
-    /// when it changes.
-    #[serde(skip)]
-    pub source: Option<std::path::PathBuf>,
 }
 
 /// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
@@ -635,10 +634,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let mut config =
-            Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-        config.source = Some(path.to_owned());
-        Ok(config)
+        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
     }
 
     /// Parses and checks settings written in TOML.
@@ -979,7 +975,7 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
 /// writes each of them as an escape of up to six bytes, so leaving them out keeps the policy
 /// service's batch request for every model within its size limit (a behaviour test checks the
 /// largest one).
-fn is_model_name(name: &str) -> bool {
+pub(crate) fn is_model_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && !name

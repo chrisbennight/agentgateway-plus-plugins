@@ -233,8 +233,17 @@ async fn the_service_migrates_at_startup_and_reports_ready_each_time() {
     }
     assert_eq!(table_count(&database).await, TABLES.len() as i64);
     let client = database.pool.get().await.expect("connection");
+    // Index steps are built in the background and may not be recorded yet; only the migrations
+    // are counted.
+    let versions: Vec<i32> = MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
     let recorded: i64 = client
-        .query_one("SELECT count(*) FROM schema_migrations", &[])
+        .query_one(
+            "SELECT count(*) FROM schema_migrations WHERE version = ANY($1)",
+            &[&versions],
+        )
         .await
         .expect("count")
         .get(0);

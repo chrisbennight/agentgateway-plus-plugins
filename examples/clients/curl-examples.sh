@@ -124,6 +124,27 @@ remove_zero_budgets() {
   echo "$removed"
 }
 
+# Approves the models the settings file imported, as an admin does once on a new deployment,
+# whose settings file's models are imported pending; models others proposed are left pending.
+# Then waits two seconds, in which every companion instance reads the approval. Prints how many
+# it approved.
+approve_pending() {
+  local status listed approved=0 name version
+  status="$(send GET "${admin}/api/v1/models?status=pending&limit=500" "$erin")"
+  [[ "$status" == 200 ]] || { echo "listing the pending models: HTTP ${status}" >&2; return 1; }
+  listed="$(jq --raw-output '.items[] | select(.proposed_by == "settings") | "\(.name | @uri) \(.version)"' "$body")" || return 1
+  while read -r name version; do
+    [[ -n "$name" ]] || continue
+    status="$(send POST "${admin}/api/v1/models/${name}/approve" "$erin" "{\"version\": ${version}}")"
+    [[ "$status" == 200 ]] || { echo "approving ${name}: HTTP ${status}" >&2; return 1; }
+    approved=$((approved + 1))
+  done <<<"$listed"
+  if [[ "$approved" -gt 0 ]]; then
+    sleep 2
+  fi
+  echo "$approved"
+}
+
 cleanup() {
   local status=$?
   if [[ -n "$erin" && -n "$alice_id" ]]; then
@@ -154,6 +175,8 @@ alice_id="$(jq --raw-input --raw-output --exit-status '
   || fail "cannot read alice's id from her token"
 removed="$(remove_zero_budgets)" || fail "cannot remove a \$0 budget an earlier run left"
 echo "  \$0 budgets of alice left by an earlier run, removed: ${removed}"
+approved="$(approve_pending)" || fail "cannot approve the models pending approval"
+echo "  models pending approval, approved: ${approved}"
 
 echo "2. alice chats with general-chat"
 status="$(send POST "${gateway}/v1/chat/completions" "$alice" "$chat")"

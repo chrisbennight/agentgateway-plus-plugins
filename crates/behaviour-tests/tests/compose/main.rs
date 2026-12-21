@@ -290,6 +290,22 @@ impl Stack {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Starts the whole stack and waits until every service is healthy, then approves the
+    /// models the example settings proposed at the first start, as an admin would before using
+    /// them (see "Approving models" in crates/companion/README.md), and waits until both
+    /// companion instances have read the approval.
+    fn up(&self) {
+        self.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+        self.sql(
+            "UPDATE models SET status = 'approved', version = version + 1 \
+             WHERE status = 'pending'; \
+             INSERT INTO data_revisions (area, revision) VALUES ('registry', 1) \
+             ON CONFLICT (area) DO UPDATE SET revision = data_revisions.revision + 1",
+        );
+        // Each instance reads the revisions every 500 ms.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+
     /// Builds the stack's own images and pulls the others, so a build or download problem fails
     /// the test as such, with Compose's output, before anything starts.
     fn build_and_pull(&self) {
@@ -562,7 +578,6 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("stack");
     stack.build_and_pull();
-    let up = ["up", "--wait", "--wait-timeout", "600"];
 
     // The example configuration, with the chat model's test-only price and a made-up API key: every
     // service becomes healthy (or, for the one-shot services, finishes successfully).
@@ -582,7 +597,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         1,
     );
     stack.gateway_config = Some(write_config(&stack.project, "priced", &configured));
-    stack.compose_ok(&up);
+    stack.up();
 
     // The model servers are on a network of their own with agentgateway: they cannot reach the
     // companion service, whose check and cost-report ports have no sign-in.
@@ -1461,7 +1476,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
 
     let gateway = stack.published("agentgateway", "3000");
     let provider = IdentityProvider::discover(&stack).await;

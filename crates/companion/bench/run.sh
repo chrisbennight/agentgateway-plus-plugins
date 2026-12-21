@@ -92,7 +92,18 @@ start() {
   compose up --detach --wait postgres cedar-pdp companion model
   compose up --detach gw1 gw2
   create_budgets
+  approve_models
   warm_up
+}
+
+# A new database imports the settings file's models pending an admin's approval; approves them
+# as an admin would, then waits for the companion to read the change (it polls every 500 ms).
+approve_models() {
+  psql_run "UPDATE models SET status = 'approved', version = version + 1
+              WHERE status = 'pending';
+            INSERT INTO data_revisions (area, revision) VALUES ('registry', 1)
+              ON CONFLICT (area) DO UPDATE SET revision = data_revisions.revision + 1;" > /dev/null
+  sleep 2
 }
 
 # Runs load that is not measured, then a checkpoint, so Postgres has created and recycled its

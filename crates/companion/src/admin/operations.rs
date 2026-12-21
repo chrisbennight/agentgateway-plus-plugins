@@ -10,7 +10,8 @@ use crate::config::AdminRole;
 /// What an operation needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Permission {
-    /// Read budgets, callers, requests, decisions, tool reviews, refusals and the change history.
+    /// Read budgets, callers, requests, decisions, tool reviews, refusals, the model registry and
+    /// the change history.
     Read,
     /// Create, change, remove and import budgets and default budgets.
     ManageBudgets,
@@ -20,18 +21,25 @@ pub enum Permission {
     LiftPriceRefusals,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
+    /// Propose models, change them and their provider routes, and add, change and remove model
+    /// groups.
+    ManageModels,
+    /// Approve models so they are served, and disable them.
+    ApproveModels,
     /// Add and remove role mappings: which identity-provider claims grant which role.
     ManageRoleMappings,
 }
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Read,
         Self::ManageBudgets,
         Self::BlockCallers,
         Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
+        Self::ManageModels,
+        Self::ApproveModels,
         Self::ManageRoleMappings,
     ];
 
@@ -43,6 +51,8 @@ impl Permission {
             Self::BlockCallers => "block_callers",
             Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
+            Self::ManageModels => "manage_models",
+            Self::ApproveModels => "approve_models",
             Self::ManageRoleMappings => "manage_role_mappings",
         }
     }

@@ -11,7 +11,7 @@ async fn images_are_charged_the_cost_agentgateway_reports_once() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
     let stack = Stack::new("images");
     stack.build_and_pull();
-    stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
+    stack.up();
     let gateway = stack.published("agentgateway", "3000");
     let token = IdentityProvider::discover(&stack)
         .await
