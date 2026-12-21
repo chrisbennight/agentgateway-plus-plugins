@@ -216,11 +216,17 @@ pub fn price(counts: &Counts, price: PriceAt<'_>) -> Priced {
         if kind == "requests" && others && !has_request_fee {
             continue;
         }
-        unpriced.push(Unpriced {
-            kind,
-            quantity,
-            reason,
-        });
+        // There is one unpriced row per usage kind. An uncertain cache
+        // split and a missing text rate can both leave input unpriced.
+        if let Some(part) = unpriced.iter_mut().find(|part| part.kind == kind) {
+            part.quantity += quantity;
+        } else {
+            unpriced.push(Unpriced {
+                kind,
+                quantity,
+                reason,
+            });
+        }
     }
     let total: i128 = items
         .iter()
@@ -488,6 +494,27 @@ mod tests {
             .iter()
             .map(|part| (part.kind, quantity_text(part.quantity), part.reason.name()))
             .collect()
+    }
+
+    #[test]
+    fn ambiguous_input_and_missing_text_rate_share_one_unpriced_row() {
+        let price = version(vec![
+            tokens("cache_read", "0.1"),
+            tokens("input_audio", "40"),
+        ]);
+        let counts = Counts {
+            input_tokens: Some(20),
+            cache_read: Some(4),
+            input_audio: Some(8),
+            unsplit_input: 4,
+            ..Counts::default()
+        };
+        let priced = super::price(&counts, PriceAt::Version(&price));
+        assert_eq!(
+            unpriced(&priced),
+            [("input_text", "8".to_owned(), "inconsistent_counts")]
+        );
+        assert_eq!(priced.items.len(), 2);
     }
 
     #[test]

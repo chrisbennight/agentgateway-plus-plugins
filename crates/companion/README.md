@@ -449,7 +449,9 @@ DELETE FROM realtime_sessions WHERE claimed_at < now() - interval '1 day';
 
 `model_list_claims` holds the model list request ids already used (see
 [The model list](#the-model-list)); a row is needed only for seconds, so old rows can go.
-The same applies to the live voice handoffs in `realtime_sessions`.
+The `realtime_sessions` claim must stay until the session and its charge writes finish.
+The daily example assumes that takes under a day. Allow longer for longer sessions or
+delayed writes.
 
 **A request's cost and its records.** The `charges` table holds each request's final cost under
 the request id. Live voice appends a colon and the digest of the response ID to the session
