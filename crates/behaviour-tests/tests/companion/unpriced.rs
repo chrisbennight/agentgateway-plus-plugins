@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use companion::admin::store::lift_unpriced;
+use companion::admin::store::{Actor, StoreError, lift_unpriced};
 use companion::charging::{Receiver, record};
 use companion::check::identity::{Caller, CallerKind};
 use companion::check::input::Point;
@@ -13,6 +13,7 @@ use companion::check::pipeline::{BudgetStage, Target, Verdict};
 use companion::ledger::LedgerBudgets;
 use companion::metrics::Metrics;
 use companion::period::Zone;
+use companion::revisions::Watcher;
 use companion::unpriced::Unpriced;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
 
@@ -66,7 +67,7 @@ async fn refused(database: &Database, unpriced: &Arc<Unpriced>, model: &str) -> 
 }
 
 /// The gateway allow and server allow of alice's request `index` for `model`.
-fn checked(index: u32, model: &str) -> String {
+pub(crate) fn checked(index: u32, model: &str) -> String {
     format!(
         "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, org_id, model,
                                 action, allowed, status, reason)
@@ -80,8 +81,17 @@ fn checked(index: u32, model: &str) -> String {
     )
 }
 
-/// Polls until `holds` is true, for up to five seconds: every instance reads the refusals every
-/// second.
+/// Lifts the refusal of `model` as the admin erin, as the admin API does.
+async fn lift(database: &Database, model: &str) -> Result<serde_json::Value, StoreError> {
+    let mut client = database.pool.get().await.expect("connection");
+    let transaction = client.transaction().await.expect("transaction");
+    let lifted = lift_unpriced(&transaction, &Actor::person("admin#erin"), model).await?;
+    transaction.commit().await.expect("committed");
+    Ok(lifted)
+}
+
+/// Polls until `holds` is true, for up to five seconds: every instance reads the revision of the
+/// refusals twice a second.
 async fn within_seconds(what: &str, mut holds: impl AsyncFnMut() -> bool) {
     for _ in 0..50 {
         if holds().await {
@@ -109,13 +119,14 @@ async fn a_refusal_spreads_and_a_lift_serves_the_model_again_without_a_restart()
     let receiving = Arc::new(Unpriced::new());
     let other = Arc::new(Unpriced::new());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let refreshing = tokio::spawn(other.clone().keep_refreshed(
-        database.pool.clone(),
-        Arc::new(Metrics::default()),
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let (area, reload) = other.reload(&database.pool, &Arc::new(Metrics::default()));
+    let refreshing = tokio::spawn(
+        Watcher::new(database.pool.clone())
+            .with(area, reload)
+            .keep_polling(async {
+                let _ = stopped.await;
+            }),
+    );
     let metrics = Arc::new(Metrics::default());
     let receiver = Receiver {
         pool: database.pool.clone(),
@@ -165,14 +176,10 @@ async fn a_refusal_spreads_and_a_lift_serves_the_model_again_without_a_restart()
     assert_eq!(refused(&database, &other, "model-b").await, [false; 2]);
 
     // agentgateway's configuration now prices model-a; an admin lifts the refusal.
-    let lifted = lift_unpriced(&database.pool, "admin#erin", "model-a")
-        .await
-        .expect("lifted");
+    let lifted = lift(&database, "model-a").await.expect("lifted");
     assert_eq!(lifted["model"], "model-a");
     assert!(
-        lift_unpriced(&database.pool, "admin#erin", "model-a")
-            .await
-            .is_err(),
+        lift(&database, "model-a").await.is_err(),
         "nothing is left to lift"
     );
     within_seconds("the other instance serving model-a again", async || {

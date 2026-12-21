@@ -596,9 +596,10 @@ nothing can be charged ([`src/unpriced.rs`](src/unpriced.rs)):
 - **Refusal.** Such a report records the model in `unpriced_models`, logs an error
   (`agentgateway has no price for this model ...`), and adds to
   `companion_unpriced_model_reports_total`. From then on both checks refuse the model with 403
-  (`model_not_priced`), for every API. Every instance reads the table every second and replaces
-  what it held, so a refusal added or lifted at any instance applies at all of them within about
-  a second; `companion_unpriced_models` counts the models an instance refuses.
+  (`model_not_priced`), for every API. Every change to the table raises its data revision (see
+  [Data held in memory](#data-held-in-memory)), so a refusal added or lifted at any instance
+  applies at all of them within about a second; `companion_unpriced_models` counts the models an
+  instance refuses.
 - **Lifting a refusal.** Give the model a price in agentgateway's `modelCatalog` and write the
   file in place; agentgateway reloads it within seconds. Then lift the refusal through the admin
   interface: `POST /api/v1/unpriced-models/{model}/lift` (admin role; percent-encode the model
@@ -671,6 +672,31 @@ Plain SQL files are used rather than a migration library because the service nee
 handful of migrations, Postgres runs schema changes inside transactions, and this needs no
 dependency beyond the database client the service already uses.
 
+**Indexes on large tables are built after startup.** A plain `CREATE INDEX` on a table as large
+as `audit_log` would stop audit records from being written until it finished, and so refuse
+requests. Such an index is an index step instead (`INDEXES` in
+[`src/migrations.rs`](src/migrations.rs)), built with `CREATE INDEX CONCURRENTLY`, which lets
+writes go on, once the migrations are applied and while the service already answers checks.
+Readiness does not wait for it; until it is built, the reads that would use it are slower. One
+instance builds at a time, holding a Postgres advisory lock; an instance that finds the lock
+taken leaves the work to the one holding it. Each built index is recorded in `schema_migrations`
+like a migration, under the same rules for changed text and newer databases. A build that fails
+or is interrupted (for example by a stop) leaves an unusable index that the next start drops and
+builds again; the log says `could not build an index` with the reason. An index build on a
+large table can take hours; it waits for transactions already open on the table to finish
+first.
+
+## Data held in memory
+
+Each instance holds some data in memory so that checks never wait for the database for it: the
+models refused for having no price. The `data_revisions` table has one row per area of such
+data, with a number that every transaction changing the area raises. Every instance reads that
+table every half second (one small query) and reads an area again when its number has moved, so
+a change made through any instance applies at every instance within about a second, with no
+restart ([`src/revisions.rs`](src/revisions.rs)). If the database cannot be read, an instance
+keeps what it last read and logs `could not read the data revisions` once until reading works
+again.
+
 ## Restarting and upgrading
 
 agentgateway refuses every request whose check cannot be made. Run at least two instances behind
@@ -727,9 +753,13 @@ itself.
 
 The admin API requires `Authorization: Bearer <token>`, and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claims listed in `sign_in.admin_claims` grant a role. An **admin** can read and change settings, and a **viewer** can only read.
 
-- No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or a
-  viewer on a changing endpoint (every `POST`, `PUT`, `PATCH`, and `DELETE`): 403. Both are decided
-  before anything else in the request is read.
+- **Permissions.** Every operation needs one permission, named in the table below and in the
+  OpenAPI document (`x-permission`). The viewer role holds only `read`; the admin role holds every
+  permission (`read`, `manage_budgets`, `block_callers`, `lift_price_refusals`,
+  `review_tool_definitions`).
+- No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
+  whose role does not hold the operation's permission (a viewer on any change): 403. Both are
+  decided before anything else in the request is read.
 - Signing keys are fetched over https (TLS with rustls, checking certificates against the
   operating system's trusted ones). A `jwks_url` that is plain http is refused, because anyone
   who could change the keys on the way could sign admin tokens of their own, unless the issuer
@@ -744,32 +774,43 @@ The admin API requires `Authorization: Bearer <token>`, and the service [verifie
 
 **What admins can do.** Every path below is under `/api/v1`.
 
-| Method and path | Role | What it does |
+| Method and path | Permission | What it does |
 |---|---|---|
-| `GET /me` | viewer | Who is signed in, and with which role. |
-| `GET /overview` | viewer | How many users, teams, organizations, and budgets there are, and how many are blocked. |
-| `GET /users`, `/teams`, `/organizations` | viewer | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
-| `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | viewer | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
-| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | admin | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
-| `GET /budgets` | viewer | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. |
-| `POST /budgets` | admin | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
-| `GET /budgets/{id}` | viewer | One budget with its spending. |
-| `PATCH /budgets/{id}` | admin | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
-| `DELETE /budgets/{id}?version=1` | admin | Remove a budget and its spending. |
-| `GET /default-budgets` | viewer | The budgets every new user, team, or organization receives. |
-| `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | admin | Add, change, or remove one; records created from then on receive the defaults as they are then. |
-| `GET /requests?user=` or `?team=` | viewer | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
-| `GET /decisions?request_id=` | viewer | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
-| `GET /tool-reviews` | viewer | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
-| `GET /tool-reviews/{id}` | viewer | Returns the current definition and the last approved definition for comparison. |
-| `POST /tool-reviews/{id}/approve`, `/reject` | admin | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
-| `GET /unpriced-models` | viewer | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
-| `POST /unpriced-models/{model}/lift` | admin | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
-| `GET /changes` | viewer | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
-| `GET /export` | viewer | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
-| `POST /import` | admin | Import a budget file (see below). |
+| `GET /me` | `read` | Who is signed in, and with which role. |
+| `GET /overview` | `read` | How many users, teams, organizations, and budgets there are, and how many are blocked. |
+| `GET /users`, `/teams`, `/organizations` | `read` | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
+| `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | `read` | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
+| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Block or unblock a user or team seen before. A blocked one's next request is refused with 403. |
+| `GET /budgets` | `read` | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. |
+| `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
+| `GET /budgets/{id}` | `read` | One budget with its spending. |
+| `PATCH /budgets/{id}` | `manage_budgets` | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
+| `DELETE /budgets/{id}?version=1` | `manage_budgets` | Remove a budget and its spending. |
+| `GET /default-budgets` | `read` | The budgets every new user, team, or organization receives. |
+| `POST /default-budgets`, `PATCH` and `DELETE /default-budgets/{id}` | `manage_budgets` | Add, change, or remove one; records created from then on receive the defaults as they are then. |
+| `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
+| `GET /decisions?request_id=` | `read` | All audit decisions for one request. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
+| `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
+| `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
+| `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
+| `GET /unpriced-models` | `read` | The models refused because agentgateway has no price for them (see [Models without a price](#models-without-a-price)). |
+| `POST /unpriced-models/{model}/lift` | `lift_price_refusals` | Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves it again within about a second. |
+| `GET /changes` | `read` | The record of admin changes, newest first; filter by `admin`, `target_kind`, and `target_id`. |
+| `GET /export` | `read` | Every default budget and budget as a budget file; refused with 422 (`too_large`) beyond what one file may hold. |
+| `POST /import` | `manage_budgets` | Import a budget file (see below). |
 
 Each page counts requests. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of decisions, pass the `id` of the first decision from the oldest request as `before`. Records leave out tool arguments and results.
+
+**Changes are safe to repeat.** Every change accepts an `Idempotency-Key` header: any text the
+client chooses (1 to 255 printable ASCII characters without spaces), the same for every attempt
+at one change. The key is claimed, and the answer stored, in the change's own transaction. A
+repeat with the same key and the same request (method, path with query, and body) gets the first
+answer, from either instance, and changes nothing; one that arrives while the first is still
+running waits for it. The same key with a different request is refused with 422
+(`idempotency_key_reused`). A change that is refused (for example with 409 for a stale version)
+stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for
+24 hours (`idempotency_keys`); an expired key is deleted when its sender next makes a change
+with a key.
 
 A budget or default budget answer includes its `version`, which counts its changes.
 A change or removal must give the version it read, and is refused with 409 (with the target as it
@@ -777,7 +818,8 @@ is now) if it has changed since, so each change record says exactly what it repl
 
 **Every change is recorded.** Each change is written to `admin_changes` in the same transaction
 as the change itself, so no change is committed without its record: who made it (`issuer#user`),
-when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
+what kind of actor they are (`person` for every change through the admin API), the interface
+(`api`), the `Idempotency-Key` it was requested with, if any, when, the action (such as `budget.change`, `user.block`, or `unpriced_model.lift`), the target, and the target before and
 after the change as JSON (empty before a creation and after a removal). A request that changes
 nothing (blocking a blocked user, setting a limit to its current value) records nothing. Like the
 audit log, the table only grows: the same trigger refuses every update, truncation, and removal
@@ -791,7 +833,8 @@ it never fails the other charges of its batch; a limit change does not make char
 on every request, and the server check reads every budget of the caller on every attempt. So a
 budget or block change applies from the first check that starts after the API has answered, at
 every instance; there is no delay to wait for. Lifted refusals are held in memory and read again
-every second, so they apply at every instance within about a second. No change
+when their data revision moves (see [Data held in memory](#data-held-in-memory)), so they apply
+at every instance within about a second. No change
 needs a restart. A request already allowed
 at its gateway check is not stopped by a block (its retries and failovers continue), and a budget
 change applies from its next server check.

@@ -9,7 +9,7 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
-use companion::admin::store::{decide_tool, pending_tools};
+use companion::admin::store::{Actor, decide_tool, pending_tools};
 use companion::mcp::REFUSED;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -412,14 +412,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     let reviews = pending_tools(pool, i64::MAX, 10).await.expect("pending");
     assert_eq!(reviews.len(), 4);
     for item in reviews {
-        decide_tool(
-            pool,
-            "https://issuer#ada",
-            item["id"].as_i64().unwrap(),
-            true,
-        )
-        .await
-        .expect("approval");
+        decide(pool, item["id"].as_i64().unwrap(), true).await;
     }
 
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
@@ -717,14 +710,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(slice.docs.tool_calls().len(), count);
     let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
     assert_eq!(pending.len(), 1);
-    decide_tool(
-        pool,
-        "https://issuer#ada",
-        pending[0]["id"].as_i64().unwrap(),
-        true,
-    )
-    .await
-    .unwrap();
+    decide(pool, pending[0]["id"].as_i64().unwrap(), true).await;
     assert!(
         dave.list_tools()
             .await
@@ -740,14 +726,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     );
     let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
     assert_eq!(pending.len(), 1);
-    decide_tool(
-        pool,
-        "https://issuer#ada",
-        pending[0]["id"].as_i64().unwrap(),
-        false,
-    )
-    .await
-    .unwrap();
+    decide(pool, pending[0]["id"].as_i64().unwrap(), false).await;
     let rejected = dave.call_tool("docs_search", json!({"query":"x"})).await;
     assert_eq!(rejected.content_text(), REFUSED);
     assert_eq!(slice.docs.tool_calls().len(), count);
@@ -857,4 +836,19 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         lists_before,
         "a tool list reached a server without its check"
     );
+}
+
+/// Approves or rejects tool review `id` as the admin ada, as the admin API does.
+async fn decide(pool: &deadpool_postgres::Pool, id: i64, approve: bool) {
+    let mut client = pool.get().await.expect("connection");
+    let transaction = client.transaction().await.expect("transaction");
+    decide_tool(
+        &transaction,
+        &Actor::person("https://issuer#ada"),
+        id,
+        approve,
+    )
+    .await
+    .expect("decided");
+    transaction.commit().await.expect("committed");
 }

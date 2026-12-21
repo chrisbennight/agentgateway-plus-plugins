@@ -18,6 +18,7 @@
 //! - [`models`]: the model list, filtered by policy.
 //! - [`unpriced`]: the models refused because agentgateway has no price for them.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
+//! - [`revisions`]: how a change at one instance reaches what every instance holds in memory.
 //! - [`metrics`]: Prometheus metrics.
 //! - [`money`] and [`period`]: nano-dollar amounts and budget periods.
 //! - [`server`]: starts everything.
@@ -40,6 +41,7 @@ pub mod models;
 pub mod money;
 pub mod period;
 pub mod reconcile;
+pub mod revisions;
 pub mod server;
 pub mod unpriced;
 

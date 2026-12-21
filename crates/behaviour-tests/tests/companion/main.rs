@@ -8,6 +8,7 @@ mod budgets;
 mod callers;
 mod charging;
 mod first_slice;
+mod foundations;
 mod gateway;
 mod ledger;
 mod mcp;

@@ -7,10 +7,10 @@
 use std::time::Duration;
 
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer, mint_with_public_key_as_secret};
-use companion::admin::{API, ROUTES};
+use companion::admin::operations::Permission;
+use companion::admin::{API, OPERATIONS};
 use companion::callers::record_caller;
 use companion::check::identity::{Caller, CallerKind};
-use companion::config::AdminRole;
 use companion::ledger::{Owners, budgets_for};
 use companion::period::Zone;
 use reqwest::StatusCode;
@@ -25,7 +25,7 @@ const UNREACHABLE_ISSUER: &str = "http://127.0.0.1:1";
 /// The admin interface's settings for `issuer`: its tokens are accepted, `gateway-admin` in their
 /// `roles` grants the admin role and `gateway-viewer` the viewer role. A second issuer's keys
 /// cannot be fetched.
-fn admin_settings(issuer: &TokenIssuer) -> String {
+pub(crate) fn admin_settings(issuer: &TokenIssuer) -> String {
     let name = issuer.issuer();
     let port = issuer.port();
     format!(
@@ -172,24 +172,25 @@ impl Admin {
 
 /// Every API operation the OpenAPI document lists, with its path filled in: a user or team id
 /// that does not exist, and a budget id that does not exist.
-fn every_operation() -> Vec<(&'static str, String, AdminRole)> {
-    ROUTES
+fn every_operation() -> Vec<(&'static str, String, Permission)> {
+    OPERATIONS
         .iter()
-        .map(|(method, path, role)| {
+        .map(|operation| {
+            let (method, path) = (operation.method, operation.path);
             let id = if path.contains("budgets") || path.contains("tool-reviews") {
                 "987654"
             } else {
                 "nobody"
             };
             (
-                *method,
+                method,
                 format!(
                     "{API}{}",
                     path.replace("{id}", id)
                         .replace("{name}", id)
                         .replace("{model}", id)
                 ),
-                *role,
+                operation.permission,
             )
         })
         .collect()
@@ -214,7 +215,7 @@ async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
     let plain_token = admin.token("pat", &["researcher"]);
     let operations = every_operation();
     assert!(operations.len() >= 20, "{operations:?}");
-    for (method, path, role) in &operations {
+    for (method, path, permission) in &operations {
         let body = body_for(method);
         let (status, answer, headers) = admin.send(method, path, None, body.clone()).await;
         assert_eq!(
@@ -237,14 +238,12 @@ async fn every_endpoint_needs_a_valid_token_with_the_role_it_names() {
         let (status, answer, _) = admin
             .send(method, path, Some(&viewer_token), body.clone())
             .await;
-        match role {
-            AdminRole::Admin => {
-                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
-            }
-            AdminRole::Viewer => assert!(
+        match permission {
+            Permission::Read => assert!(
                 ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
                 "the viewer may {method} {path}: {status} {answer}"
             ),
+            _ => assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}"),
         }
         let (status, answer, _) = admin.send(method, path, Some(&admin_token), body).await;
         assert!(

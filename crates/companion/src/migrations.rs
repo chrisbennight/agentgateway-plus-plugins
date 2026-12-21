@@ -20,6 +20,25 @@
 //! This is done with plain SQL files rather than a migration library: the service needs only a
 //! handful of migrations, Postgres makes them transactional, and this keeps the dependencies to
 //! the database client the service already uses.
+//!
+//! # Indexes built without blocking
+//!
+//! A plain `CREATE INDEX` on a large table such as `audit_log` locks out writes until it ends,
+//! which inside the startup transaction would hold up every audit record and so refuse requests.
+//! Such an index is an [`IndexStep`] instead, listed in [`INDEXES`]. Its version comes from the
+//! same numbering as the migrations and it is recorded in `schema_migrations` the same way, so the
+//! checks above (changed text, newer database) cover it too. Index steps run after startup, while
+//! the service already answers checks, with `CREATE INDEX CONCURRENTLY`, which lets writes go on
+//! while it builds (see [`build_indexes`]):
+//!
+//! - Only one instance builds at a time: it holds a session advisory lock while it builds. An
+//!   instance that finds the lock taken leaves the work to its holder. The lock is only tried,
+//!   never waited for, because a statement waiting for it would itself hold up the build.
+//! - A build that failed or was interrupted (for example by a stop) leaves an invalid index of
+//!   the same name, which Postgres keeps but never uses. The next build drops it and starts again;
+//!   an index step is retried at every start until it is recorded.
+//! - Readiness does not wait for index steps; until an index is built, the reads that would use
+//!   it are slower.
 
 use sha2::{Digest, Sha256};
 use tokio_postgres::GenericClient;
@@ -117,11 +136,46 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "unpriced_model_lifts",
         sql: include_str!("migrations/0017_unpriced_model_lifts.sql"),
     },
+    Migration {
+        version: 18,
+        name: "foundations",
+        sql: include_str!("migrations/0018_foundations.sql"),
+    },
 ];
+
+/// An index built after startup without blocking writes (see the module documentation).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexStep {
+    /// From the same numbering as [`MIGRATIONS`], and different from every migration's.
+    pub version: i32,
+    /// The index's name: lowercase letters, digits and underscores.
+    pub name: &'static str,
+    /// What follows `ON` in `CREATE INDEX`: the table and the indexed columns, such as
+    /// `"audit_log (recorded_at)"`, with an optional `WHERE` clause.
+    pub on: &'static str,
+}
+
+impl IndexStep {
+    /// The one statement that builds the index. `IF NOT EXISTS` makes it safe to repeat when an
+    /// instance stopped after building the index but before recording it.
+    pub fn sql(&self) -> String {
+        format!(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}",
+            self.name, self.on
+        )
+    }
+}
+
+/// Every index built after startup, in the order they are built. Append new ones; never edit or
+/// remove one that has been released.
+pub const INDEXES: &[IndexStep] = &[];
 
 /// The key of the advisory lock held while migrating: any fixed number, unique to this purpose
 /// within the database. It spells "agwplus1" in ASCII.
 pub const MIGRATION_LOCK: i64 = 0x6167_7770_6c75_7331;
+
+/// The key of the session advisory lock held while building indexes: "agwplus2" in ASCII.
+pub const INDEX_LOCK: i64 = 0x6167_7770_6c75_7332;
 
 /// What [`apply`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,12 +187,23 @@ pub struct Applied {
 }
 
 /// Applies every pending migration in `migrations` in one transaction (see the module
-/// documentation for the rules).
+/// documentation for the rules). The service's own [`INDEXES`] count as known versions.
 pub async fn apply(
     client: &mut tokio_postgres::Client,
     migrations: &[Migration],
 ) -> Result<Applied, Error> {
+    apply_with_indexes(client, migrations, INDEXES).await
+}
+
+/// Like [`apply`], with `indexes` as the index steps whose versions the database may hold. Index
+/// steps already recorded are checked for changed text like migrations; none is built here.
+pub async fn apply_with_indexes(
+    client: &mut tokio_postgres::Client,
+    migrations: &[Migration],
+    indexes: &[IndexStep],
+) -> Result<Applied, Error> {
     check_order(migrations)?;
+    check_indexes(migrations, indexes)?;
     let transaction = client.transaction().await?;
     // Read committed, whatever the database's default: each statement then sees what other
     // instances committed before it began, so after waiting for the lock this instance sees
@@ -161,10 +226,13 @@ pub async fn apply(
         )
         .await?;
     let recorded = recorded_migrations(&transaction).await?;
-    if let Some((version, _)) = recorded
-        .iter()
-        .find(|(version, _)| !migrations.iter().any(|known| known.version == *version))
-    {
+    for step in indexes {
+        check_recorded_index(&recorded, step)?;
+    }
+    if let Some((version, _)) = recorded.iter().find(|(version, _)| {
+        !migrations.iter().any(|known| known.version == *version)
+            && !indexes.iter().any(|known| known.version == *version)
+    }) {
         return Err(format!(
             "the database has migration {version}, which this version of the service does not \
              know; it was written by a newer version"
@@ -214,6 +282,151 @@ pub async fn apply(
     }
     transaction.commit().await?;
     Ok(outcome)
+}
+
+/// What [`build_indexes`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Built {
+    /// Versions of the index steps built now.
+    pub built: Vec<i32>,
+    /// Whether another instance held the index lock, so this one built nothing.
+    pub left_to_another_instance: bool,
+}
+
+/// Builds every index step in `indexes` that is not recorded yet, one at a time, holding
+/// [`INDEX_LOCK`] (see the module documentation). `client` must be a connection of its own,
+/// outside any transaction, without a statement time limit; it holds the lock until it is
+/// released here or the connection closes. Call it after [`apply`] has succeeded.
+pub async fn build_indexes(
+    client: &tokio_postgres::Client,
+    indexes: &[IndexStep],
+) -> Result<Built, Error> {
+    check_indexes(&[], indexes)?;
+    if indexes.is_empty() {
+        return Ok(Built::default());
+    }
+    let locked: bool = client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&INDEX_LOCK])
+        .await?
+        .try_get(0)?;
+    if !locked {
+        return Ok(Built {
+            built: Vec::new(),
+            left_to_another_instance: true,
+        });
+    }
+    let outcome = build_pending(client, indexes).await;
+    // A failed unlock leaves the lock to end with the connection, which the caller closes.
+    let _ = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&INDEX_LOCK])
+        .await;
+    outcome
+}
+
+async fn build_pending(
+    client: &tokio_postgres::Client,
+    indexes: &[IndexStep],
+) -> Result<Built, Error> {
+    let mut outcome = Built::default();
+    for step in indexes {
+        // Read again for each step: another instance may have built some before this one took
+        // the lock.
+        let recorded = recorded_migrations(client).await?;
+        if check_recorded_index(&recorded, step)? {
+            continue;
+        }
+        let invalid: bool = client
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                     WHERE c.relname = $1 AND pg_table_is_visible(c.oid) AND NOT i.indisvalid
+                 )",
+                &[&step.name],
+            )
+            .await?
+            .try_get(0)?;
+        if invalid {
+            tracing::info!(
+                index = step.name,
+                "dropping an index an earlier build left unfinished, to build it again"
+            );
+            // The name is fixed text from the code, checked to be a plain identifier.
+            client
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {}", step.name))
+                .await?;
+        }
+        tracing::info!(
+            index = step.name,
+            "building an index without blocking writes"
+        );
+        client.batch_execute(&step.sql()).await.map_err(|error| {
+            format!(
+                "index step {} ({}) failed: {}",
+                step.version,
+                step.name,
+                crate::db::describe(&error)
+            )
+        })?;
+        client
+            .execute(
+                "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)",
+                &[&step.version, &step.name, &checksum(&step.sql())],
+            )
+            .await?;
+        outcome.built.push(step.version);
+    }
+    Ok(outcome)
+}
+
+/// Whether `step` is recorded; an error if it is recorded with other text.
+fn check_recorded_index(recorded: &[(i32, String)], step: &IndexStep) -> Result<bool, Error> {
+    match recorded
+        .iter()
+        .find(|(version, _)| *version == step.version)
+    {
+        None => Ok(false),
+        Some((_, recorded_checksum)) if *recorded_checksum == checksum(&step.sql()) => Ok(true),
+        Some(_) => Err(format!(
+            "index step {} ({}) differs from the one applied to the database; released index \
+             steps must not change",
+            step.version, step.name
+        )
+        .into()),
+    }
+}
+
+/// Index steps have increasing versions that no migration uses, and plain names.
+fn check_indexes(migrations: &[Migration], indexes: &[IndexStep]) -> Result<(), Error> {
+    let mut previous = 0;
+    for step in indexes {
+        if step.version <= previous
+            || migrations
+                .iter()
+                .any(|migration| migration.version == step.version)
+        {
+            return Err(format!(
+                "index step versions must be positive, increasing, and unused by migrations; \
+                 {} is not",
+                step.version
+            )
+            .into());
+        }
+        previous = step.version;
+        if step.name.is_empty()
+            || !step
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(format!(
+                "index step {} must name its index with lowercase letters, digits and \
+                 underscores",
+                step.version
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 async fn recorded_migrations(client: &impl GenericClient) -> Result<Vec<(i32, String)>, Error> {
@@ -271,6 +484,30 @@ mod tests {
         assert!(check_order(&[migration(2), migration(1)]).is_err());
         assert!(check_order(&[migration(0)]).is_err());
         assert!(check_order(&[migration(1), migration(3)]).is_ok());
+    }
+
+    #[test]
+    fn index_steps_need_unused_increasing_versions_and_plain_names() {
+        check_indexes(MIGRATIONS, INDEXES).expect("the built-in index steps are valid");
+        let step = |version, name| IndexStep {
+            version,
+            name,
+            on: "t (c)",
+        };
+        let migration = Migration {
+            version: 1,
+            name: "test",
+            sql: "",
+        };
+        assert!(check_indexes(&[migration], &[step(2, "t_by_c")]).is_ok());
+        assert!(check_indexes(&[migration], &[step(1, "t_by_c")]).is_err());
+        assert!(check_indexes(&[], &[step(3, "a"), step(2, "b")]).is_err());
+        assert!(check_indexes(&[], &[step(2, "T; DROP")]).is_err());
+        assert!(check_indexes(&[], &[step(2, "")]).is_err());
+        assert_eq!(
+            step(2, "t_by_c").sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS t_by_c ON t (c)"
+        );
     }
 
     #[test]

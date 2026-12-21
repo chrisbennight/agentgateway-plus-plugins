@@ -3,13 +3,14 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant the role named in `x-required-role` (see `sign_in.admin_claims`): reading needs viewer or admin, every change needs admin. Every change is recorded with who made it, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals apply at every instance within about a second. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, and models refused for having no price, of the companion service. Every operation needs an OAuth access token whose claims grant a role (see `sign_in.admin_claims`) holding the permission named in `x-permission`: the viewer role holds only `read`, and the admin role holds every permission. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; lifted refusals apply at every instance within about a second. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
       "get": {
         "summary": "Who is signed in, and with which role",
-        "x-required-role": "viewer",
+        "operationId": "show_me",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -44,7 +45,8 @@
     "/api/v1/overview": {
       "get": {
         "summary": "Counts of records and budgets",
-        "x-required-role": "viewer",
+        "operationId": "show_overview",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -79,7 +81,8 @@
     "/api/v1/users": {
       "get": {
         "summary": "List users",
-        "x-required-role": "viewer",
+        "operationId": "list_users",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -168,7 +171,8 @@
       ],
       "get": {
         "summary": "One user, with its budgets and their spending",
-        "x-required-role": "viewer",
+        "operationId": "show_user",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -217,7 +221,8 @@
       ],
       "post": {
         "summary": "Block a user: its next request is refused with 403",
-        "x-required-role": "admin",
+        "operationId": "block_user",
+        "x-permission": "block_callers",
         "security": [
           {
             "bearer": []
@@ -265,8 +270,16 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/users/{id}/unblock": {
@@ -283,7 +296,8 @@
       ],
       "post": {
         "summary": "Unblock a user: its next request is allowed again",
-        "x-required-role": "admin",
+        "operationId": "unblock_user",
+        "x-permission": "block_callers",
         "security": [
           {
             "bearer": []
@@ -331,14 +345,23 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/teams": {
       "get": {
         "summary": "List teams",
-        "x-required-role": "viewer",
+        "operationId": "list_teams",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -427,7 +450,8 @@
       ],
       "get": {
         "summary": "One team, with its budgets and their spending",
-        "x-required-role": "viewer",
+        "operationId": "show_team",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -476,7 +500,8 @@
       ],
       "post": {
         "summary": "Block a team: its next request is refused with 403",
-        "x-required-role": "admin",
+        "operationId": "block_team",
+        "x-permission": "block_callers",
         "security": [
           {
             "bearer": []
@@ -524,8 +549,16 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/teams/{id}/unblock": {
@@ -542,7 +575,8 @@
       ],
       "post": {
         "summary": "Unblock a team: its next request is allowed again",
-        "x-required-role": "admin",
+        "operationId": "unblock_team",
+        "x-permission": "block_callers",
         "security": [
           {
             "bearer": []
@@ -590,14 +624,23 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/organizations": {
       "get": {
         "summary": "List organizations",
-        "x-required-role": "viewer",
+        "operationId": "list_organizations",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -686,7 +729,8 @@
       ],
       "get": {
         "summary": "One organization, with its budgets and their spending",
-        "x-required-role": "viewer",
+        "operationId": "show_organization",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -724,7 +768,8 @@
     "/api/v1/budgets": {
       "get": {
         "summary": "List budgets with their spending in the current period",
-        "x-required-role": "viewer",
+        "operationId": "list_budgets",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -813,7 +858,8 @@
       },
       "post": {
         "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead",
-        "x-required-role": "admin",
+        "operationId": "create_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -844,6 +890,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "requestBody": {
@@ -855,7 +904,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/budgets/{id}": {
@@ -872,7 +926,8 @@
       ],
       "get": {
         "summary": "One budget with its spending",
-        "x-required-role": "viewer",
+        "operationId": "show_budget",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -908,7 +963,8 @@
       },
       "patch": {
         "summary": "Change a budget's limit, if it is still at the version read",
-        "x-required-role": "admin",
+        "operationId": "change_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -942,6 +998,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "requestBody": {
@@ -953,11 +1012,17 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       },
       "delete": {
         "summary": "Remove a budget and its spending, if it is still at the version read",
-        "x-required-role": "admin",
+        "operationId": "remove_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -984,6 +1049,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "parameters": [
@@ -995,6 +1063,9 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ]
       }
@@ -1002,7 +1073,8 @@
     "/api/v1/default-budgets": {
       "get": {
         "summary": "The budgets every new user, team, or organization receives",
-        "x-required-role": "viewer",
+        "operationId": "list_default_budgets",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1043,7 +1115,8 @@
       },
       "post": {
         "summary": "Add a default budget; records created from now on receive it",
-        "x-required-role": "admin",
+        "operationId": "create_default_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -1074,6 +1147,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "requestBody": {
@@ -1085,7 +1161,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/default-budgets/{id}": {
@@ -1102,7 +1183,8 @@
       ],
       "patch": {
         "summary": "Change a default budget's limit, if it is still at the version read; budgets already given keep theirs",
-        "x-required-role": "admin",
+        "operationId": "change_default_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -1136,6 +1218,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "requestBody": {
@@ -1147,11 +1232,17 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       },
       "delete": {
         "summary": "Remove a default budget, if it is still at the version read; budgets already given stay",
-        "x-required-role": "admin",
+        "operationId": "remove_default_budget",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -1178,6 +1269,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "parameters": [
@@ -1189,6 +1283,9 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ]
       }
@@ -1196,7 +1293,8 @@
     "/api/v1/requests": {
       "get": {
         "summary": "A caller's latest requests, newest first, with their decisions and cost",
-        "x-required-role": "viewer",
+        "operationId": "list_requests",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1283,7 +1381,8 @@
     "/api/v1/decisions": {
       "get": {
         "summary": "Look up audit log decisions by request id, or a caller's latest requests' decisions",
-        "x-required-role": "viewer",
+        "operationId": "list_decisions",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1373,91 +1472,236 @@
     "/api/v1/tool-reviews": {
       "get": {
         "summary": "List pending tool reviews, newest first",
-        "x-required-role": "viewer",
-        "security": [{ "bearer": [] }],
+        "operationId": "list_tool_reviews",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "parameters": [
-          { "name": "before", "in": "query", "schema": { "type": "integer" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
-            "content": { "application/json": { "schema": {"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/components/schemas/ToolReview"}},"next_before":{"type":["integer","null"]}}} } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ToolReview"
+                      }
+                    },
+                    "next_before": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           },
-          "400": { "$ref": "#/components/responses/Invalid" },
-          "401": { "$ref": "#/components/responses/Unauthenticated" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "503": { "$ref": "#/components/responses/Unavailable" }
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
         }
       }
     },
     "/api/v1/tool-reviews/{id}": {
       "get": {
         "summary": "Compare the current tool definition with the last approved version",
-        "x-required-role": "viewer",
-        "security": [{ "bearer": [] }],
+        "operationId": "show_tool_review",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
-            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolReview"
+                }
+              }
+            }
           },
-          "400": { "$ref": "#/components/responses/Invalid" },
-          "401": { "$ref": "#/components/responses/Unauthenticated" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Unavailable" }
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
         }
       }
     },
     "/api/v1/tool-reviews/{id}/approve": {
       "post": {
         "summary": "Approve this pending tool definition",
-        "x-required-role": "admin",
-        "security": [{ "bearer": [] }],
+        "operationId": "approve_tool_review",
+        "x-permission": "review_tool_definitions",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
         ],
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
-            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolReview"
+                }
+              }
+            }
           },
-          "400": { "$ref": "#/components/responses/Invalid" },
-          "401": { "$ref": "#/components/responses/Unauthenticated" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "503": { "$ref": "#/components/responses/Unavailable" }
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
         }
       }
     },
     "/api/v1/tool-reviews/{id}/reject": {
       "post": {
         "summary": "Reject this pending tool definition",
-        "x-required-role": "admin",
-        "security": [{ "bearer": [] }],
+        "operationId": "reject_tool_review",
+        "x-permission": "review_tool_definitions",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
         ],
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
-            "content": { "application/json": { "schema": {"$ref":"#/components/schemas/ToolReview"} } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolReview"
+                }
+              }
+            }
           },
-          "400": { "$ref": "#/components/responses/Invalid" },
-          "401": { "$ref": "#/components/responses/Unauthenticated" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "503": { "$ref": "#/components/responses/Unavailable" }
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
         }
       }
     },
     "/api/v1/unpriced-models": {
       "get": {
         "summary": "Every model refused because a cost report showed agentgateway has no price for it",
-        "x-required-role": "viewer",
+        "operationId": "list_unpriced_models",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1511,7 +1755,8 @@
       ],
       "post": {
         "summary": "Lift a model's refusal once agentgateway's configuration gives it a price. Every instance serves the model again within about a second. A report of a request answered before the price was added may refuse it again; lift it again then.",
-        "x-required-role": "admin",
+        "operationId": "lift_unpriced_model",
+        "x-permission": "lift_price_refusals",
         "security": [
           {
             "bearer": []
@@ -1551,14 +1796,26 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/changes": {
       "get": {
         "summary": "The record of admin changes, newest first",
-        "x-required-role": "viewer",
+        "operationId": "list_changes",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1662,7 +1919,8 @@
     "/api/v1/export": {
       "get": {
         "summary": "Every default budget and budget as a budget file; refused with 422 when there are more than one file may hold (10,000 entries or 16 MiB), so every export can be imported again",
-        "x-required-role": "viewer",
+        "operationId": "export_budgets",
+        "x-permission": "read",
         "security": [
           {
             "bearer": []
@@ -1707,7 +1965,8 @@
     "/api/v1/import": {
       "post": {
         "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists",
-        "x-required-role": "admin",
+        "operationId": "import_budgets",
+        "x-permission": "manage_budgets",
         "security": [
           {
             "bearer": []
@@ -1735,6 +1994,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "requestBody": {
@@ -1746,7 +2008,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     }
   },
@@ -1802,7 +2069,8 @@
                   "not_found",
                   "conflict",
                   "invalid",
-                  "too_large"
+                  "too_large",
+                  "idempotency_key_reused"
                 ]
               },
               "message": {
@@ -2143,20 +2411,73 @@
           },
           "after": {
             "description": "The target after the change; null for a removal."
+          },
+          "actor_kind": {
+            "enum": [
+              "person",
+              "agent",
+              "source",
+              "settings"
+            ],
+            "description": "What kind of actor made the change. Changes through the admin API are made by a person."
+          },
+          "interface": {
+            "enum": [
+              "dashboard",
+              "api",
+              "mcp",
+              "source_job",
+              "settings"
+            ],
+            "description": "Through which interface the change was made."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `Idempotency-Key` the change was requested with, if any."
           }
         }
       },
       "ToolReview": {
         "type": "object",
-        "required": ["id", "server", "tool", "fingerprint", "state"],
+        "required": [
+          "id",
+          "server",
+          "tool",
+          "fingerprint",
+          "state"
+        ],
         "properties": {
-          "id": { "type": "integer" },
-          "server": { "type": "string" },
-          "tool": { "type": "string" },
-          "fingerprint": { "type": "string" },
-          "state": { "enum": ["pending", "approved", "rejected"] },
-          "definition": { "type": "object" },
-          "last_approved": { "type": ["object", "null"] }
+          "id": {
+            "type": "integer"
+          },
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          "definition": {
+            "type": "object"
+          },
+          "last_approved": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
         }
       },
       "Decision": {
@@ -2169,11 +2490,20 @@
           "request_id": {},
           "point": {
             "description": "The check that made the decision. `mcp` evaluates a request, and `mcp_list` records whether a tool stayed in a filtered list or why filtering failed.",
-            "enum": ["gateway", "server", "list", "mcp", "mcp_list"]
+            "enum": [
+              "gateway",
+              "server",
+              "list",
+              "mcp",
+              "mcp_list"
+            ]
           },
           "server": {},
           "tool": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "The MCP tool name when recorded. Tool arguments and results are left out."
           },
           "caller_kind": {},
@@ -2201,22 +2531,37 @@
             "type": "integer"
           },
           "request_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at": {
             "type": "string"
           },
           "model": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "user": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "team": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "organization": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "outcome": {
             "enum": [
@@ -2226,7 +2571,10 @@
             "description": "A gateway refusal or a final status other than 200 marks the request as refused. Hiding a tool or model still leaves a successful list allowed."
           },
           "gateway": {
-            "type": ["object", "null"],
+            "type": [
+              "object",
+              "null"
+            ],
             "description": "The gateway check for a model request. MCP requests do not have a gateway check and return null here."
           },
           "cost": {
@@ -2237,17 +2585,53 @@
             "description": "Dollars charged; null until the cost report is charged."
           },
           "last_decision": {
-            "type": ["object", "null"],
+            "type": [
+              "object",
+              "null"
+            ],
             "description": "The last server or model list decision, or null when neither was recorded. For MCP, this shows the hook decision or the last tool list decision. Check the request under `/decisions` to see all tools.",
             "properties": {
-              "point": { "enum": ["server", "list", "mcp", "mcp_list"] },
-              "allowed": { "type": "boolean" },
-              "status": { "type": "integer" },
-              "reason": { "type": "string" },
-              "server": { "type": ["string", "null"] },
-              "tool": { "type": ["string", "null"] },
-              "action": { "type": ["string", "null"] },
-              "policy_version": { "type": ["string", "null"] }
+              "point": {
+                "enum": [
+                  "server",
+                  "list",
+                  "mcp",
+                  "mcp_list"
+                ]
+              },
+              "allowed": {
+                "type": "boolean"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "server": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tool": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "action": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "policy_version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           }
         }
@@ -2275,7 +2659,7 @@
         }
       },
       "Forbidden": {
-        "description": "The token does not grant the role this needs.",
+        "description": "The token's role does not hold the permission this needs.",
         "content": {
           "application/json": {
             "schema": {
@@ -2312,6 +2696,30 @@
               "$ref": "#/components/schemas/Error"
             }
           }
+        }
+      },
+      "IdempotencyKeyReused": {
+        "description": "The `Idempotency-Key` was used for a different request (`idempotency_key_reused`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Makes the change safe to repeat: any text you choose (1 to 255 printable ASCII characters without spaces), the same for every attempt at one change. A repeat with the same key and the same request (method, path with query, and body) gets the first answer and changes nothing, from either instance; the same key with a different request is refused with 422 `idempotency_key_reused`. A refused change stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for 24 hours.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[!-~]+$"
         }
       }
     }

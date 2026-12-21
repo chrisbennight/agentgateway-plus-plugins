@@ -40,6 +40,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
+use super::operations::Permission;
 use crate::check::identity::{AdminAccess, Api, MAX_IDENTITY_BYTES, SignInRule};
 use crate::config::{AdminIssuer, AdminRole, Config};
 
@@ -178,11 +179,11 @@ impl Verifier {
         })
     }
 
-    /// The admin an `Authorization` header value signs in, if they hold at least `needed`.
+    /// The admin an `Authorization` header value signs in, if their role holds `needed`.
     pub async fn admin(
         &self,
         authorization: Option<&str>,
-        needed: AdminRole,
+        needed: Permission,
     ) -> Result<Admin, Refused> {
         let token = authorization
             .and_then(|value| {
@@ -198,7 +199,7 @@ impl Verifier {
         }
         let (claims, admin) = self.verify(token).await?;
         let role = self.access.role_of(&claims).ok_or(Refused::Forbidden)?;
-        if role < needed {
+        if !role.permits(needed) {
             return Err(Refused::Forbidden);
         }
         Ok(Admin { id: admin, role })
