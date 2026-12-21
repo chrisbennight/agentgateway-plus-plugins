@@ -349,7 +349,7 @@ async fn custom_price_replaces_the_built_in_price() {
         "the built-in cost {built_in_cost} equals the overlay's, so the test proves nothing"
     );
 
-    // The OTLP export and the cost counter the ledger is reconciled against agree.
+    // The OTLP export and the cost counter agree.
     for (gateway, otlp, cost, what) in [
         (&built_in, &built_in_otlp, built_in_cost, "built-in"),
         (&overridden, &overridden_otlp, overlay_cost, "overlay"),

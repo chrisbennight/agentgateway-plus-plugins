@@ -91,7 +91,7 @@ Checked in December 2026:
 | Dollar budgets per user, team and organization | [Per API key only](https://agentgateway.dev/docs/standalone/latest/documentation/llm/cost-controls/budget-limits/) | Yes, paid | Users and teams | Yes |
 | Sign-in with your identity provider's tokens | Yes | Yes | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/jwt_auth_reference) | Yes |
 | Policy decisions recorded in an audit log | Outside service; access logs only | Built-in OPA, paid | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/audit_logs) | Cedar, every decision |
-| KServe v2 `/infer` with sign-in, policy and budget checks | — | — | — | Yes (not yet charged) |
+| KServe v2 `/infer` with sign-in, policy and budget checks | — | — | — | Yes, charged per call |
 | MCP tool control | [Rules per tool](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/) | Yes | Per key, team and organization | Cedar per call, logged; changed tools wait for review |
 | Runs on | Kubernetes or standalone | Kubernetes or standalone | Anywhere | Docker Compose |
 

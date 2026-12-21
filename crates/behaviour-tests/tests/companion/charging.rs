@@ -511,6 +511,7 @@ async fn the_receiver_accepts_gzip_and_asks_for_a_retry_when_charging_fails() {
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
         prices: Arc::new(PriceCatalog::default()),
+        health: None,
     };
     let status = receiver
         .export(tonic::Request::new(export(vec![record(Some(&id(1)))])))
@@ -729,7 +730,7 @@ fn checks_with(index: u32, model: &str, action: &str, server: bool, gateway: &st
 }
 
 /// `record` with an attribute `key` holding `value`.
-fn with(mut record: LogRecord, key: &str, value: any_value::Value) -> LogRecord {
+pub(crate) fn with(mut record: LogRecord, key: &str, value: any_value::Value) -> LogRecord {
     record.attributes.push(KeyValue {
         key: key.to_owned(),
         value: Some(AnyValue { value: Some(value) }),
@@ -740,7 +741,7 @@ fn with(mut record: LogRecord, key: &str, value: any_value::Value) -> LogRecord 
 
 /// A record of request `index` that answered with `status` and reports `counts`, each a usage
 /// attribute and a whole number.
-fn reported(index: u32, status: i64, counts: &[(&str, i64)]) -> LogRecord {
+pub(crate) fn reported(index: u32, status: i64, counts: &[(&str, i64)]) -> LogRecord {
     let mut record = with(
         record(Some(&id(index))),
         STATUS_ATTRIBUTE,
@@ -864,6 +865,7 @@ async fn every_rate_kind_and_tier_is_charged_from_the_counts_and_the_rest_is_unp
         metrics: Arc::new(Metrics::default()),
         zone: Zone::utc(),
         prices: Arc::new(PriceCatalog::default()),
+        health: None,
     };
     let text = |value: &str| any_value::Value::StringValue(value.to_owned());
     let records = vec![

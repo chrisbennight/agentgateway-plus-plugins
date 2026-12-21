@@ -95,12 +95,13 @@ length = "6h"                 # custom only: such as "6h", "90m", or "1h 30m"
 start = "2026-01-01T06:00:00" # custom only: when one period starts, local time in time_zone
 limit = "2.00"
 
-[reconciliation]              # optional, and best left unset for now; see "Reconciliation" below
+[reconciliation]              # optional: find lost or twice-recorded usage reports; see "Reconciliation" below
 gateways = ["http://agentgateway:15020/metrics"]   # every agentgateway instance's metrics
 interval_seconds = 15         # optional: how often to compare
 settle_seconds = 60           # optional: how long a report may take; also how long a difference must last
 horizon_seconds = 86400       # optional: how far back the comparison adds up; at least 2 × settle + 2 intervals
-tolerance = "0.01"            # optional: dollars of disagreement that raise no alert
+tolerance_reports = 0         # optional: reports of disagreement that raise no alert
+tolerance_tokens = 0          # optional: tokens of disagreement, per token count, that raise no alert
 
 [price_sources.openrouter]    # optional; none by default; see "Trusted price sources" below
 kind = "openrouter"           # OpenRouter's model listing, for routes whose upstream provider is openrouter
@@ -658,8 +659,12 @@ through the [admin API](#the-admin-interface).
   image, `requests` per request, `characters` per character, `audio_seconds` per second and
   `web_searches` per search. A new kind is a row in `rate_kinds`, not a schema change. Rates are
   exact decimals written as strings (`"3.00"`); zero means free. A rate may be narrowed to a
-  condition: `{"service_tier": "priority"}`, `{"min_input_tokens": 272000}`, or both; `{}` (the
-  default) applies to every request.
+  condition: `{"service_tier": "priority"}`, `{"min_input_tokens": 272000}`, and for image
+  generation `{"image_size": "1024x1024"}` and `{"image_quality": "hd"}` (the size and quality the
+  request asked for, as it wrote them, `auto` when it gave none), or any of these together; `{}`
+  (the default) applies to every request. Of the rates that match a request, the one with the
+  most conditions applies, then the one with the highest input token threshold. Remaining ties
+  favor a matching image size, then a matching image quality.
 - **Versions.** Each save is a new, complete version with an effective time; versions are never
   changed or removed (triggers refuse it, even with SQL), and a route with versions cannot be
   removed. A route's price at a moment is its version with the latest effective time at or before
@@ -820,37 +825,46 @@ request: the check never refuses a model for a missing price.
 - The model's reads show a completeness warning for a route without a price or without a rate
   its expected usage needs (see [The price catalog](#the-price-catalog)), so it can be priced
   before it is used.
+- `GET /api/v1/unpriced-usage` (and the MCP tool `list_unpriced_usage`) lists it newest first,
+  with its reason, route and model, filtered by `reason`, `model`, `route_id` or `usage_kind`,
+  one page at a time: pass a page's `next_cursor` as `cursor` for the next.
 
 agentgateway's own model catalog (`config.modelCatalog` in its configuration) is not read by the
 companion service and does not change what is charged.
 
 ### Reconciliation
 
-**Leave `[reconciliation]` unset.** It compares agentgateway's cost counter with charges made
-from agentgateway's reported cost (`charges.price_source = 'cost_report'`), and charges are now
-computed from usage counts instead, so it would report every new charge as a shortfall. Until it
-compares usage counts, it describes only deployments that still set it:
+The reconciliation ([`src/reconcile.rs`](src/reconcile.rs)) compares the usage counts the
+companion recorded with agentgateway's own request and token counters, to find usage reports that
+were lost on the way or recorded twice. agentgateway observes every finished request's token
+counts in its histogram `agentgateway_gen_ai_client_token_usage`, one series per token type
+(`input`, `output`, `input_cache_read`, `input_cache_write`), read from the metrics port (15020)
+of every gateway in `[reconciliation] gateways`. Each charge records the token counts its report
+gave (`charges.reported_*`). For the same requests, the histogram's sum of each token type equals
+the recorded sum, and the number of successful model calls matches the number of
+charges with a request count. For this comparison, give model routes names starting with
+`group-` as in the example and reserve that prefix for model routes. A route may also use the exact name of a group with approved models. The companion reads
+`agentgateway_requests_total` for POST requests with a 2xx status on those routes, including
+calls with no token counts, such as speech and KServe inference. Dollars are not compared: the companion prices usage itself, and agentgateway's cost
+figure is neither read nor compared. The OpenTelemetry Collector's disk-backed queue, which keeps
+records through a collector or companion restart and retries them until the companion service
+accepts them, is what guards against losses in the first place; the reconciliation shows whether
+it worked.
 
-The reconciliation ([`src/reconcile.rs`](src/reconcile.rs)) compares the ledger with
-agentgateway's own cost counter, `agentgateway_gen_ai_client_cost_usd_total`, read from the
-metrics port (15020) of every gateway in `[reconciliation] gateways`. Both sides are dated by
-completion: the counter grows when a request finishes, and a charge is recorded
-(`charges.charged_at`) when its report arrives a moment later. Every charge is a cost
-agentgateway reported, so with one price source the two disagree only when reports are lost on
-the way or charged twice: that is what the comparison detects. Older charges made from the removed
-price list (`charges.price_source = 'price_list'`) are left out. The OpenTelemetry Collector's
-disk-backed queue, which keeps records through a collector or companion restart and retries them
-until the companion service accepts them, is what guards against losses in the first place.
+Both sides are dated by completion: the histogram grows when a request finishes, and a charge is
+recorded (`charges.charged_at`) when its report arrives a moment later.
 
-- Every `interval_seconds` it reads every gateway's counter series and records the interval since
-  the last reading with how much the counters grew in it (a reading that fails makes the next
-  interval cover the gap).
+- Every `interval_seconds` it reads every gateway's series and records the interval since the
+  last reading with how much each counter grew in it (a reading that fails makes the next interval
+  cover the gap).
 - Each round compares the intervals that ended at least `settle_seconds` ago and within the last
-  `horizon_seconds`: what the counters grew by in them minus what the ledger recorded in them.
-  Positive is a **shortfall** (reports lost or late); negative an **excess** (the ledger charged
-  more than agentgateway counted, such as one report charged twice).
+  `horizon_seconds`, counter by counter (`reports`, `input_tokens`, `output_tokens`,
+  `cache_read_tokens`, `cache_write_tokens`): what the counters grew by in them minus what the
+  ledger recorded in them. Positive is a **shortfall** (reports lost or late); negative an
+  **excess** (the companion recorded more than agentgateway counted, such as one report's usage
+  recorded twice). A report delivered twice is charged once, so it raises nothing.
 - Differences add up over the whole horizon, so many small losses raise the alert once together
-  they pass `tolerance`, newer traffic charged correctly does not hide older losses, and nothing
+  they pass the tolerance, newer traffic recorded correctly does not hide older losses, and nothing
   is forgotten until it is older than the horizon. `horizon_seconds` must be at least twice
   `settle_seconds` plus two intervals (the settings are refused otherwise): a loss is compared
   once its interval is `settle_seconds` old and must then last `settle_seconds` more to raise the
@@ -859,24 +873,51 @@ until the companion service accepts them, is what guards against losses in the f
 - Each round reads the counters first and only then takes the time that ends the interval, so a
   request the counters include finished before that boundary, and its charge is never dated
   before the interval its count is in.
-- The alert is raised once the difference has stayed beyond the tolerance for `settle_seconds`,
-  and cleared when it is back within it; an error is logged when it is raised and an info line
-  when it clears.
-- **Gateway restarts.** agentgateway 1.8.1 exposes no process start time. A counter series that
-  went down or disappeared marks a restart, after which what the old process counted since the
-  last reading is unknown. Such an interval is left out on both sides (its counter growth and the
-  charges recorded in it), logged, and counted in
+- The alert is raised once a difference has stayed beyond its tolerance (`tolerance_reports` for
+  the report count, `tolerance_tokens` for each token count, both 0 by default) for
+  `settle_seconds`, and cleared when every difference is back within it; an error is logged when
+  it is raised and an info line when it clears.
+- **Gateway restarts.** agentgateway 1.8.1 exposes no process start time. A series that went down
+  or disappeared marks a restart, after which what the old process counted since the last reading
+  is unknown. Such an interval is left out on both sides (its counter growth and the charges
+  recorded in it), logged, and counted in
   `companion_reconciliation_intervals_not_compared_total`. A restart after which every series the
   old process had has already grown past its old value by the next reading is not recognised;
   short intervals make that unlikely.
 - **The remaining limit.** A report is charged a moment after its request is counted, so at each
   end of the compared time, and around an interval left out, up to one report delay's worth of
   traffic is on one side only. With steady traffic the ends cancel; when traffic changes, the
-  difference can move by that much. Set `tolerance` above the cost of one report delay's worth of
-  traffic.
-- Every instance makes the same comparison, from when it started. List every agentgateway
+  difference can move by that much for a while. On a busy deployment, set the tolerances above
+  one report delay's worth of traffic.
+- Every instance makes the same comparison, from when it started, and shows its latest result in
+  the [system health](#system-health) view and the metrics below. List every agentgateway
   instance: one left out shows as an excess. The ledger side is one indexed sum over the
   horizon's charges each round; shorten `horizon_seconds` if that is too much.
+
+
+### System health
+
+The `price_sources` list gives the name, standing and running flag of each trusted price source.
+
+`GET /api/v1/health` (and the MCP tool `show_system_health`) shows every companion instance seen
+in the last day ([`src/health.rs`](src/health.rs), [`src/admin/health.rs`](src/admin/health.rs)).
+Every instance writes its own row of `companion_instances` every five seconds; any instance
+answers for all of them. For each instance:
+
+- its id (new at every start), host name (`HOSTNAME`), version, when it started and was last
+  seen, and `up`: seen within the last 15 seconds. An instance that stops removes its row; a row
+  not seen for a day is removed.
+- `usage_reports`: when it last charged usage reports, and the usage report delay: from the time
+  agentgateway wrote the oldest newly charged report of an export to the moment this instance charged it, the
+  latest and the largest in the last five minutes. It includes time spent in the collector's
+  queue, and depends on the gateway's and the companion's clocks agreeing.
+- `reconciliation`: its latest [reconciliation](#reconciliation) round, when `[reconciliation]`
+  is set: the compared time, each counter's counted and recorded totals with the shortfall or
+  excess, whether the alert is raised, and how many intervals a gateway restart left out.
+- `jobs`: when reading changed data into memory (`reload_data`) and the reconciliation last
+  started, succeeded and failed, with the last error.
+
+The view also gives when the newest charge was recorded, at any instance.
 
 ## Database migrations
 
@@ -977,8 +1018,8 @@ The admin API requires `Authorization: Bearer <token>` (or a browser session, se
 sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
-  OpenAPI document (`x-permission`). The viewer role holds only `read` and `read_access`; the
-  admin role holds every permission (`read`, `read_access`, `propose_prices`, `manage_budgets`,
+  OpenAPI document (`x-permission`). The viewer role holds only `read`, `read_access` and `read_health`; the
+  admin role holds every permission (`read`, `read_access`, `read_health`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
   `set_prices`, `block_callers`, `review_tool_definitions`,
   `manage_role_mappings`, `manage_agents`).
@@ -1035,6 +1076,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /scheduled-prices` | `read` | Price versions whose effective time has not come yet, soonest first. |
 | `GET /provider-routes/{id}/prices` | `read` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
+| `GET /unpriced-usage` | `read` | Usage that could not be priced, newest first, with its reason, route and model (see [Usage without a price](#usage-without-a-price)); filter by `reason`, `model`, `route_id` and `usage_kind`, page with `cursor` (the previous page's `next_cursor`) and `limit`. |
+| `GET /health` | `read_health` | The [system health](#system-health): every companion instance, how late usage reports arrive, the reconciliation of report counts, and background jobs. |
 | `GET /price-sources` | `read` | The [trusted price sources](#trusted-price-sources), each with its settings, health and last finished run. |
 | `GET /price-source-runs` | `read` | The sources' runs, newest first, with what each read, the versions it saved, what it could not map and the routes it dropped; filter by `source`, page with `before` and `limit`. |
 | `GET /unregistered-models`, `GET /unrouted-labels` | `read` | The drift lists (see [Model groups](#model-groups)), most recent first, up to `limit`. |
@@ -1246,6 +1289,7 @@ permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
 | `approve_prices` | Approve or reject others' price proposals, never its own | No |
 | `block_callers` | Block and unblock users and teams | No |
+| `read_health` | Inspect system health, including host names and job results | No |
 | `read_access` | Read the role mappings and the agents with their permission sets | No |
 | `remove_budgets` | Remove budgets and default budgets, and import budgets | No |
 | `remove_models` | Remove provider routes and model groups | No |
@@ -1330,9 +1374,9 @@ was recorded under:
 | `companion_charged_requests_total` | `user`, `team`, `organization`, `model` | Requests charged. |
 | `companion_tokens_total` | `user`, `team`, `organization`, `model`, `kind` (`input`, `output`) | Reported input and output tokens of the requests charged. |
 | `companion_unpriced_usage_total` | `usage_kind`, `reason` (`no_route`, `no_price`, `no_rate`, `inconsistent_counts`) | Parts of charged requests that could not be priced (see [Usage without a price](#usage-without-a-price)). |
-| `companion_reconciliation_alert` | | 1 once the ledger and agentgateway's cost metric have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
+| `companion_reconciliation_alert` | | 1 once the recorded usage counts and agentgateway's counters have disagreed by more than the tolerance for `settle_seconds`, until they are within it again. |
 | `companion_reconciliation_alerts_total` | | Times that disagreement began. |
-| `companion_reconciliation_shortfall_dollars`, `companion_reconciliation_excess_dollars` | | The latest difference over the horizon (see [Reconciliation](#reconciliation)): cost counted but not charged, or charged but not counted; zero when they agree. |
+| `companion_reconciliation_shortfall`, `companion_reconciliation_excess` | `counter` (`reports`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) | The latest difference over the horizon (see [Reconciliation](#reconciliation)): counted but not recorded, or recorded but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
 | `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |

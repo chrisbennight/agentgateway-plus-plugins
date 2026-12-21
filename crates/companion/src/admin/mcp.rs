@@ -907,7 +907,16 @@ mod tests {
         assert_eq!(names(&admin(AdminRole::Admin, &[])).len(), OPERATIONS.len());
         let reader = names(&admin(AdminRole::Agent, &[Permission::Read]));
         let viewer = names(&admin(AdminRole::Viewer, &[]));
-        let access = ["list_role_mappings", "list_agents"];
+        let access = ["list_role_mappings", "list_agents", "show_system_health"];
+        assert_eq!(
+            names(&admin(AdminRole::Agent, &[Permission::ReadHealth])),
+            ["show_system_health"]
+        );
+        assert!(
+            !names(&admin(AdminRole::Agent, &Permission::AGENT_DEFAULTS))
+                .iter()
+                .any(|name| name == "show_system_health")
+        );
         assert!(
             access
                 .iter()

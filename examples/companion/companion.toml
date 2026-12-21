@@ -48,9 +48,13 @@ timeout_ms = 150
 # whose model has no route or price, or whose usage has no rate, is still answered; that usage is
 # recorded as unpriced and never charged.
 #
-# No [reconciliation] section: it compares the ledger with agentgateway's cost metric, which
-# counts agentgateway's own prices, not the companion's, so the two no longer agree (see
-# "Reconciliation" in crates/companion/README.md).
+# To find usage reports that were lost or recorded twice, compare the recorded usage counts with
+# every agentgateway instance's request and token counters (see "Reconciliation" in
+# crates/companion/README.md). Each instance shows its latest result in the system health view.
+# The companion must be able to reach each gateway's metrics port. Reserve the group- route
+# prefix for model calls so successful POST requests can be counted.
+# [reconciliation]
+# gateways = ["http://agentgateway:15020/metrics"]
 
 # Read OpenRouter's public model listing every hour and apply its prices, without review, to
 # provider routes whose upstream provider is "openrouter" (see "Trusted price sources" in the

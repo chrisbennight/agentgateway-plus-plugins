@@ -23,6 +23,7 @@ mod policy;
 mod price_sources;
 mod prices;
 mod proposals;
+mod reconciliation;
 mod registry;
 mod role_mappings;
 mod support;

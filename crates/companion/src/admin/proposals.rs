@@ -568,6 +568,8 @@ fn rates_of(rates: &Value, condition: &Value, into: &mut BTreeMap<(String, Strin
         let checked = super::prices::Condition {
             service_tier: condition["service_tier"].as_str().map(str::to_owned),
             min_input_tokens: condition["min_input_tokens"].as_i64(),
+            image_size: None,
+            image_quality: None,
         };
         into.insert(
             (kind.to_owned(), condition.to_string()),
