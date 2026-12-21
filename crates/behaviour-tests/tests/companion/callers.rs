@@ -210,6 +210,7 @@ fn token_check(point: Point, claims: Value) -> CheckInput {
         body_too_large: false,
         image: None,
         input_characters: None,
+        service_tier: None,
         routed_model: Some("model-a".to_owned()),
         routed_group: None,
         token: Some(Token {

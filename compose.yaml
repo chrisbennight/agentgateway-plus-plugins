@@ -49,7 +49,8 @@ name: agw-plus
 
 # agentgateway's configuration, mounted read-only. AGW_PLUS_GATEWAY_CONFIG points at another
 # file to try one. agentgateway reloads it while running when it is written in place (see
-# docs/operating.md); prices live only here, in its modelCatalog.
+# docs/operating.md). Requests are charged at the companion service's own prices, not at
+# the prices in its modelCatalog.
 x-gateway-config: &gateway-config
   type: bind
   source: ${AGW_PLUS_GATEWAY_CONFIG:-./examples/agentgateway/config.yaml}

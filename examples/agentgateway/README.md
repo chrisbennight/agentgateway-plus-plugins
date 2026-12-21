@@ -50,13 +50,13 @@ server group"), and every setting the project relies on is explained by a commen
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the general request body size
   limit: the gateway check sees the model in every accepted body, and a larger body is refused
-  with 413; access log export over OpenTelemetry, which carries the cost,
-  token counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
-  default, plus `agw_plus.request_id` and an API key's name and team (`agw_plus.api_key.name`,
-  `agw_plus.api_key.team`);
-  `config.standardAttributes.user`; the deployment's only price list in `config.modelCatalog`,
-  keyed by provider and model, each entry with tiers that replace agentgateway's built-in price
-  tiers (agentgateway reloads the file while running, so a price change needs no restart);
+  with 413; access log export over OpenTelemetry, which carries the usage
+  counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
+  default, plus `agw_plus.request_id`, the text and image input tokens and the service tier the
+  companion service charges from (`agw_plus.llm.*`), and an API key's name and team
+  (`agw_plus.api_key.name`, `agw_plus.api_key.team`);
+  `config.standardAttributes.user`; `config.modelCatalog`, agentgateway's own prices for its
+  cost metric, which the companion service does not read;
   the admin port bound to the container's loopback address; `config.session.key:
   disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
   lists every way into the deployment and what stops it.
@@ -86,8 +86,8 @@ request when that check fails. So every check, the gateway check and each server
   `companion-2`, the Compose services in [`compose.yaml`](../../compose.yaml)). A deployment that
   runs another number of instances lists each one here.
 - **The access log export** leaves out the relay's own requests (the `otlp.filter`): they are
-  checks, not model requests, and carry no cost, so the companion service never receives them as
-  cost reports.
+  checks, not model requests, and carry no usage, so the companion service never receives them as
+  usage reports.
 
 An instance accepts connections on its check port only once it is ready, so a starting instance
 refuses connections and checks go to the other; a stopping instance stops accepting connections
@@ -214,10 +214,10 @@ Each keeps a request from getting around the companion service's checks:
 - The model gateway's `jwtAuth.audiences` is written out, non-empty, and limited to the companion's
   `model_resource` and its issuer aliases, so the gateway refuses exchanged tokens.
 - No environment references such as `${NAME}`: agentgateway replaces them before reading the file.
-- `config.modelCatalog` is the only price list: the companion service charges exactly the cost
-  agentgateway reports. Every self-hosted model needs an entry, each with the tiers that replace
-  agentgateway's built-in ones; a model priced at zero is free. The companion service refuses a
-  model reported with token counts but no cost until an admin lifts the refusal.
+- The access log keeps the fields the companion service charges from: `agw_plus.request_id` and
+  the added `agw_plus.llm.*` usage fields. The gateway check's model entry keeps the input of a
+  speech request, the size, quality and number of images of a generation, and the service tier
+  the body asks for: the companion service charges them, as agentgateway never reports them.
 
 ## How it is tested
 

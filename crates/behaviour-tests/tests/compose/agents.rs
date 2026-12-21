@@ -232,7 +232,7 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
     stack.sql(
         "UPDATE agents SET permission_sets = '{read, manage_budgets, review_tool_definitions, \
          manage_role_mappings, manage_agents, approve_models, read_access, remove_budgets, \
-         remove_models, lift_price_refusals}'",
+         remove_models}'",
     );
     let listed = one.list_tools().await.tool_names();
     assert_eq!(
@@ -245,7 +245,6 @@ async fn an_agent_uses_the_mcp_interface_with_client_credentials_from_keycloak()
             Permission::ReadAccess,
             Permission::RemoveBudgets,
             Permission::RemoveModels,
-            Permission::LiftPriceRefusals,
         ])
     );
     for (tool, arguments) in [

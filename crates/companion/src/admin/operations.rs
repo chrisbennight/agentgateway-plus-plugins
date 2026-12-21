@@ -38,8 +38,6 @@ pub enum Permission {
     ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,
-    /// Lift the refusal of a model that agentgateway had no price for.
-    LiftPriceRefusals,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
     /// Add and remove role mappings: which identity-provider claims grant which role.
@@ -52,7 +50,7 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 14] = [
         Self::Read,
         Self::ReadAccess,
         Self::ProposePrices,
@@ -63,7 +61,6 @@ impl Permission {
         Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
-        Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
         Self::ManageRoleMappings,
         Self::ManageAgents,
@@ -72,7 +69,7 @@ impl Permission {
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 13] = [
+    pub const AGENT_SETS: [Self; 12] = [
         Self::Read,
         Self::ReadAccess,
         Self::ProposePrices,
@@ -83,7 +80,6 @@ impl Permission {
         Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
-        Self::LiftPriceRefusals,
         Self::ReviewToolDefinitions,
         Self::SetPrices,
     ];
@@ -105,7 +101,6 @@ impl Permission {
             Self::ApproveModels => "approve_models",
             Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
-            Self::LiftPriceRefusals => "lift_price_refusals",
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageRoleMappings => "manage_role_mappings",
             Self::ManageAgents => "manage_agents",

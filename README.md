@@ -60,19 +60,18 @@ server|general-chat|429|budget 2 is used up|
   until it is reviewed again. Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
-  such as $5 an hour and $100 a week, charged the cost agentgateway reports from its model
-  catalog. A used-up budget refuses the next request with 429. The companion also keeps its own
-  price catalog per provider route, with history, scheduled changes, and price proposals that
-  someone other than the proposer approves, not yet used for charging.
+  such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429. The
+  companion charges every request itself, from its usage counts and its own price catalog per
+  provider route, with history, scheduled changes, and price proposals that someone other than
+  the proposer approves; usage without a price is served and recorded, never refused.
 - **An audit log you can query.** Every policy decision and refusal the companion service
   makes is written to PostgreSQL before the response, and records cannot be edited or deleted for six months. Sign-ins that
   agentgateway refuses itself, such as expired tokens, are in its own logs instead.
 - **Admin API and web page.** Manage budgets, users, teams and organizations, and block callers;
-  the API also manages the model registry and the price catalog, and lifts the refusal of a model
-  without a price, applied within a second, without a restart. Every change is recorded with who made it.
+  the API also manages the model registry and the price catalog, applied within a second, without
+  a restart. Every change is recorded with who made it.
 - **KServe v2 inference.** `POST /v2/models/{name}/infer` gets sign-in, Cedar checks, budget
-  checks and failover. Its calls are not charged yet, because agentgateway cannot price them
-  ([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).
+  checks and failover. Each call is charged at its route's per-request price.
 - **A token for each server.** Where it is configured, agentgateway's own token exchange
   (RFC 8693) gives a model server a token issued for it that names the caller, instead of a
   shared key. This project configures and tests it; in the demo, other servers get none.
@@ -177,7 +176,7 @@ More in the [design](docs/design.md#how-a-request-flows) and the [editable diagr
 | Topic | Where to look |
 |---|---|
 | Ports, data, secrets, applying changes | [Operating the stack](docs/operating.md) |
-| Budgets and prices | [Budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [models without a price](crates/companion/README.md#models-without-a-price) |
+| Budgets and prices | [Budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [usage without a price](crates/companion/README.md#usage-without-a-price) |
 | Metrics and spending alerts | [Metrics](crates/companion/README.md#metrics) |
 | Upgrading agentgateway | [Upgrade checks](docs/upgrading-agentgateway.md) |
 | Releases and image verification | [RELEASING.md](RELEASING.md) |

@@ -12,7 +12,7 @@
 #                             paths, port 9100), reached through the `companion` service below
 #   mock-model-*:8000         mock OpenAI-compatible model servers (examples/mock-model-server)
 #   kserve-fraud-*:8080       KServe model servers (examples/kserve-model)
-#   otel-collector:4317       an OpenTelemetry collector that forwards cost reports
+#   otel-collector:4317       an OpenTelemetry collector that forwards usage reports
 #
 # How a request goes through: sign-in at the gateway (a verified token or a known API key), then
 # the gateway check at the companion service, which answers with the model's server group in the
@@ -37,7 +37,7 @@ config:
   # The admin interface has no sign-in, so it listens on the container's loopback address only.
   adminAddr: 127.0.0.1:15000
   # Readiness (/healthz/ready) and Prometheus metrics must be reachable from outside the
-  # container, for health checks and for comparing the spend ledger with the cost metric.
+  # container, for health checks and monitoring.
   readinessAddr: 0.0.0.0:15021
   statsAddr: 0.0.0.0:15020
   # Sessions are used only by MCP, which is not configured. Without this setting, agentgateway
@@ -53,22 +53,12 @@ config:
     # subject identify a person across identity providers. Requests made with an API key have no
     # token; the companion service identifies them from the key's metadata instead.
     user: "jwt.iss + '#' + jwt.sub"
-  # The deployment's only price list, in US dollars per million tokens, written as decimal text,
-  # keyed by provider and model name. An entry without `metadata` replaces agentgateway's built-in
-  # price for that model; hosted models agentgateway already knows keep their built-in prices.
-  # Models served by a `custom` provider are looked up under the provider name `custom`, so every
-  # self-hosted model needs an entry here. The companion service charges exactly the cost
-  # agentgateway reports at these rates. agentgateway reloads this file while running, so a price
-  # added or changed here applies to the next request, with no restart anywhere.
-  #
-  # A model with no entry, which agentgateway reports with token counts but no cost, is refused by
-  # the companion service until an admin lifts the refusal (see "Models without a price" in
-  # crates/companion/README.md). A model priced at zero is free. KServe inference calls carry no
-  # token counts, so agentgateway cannot price them, and they are not charged.
-  #
-  # Each entry's tiers replace agentgateway's built-in price tiers (other rates above a context
-  # length, or for a service tier such as priority) with ones that change no rate, so only our
-  # rates apply; keep them on every entry. The anchor writes them once.
+  # agentgateway's own price list, in US dollars per million tokens, keyed by provider and model
+  # name. The companion service does not read it, nor the cost agentgateway computes from it: it
+  # charges every request from its usage counts at the prices in its own price catalog (see
+  # "Prices" in crates/companion/README.md). The entries only shape agentgateway's own cost
+  # figures, and each entry's tiers replace agentgateway's built-in price tiers with ones that
+  # change no rate. The anchor writes them once.
   modelCatalog:
   - inline:
       providers:
@@ -101,9 +91,10 @@ frontendPolicies:
     # tensors.
     maxBufferSize: 16777216
   accessLog:
-    # agentgateway already writes, for every model request, the cost at its catalog's prices
-    # (`agw.ai.usage.cost.total`), the token counts (`gen_ai.usage.input_tokens` and
-    # `gen_ai.usage.output_tokens`), the token's subject (`jwt.sub`), and the user chosen by
+    # agentgateway already writes, for every model request, the usage counts the companion
+    # service charges from (`gen_ai.usage.*`: input, cache read and write, audio, output and
+    # reasoning tokens, and seconds of audio), the model that answered (`gen_ai.response.model`),
+    # the status answered, the token's subject (`jwt.sub`), and the user chosen by
     # `config.standardAttributes.user` above. The model group the gateway check chose shows as
     # the route (`group-<group>`): only an allowed request reaches a group route, because the
     # check runs before a route is chosen. The group header itself is not logged, because on a
@@ -112,21 +103,31 @@ frontendPolicies:
     add:
       # The gateway check gives every request it allows a new id in this header, replacing any
       # value the caller sent. Copying it into every access log entry lets the companion service
-      # match each cost report to its checks and audit records.
+      # match each usage report to its checks and audit records.
       agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+      # Usage counts agentgateway knows but does not write by default: the text and image input
+      # tokens (input tokens include both), and the service tier the provider answered at, which
+      # agentgateway reads for its `openAI` and `anthropic` provider types only. The companion
+      # service charges image input tokens at their own rate and matches a price's service tier
+      # condition on the tier; when a report gives none, on the tier the request asked for, which
+      # the gateway check reads from the body. Input text tokens are what remains of the input
+      # tokens, so the companion service computes them itself; the field shows them in the log.
+      agw_plus.llm.input_text_tokens: 'llm.inputTextTokens'
+      agw_plus.llm.input_image_tokens: 'llm.inputImageTokens'
+      agw_plus.llm.service_tier: 'llm.serviceTier'
       # For a request made with an API key, the key's name and team from its metadata (never
       # the key itself). A request with a token has no key, and these fields are left out.
       agw_plus.api_key.name: 'apiKey.name'
       agw_plus.api_key.team: 'apiKey.team'
     # Export the access log, with the fields above, over OpenTelemetry. The companion service
-    # charges budgets from these reports. Without `otlp.fields`, the export carries the same
+    # charges budgets from these usage reports. Without `otlp.fields`, the export carries the same
     # fields as the log on standard output.
     otlp:
       host: otel-collector:4317
       protocol: grpc
       # Checks passing through the check relay are requests too, from the gateway itself on the
-      # loopback address. They are not model requests, carry no cost, and are left out of the
-      # export, so the companion service never receives them as cost reports.
+      # loopback address. They are not model requests, carry no usage, and are left out of the
+      # export, so the companion service never receives them as usage reports.
       filter: "!(source.address == '127.0.0.1' && request.path == '/envoy.service.auth.v3.Authorization/Check')"
 
 # The companion service instances, for the check relay and the companion's HTTP paths. These
@@ -237,13 +238,16 @@ gateways:
           grpc:
             context: {check: gateway}
             # Metadata entries are CEL expressions. The model comes from the body; for KServe the
-            # companion service reads it from the path instead. A body larger than the gateway holds
+            # companion service reads it from the path instead. For speech the entry also carries
+            # the input text, whose characters are charged; for image generation the size,
+            # quality and number of images; for other APIs the service tier the body asks for,
+            # if any. A body larger than the gateway holds
             # is left out of `request.body`, and the entry then marks it as too large. The other three entries carry the
             # verified identity: the token's claims (null without a token), its type header (left
             # out when the token has none; `jwtAuth` has already verified the token), and the API
             # key's metadata (null without a key; the key itself is redacted).
             metadata:
-              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1} : {'model': json(request.body).model}) : {'bodyTooLarge': true}"
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}"
               agw-plus-token: &token-entry "{'claims': jwt}"
               agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
               agw-plus-key: &key-entry "{'apiKey': apiKey}"

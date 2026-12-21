@@ -97,13 +97,30 @@ start() {
 }
 
 # A new database imports the settings file's models pending an admin's approval; approves them
-# as an admin would, then waits for the companion to read the change (it polls every 500 ms).
+# as an admin would, and saves the bench model's price ($1 and $2 per million input and output
+# tokens, so each request costs a tenth of a cent), then waits for the companion to read the
+# changes (it polls every 500 ms) and for the price to take effect.
 approve_models() {
   psql_run "UPDATE models SET status = 'approved', version = version + 1
               WHERE status = 'pending';
             INSERT INTO data_revisions (area, revision) VALUES ('registry', 1)
+              ON CONFLICT (area) DO UPDATE SET revision = data_revisions.revision + 1;
+            INSERT INTO provider_routes (model, server_label, upstream_provider, upstream_model)
+              VALUES ('bench-model', 'bench-server', 'custom', 'bench-model')
+              ON CONFLICT (model, server_label) DO NOTHING;
+            WITH version AS (
+              INSERT INTO price_versions (route_id, effective_at, saved_at, set_by, set_by_kind,
+                                          source_kind)
+              SELECT id, now() + interval '2 seconds', now(), 'bench', 'person', 'person'
+              FROM provider_routes WHERE model = 'bench-model' AND server_label = 'bench-server'
+              RETURNING id)
+            INSERT INTO price_rates (version_id, rate_kind, rate)
+              SELECT version.id, rate.kind, rate.rate
+              FROM version, (VALUES ('input_text', 1::numeric), ('output', 2::numeric))
+                AS rate(kind, rate);
+            INSERT INTO data_revisions (area, revision) VALUES ('prices', 1)
               ON CONFLICT (area) DO UPDATE SET revision = data_revisions.revision + 1;" > /dev/null
-  sleep 2
+  sleep 3
 }
 
 # Runs load that is not measured, then a checkpoint, so Postgres has created and recycled its

@@ -89,15 +89,53 @@ const CLEARED_VARIABLES: [&str; 10] = [
 /// of this file).
 const TEST_COMPOSE_FILE: &str = "AGW_PLUS_TEST_COMPOSE_FILE";
 
-/// A test-only setting of the end-to-end scenario: the example price of the chat model, and the
-/// price that replaces it, in agentgateway's configuration (the only price list). The
-/// mock model server reports 11 input and 7 output tokens for every chat, so at the replacement
-/// price one chat costs $1.100007, more than the example's one-dollar team budget, and a single
-/// charged chat uses the budget up.
-const EXAMPLE_CHAT_PRICE: &str =
-    "general-chat:\n              rates: {input: \"0.15\", output: \"0.60\"}";
-const TEST_CHAT_PRICE: &str =
-    "general-chat:\n              rates: {input: \"100000\", output: \"1\"}";
+/// A test-only price of the end-to-end scenario, saved in the companion service's price catalog
+/// in place of the example's. The mock model server reports 11 input and 7 output tokens for
+/// every chat, so at this price one chat costs $1.100007, more than the example's one-dollar team
+/// budget, and a single charged chat uses the budget up.
+const TEST_CHAT_PRICE: &[Price] = &[(
+    "general-chat",
+    &["general-primary"],
+    &[("input_text", "100000"), ("output", "1")],
+)];
+
+/// A price of some provider routes: the model, the server labels of its routes, and each rate
+/// kind with its rate in dollars.
+type Price = (
+    &'static str,
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
+/// The prices every test's stack starts with, saved in the companion service's price catalog as
+/// an admin would before using the models: the example agentgateway configuration's catalog
+/// prices, per million tokens and per second of audio, and a price per KServe inference call.
+const EXAMPLE_PRICES: &[Price] = &[
+    (
+        "general-chat",
+        &["general-primary", "general-fallback"],
+        &[("input_text", "0.15"), ("output", "0.60")],
+    ),
+    (
+        "general-embed",
+        &["general-primary", "general-fallback"],
+        &[
+            ("input_text", "0.02"),
+            ("output", "0"),
+            ("audio_seconds", "0.0001"),
+        ],
+    ),
+    (
+        "frontier-large",
+        &["premium"],
+        &[("input_text", "15"), ("output", "75")],
+    ),
+    (
+        "fraud-detector",
+        &["kserve-fraud-primary", "kserve-fraud-fallback"],
+        &[("requests", "0.0001")],
+    ),
+];
 
 /// The example's placeholder API key entry, whose hash belongs to no key. The end-to-end scenario
 /// replaces it with the hash of a key the test makes up, in the team `support`, which has no
@@ -108,21 +146,6 @@ const API_KEY_TEAM: &str = "support";
 /// The audience of the gateway's access tokens, as in the example configuration. It is also the
 /// gateway's client at the identity provider, which asks for exchanged tokens.
 const GATEWAY_AUDIENCE: &str = "agw-plus-gateway";
-
-/// The example agentgateway configuration with one edit.
-fn edited_example(from: &str, to: &str, occurrence: usize) -> String {
-    let example = provider::gateway_config();
-    let (start, _) = example
-        .match_indices(from)
-        .nth(occurrence)
-        .unwrap_or_else(|| panic!("the example contains {from:?} more than {occurrence} times"));
-    format!(
-        "{}{}{}",
-        &example[..start],
-        to,
-        &example[start + from.len()..]
-    )
-}
 
 /// Writes a configuration file where Docker can mount it: under `target/` in the checkout,
 /// because Docker on macOS can mount only some host directories, and the checkout is normally
@@ -305,6 +328,47 @@ impl Stack {
         );
         // Each instance reads the revisions every 500 ms.
         std::thread::sleep(std::time::Duration::from_secs(2));
+        self.save_prices(EXAMPLE_PRICES);
+    }
+
+    /// Saves a price version for each provider route of `prices`, as an admin would through the
+    /// admin API, adding the route if it has none, for the models the registry has: in effect
+    /// two seconds after it is saved, the earliest a price can take effect. Waits until it is.
+    fn save_prices(&self, prices: &[Price]) {
+        let mut statements = Vec::new();
+        for (model, labels, rates) in prices {
+            for label in *labels {
+                let rates: Vec<String> = rates
+                    .iter()
+                    .map(|(kind, rate)| format!("('{kind}', {rate}::numeric)"))
+                    .collect();
+                statements.push(format!(
+                    "INSERT INTO provider_routes (model, server_label, upstream_provider, \
+                                                  upstream_model) \
+                     SELECT name, '{label}', 'custom', name FROM models WHERE name = '{model}' \
+                     ON CONFLICT (model, server_label) DO NOTHING; \
+                     WITH version AS ( \
+                         INSERT INTO price_versions (route_id, effective_at, saved_at, set_by, \
+                                                     set_by_kind, source_kind) \
+                         SELECT id, now() + interval '2 seconds', now(), 'compose-tests', \
+                                'person', 'person' \
+                         FROM provider_routes WHERE model = '{model}' AND server_label = '{label}' \
+                         RETURNING id) \
+                     INSERT INTO price_rates (version_id, rate_kind, rate) \
+                     SELECT version.id, rate.kind, rate.rate \
+                     FROM version, (VALUES {}) AS rate(kind, rate);",
+                    rates.join(", ")
+                ));
+            }
+        }
+        statements.push(
+            "INSERT INTO data_revisions (area, revision) VALUES ('prices', 1) \
+             ON CONFLICT (area) DO UPDATE SET revision = data_revisions.revision + 1"
+                .to_owned(),
+        );
+        // One command runs in one transaction, as a version's rates must be saved with it.
+        self.sql(&statements.join(" "));
+        std::thread::sleep(std::time::Duration::from_secs(3));
     }
 
     /// Builds the stack's own images and pulls the others, so a build or download problem fails
@@ -580,16 +644,16 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let mut stack = Stack::new("stack");
     stack.build_and_pull();
 
-    // The example configuration, with the chat model's test-only price and a made-up API key: every
-    // service becomes healthy (or, for the one-shot services, finishes successfully).
-    let priced = edited_example(EXAMPLE_CHAT_PRICE, TEST_CHAT_PRICE, 0);
+    // The example configuration, with a made-up API key: every service becomes healthy (or, for
+    // the one-shot services, finishes successfully).
+    let example = provider::gateway_config();
     // A made-up API key in place of the example's placeholder; only its hash is written.
     let (api_key, api_key_digest) = made_up_api_key();
     assert!(
-        priced.contains(EXAMPLE_API_KEY),
+        example.contains(EXAMPLE_API_KEY),
         "the example has the placeholder API key"
     );
-    let configured = priced.replacen(
+    let configured = example.replacen(
         EXAMPLE_API_KEY,
         &format!(
             "keyHash: sha256:{api_key_digest}\n        metadata:\n          \
@@ -599,6 +663,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     );
     stack.gateway_config = Some(write_config(&stack.project, "priced", &configured));
     stack.up();
+    // The chat model's test-only price.
+    stack.save_prices(TEST_CHAT_PRICE);
 
     // The model servers are on a network of their own with agentgateway: they cannot reach the
     // companion service, whose check and cost-report ports have no sign-in.
@@ -658,28 +724,27 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     let (status, body) = post(&gateway, "/v1/chat/completions", &alice, chat.clone()).await;
     assert_eq!(status, StatusCode::OK, "alice chats: {body}");
 
-    // Cost reports go from agentgateway through the collector to the companion service, which
-    // charges exactly the cost agentgateway reports: alice's embedding (a positive cost: a pricing
-    // mistake that charged nothing would fail here) and her chat (more than the whole budget).
-    // Her KServe inference call is not charged: agentgateway passes it through without reading
-    // it, so it reports no cost, and the companion has no prices of its own.
+    // Usage reports go from agentgateway through the collector to the companion service, which
+    // charges each request from its usage counts at its own prices: alice's embedding (a
+    // positive cost: a pricing mistake that charged nothing would fail here), her KServe
+    // inference call at its price per call, and her chat (more than the whole budget).
     let query = "SELECT count(*), \
                         count(*) FILTER (WHERE cost_nanos > 0), \
                         count(*) FILTER (WHERE cost_nanos > 1000000000), \
-                        count(*) FILTER (WHERE price_source = 'cost_report') \
+                        count(*) FILTER (WHERE price_version_id IS NOT NULL) \
                  FROM charges";
     let mut charged = String::new();
     for _ in 0..60 {
         charged = stack.sql(query);
-        if charged.trim() == "2|2|1|2" {
+        if charged.trim() == "3|3|1|3" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(
         charged.trim(),
-        "2|2|1|2",
-        "the embedding and the chat are charged, the chat above one dollar"
+        "3|3|1|3",
+        "the embedding, the inference call and the chat are charged, the chat above one dollar"
     );
 
     // The charge used up the team's one-dollar budget, so the server check refuses alice's next
@@ -758,8 +823,8 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
         assert_eq!(record[3], user, "record {index}: {records:?}");
     }
 
-    // Each charge is for the request it priced: the embedding (record 0) at a positive cost below
-    // the budget, and the first chat (record 5) above it. The inference call (record 2) has none.
+    // Each charge is for the request it priced: the embedding (record 0) and the inference call
+    // (record 2) at a positive cost below the budget, and the first chat (record 5) above it.
     let mut charges: Vec<String> = stack
         .sql("SELECT request_id, cost_nanos > 1000000000 FROM charges")
         .lines()
@@ -768,6 +833,7 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     charges.sort_unstable();
     let mut expected = vec![
         format!("{}|f", records[0][0]),
+        format!("{}|f", records[2][0]),
         format!("{}|t", records[5][0]),
     ];
     expected.sort_unstable();

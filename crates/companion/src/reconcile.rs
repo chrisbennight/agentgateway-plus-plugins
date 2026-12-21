@@ -1,6 +1,13 @@
 //! Comparing the spend ledger with agentgateway's own cost metric, to find cost reports that were
 //! lost or charged more than once.
 //!
+//! **No longer matches the ledger.** The companion service now charges every request from its
+//! usage counts at its own prices (`charges.price_source = 'price_list'`), which agentgateway's
+//! cost metric does not count, and this comparison adds up only charges made from agentgateway's
+//! reported cost (`'cost_report'`), which no release makes any more. With charges from counts it
+//! therefore shows every report as lost: leave `[reconciliation]` unset until the comparison is
+//! made by token counts instead of dollars.
+//!
 //! agentgateway adds every request's cost to the Prometheus counter
 //! `agentgateway_gen_ai_client_cost_usd_total` when the request finishes, and sends a cost report
 //! that is charged a moment later. Both sides are therefore dated by completion: the counter by

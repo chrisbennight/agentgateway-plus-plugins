@@ -191,6 +191,8 @@ pub struct AuditRecord {
     pub image_count: Option<i64>,
     pub image_size: Option<String>,
     pub image_quality: Option<String>,
+    /// The service tier the request asked for, at the gateway check.
+    pub service_tier: Option<String>,
     /// What the request asked to do (see [`crate::check::policy::recorded_action`]).
     pub action: Option<&'static str>,
     /// `token` or `api_key`.
@@ -228,6 +230,7 @@ impl AuditRecord {
             image_count: None,
             image_size: None,
             image_quality: None,
+            service_tier: None,
             action: crate::check::policy::recorded_action(path),
             caller_kind: None,
             user: None,
@@ -321,6 +324,7 @@ where
             &input.path,
         );
         record.input_characters = input.input_characters;
+        record.service_tier.clone_from(&input.service_tier);
         record.server_label = match &input.point {
             Point::Gateway => None,
             Point::Server { label } => Some(label.clone()),
@@ -710,6 +714,7 @@ mod tests {
             body_too_large: false,
             image: None,
             input_characters: None,
+            service_tier: None,
             routed_model: None,
             routed_group: None,
             token: None,

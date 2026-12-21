@@ -23,14 +23,11 @@ use companion::config::Config;
 use companion::migrations::IndexStep;
 use envoy_types::ext_authz::v3::pb::HttpResponse;
 use envoy_types::pb::envoy::service::auth::v3::authorization_client::AuthorizationClient;
-use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::admin::admin_settings;
-use crate::charging::{export, id, with_tokens};
 use crate::support::{Database, config, config_with, wait_until_ready};
-use crate::unpriced::checked;
 
 /// One running companion instance.
 pub(crate) struct Instance {
@@ -156,8 +153,8 @@ impl Pair {
 }
 
 /// Instance `instance`'s answer to a gateway check of alice's chat request for `model`: true if
-/// it is refused because the model has no price, false if it is allowed.
-async fn refuses_unpriced(instance: &Instance, model: &str) -> bool {
+/// it is refused because the model is disabled, false if it is allowed.
+async fn refuses_disabled(instance: &Instance, model: &str) -> bool {
     let mut checks = AuthorizationClient::connect(format!(
         "http://127.0.0.1:{}",
         instance.started.checks.port()
@@ -187,7 +184,7 @@ async fn refuses_unpriced(instance: &Instance, model: &str) -> bool {
         HttpResponse::OkResponse(_) => false,
         HttpResponse::DeniedResponse(denied) => {
             let body: Value = serde_json::from_str(&denied.body).expect("a JSON refusal");
-            assert_eq!(body["error"]["type"], "model_not_priced", "{body}");
+            assert_eq!(body["error"]["type"], "model_disabled", "{body}");
             true
         }
         other => panic!("an unexpected answer: {other:?}"),
@@ -205,62 +202,54 @@ async fn became_true(since: Instant, mut holds: impl AsyncFnMut() -> bool) -> Du
     panic!("it did not happen within five seconds");
 }
 
-/// A refusal recorded at one instance, and its lift through the admin API of that instance, each
+/// Disabling a model through the admin API of one instance, and approving it again there, each
 /// apply at the other instance within two seconds, with no restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_at_one_instance_applies_at_the_other_within_two_seconds() {
     let pair = Pair::start().await;
     let [first, second] = &pair.instances;
-    assert!(!refuses_unpriced(second, "model-a").await);
+    assert!(!refuses_disabled(second, "model-a").await);
+    let admin = pair.token("ada", &["gateway-admin"]);
+    let decide = async |decision: &str| {
+        let (status, shown) = pair
+            .send(0, &admin, "GET", "/models/model-a", None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        let (status, decided) = pair
+            .send(
+                0,
+                &admin,
+                "POST",
+                &format!("/models/model-a/{decision}"),
+                None,
+                Some(json!({"version": shown["version"]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        Instant::now()
+    };
 
-    // A cost report with token counts but no price reaches the first instance.
-    pair.database.execute(&checked(1, "model-a")).await;
-    let mut reports = LogsServiceClient::connect(format!(
-        "http://127.0.0.1:{}",
-        first.started.cost_reports.port()
-    ))
-    .await
-    .expect("connect");
-    reports
-        .export(export(vec![with_tokens(
-            companion::charging::record(Some(&id(1)), None),
-            11,
-            7,
-        )]))
-        .await
-        .expect("acknowledged");
-    let recorded = Instant::now();
-    assert!(refuses_unpriced(first, "model-a").await);
-    let took = became_true(recorded, async || refuses_unpriced(second, "model-a").await).await;
+    let disabled = decide("disable").await;
+    let took = became_true(disabled, async || refuses_disabled(second, "model-a").await).await;
     assert!(
         took < Duration::from_secs(2),
-        "the refusal reached the other instance after {took:?}"
+        "the change reached the other instance after {took:?}"
     );
 
-    // An admin lifts the refusal at the first instance.
-    let admin = pair.token("ada", &["gateway-admin"]);
-    let (status, answer) = pair
-        .send(
-            0,
-            &admin,
-            "POST",
-            "/unpriced-models/model-a/lift",
-            None,
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    let lifted = Instant::now();
-    let took = became_true(lifted, async || !refuses_unpriced(second, "model-a").await).await;
+    let approved = decide("approve").await;
+    let took = became_true(approved, async || {
+        !refuses_disabled(second, "model-a").await
+    })
+    .await;
     assert!(
         took < Duration::from_secs(2),
-        "the lift reached the other instance after {took:?}"
+        "the approval reached the other instance after {took:?}"
     );
     // The first instance's own watcher polls on its own schedule, within the same limit.
-    let took = became_true(lifted, async || !refuses_unpriced(first, "model-a").await).await;
+    let took = became_true(approved, async || !refuses_disabled(first, "model-a").await).await;
     assert!(
         took < Duration::from_secs(2),
-        "the lift reached the first instance after {took:?}"
+        "the approval reached the first instance after {took:?}"
     );
 }
 

@@ -104,6 +104,20 @@ impl Slice {
             })
             .collect();
         let database = Database::migrated_with_models(&models).await;
+        // The chat server reports 11 input and 7 output tokens. At these prices one request
+        // costs $1.100007, more than the example's one-dollar budget. The KServe model has no
+        // price.
+        database
+            .price(
+                CHAT_MODEL,
+                CHAT_SERVER,
+                0,
+                &[
+                    ("input_text", json!({}), "100000"),
+                    ("output", json!({}), "1"),
+                ],
+            )
+            .await;
         settings.listen.checks = "0.0.0.0:0".parse().expect("address");
         settings.listen.cost_reports = "0.0.0.0:0".parse().expect("address");
         settings.listen.http = "0.0.0.0:0".parse().expect("address");
@@ -146,11 +160,6 @@ impl Slice {
         let kserve_server = KServeServer::start().await.expect("KServe server");
         let issuer = TokenIssuer::start().await.expect("issuer");
         let gateway = Gateway::start(json!({
-            // The chat server reports 11 input and 7 output tokens. At these prices one request
-            // costs $1.100007, more than the example's one-dollar budget.
-            "config": {"modelCatalog": [{"inline": {"providers": {"custom": {"models": {
-                CHAT_MODEL: {"rates": {"input": "100000", "output": "1"}},
-            }}}}}]},
             "frontendPolicies": {"accessLog": {
                 "add": {REQUEST_ID_ATTRIBUTE: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},
                 "otlp": {
@@ -685,7 +694,7 @@ async fn kserve_metadata_readiness_and_health_paths_check_access() {
     ];
     expected.extend(std::iter::repeat_n(server_status, 7));
     assert_eq!(allowed, expected);
-    // The cost reports of these requests arrive within seconds; none may be charged.
+    // The usage reports of these requests arrive within seconds; none may be charged.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let charges: i64 = client
         .query_one("SELECT count(*) FROM charges", &[])
@@ -842,9 +851,24 @@ async fn the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_
     // the server check refuses her next requests with 429, for either model.
     let charge = slice.charged(&chat_id).await.expect("the chat is charged");
     assert!(charge >= 1_000_000_000, "{charge}");
-    // Her inference call is not charged: agentgateway passes KServe calls through without reading
-    // them, so it reports no cost, and the companion service has no prices of its own.
-    assert_eq!(slice.charged(&infer_id).await, None);
+    // Her inference call is counted per request, but its model has no price: it costs nothing
+    // and its request is recorded as unpriced usage.
+    assert_eq!(slice.charged(&infer_id).await, Some(0));
+    let unpriced: String = slice
+        .database
+        .pool
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT usage_kind || ' ' || quantity || ' ' || reason FROM unpriced_usage
+             WHERE request_id = $1",
+            &[&infer_id],
+        )
+        .await
+        .expect("the inference call is unpriced")
+        .get(0);
+    assert!(unpriced.starts_with("requests 1 no_"), "{unpriced}");
     let (status, body) = slice.chat(&alice).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["error"]["type"], "budget_exceeded");

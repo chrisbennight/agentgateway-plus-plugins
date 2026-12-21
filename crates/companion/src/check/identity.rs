@@ -429,6 +429,7 @@ mod tests {
             body_too_large: false,
             image: None,
             input_characters: None,
+            service_tier: None,
             routed_model: None,
             routed_group: None,
             token: token.map(|(claims, token_type)| Token {
