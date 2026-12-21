@@ -1,5 +1,5 @@
 //! The admin interface: an HTTP JSON API for budgets, users, teams, organizations, the model
-//! registry, the price catalog, and models refused for having no price, and a small web page
+//! registry, the price catalog, and a small web page
 //! built on it, served on a port of its own (`admin.listen`).
 //!
 //! The API is described in OpenAPI (`openapi.json`, served at [`OPENAPI_PATH`]). [`OPERATIONS`]
@@ -15,7 +15,7 @@
 //! interface, when, and the target before and after, in the same transaction as the change (see
 //! [`store`]). Every change accepts an `Idempotency-Key`, so a retried request does not apply
 //! twice (see [`idempotency`]). Changes to budgets and blocks apply from the next
-//! check that starts after the API answers, at every instance. Lifted refusals, the model
+//! check that starts after the API answers, at every instance. The model
 //! registry and the price catalog are held in memory by each instance and read again when their data revision moves (see
 //! [`crate::revisions`]), so they apply at every instance within about a second. No change needs
 //! a restart.
@@ -284,20 +284,6 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/tool-reviews/{id}/reject",
         permission: Permission::ReviewToolDefinitions,
         handler: |method| on(method, reject_tool),
-    },
-    Operation {
-        name: "list_unpriced_models",
-        method: "GET",
-        path: "/unpriced-models",
-        permission: Permission::Read,
-        handler: |method| on(method, list_unpriced),
-    },
-    Operation {
-        name: "lift_unpriced_model",
-        method: "POST",
-        path: "/unpriced-models/{model}/lift",
-        permission: Permission::LiftPriceRefusals,
-        handler: |method| on(method, lift_unpriced),
     },
     Operation {
         name: "list_model_groups",
@@ -1494,26 +1480,6 @@ async fn remove_default(
     change(&state, &actor, async |transaction| {
         store::remove_default(transaction, &state.zone, &actor, id, version).await?;
         Ok(Answer::no_content())
-    })
-    .await
-}
-
-async fn list_unpriced(State(state): State<AdminState>) -> Response {
-    match store::unpriced_models(&state.pool).await {
-        Ok(items) => ok(json!({"items": items})),
-        Err(error) => failed(error),
-    }
-}
-
-async fn lift_unpriced(
-    State(state): State<AdminState>,
-    axum::Extension(actor): axum::Extension<Actor>,
-    Path(model): Path<String>,
-) -> Response {
-    change(&state, &actor, async |transaction| {
-        Ok(Answer::ok(
-            store::lift_unpriced(transaction, &actor, &model).await?,
-        ))
     })
     .await
 }

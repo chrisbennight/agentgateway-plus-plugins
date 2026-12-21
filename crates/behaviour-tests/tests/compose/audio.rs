@@ -1,8 +1,8 @@
-//! Speech and transcription through the running stack. The companion service charges exactly the
-//! cost agentgateway reports. agentgateway reports speech at a cost of zero (the reply carries no
-//! usage), so it costs nothing. A transcription is priced per minute of audio by the catalog's
-//! `perAudioMinute` rate; for a model without one, agentgateway reports a cost of zero, which is
-//! charged as nothing and refuses nothing.
+//! Speech and transcription through the running stack. The companion service charges each
+//! request from its usage counts at its own prices. Speech is counted in characters by the
+//! gateway check; the example prices have no rate per character, so it is recorded as unpriced
+//! and costs nothing. A transcription is priced per second of audio; for a model without that
+//! rate, it is recorded as unpriced, charged as nothing, and refuses nothing.
 
 use super::{IdentityProvider, Stack, StatusCode, client, json, post, prices::sql_until};
 
@@ -34,7 +34,7 @@ async fn transcribe(gateway: &str, token: Option<&str>, model: &str) -> (StatusC
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds the Compose stack"]
-async fn audio_is_charged_what_agentgateway_reports() {
+async fn audio_is_charged_from_its_usage() {
     super::assert_compose_runs_the_pinned_agentgateway_image();
     let stack = Stack::new("audio");
     stack.build_and_pull();
@@ -51,7 +51,7 @@ async fn audio_is_charged_what_agentgateway_reports() {
         .await
         .expect("speech refusal");
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-    // Speech: answered, and reported without usage at a cost of zero.
+    // Speech: answered, and charged nothing, as no price has a rate per character.
     for model in ["general-chat", "general-embed"] {
         let (status, body) = post(
             &gateway,
@@ -65,13 +65,12 @@ async fn audio_is_charged_what_agentgateway_reports() {
     }
     let (status, _) = transcribe(&gateway, None, "general-embed").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // The embedding model has a per-minute rate in the example catalog: charged its reported cost,
-    // twelve seconds at $0.006 per minute.
+    // The embedding model has a rate per second of audio: twelve seconds at $0.0001.
     let (status, body) = transcribe(&gateway, Some(&token), "general-embed").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("Hello"), "{body}");
-    // The chat model has no per-minute rate: agentgateway reports its transcriptions at a cost
-    // of zero, which is charged as nothing, and the model stays in service.
+    // The chat model has no rate per second of audio: its transcriptions are charged nothing,
+    // and the model stays in service.
     for attempt in 0..2 {
         let (status, body) = transcribe(&gateway, Some(&token), "general-chat").await;
         assert_eq!(status, StatusCode::OK, "transcription {attempt}: {body}");
@@ -82,9 +81,13 @@ async fn audio_is_charged_what_agentgateway_reports() {
         "5|1200000|1",
     )
     .await;
+    // The three characters of each speech request and the chat model's seconds of audio.
     assert_eq!(
-        stack.sql("SELECT count(*) FROM unpriced_models").trim(),
-        "0"
+        stack
+            .sql("SELECT usage_kind, quantity, reason FROM unpriced_usage ORDER BY 1, 2")
+            .trim(),
+        "audio_seconds|12|no_rate\naudio_seconds|12|no_rate\ncharacters|3|no_rate\n\
+         characters|3|no_rate"
     );
     // Each answered request passed a server check.
     assert_eq!(

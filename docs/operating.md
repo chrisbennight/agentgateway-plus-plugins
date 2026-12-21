@@ -51,27 +51,27 @@ Before restarting the stack, update any custom mounts and gateway file reference
 ## Monitoring spending
 
 Use the companion's internal [`/metrics` endpoint](../crates/companion/README.md#metrics) to
-monitor spending. The [reconciliation alert](../crates/companion/README.md#reconciliation)
-compares the ledger with agentgateway's cost counter, so it detects cost reports lost or charged
-twice on the way. Watch `companion_unpriced_model_reports_total` too: it counts reports of a model
-agentgateway has no price for, which the companion then refuses (see
-[Models without a price](../crates/companion/README.md#models-without-a-price)). KServe calls are
-not charged, because agentgateway cannot price them
-([later work](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/156)).
+monitor spending. The companion charges every request from its usage counts at the prices in its
+own [price catalog](../crates/companion/README.md#the-price-catalog), KServe inference calls
+included, at their price per call. Watch `companion_unpriced_usage_total`: it counts usage that
+had no route, price or rate, which is served but not charged (see
+[Usage without a price](../crates/companion/README.md#usage-without-a-price)); give the route a
+price to charge its later requests. Leave the companion's `[reconciliation]` unset: it compares
+the ledger with agentgateway's own cost counter, which no longer matches what is charged (see
+[Reconciliation](../crates/companion/README.md#reconciliation)).
 
 ## Applying gateway changes
 
 agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so
 review every change against the
 [rules for editing it](../examples/agentgateway/README.md#rules-for-editing-this-file): every route
-keeps the companion's checks, and a failed check refuses the request. Its `modelCatalog` is the
-price list requests are charged by: the companion charges exactly the cost agentgateway reports.
-The companion's own [price catalog](../crates/companion/README.md#the-price-catalog) is changed
-through its admin API, applies at every instance without a restart, and is not yet used for
-charging.
+keeps the companion's checks, and a failed check refuses the request. Its `modelCatalog` does not
+change what is charged: the companion charges from its own
+[price catalog](../crates/companion/README.md#the-price-catalog), which is changed through its
+admin API and applies at every instance without a restart.
 
 agentgateway watches the file and reloads it within seconds when it is written in place, with no
-restart: a price added or changed there applies to the next request. Because a half-finished edit
+restart. Because a half-finished edit
 saved to the mounted file takes effect at once, prepare the change in another file and copy it
 over in one step:
 
@@ -93,8 +93,7 @@ docker run --rm --network none \
   busybox sh -c 'cat /prepared.yaml > /config.yaml'
 ```
 
-To confirm an edit is in use, send a request and check the cost it is charged, or agentgateway's
-access log.
+To confirm an edit is in use, send a request and check agentgateway's access log.
 
 The companion's own price catalog starts empty. On a new deployment, once the provider routes
 are added, import agentgateway's built-in price list (and the deployment's own `modelCatalog`
@@ -111,12 +110,8 @@ Models and model groups live in the companion's database and are changed through
 [admin API](../crates/companion/README.md#model-groups): a model approved there is routed by
 every companion instance within about a second, without a restart, and needs no change to
 agentgateway's file when its group already has a route there. A new group also needs its route in
-agentgateway's file. Refusals of
-models without a price are lifted through the
-[companion's admin interface](../crates/companion/README.md#the-admin-interface), also without a
-restart. To give a refused model a price, add it to `modelCatalog`, copy
-the file in place, then lift the refusal (see
-[Models without a price](../crates/companion/README.md#models-without-a-price)).
+agentgateway's file. Prices are saved through the same
+[admin interface](../crates/companion/README.md#the-admin-interface), also without a restart.
 
 ## Restarting or upgrading the companion service
 

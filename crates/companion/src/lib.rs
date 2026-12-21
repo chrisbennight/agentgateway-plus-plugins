@@ -7,7 +7,7 @@
 //! - [`audit`]: the audit log, written with group commit.
 //! - [`budgets`]: the budget settings: time zone, default budgets, and initial budgets.
 //! - [`callers`]: user, team, and organization records, created when first seen, and blocking.
-//! - [`charging`]: the cost report receiver, which charges the cost agentgateway reports.
+//! - [`charging`]: the usage report receiver, which charges finished requests.
 //! - [`groups`]: the model groups, held in Postgres and changed while the service runs.
 //! - [`ledger`]: budgets and charges in Postgres.
 //! - [`mcp`]: the MCP hook, through which Cedar decides every MCP request.
@@ -16,7 +16,7 @@
 //! - [`http`]: health, readiness, metrics, the model list, KServe's server-level paths, and the
 //!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
-//! - [`unpriced`]: the models refused because agentgateway has no price for them.
+//! - [`prices`] and [`pricing`]: the price catalog, and pricing a request from its usage counts.
 //! - [`sources`]: trusted upstream price lists, read on a schedule and applied to their own
 //!   provider's routes.
 //! - [`reconcile`]: comparing the ledger with agentgateway's cost metric.
@@ -43,11 +43,11 @@ pub mod models;
 pub mod money;
 pub mod period;
 pub mod prices;
+pub mod pricing;
 pub mod reconcile;
 pub mod revisions;
 pub mod server;
 pub mod sources;
-pub mod unpriced;
 
 /// Errors are reported in logs and turned into refusals, so a boxed error with a clear message is
 /// enough.

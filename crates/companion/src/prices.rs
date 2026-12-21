@@ -279,6 +279,19 @@ impl Catalog {
     }
 }
 
+/// The `prices` data revision: 0 before any price was saved.
+pub async fn prices_revision(client: &impl tokio_postgres::GenericClient) -> Result<i64, Error> {
+    Ok(client
+        .query_opt(
+            "SELECT revision FROM data_revisions WHERE area = $1",
+            &[&Area::Prices.name()],
+        )
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()?
+        .unwrap_or(0))
+}
+
 /// `time` in microseconds since 1970.
 pub fn micros(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -286,15 +299,39 @@ pub fn micros(time: SystemTime) -> i64 {
     })
 }
 
-/// The catalog as last read, shared by the admin interface and the model list.
+/// The catalog as last read, shared by the admin interface, the model list and charging, with
+/// the `prices` data revision it was read at.
 #[derive(Debug, Default)]
 pub struct PriceCatalog {
-    current: RwLock<Arc<Catalog>>,
+    current: RwLock<(i64, Arc<Catalog>)>,
+}
+
+/// Reads the `prices` data revision, then every version, through `client`.
+async fn load(client: &impl tokio_postgres::GenericClient) -> Result<(i64, Catalog), Error> {
+    let revision = prices_revision(client).await?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {} FROM price_versions v JOIN provider_routes r ON r.id = v.route_id",
+                version_columns()
+            ),
+            &[],
+        )
+        .await?;
+    let versions = rows
+        .iter()
+        .map(Version::from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((revision, Catalog::new(versions)))
 }
 
 impl PriceCatalog {
     /// The catalog now.
     pub fn current(&self) -> Arc<Catalog> {
+        self.held().1
+    }
+
+    fn held(&self) -> (i64, Arc<Catalog>) {
         // A poisoned lock means a panic while swapping in a new catalog; the old one is valid.
         self.current
             .read()
@@ -302,35 +339,59 @@ impl PriceCatalog {
             .clone()
     }
 
-    /// Reads every version from the database and holds them from now on.
+    /// The catalog as committed at `revision` or later: the one held, unless it was read at an
+    /// earlier revision, in which case it is read again first through `client`, the caller's own
+    /// connection or transaction, so a charge holding a connection never waits for a second one
+    /// from the same pool. The revision is read before the versions, so the versions read are at
+    /// least as new as the revision they are held under.
+    pub async fn at_least(
+        &self,
+        client: &impl tokio_postgres::GenericClient,
+        revision: i64,
+    ) -> Result<Arc<Catalog>, Error> {
+        let (held, catalog) = self.held();
+        if held >= revision {
+            return Ok(catalog);
+        }
+        let (revision, catalog) = load(client).await?;
+        self.install(revision, catalog);
+        Ok(self.current())
+    }
+
+    /// Reads the `prices` data revision and every version, in one snapshot, and holds them from
+    /// now on, unless what is held was read at a later revision: two reads finishing out of
+    /// order never put back an older catalog.
     pub async fn refresh(&self, pool: &Pool) -> Result<(), Error> {
-        let client = pool.get().await?;
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT {} FROM price_versions v JOIN provider_routes r ON r.id = v.route_id",
-                    version_columns()
-                ),
-                &[],
-            )
+        let mut client = pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
             .await?;
-        let versions = rows
-            .iter()
-            .map(Version::from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        let catalog = Catalog::new(versions);
-        if *self.current() != catalog {
+        let (revision, catalog) = load(&*transaction).await?;
+        transaction.commit().await?;
+        self.install(revision, catalog);
+        Ok(())
+    }
+
+    /// Holds `catalog`, read at `revision`, unless what is held was read at a later revision.
+    fn install(&self, revision: i64, catalog: Catalog) {
+        let mut held = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if revision < held.0 {
+            return;
+        }
+        if *held.1 != catalog {
             tracing::info!(
                 routes = catalog.by_route.len(),
                 versions = catalog.by_route.values().map(Vec::len).sum::<usize>(),
                 "price catalog read"
             );
         }
-        *self
-            .current
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(catalog);
-        Ok(())
+        *held = (revision, Arc::new(catalog));
     }
 
     /// How a [`crate::revisions::Watcher`] reads the catalog again when its revision moves.

@@ -43,23 +43,14 @@ kind = "cedar"
 url = "http://cedar-pdp:8180"
 timeout_ms = 150
 
-# Prices come only from agentgateway's modelCatalog (examples/agentgateway/config.yaml): the
-# service charges exactly the cost agentgateway reports, and refuses a model agentgateway reports
-# token counts for without a cost, until an admin lifts the refusal. A price of zero is free.
-
-# Compare the ledger with agentgateway's cost metric, read from its metrics port on the stack's
-# private network, to find cost reports lost or charged twice on the way: every `interval_seconds`, how much the metric grew; once an interval is
-# `settle_seconds` old, with the charges recorded in it, added up over `horizon_seconds` (at
-# least twice settle_seconds plus two intervals, so a loss can raise the alert before it
-# leaves). An alert (the metric companion_reconciliation_alert, and an error in the log) is
-# raised when they have disagreed by more than the tolerance for `settle_seconds`. Up to one report delay's worth of traffic can differ at the edges, so keep
-# the tolerance above that. List every agentgateway instance.
-[reconciliation]
-gateways = ["http://agentgateway:15020/metrics"]
-interval_seconds = 15
-settle_seconds = 60
-horizon_seconds = 86400
-tolerance = "0.01"
+# Every request is charged from its usage counts at the prices in the companion service's own
+# price catalog, set through the admin API (see "Prices" in crates/companion/README.md). A request
+# whose model has no route or price, or whose usage has no rate, is still answered; that usage is
+# recorded as unpriced and never charged.
+#
+# No [reconciliation] section: it compares the ledger with agentgateway's cost metric, which
+# counts agentgateway's own prices, not the companion's, so the two no longer agree (see
+# "Reconciliation" in crates/companion/README.md).
 
 # Read OpenRouter's public model listing every hour and apply its prices, without review, to
 # provider routes whose upstream provider is "openrouter" (see "Trusted price sources" in the

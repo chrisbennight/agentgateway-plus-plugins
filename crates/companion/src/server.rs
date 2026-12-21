@@ -26,7 +26,6 @@ use crate::http::{HttpState, Readiness};
 use crate::ledger::LedgerBudgets;
 use crate::metrics::Metrics;
 use crate::models::ModelList;
-use crate::unpriced::Unpriced;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
@@ -53,13 +52,11 @@ pub async fn run(
 }
 
 /// The service's pipeline: the sign-in rule with caller records, routing by `groups`, the
-/// configured policy, budgets from the ledger with the refusal of the models in `unpriced`, and
-/// the audit log. Starts the audit log's writers.
+/// configured policy, budgets from the ledger, and the audit log. Starts the audit log's writers.
 pub fn pipeline(
     config: &Config,
     pool: &Pool,
     metrics: &Arc<Metrics>,
-    unpriced: &Arc<Unpriced>,
     groups: &Arc<ModelGroups>,
 ) -> Result<ServicePipeline, Error> {
     let policy = ConfiguredPolicy::new(&config.policy)?;
@@ -74,7 +71,6 @@ pub fn pipeline(
         budget: LedgerBudgets {
             pool: pool.clone(),
             zone: budgets.zone,
-            unpriced: unpriced.clone(),
         },
         audit: AuditLog::start(
             crate::audit::writer_pool(
@@ -117,7 +113,6 @@ pub async fn start_with_indexes(
     }
     let metrics = Arc::new(Metrics::default());
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
-    let unpriced = Arc::new(Unpriced::new());
     let role_mappings = Arc::new(crate::admin::roles::RoleMappings::default());
     // Empty until read from the database, before the first check.
     let groups = Arc::new(ModelGroups::default());
@@ -334,11 +329,9 @@ pub async fn start_with_indexes(
 
         // The data held in memory is read before the first check, and again whenever its data
         // revision moves, so changes made at any instance apply here without a restart.
-        let (area, reload) = unpriced.reload(&pool, &metrics);
         let (registry, reload_registry) = groups.reload(&pool);
         let (price_area, reload_prices) = prices.reload(&pool);
         let mut watcher = crate::revisions::Watcher::new(pool.clone())
-            .with(area, reload)
             .with(registry, reload_registry)
             .with(price_area, reload_prices);
         if config.admin.is_some() {
@@ -365,7 +358,7 @@ pub async fn start_with_indexes(
             tokio::spawn(reconciler.run(stopped(stop.clone())));
         }
 
-        let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &unpriced, &groups)?);
+        let pipeline = Arc::new(pipeline(&config, &pool, &metrics, &groups)?);
         readiness.watch_audit(pipeline.audit.health());
         let _ = models.set(ModelList::new(
             pool.clone(),
@@ -400,7 +393,7 @@ pub async fn start_with_indexes(
             pool: charge_pool.clone(),
             metrics: metrics.clone(),
             zone: budgets.zone.clone(),
-            unpriced: unpriced.clone(),
+            prices: prices.clone(),
         };
         let cost_reports_task = tokio::spawn(
             Server::builder()

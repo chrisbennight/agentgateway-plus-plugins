@@ -15,9 +15,10 @@ companion service ([`crates/companion`](../../crates/companion/README.md)):
   demo admins of [the example Keycloak realm](../keycloak/README.md), and gives the `ml-platform`
   team its demo budget.
 
-The example models' prices are in the
-[example agentgateway configuration's `modelCatalog`](../agentgateway/config.yaml), the only price
-list: the companion service charges exactly the cost agentgateway reports.
+The settings hold no prices: the companion service charges every request from its usage counts
+at the prices saved in its own price catalog through the admin interface (see
+[Prices](../../crates/companion/README.md#prices)). Until a model's provider route has a price,
+its usage is served and recorded as unpriced.
 
 [The first slice](../../crates/companion/README.md#the-first-slice) in the companion service's
 README explains how the settings fit together, and its [Settings](../../crates/companion/README.md#settings)

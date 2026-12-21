@@ -198,13 +198,21 @@ impl Setup {
         let pool = database.pool.clone();
         let metrics = Arc::new(Metrics::default());
         let settings = config(&database.url);
-        let unpriced = Arc::new(companion::unpriced::Unpriced::new());
+        // The model server reports 11 input and 7 output tokens, so each request costs
+        // 11 x 1 + 7 x 2 = 25 dollars per million: 25,000 nano-dollars.
+        database
+            .price(
+                MODEL,
+                SERVER_LABEL,
+                0,
+                &[("input_text", json!({}), "1"), ("output", json!({}), "2")],
+            )
+            .await;
         let groups = Arc::new(companion::groups::ModelGroups::new(
             settings.model_routes().expect("routes"),
         ));
         let service: ServicePipeline =
-            companion::server::pipeline(&settings, &pool, &metrics, &unpriced, &groups)
-                .expect("pipeline");
+            companion::server::pipeline(&settings, &pool, &metrics, &groups).expect("pipeline");
         let breaker = Breaker::default();
         let pipeline = Pipeline {
             identity: breaker.wrap(Step::Identity, service.identity),
@@ -225,7 +233,7 @@ impl Setup {
             pool: pool.clone(),
             metrics: metrics.clone(),
             zone: companion::period::Zone::utc(),
-            unpriced,
+            prices: Arc::new(companion::prices::PriceCatalog::default()),
         };
         let checks = Server::builder()
             .add_service(CheckService::new(Arc::new(pipeline), metrics).into_server())
@@ -243,12 +251,7 @@ impl Setup {
         let model_list = ModelServer::start().await.expect("model list server");
         let issuer = TokenIssuer::start().await.expect("issuer");
         let gateway = Gateway::start(json!({
-            // The model server reports 11 input and 7 output tokens, so each request costs
-            // 11 x 1 + 7 x 2 = 25 dollars per million: 25,000 nano-dollars.
-            "config": {"modelCatalog": [{"inline": {"providers": {"custom": {"models": {
-                MODEL: {"rates": {"input": "1", "output": "2"}},
-            }}}}}]},
-            // Cost reports go straight to the service here; a deployment sends them through an
+            // Usage reports go straight to the service here; a deployment sends them through an
             // OpenTelemetry Collector with a disk-backed queue.
             "frontendPolicies": {"http": {"maxBufferSize": BODY_LIMIT}, "accessLog": {
                 "add": {REQUEST_ID_ATTRIBUTE: format!("request.headers[\"{REQUEST_ID_HEADER}\"]")},

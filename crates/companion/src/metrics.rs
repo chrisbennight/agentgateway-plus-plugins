@@ -5,7 +5,7 @@
 //! spending and token counters are labelled with the user, team, organization, and model each
 //! charge was recorded under, as the audit log names them (a verified identity and a configured
 //! model), so they have one series for each combination that has spent money. The count of
-//! reports for models without a price is labelled with the model, from the same configured list.
+//! unpriced usage is labelled with the usage kind and the reason, both fixed words.
 
 use std::sync::atomic::AtomicU64;
 
@@ -61,10 +61,10 @@ pub enum ReportOutcome {
     Unmatched,
     /// No request id: a request refused before the gateway check handed one out.
     WithoutId,
-    /// A request id but no cost: an unpriced model, or a request that failed before an answer.
-    WithoutCost,
-    /// A request id that the gateway check could not have handed out, or a cost that is present
-    /// but not a non-negative decimal (text or a number) or is above the per-request ceiling.
+    /// Nothing to charge: no usage, as for a failed call or a KServe model's metadata.
+    WithoutUsage,
+    /// A request id that the gateway check could not have handed out, or a usage count that is
+    /// present but not a non-negative number.
     Rejected,
 }
 
@@ -99,7 +99,7 @@ label_values! {
         Duplicate => "duplicate",
         Unmatched => "unmatched",
         WithoutId => "without_id",
-        WithoutCost => "without_cost",
+        WithoutUsage => "without_usage",
         Rejected => "rejected",
     }
     AuditOutcome { Written => "written", Failed => "failed" }
@@ -137,10 +137,11 @@ pub struct SourceLabels {
     pub source: String,
 }
 
-/// A configured model.
+/// A usage kind that could not be priced, and why.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct ModelLabels {
-    pub model: String,
+pub struct UnpricedLabels {
+    pub usage_kind: &'static str,
+    pub reason: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -190,8 +191,7 @@ pub struct Metrics {
     pub charged_requests: Family<SpendLabels, Counter>,
     pub tokens: Family<TokenLabels, Counter>,
     pub ready: Gauge,
-    pub unpriced_reports: Family<ModelLabels, Counter>,
-    pub unpriced_models: Gauge,
+    pub unpriced_usage: Family<UnpricedLabels, Counter>,
     pub reconciliation_shortfall: Gauge<f64, AtomicU64>,
     pub reconciliation_excess: Gauge<f64, AtomicU64>,
     pub reconciliation_alert: Gauge,
@@ -278,8 +278,7 @@ impl Default for Metrics {
         let tokens = Family::<TokenLabels, Counter>::default();
         registry.register(
             "tokens",
-            "Input and output tokens of allowed requests, with or without a cost, by user, team, \
-             organization, and model",
+            "Input and output tokens of charged requests, by user, team, organization, and model",
             tokens.clone(),
         );
         let ready = Gauge::default();
@@ -288,18 +287,12 @@ impl Default for Metrics {
             "1 once migrations are applied and the service takes checks",
             ready.clone(),
         );
-        let unpriced_reports = Family::<ModelLabels, Counter>::default();
+        let unpriced_usage = Family::<UnpricedLabels, Counter>::default();
         registry.register(
-            "unpriced_model_reports",
-            "Cost reports with token counts but no cost: agentgateway had no price for the model, \
-             so nothing was charged; the model is refused from then on",
-            unpriced_reports.clone(),
-        );
-        let unpriced_models = Gauge::default();
-        registry.register(
-            "unpriced_models",
-            "Models refused because a cost report showed they have no price",
-            unpriced_models.clone(),
+            "unpriced_usage",
+            "Usage of charged requests that could not be priced and is never charged, by usage \
+             kind and reason (no_route, no_price, no_rate, inconsistent_counts)",
+            unpriced_usage.clone(),
         );
         let reconciliation_shortfall = Gauge::<f64, AtomicU64>::default();
         registry.register(
@@ -363,8 +356,7 @@ impl Default for Metrics {
             charged_requests,
             tokens,
             ready,
-            unpriced_reports,
-            unpriced_models,
+            unpriced_usage,
             reconciliation_shortfall,
             reconciliation_excess,
             reconciliation_alert,
@@ -428,8 +420,18 @@ impl Metrics {
         );
     }
 
-    /// Counts a request's tokens, those the report gives, whether or not it was charged.
-    pub fn count_tokens(
+    /// Counts one part of a charged request that could not be priced.
+    pub fn count_unpriced(&self, usage_kind: &'static str, reason: crate::pricing::Reason) {
+        self.unpriced_usage
+            .get_or_create(&UnpricedLabels {
+                usage_kind,
+                reason: reason.name(),
+            })
+            .inc();
+    }
+
+    /// Counts a charged request's tokens, those the report gives.
+    fn count_tokens(
         &self,
         owners: &Owners,
         model: &Option<String>,
@@ -471,6 +473,7 @@ mod tests {
         metrics.count_check(Point::Server, CheckOutcome::Refused, 0.002);
         metrics.count_stage_error(Stage::Budget);
         metrics.count_reports(ReportOutcome::Charged, 3);
+        metrics.count_unpriced("images", crate::pricing::Reason::NoRate);
         let text = metrics.encode().expect("encodes");
         assert!(
             text.contains("companion_checks_total{point=\"server\",outcome=\"refused\"} 1"),
@@ -489,12 +492,21 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("companion_ready 0"), "{text}");
+        assert!(
+            text.contains(
+                "companion_unpriced_usage_total{usage_kind=\"images\",reason=\"no_rate\"} 1"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
     fn spending_is_counted_by_owner_and_model() {
         let metrics = Metrics::default();
         let request = ChargedRequest {
+            request_id: "a".repeat(32),
+            server_label: "a-primary".to_owned(),
+            unpriced: Vec::new(),
             owners: Owners {
                 user: None,
                 team: Some("blue".to_owned()),

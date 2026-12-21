@@ -45,6 +45,9 @@ pub const SERVER_CONTEXT: &str = "server";
 /// The longest server label accepted, in bytes.
 const MAX_LABEL_BYTES: usize = 256;
 
+/// The longest requested service tier kept; a longer one is left out.
+const MAX_SERVICE_TIER_BYTES: usize = 64;
+
 /// Which check is being made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Point {
@@ -86,6 +89,9 @@ pub struct CheckInput {
     pub body_too_large: bool,
     pub input_characters: Option<i64>,
     pub image: Option<ImageOptions>,
+    /// The service tier the body asks for, such as `priority`, at the gateway check. A price's
+    /// service tier condition matches it when the usage report gives no tier.
+    pub service_tier: Option<String>,
     /// The routed model header as the gateway passed it on, if any. Only the server check trusts
     /// it, because the gateway check replaces any value the caller sent.
     pub routed_model: Option<String>,
@@ -257,6 +263,21 @@ impl CheckInput {
         } else {
             None
         };
+        let service_tier = if point == Point::Gateway {
+            match field(MODEL_ENTRY, "service_tier").and_then(|value| value.kind.as_ref()) {
+                Some(Kind::StringValue(tier))
+                    if !tier.is_empty()
+                        && tier.len() <= MAX_SERVICE_TIER_BYTES
+                        && !tier.contains(char::is_control) =>
+                {
+                    Some(tier.clone())
+                }
+                // Anything else names no tier: it is not a reason to refuse the request.
+                _ => None,
+            }
+        } else {
+            None
+        };
         let path_is_speech = point == Point::Gateway && path == "/v1/audio/speech";
         Ok(Self {
             point,
@@ -265,6 +286,7 @@ impl CheckInput {
             model,
             body_too_large,
             image,
+            service_tier,
             input_characters: if path_is_speech {
                 field(MODEL_ENTRY, "input").and_then(|value| match &value.kind {
                     Some(Kind::StringValue(text)) if !text.is_empty() => {
@@ -504,5 +526,37 @@ mod tests {
             &[(MODEL_ENTRY, json!({"model": 42}))],
         );
         assert_eq!(CheckInput::read(&request).expect("readable").model, None);
+    }
+
+    #[test]
+    fn the_gateway_check_reads_the_requested_service_tier_and_ignores_a_bad_one() {
+        let tier = |point: (&str, &str), value: serde_json::Value| {
+            let request = check_request(
+                &[point],
+                "/v1/chat/completions",
+                &[],
+                &[(
+                    MODEL_ENTRY,
+                    json!({"model": "model-a", "service_tier": value}),
+                )],
+            );
+            CheckInput::read(&request).expect("readable").service_tier
+        };
+        let gateway = (CHECK_CONTEXT, GATEWAY_CHECK);
+        assert_eq!(
+            tier(gateway, json!("priority")).as_deref(),
+            Some("priority")
+        );
+        for bad in [
+            json!(null),
+            json!(""),
+            json!(3),
+            json!("a\u{0}b"),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(tier(gateway, bad.clone()), None, "{bad}");
+        }
+        // Only the gateway check's record is used for charging.
+        assert_eq!(tier((SERVER_CONTEXT, "a-primary"), json!("priority")), None);
     }
 }
