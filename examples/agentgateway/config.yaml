@@ -303,7 +303,8 @@ routes:
       tcp: *instance-connect
       health: *instance-health
 
-# Requests that name no model, served by the companion service: the model list filtered by the
+# The companion handles live voice on the exact WebSocket path after the gateway and server
+# checks. It also serves requests that name no model: the model list filtered by the
 # caller's Cedar permissions, and KServe's server-level metadata and health paths. Exact-path
 # routes take priority over agentgateway's own model list. They go to an instance that answers,
 # as checks do, and are also tried on another instance when one answers that it is still
@@ -311,6 +312,7 @@ routes:
 # other answer, a 503 included, goes back to the caller.
 - name: companion-paths
   matches:
+  - path: {exact: /v1/realtime}
   - path: {exact: /v1/models}
   - path: {exact: /models}
   - path: {exact: /v2}

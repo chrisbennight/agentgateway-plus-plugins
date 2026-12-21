@@ -24,7 +24,8 @@
 #
 # Networks: only agentgateway (3000 for models, 9200 for the companion admin interface)
 # and Keycloak (8080 for demo sign-in) are published, and only on 127.0.0.1.
-# Everything else is on internal networks with no route out and no published port:
+# The companions keep outgoing access to identity and price providers on admin-edge.
+# Only the gateway publishes their shared listener. Internal networks connect the stack:
 # `gateway-private` joins agentgateway to the companion service, the collector, and Keycloak;
 # `model-private` joins agentgateway to the model servers only, so a model server cannot reach
 # the companion service's unauthenticated check and cost-report ports (the example model servers
@@ -132,6 +133,7 @@ services:
       companion-private: {}
       gateway-private:
         aliases: [companion]
+      admin-edge: {}
     # The service waits up to 20 seconds for checks and cost reports in progress when it is
     # stopped; Docker's default of 10 seconds would kill it first.
     stop_grace_period: 30s
@@ -296,6 +298,8 @@ networks:
     internal: true
   companion-private:
     internal: true
+  # Outbound requests to configured providers, with no published companion ports.
+  admin-edge: {}
 
 volumes:
   postgres-data:

@@ -226,6 +226,24 @@ impl CheckInput {
             Some(Kind::StringValue(_)) => Some(String::new()),
             _ => None,
         };
+        let model = if path == "/v1/realtime" {
+            http.and_then(|h| {
+                if h.method != "GET"
+                    || !h
+                        .headers
+                        .get(UPGRADE_HEADER)?
+                        .eq_ignore_ascii_case("websocket")
+                {
+                    return None;
+                }
+                let mut query = form_urlencoded::parse(h.path.split_once('?')?.1.as_bytes());
+                let (key, value) = query.next()?;
+                (key == "model" && query.next().is_none()).then(|| value.into_owned())
+            })
+        } else {
+            model
+        };
+
         let body_too_large = matches!(
             field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),
             Some(Kind::BoolValue(true))
@@ -263,7 +281,7 @@ impl CheckInput {
         } else {
             None
         };
-        let service_tier = if point == Point::Gateway {
+        let service_tier = if point == Point::Gateway && path != "/v1/realtime" {
             match field(MODEL_ENTRY, "service_tier").and_then(|value| value.kind.as_ref()) {
                 Some(Kind::StringValue(tier))
                     if !tier.is_empty()
