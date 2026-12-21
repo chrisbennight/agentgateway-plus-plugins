@@ -397,6 +397,19 @@ async fn rollups_and_reports_match_the_ledger_exactly_and_late_reports_land_in_t
             "{period} {by}"
         );
     }
+    // A partial hour must exclude later requests in the same hour.
+    let hour = end - end.rem_euclid(3600) - 3600;
+    let (cost, count) = ledger_sum(&database, hour, hour + 1800).await;
+    let path = format!(
+        "/spending?period=hour&from={}&to={}&usage=true",
+        rfc3339(hour),
+        rfc3339(hour + 1800)
+    );
+    let (status, partial) = get(&instance, &token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{partial}");
+    assert_eq!(partial["totals"]["cost_nanos"], json!(cost));
+    assert_eq!(partial["totals"]["requests"], json!(count));
+
     // One month's figure, opened to the requests behind it, in the detail window.
     let month_start = companion::period::Period::Month
         .start(end, &Zone::utc())

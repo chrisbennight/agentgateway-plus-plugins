@@ -27,6 +27,8 @@ use super::{AdminState, error, failed, now, number, ok, query};
 use crate::money::format_dollars;
 use crate::period::{Period, Zone};
 
+const MICROS: i64 = 1_000_000;
+
 /// The most rows one CSV export holds; a larger report is refused, to be narrowed.
 pub const MAX_EXPORT_ROWS: usize = 100_000;
 
@@ -122,7 +124,7 @@ struct Report {
     filters: Filters,
     /// The teams the caller may read, when not every team.
     teams: Option<Vec<String>>,
-    /// Periods starting at or after `from` and before `to`, in seconds since 1970.
+    /// Half-open report bounds in microseconds since 1970.
     from: i64,
     to: i64,
     usage: bool,
@@ -238,14 +240,15 @@ fn report(
     };
     let (filters, teams) = filters(parameters, scope)?;
     let from = match time_parameter(parameters, "from")? {
-        Some(from) => from.div_euclid(1_000_000) + i64::from(from.rem_euclid(1_000_000) != 0),
-        None => Period::Month
-            .start(now, zone)
-            .map_err(|cause| failed(StoreError::Database(cause)))?,
+        Some(from) => from,
+        None => {
+            Period::Month
+                .start(now, zone)
+                .map_err(|cause| failed(StoreError::Database(cause)))?
+                * MICROS
+        }
     };
-    let to = time_parameter(parameters, "to")?
-        .map(|to| to.div_euclid(1_000_000) + i64::from(to.rem_euclid(1_000_000) != 0))
-        .unwrap_or(now.saturating_add(1));
+    let to = time_parameter(parameters, "to")?.unwrap_or((now + 1) * MICROS);
     if from >= to {
         return Err(invalid("from must be before to"));
     }
@@ -265,7 +268,7 @@ fn report(
 /// the same output bucket as the rest of the requested period.
 #[derive(Clone, Debug)]
 struct Part {
-    level: Period,
+    level: Option<Period>,
     from: i64,
     to: i64,
     bucket: Option<i64>,
@@ -280,7 +283,7 @@ fn planned_report(
     let mut report = report(parameters, scope, &state.zone, time)?;
     let level = Period::from_parts(report.level, None, None).expect("a report level");
     let range = Part {
-        level,
+        level: Some(level),
         from: report.from,
         to: report.to,
         bucket: None,
@@ -301,23 +304,23 @@ impl Part {
         time: i64,
     ) -> Result<(), crate::Error> {
         let zone = &state.zone;
-        let (child, oldest) = match self.level {
-            Period::Week | Period::Month => (
-                Period::Day,
-                zone.months_ago(time, state.retention.daily_months)?,
-            ),
-            Period::Day => (
-                Period::Hour,
-                time - i64::from(state.retention.detail_days) * 86400,
-            ),
-            _ => {
-                parts.push(self);
-                return Ok(());
-            }
+        let Some(level) = self.level else {
+            parts.push(self);
+            return Ok(());
         };
-        let start = self.level.start(self.from, zone)?;
-        if self.from > start && self.from >= oldest {
-            let end = self.level.end(start, zone)?.min(self.to);
+        let detail_start = time - i64::from(state.retention.detail_days) * 86400;
+        let (child, oldest) = match level {
+            Period::Week | Period::Month => (
+                Some(Period::Day),
+                Period::Day.start(zone.months_ago(time, state.retention.daily_months)?, zone)?,
+            ),
+            Period::Day => (Some(Period::Hour), detail_start),
+            Period::Hour => (None, detail_start),
+            Period::Custom { .. } => unreachable!("only calendar periods are reported"),
+        };
+        let start = level.start(self.from.div_euclid(MICROS), zone)?;
+        if self.from > start * MICROS && self.from >= oldest * MICROS {
+            let end = (level.end(start, zone)? * MICROS).min(self.to);
             Self {
                 level: child,
                 from: self.from,
@@ -330,17 +333,17 @@ impl Part {
                 return Ok(());
             }
         }
-        if self.to < time {
-            let last = self.level.start(self.to, zone)?;
-            if self.to > last && last >= oldest && last >= self.from {
+        if self.to <= time * MICROS {
+            let last = level.start(self.to.div_euclid(MICROS), zone)?;
+            if self.to > last * MICROS && last >= oldest && last * MICROS >= self.from {
                 Self {
                     level: child,
-                    from: last,
+                    from: last * MICROS,
                     to: self.to,
                     bucket: self.bucket.or(Some(last)),
                 }
                 .split(parts, state, time)?;
-                self.to = last;
+                self.to = last * MICROS;
             }
         }
         if self.from < self.to {
@@ -417,7 +420,7 @@ fn rows_statement(
 /// Combine the non-overlapping ranges before grouping and paging.
 fn report_source(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Send>>) -> String {
     let default = [Part {
-        level: Period::from_parts(report.level, None, None).expect("a report level"),
+        level: Period::from_parts(report.level, None, None),
         from: report.from,
         to: report.to,
         bucket: None,
@@ -430,7 +433,28 @@ fn report_source(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Se
     let mut queries = Vec::new();
     for part in parts {
         let n = parameters.len();
-        parameters.push(Box::new(part.level.name().to_owned()));
+        let Some(level) = part.level else {
+            // A roll-up cannot distinguish requests in an incomplete hour.
+            // Read only the two possible edges and exclude unprocessed charges.
+            parameters.push(Box::new(
+                part.bucket.expect("a partial hour belongs to one period"),
+            ));
+            parameters.push(Box::new(part.from));
+            parameters.push(Box::new(part.to));
+            queries.push(format!(
+                "SELECT to_timestamp(${}::bigint) AS period_start, c.user_id,c.team_id,c.org_id,
+                        c.model,c.route_id,c.model_group,c.cost_nanos,1::bigint AS requests,
+                        coalesce((SELECT jsonb_object_agg(i.part,i.quantity) FROM charge_items i
+                                  WHERE i.request_id=c.request_id), '{{}}') AS priced,
+                        coalesce((SELECT jsonb_object_agg(u.usage_kind,u.quantity) FROM unpriced_usage u
+                                  WHERE u.request_id=c.request_id), '{{}}') AS unpriced
+                 FROM charges c WHERE c.started_at >= timestamptz 'epoch' + ${}::bigint * interval '1 microsecond'
+                   AND c.started_at < timestamptz 'epoch' + ${}::bigint * interval '1 microsecond'
+                   AND NOT EXISTS (SELECT FROM rollup_queue q WHERE q.request_id=c.request_id)",
+                n+1,n+2,n+3));
+            continue;
+        };
+        parameters.push(Box::new(level.name().to_owned()));
         parameters.push(Box::new(part.from));
         parameters.push(Box::new(part.to));
         let period = if let Some(bucket) = part.bucket {
@@ -440,8 +464,8 @@ fn report_source(report: &Report, parameters: &mut Vec<Box<dyn ToSql + Sync + Se
             "period_start".to_owned()
         };
         queries.push(format!("SELECT {period} AS period_start,user_id,team_id,org_id,model,route_id,model_group,cost_nanos,requests,priced,unpriced
-            FROM spend_rollups WHERE level = ${} AND period_start >= to_timestamp(${}::bigint)
-                AND period_start < to_timestamp(${}::bigint)",n+1,n+2,n+3));
+            FROM spend_rollups WHERE level = ${} AND period_start >= timestamptz 'epoch' + ${}::bigint * interval '1 microsecond'
+                AND period_start < timestamptz 'epoch' + ${}::bigint * interval '1 microsecond'",n+1,n+2,n+3));
     }
     let mut conditions = Vec::new();
     for (dimension, filter) in &report.filters {
@@ -677,8 +701,8 @@ async fn answer_report(
         .flatten();
     ok(json!({
         "period": report.level,
-        "from": state.zone.show(report.from),
-        "to": state.zone.show(report.to),
+        "from": parameters.get("from").cloned().unwrap_or_else(|| state.zone.show(report.from / MICROS)),
+        "to": parameters.get("to").cloned().unwrap_or_else(|| state.zone.show(report.to / MICROS)),
         "time_zone": state.zone.name(),
         "by": report.by.iter().map(|dimension| dimension.name()).collect::<Vec<_>>(),
         "items": rows.iter().map(|row| row_json(&report, row, &state.zone)).collect::<Vec<_>>(),

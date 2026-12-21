@@ -1206,7 +1206,9 @@ Compose stack, as an admin and as a viewer, and checks that it requests nothing 
 
 A report uses the requested periods for complete intervals. For partial weeks and months it
 uses daily totals while they are retained, and for partial days it uses available hourly totals.
-At the finest retained level it includes buckets whose start falls in the requested range.
+For a boundary inside a retained hour, only that partial hour uses individual charges already
+included in the totals. This exception keeps the report, CSV and request list consistent.
+Outside request retention the finest kept periods are included by their start times.
 For example, a weekly report starting on the first of the current month includes that month's
 share of the opening week. The request list accepts precise times within the detail window.
 
