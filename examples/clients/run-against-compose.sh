@@ -24,7 +24,7 @@ unset POSTGRES_PASSWORD KEYCLOAK_ADMIN_PASSWORD TOKEN_EXCHANGE_CLIENT_SECRET DAS
 
 compose() {
   # Port 0: Docker picks free ports; the environment wins over the environment file.
-  AGW_PLUS_GATEWAY_PORT=0 AGW_PLUS_KEYCLOAK_PORT=0 AGW_PLUS_ADMIN_PORT=0 AGW_PLUS_ADMIN_PORT_2=0 \
+  AGW_PLUS_GATEWAY_PORT=0 AGW_PLUS_KEYCLOAK_PORT=0 AGW_PLUS_ADMIN_PORT=0 \
     docker compose --project-directory "$root" --project-name "$project" \
     --file "${root}/compose.yaml" --env-file "${root}/.env.example" "$@"
 }
@@ -60,7 +60,7 @@ published_port() {
 }
 AGW_PLUS_GATEWAY_PORT="$(published_port agentgateway 3000)"
 AGW_PLUS_KEYCLOAK_PORT="$(published_port keycloak 8080)"
-AGW_PLUS_ADMIN_PORT="$(published_port companion-1 9200)"
+AGW_PLUS_ADMIN_PORT="$(published_port agentgateway 9200)"
 export AGW_PLUS_GATEWAY_PORT AGW_PLUS_KEYCLOAK_PORT AGW_PLUS_ADMIN_PORT
 
 echo "== curl examples"

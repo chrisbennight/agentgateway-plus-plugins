@@ -82,7 +82,7 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges each request afterward from the usage counts in agentgateway's report (see [Budgets](#budgets)). |
 | Prices | The companion service keeps the price catalog requests are charged by: a price per provider route (a model through one server label), with versions, history and scheduled changes, changed through its admin API and applied at every instance without a restart (tested). agentgateway's own model catalog (`config.modelCatalog`) shapes only its own cost metric. |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, the model registry and the price catalog), on a port of its own that the gateway does not route to. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, the model registry and the price catalog), on a dedicated listener separate from model requests. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | Model registry | Models, their groups and their provider routes are data in the companion's database, changed through the admin API. A model is served only once an admin approves it; every instance applies an approval within about a second, without a restart or a change to agentgateway's configuration when the model's group already has its route (tested). A new deployment imports the settings file's groups once, with their models pending approval. Models callers asked for that the registry lacks, and server labels with no provider route, are listed so the registry and agentgateway's configuration cannot drift apart silently. |
 | Cedar decisions for MCP tools | The companion service checks each stateless request through `mcpGuardrails`. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each decision. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
@@ -773,12 +773,11 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 **Covered by its own sign-in: the companion service's admin interface.** It changes budgets and
 blocks users and teams, so it is closed to everyone but admins:
 
-- **Its own port.** It listens on `admin.listen` (127.0.0.1:9200 by default), not on the gateway's
-  listener or agentgateway's admin port, and the gateway has no route to it: a request for it
-  through the gateway gets no answer from it (`compose::admin` stack test). The example stack
-  publishes the port on 127.0.0.1 only, from a network of its own that holds only the companion
-  service.
-- **Its own sign-in.** The gateway is not in front of it, so the companion service verifies each
+- **Its own port.** The example publishes an admin listener on 127.0.0.1:9200. It sends requests
+  to both companion instances with the same connection failover as the check relay. The model
+  listener has no route to it (`compose::admin` stack test). Requests to the admin listener
+  stay out of access logs and usage reports because sign-in callbacks include temporary codes.
+- **Its own sign-in.** The companion service verifies each
   admin's access token itself: a signature by a key the issuer publishes over https (plain http
   only with a per-issuer opt-in meant for the demo stack, warned about at startup), used only
   with the algorithms that key is for; the issuer, audience, expiry, and start of validity; and

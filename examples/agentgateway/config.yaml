@@ -20,7 +20,7 @@
 # that group header sends the request to the group's servers, and the server check runs before
 # every attempt on a server.
 #
-# This listener serves model traffic. See mcp.yaml for the MCP listener. docs/design.md ("Paths
+# Separate listeners serve model and companion admin traffic. See mcp.yaml for the MCP listener. docs/design.md ("Paths
 # around the checks") lists every way into the deployment and what stops it.
 #
 # Every check goes to the check relay, a gateway of its own that listens on the container's
@@ -91,6 +91,8 @@ frontendPolicies:
     # tensors.
     maxBufferSize: 16777216
   accessLog:
+    # Keep admin requests, including sign-in callback codes, out of the access log.
+    filter: "destination.port != 9200"
     # agentgateway already writes, for every model request, the usage counts the companion
     # service charges from (`gen_ai.usage.*`: input, cache read and write, audio, output and
     # reasoning tokens, and seconds of audio), the model that answered (`gen_ai.response.model`),
@@ -128,7 +130,7 @@ frontendPolicies:
       # Checks passing through the check relay are requests too, from the gateway itself on the
       # loopback address. They are not model requests, carry no usage, and are left out of the
       # export, so the companion service never receives them as usage reports.
-      filter: "!(source.address == '127.0.0.1' && request.path == '/envoy.service.auth.v3.Authorization/Check')"
+      filter: "destination.port != 9200 && !(source.address == '127.0.0.1' && request.path == '/envoy.service.auth.v3.Authorization/Check')"
 
 # The companion service instances, for the check relay and the companion's HTTP paths. These
 # sections name the instances by host name; add an entry for each instance a deployment runs.
@@ -142,6 +144,7 @@ workloads:
     default/companion.local: &companion-ports
       9000: 9000
       9100: 9100
+      9200: 9200
 - uid: companion-2
   name: companion-2
   namespace: default
@@ -157,8 +160,11 @@ services:
   ports:
     9000: 9000
     9100: 9100
+    9200: 9200
 
 gateways:
+  admin:
+    port: 9200
   # The check relay: reachable only from inside agentgateway's container, carrying only the
   # route `check-relay` below, and without sign-in or checks of its own, because every request
   # on it is a check the gateway itself sends.
@@ -279,6 +285,23 @@ routes:
       http: {version: HTTP/2.0}
       tcp: &instance-connect {connectTimeout: 50ms}
       health: &instance-health {eviction: {duration: 2s}}
+
+# The companion verifies sessions and tokens. Retry connection failures as for the check
+# relay, never an HTTP response. This route is unreachable on the model listener.
+- name: companion-admin
+  gateways: admin
+  matches:
+  - path: {pathPrefix: /}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+  backends:
+  - service: {name: default/companion.local, port: 9200}
+    policies:
+      tcp: *instance-connect
+      health: *instance-health
 
 # Requests that name no model, served by the companion service: the model list filtered by the
 # caller's Cedar permissions, and KServe's server-level metadata and health paths. Exact-path

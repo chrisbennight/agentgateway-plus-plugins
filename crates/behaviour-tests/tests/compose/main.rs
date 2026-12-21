@@ -267,7 +267,11 @@ impl Stack {
         command
             .current_dir(&root)
             .args(["compose", "--project-name", &self.project])
-            .args(["--file", "compose.yaml"]);
+            .args(["--file", "compose.yaml"])
+            .args([
+                "--file",
+                "crates/behaviour-tests/tests/compose/admin-ports.yaml",
+            ]);
         if let Some(file) = std::env::var_os(TEST_COMPOSE_FILE) {
             command.arg("--file").arg(file);
         }
@@ -292,8 +296,7 @@ impl Stack {
             // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
             .env("AGW_PLUS_GATEWAY_PORT", "0")
             .env("AGW_PLUS_KEYCLOAK_PORT", "0")
-            .env("AGW_PLUS_ADMIN_PORT", "0")
-            .env("AGW_PLUS_ADMIN_PORT_2", "0");
+            .env("AGW_PLUS_ADMIN_PORT", "0");
         for variable in CLEARED_VARIABLES {
             command.env_remove(variable);
         }

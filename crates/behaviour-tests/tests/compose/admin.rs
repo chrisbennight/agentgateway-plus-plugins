@@ -220,7 +220,7 @@ async fn admins_manage_budgets_and_blocks_through_the_admin_interface() {
         "a request from another container without a token is refused: {from_postgres}"
     );
 
-    // The admin interface is not reachable through the gateway.
+    // The admin interface is unreachable through the model listener.
     let response = client()
         .get(format!("http://{gateway}{API}/me"))
         .bearer_auth(&model)

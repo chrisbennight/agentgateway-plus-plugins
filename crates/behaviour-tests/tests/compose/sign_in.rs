@@ -3,7 +3,7 @@
 //! with the stack's own Keycloak and no other identity provider, so with
 //! `AGW_PLUS_TEST_PROVIDER=navikt` this test does nothing.
 //!
-//! The browser runs in the first companion instance's network namespace, so it opens the admin
+//! The browser runs in agentgateway's network namespace, so it opens the admin
 //! interface at the example's public address, `http://127.0.0.1:9200`, as a person on the
 //! machine running the stack does, and reaches Keycloak at its own address inside the stack.
 //! Browsers treat the loopback address as secure, as they do a deployment's https address, so
@@ -236,7 +236,7 @@ async fn role_within_two_seconds(
 }
 
 /// The whole stack from a clean state with the example settings, and a headless browser in the
-/// first companion instance's network, opening the admin interface at the example's public
+/// gateway's network, opening the admin interface at the example's public
 /// address `http://127.0.0.1:9200`.
 ///
 /// erin opens the admin interface: the browser goes straight to Keycloak, with no sign-in page
@@ -286,22 +286,18 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
          \x20     VIDEO_READY_PORT: \"9099\"\n\
          \x20     SE_NODE_MAX_SESSIONS: \"2\"\n\
          \x20     SE_NODE_OVERRIDE_MAX_SESSIONS: \"true\"\n\
-         \x20   network_mode: \"service:companion-1\"\n{companions}",
+         \x20   network_mode: \"service:agentgateway\"\n\
+         \x20 agentgateway:\n\
+         \x20   ports:\n\
+         \x20     - 127.0.0.1:0:4444\n{companions}",
         image = BROWSER_IMAGE.trim(),
-        // The browser's driver is published from the network namespace it shares, where the
-        // image's video service must leave port 9000 to the companion's checks. erin and frank
-        // are signed in in two browsers at once.
-        companions = companion_settings_override(&settings).replacen(
-            "  companion-1:\n",
-            "  companion-1:\n    ports:\n      - 127.0.0.1:0:4444\n",
-            1
-        ),
+        companions = companion_settings_override(&settings),
     );
     stack.override_file = Some(write_config(&stack.project, "override", &override_text));
     stack.build_and_pull();
     stack.compose_ok(&["up", "--wait", "--wait-timeout", "600"]);
     let provider = IdentityProvider::discover(&stack).await;
-    let driver = stack.published("companion-1", "4444");
+    let driver = stack.published("agentgateway", "4444");
 
     let erin_id = provider.user_id(&provider.admin_token("erin").await);
     let frank_id = provider.user_id(&provider.admin_token("frank").await);
@@ -309,6 +305,9 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     let mut addresses = Vec::new();
     let mut cookies = Vec::new();
 
+    // The public address must still handle both the sign-in and its callback when the
+    // first instance is down. Only the second instance can create this session.
+    stack.compose_ok(&["stop", "companion-1"]);
     // erin opens the admin interface: straight to Keycloak, and back once she signs in.
     let page = browser(&driver).await;
     page.go(&format!("{PUBLIC}/dashboard")).await;
@@ -341,7 +340,8 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
         .expect("the CSRF token")
         .to_owned();
 
-    // The session works at both instances.
+    // The restarted first instance recognizes the session the second one created.
+    stack.compose_ok(&["up", "--wait", "--no-deps", "companion-1"]);
     let first = stack.published("companion-1", "9200");
     let second = stack.published("companion-2", "9200");
     for admin in [&first, &second] {
@@ -585,8 +585,6 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     page.close().await;
 
     // Both instances restart, with Keycloak still stopped; erin's session survives at both.
-    // (The browser shares the first instance's network, which a restart replaces, so it is
-    // closed by now.)
     let erin = cookies.last().expect("erin's latest session").clone();
     stack.compose_ok(&["restart", "companion-1", "companion-2"]);
     let first = stack.published("companion-1", "9200");
@@ -667,7 +665,12 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
         !logs.contains(&secret),
         "the client secret in the companion's log"
     );
+    let gateway_logs = stack.compose_ok(&["logs", "--no-color", "agentgateway"]);
     for value in cookies.iter().chain(&codes) {
+        assert!(
+            !gateway_logs.contains(value.as_str()),
+            "a cookie or code in the gateway's log"
+        );
         assert!(
             !logs.contains(value.as_str()),
             "a cookie or code in the companion's log"

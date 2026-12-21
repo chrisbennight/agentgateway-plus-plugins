@@ -1020,8 +1020,8 @@ users, teams, organizations, the model registry, and the price catalog on `admin
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), a small
 web page on it at `/` ([`src/admin`](src/admin/mod.rs)), and the same operations as tools of an
 MCP interface for agents at `/mcp` (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). It is not agentgateway's admin port
-(15000, kept on localhost), and it is not reached through the gateway: it verifies admins' tokens
-itself.
+(15000, kept on localhost). The example uses a dedicated listener on port 9200 to forward
+requests to both companion instances. The companion verifies sessions and tokens itself.
 
 **Signing in.**
 
@@ -1308,7 +1308,7 @@ on the request id of every record, and one each on the user and the team of gate
 records. Each audit record written therefore updates up to three more indexes. See the
 [measurement of the index cost](#why-the-prototype-is-faster).
 
-**Where to run it.** Keep the admin port off the gateway's path and on a network only admins
+**Where to run it.** Keep the admin port separate from model traffic and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
 uses a small connection pool of its own (four connections, ten seconds per statement), so it can
 never take the connections checks need. The price catalog every request is charged from is

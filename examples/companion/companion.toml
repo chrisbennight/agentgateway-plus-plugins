@@ -92,7 +92,7 @@ limit = "1.00"
 # The admin interface: a JSON API and a web page for budgets, users, teams, and organizations
 # (and an API for refused models), on a port of its own. Admins sign in with separate Keycloak admin tokens, which the
 # service verifies against Keycloak's published signing keys. On all interfaces of the container;
-# compose.yaml publishes the port on 127.0.0.1 of the host only.
+# the example publishes only the shared listener on 127.0.0.1 of the host.
 [admin]
 resource = "http://127.0.0.1:9200"
 listen = "0.0.0.0:9200"
