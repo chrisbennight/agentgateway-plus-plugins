@@ -140,24 +140,40 @@ async fn an_older_server_is_served_with_a_newer_one() {
         );
         assert_works(&slice, OLDER_VERSIONS[0]).await;
 
-        let mut callers: HashMap<String, HashSet<String>> = HashMap::new();
+        // The server numbers its sessions in the order they were opened. Each is used only by the
+        // caller who opened it, with a token issued for this server.
+        let caller = |request: &RecordedRequest| {
+            let credential = request.header("authorization").expect("a credential");
+            let credential = credential.trim_start_matches("Bearer ");
+            assert!(
+                slice
+                    .issuer
+                    .exchanges()
+                    .iter()
+                    .any(|exchange| exchange.issued_token.as_deref() == Some(credential)),
+                "the server got a credential that was not exchanged for it"
+            );
+            subject_of(credential).expect("a subject")
+        };
+        let opened: HashMap<String, String> = slice
+            .docs
+            .requests_for("initialize")
+            .iter()
+            .enumerate()
+            .map(|(index, request)| (format!("docs-session-{}", index + 1), caller(request)))
+            .collect();
+        let mut callers = HashSet::new();
         for method in ["tools/list", "tools/call"] {
             for request in slice.docs.requests_for(method) {
                 let session = request
                     .header(SESSION_HEADER)
                     .expect("the server's session");
-                let credential = request.header("authorization").expect("a credential");
-                let caller = subject_of(credential.trim_start_matches("Bearer "))
-                    .expect("a token exchanged for the caller");
-                callers
-                    .entry(session.to_owned())
-                    .or_default()
-                    .insert(caller);
+                let caller = caller(&request);
+                assert_eq!(opened.get(session), Some(&caller), "{method} in {session}");
+                callers.insert(caller);
             }
         }
-        assert!(callers.values().all(|callers| callers.len() == 1));
-        let seen: HashSet<&String> = callers.values().flatten().collect();
-        assert_eq!(seen.len(), 2, "both callers reached the server: {seen:?}");
+        assert_eq!(callers.len(), 2, "both callers reached the server");
     }
 }
 
@@ -220,18 +236,20 @@ fn route_from_readme() -> &'static str {
 /// and token, and the same checks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
-    // Stands in for the README's `notes`. Its target takes the name of the tickets server, which
-    // the example policies allow only to support, and the main address keeps only the docs server.
-    let current = McpServer::with_transport("tickets", &["read"], Transport::Stateless)
-        .await
-        .expect("current server");
-    let route = route_from_readme()
-        .replace("http://notes:8080/mcp", &current.url_from_gateway())
-        .replace("- name: notes", "- name: tickets")
-        .replace("notes.key", TICKETS_KEY_FILE);
-    let slice = Slice::start_with(Transport::Legacy, Transport::Dual, |config| {
+    // The tickets server stands in for the README's `notes`: it moves to the second path with its
+    // name, address and credentials, and the main address keeps only the docs server.
+    let slice = Slice::start_with(Transport::Legacy, Transport::Stateless, |config| {
         let (before, rest) = config.split_once("      - name: tickets").expect("tickets");
-        let (_, calls) = rest.split_once("- name: tool-calls").expect("calls");
+        let (target, calls) = rest.split_once("- name: tool-calls").expect("calls");
+        let address = target
+            .split_once("mcp: {host: ")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(address, _)| address)
+            .expect("the tickets server's address");
+        let route = route_from_readme()
+            .replace("https://notes.example.test/mcp", address)
+            .replace("- name: notes", "- name: tickets")
+            .replace("/notes.", "/tickets.");
         format!("{before}- name: tool-calls{calls}- name: current-tools\n{route}")
     })
     .await;
@@ -271,16 +289,16 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     dave.list_tools().await;
     main.list_tools().await;
     slice.approve_all().await;
-    assert_eq!(dave.list_tools().await.tool_names(), ["read"]);
+    assert_eq!(dave.list_tools().await.tool_names(), ["close", "read"]);
     assert_eq!(main.list_tools().await.tool_names(), ["search"]);
     let read = dave.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(read.tool_text(), current.result_text("read"));
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     // Alice may not use this server, here as on the main address.
     let mut alice = at_second(&slice.token("alice", "ml-platform"));
     assert!(alice.list_tools().await.tool_names().is_empty());
     let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
-    assert_eq!(current.tool_calls().len(), 1);
+    assert_eq!(slice.tickets.tool_calls().len(), 1);
 }
 
 /// One server is down. The others are still served to both generations, and the access check is

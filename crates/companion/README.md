@@ -546,6 +546,7 @@ mcpGuardrails:
   - kind: remote
     host: companion:9000
     methods:
+      initialize: request
       server/discover: request
       tools/call: request
       tools/list: full

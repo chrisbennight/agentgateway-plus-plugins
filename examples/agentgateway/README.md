@@ -192,7 +192,7 @@ What else to expect:
 - **Tools only.** Lists of prompts and resources are empty. Any other method gets the JSON-RPC error -32601, "Method not found", and reaches no server.
 - **Notifications are accepted and not passed on,** so cancelling a call stops the client from waiting but does not stop the tool.
 - **Questions from a tool.** A tool can ask the person for more input during a call on 2026-07-28 only. On older versions the server is told that the client cannot answer, and the call ends with the server's error.
-- **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the server's credential, before it asks the companion. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
+- **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the credential that server always gets, before it asks the companion. With token exchange, that credential is issued for the caller. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
 - **A server that is down is left out.** Its tools are missing from the list and the others keep working. If the companion cannot answer, lists and calls are refused.
 
 ### Servers that support only 2026-07-28
@@ -215,12 +215,13 @@ When you also run servers that support only older versions, add this at the end 
       failureMode: failOpen
       targets:
       - name: notes
-        mcp: {host: http://notes:8080/mcp}
+        mcp: {host: https://notes.example.test/mcp}
         policies:
+          backendTLS: {root: /etc/agentgateway/notes.crt}
           backendAuth: {key: {file: /etc/agentgateway/notes.key}}
 ```
 
-Nothing else changes. The route uses the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
+As with any new server, declare its tools in the [Cedar schema and policies](../cedar/README.md) and approve them. The companion's configuration does not change. The route uses the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
 
 `companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, approvals, Cedar decisions, a stopped server, a stopped companion and the admin history.
 

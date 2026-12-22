@@ -11,6 +11,7 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
+use behaviour_tests::recording::RecordedRequest;
 use companion::admin::store::{Actor, decide_tool, pending_tools};
 use companion::mcp::REFUSED;
 use reqwest::StatusCode;
@@ -282,7 +283,22 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
     assert!(slice.tickets.requests().is_empty());
 
     // An older client is refused too. agentgateway greets the server before it asks about the
-    // call, but the server never sees the call.
+    // call, but the server never sees the call. The tool is approved and Dave may use it, so only
+    // the audience can refuse the call.
+    let support = slice.token("dave", "support");
+    let mut permitted = McpClient::new(&slice.gateway, Some(&support));
+    permitted.list_tools().await;
+    slice.approve_all().await;
+    let arguments = json!({"query": "x"});
+    let allowed = permitted.call_tool("docs_search", arguments.clone()).await;
+    assert_eq!(allowed.tool_text(), slice.docs.result_text("search"));
+    let reached = |server: &McpServer| {
+        (
+            server.tool_calls().len(),
+            server.requests_for("tools/list").len(),
+        )
+    };
+    let before = [reached(&slice.docs), reached(&slice.tickets)];
     let mut claims = slice.issuer.standard_claims("dave");
     claims["aud"] = json!([RESOURCE, MODEL_RESOURCE]);
     let token = slice
@@ -292,16 +308,17 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
     let mut older = McpClient::new(&slice.gateway, Some(&token));
     assert_eq!(older.initialize().await.error()["code"], -32001);
     assert_eq!(older.list_tools().await.error()["code"], -32001);
-    let call = older.call_tool("docs_search", json!({"query": "x"})).await;
-    assert!(
-        !call
-            .content_text()
-            .contains(&slice.docs.result_text("search"))
+    let call = older.call_tool("docs_search", arguments).await;
+    assert_eq!(call.result()["isError"], true);
+    assert_ne!(call.content_text(), allowed.content_text());
+    let records = slice.audit().await;
+    let last = records.last().expect("a record of the call");
+    assert_eq!(last.action.as_deref(), Some("tools/call"));
+    assert_eq!(
+        last.reason,
+        "the token audience is not valid for the MCP gateway"
     );
-    for server in [&slice.docs, &slice.tickets] {
-        assert!(server.tool_calls().is_empty());
-        assert!(server.requests_for("tools/list").is_empty());
-    }
+    assert_eq!([reached(&slice.docs), reached(&slice.tickets)], before);
 }
 
 /// Cedar decides every tool call and filters every tool list through the hook; a hidden tool and
