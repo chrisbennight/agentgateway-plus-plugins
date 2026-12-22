@@ -211,9 +211,10 @@ impl DeclaredArguments {
             .collect()
     }
 
-    /// What each tool that declares arguments declares.
-    pub fn declared(&self) -> impl Iterator<Item = &Fields> {
-        self.0.values().flatten()
+    /// The name and the arguments of each tool that declares any.
+    pub fn declared(&self) -> impl Iterator<Item = (&String, &Fields)> {
+        let tools = self.0.iter();
+        tools.filter_map(|(name, fields)| Some((name, fields.as_ref()?)))
     }
 
     fn fields(&self, name: &str) -> Option<&Fields> {

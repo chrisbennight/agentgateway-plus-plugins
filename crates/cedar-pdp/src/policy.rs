@@ -711,8 +711,8 @@ fn tool_policies(
         let mut taken_whole = false;
         let mut changed = covered.changed;
         changed |= limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
-            let certain = |test: &Value| schema.requires_of_an_entity(test);
-            where_present(part, bound, known, &certain, &mut taken_whole)
+            let to_make = |test: &Value| schema.test_before_reading(test);
+            where_present(part, bound, known, &to_make, &mut taken_whole)
         });
         if taken_whole {
             about.taken_whole.insert(id.clone());
@@ -1157,7 +1157,7 @@ fn tests_held(expression: &Value, value: bool, known: &mut Vec<Value>) {
 const MAX_TESTS_DECIDED: usize = 2;
 
 /// A part that reads an argument, or an attribute of the resource, counts only where the call has
-/// it. A test for which `certain` is true is not made. Sets `taken_whole` if some of the part may
+/// it. `to_make` gives the test to make for each, if any. Sets `taken_whole` if some of the part may
 /// not need the argument.
 ///
 /// In `(if input has a then input.a.b else 0) < 5` the read of `a.b` needs `a`, but the part does
@@ -1167,10 +1167,10 @@ fn where_present(
     part: &Value,
     bound: Bound,
     known: &[Value],
-    certain: &dyn Fn(&Value) -> bool,
+    to_make: &dyn Fn(&Value) -> Option<Value>,
     taken_whole: &mut bool,
 ) -> Option<Value> {
-    let counted = where_decided(part, bound, known, &[], 0, certain)?;
+    let counted = where_decided(part, bound, known, &[], 0, to_make)?;
     *taken_whole |= any_part(part, &|part| {
         ["&&", "||", "if-then-else"]
             .iter()
@@ -1187,12 +1187,12 @@ fn where_decided(
     known: &[Value],
     absent: &[Value],
     decisions: usize,
-    certain: &dyn Fn(&Value) -> bool,
+    to_make: &dyn Fn(&Value) -> Option<Value>,
 ) -> Option<Value> {
     let mut needed = Needed {
         outside: known,
         absent,
-        certain,
+        to_make,
         tests: Vec::new(),
         made_within: None,
     };
@@ -1202,13 +1202,13 @@ fn where_decided(
     {
         let known = [known, &before[..]].concat();
         let side = |known: &[Value], absent: &[Value]| {
-            where_decided(part, bound, known, absent, decisions + 1, certain)
+            where_decided(part, bound, known, absent, decisions + 1, to_make)
                 .unwrap_or_else(|| part.clone())
         };
         let with = side(&[&known[..], std::slice::from_ref(&test)].concat(), absent);
         let without = side(&known, &[absent, std::slice::from_ref(&test)].concat());
         let decided = json!({"if-then-else": {"if": test, "then": with, "else": without}});
-        return Some(guarded(before, &decided, bound));
+        return Some(guarded(before, &decided, bound, to_make));
     }
     // So that Cedar's validator, too, sees that what such a test guards is never read.
     let mut part = part.clone();
@@ -1216,12 +1216,17 @@ fn where_decided(
         replace(&mut part, test, &json!({"Value": false}));
     }
     let stays = needed.tests.is_empty() && absent.is_empty();
-    (!stays).then(|| guarded(needed.tests, &part, bound))
+    (!stays).then(|| guarded(needed.tests, &part, bound, to_make))
 }
 
 /// A part that counts only where all of these tests hold.
-fn guarded(tests: Vec<Value>, part: &Value, bound: Bound) -> Value {
-    let Some(present) = all(tests) else {
+fn guarded(
+    tests: Vec<Value>,
+    part: &Value,
+    bound: Bound,
+    to_make: &dyn Fn(&Value) -> Option<Value>,
+) -> Value {
+    let Some(present) = all(tests.iter().filter_map(to_make).collect()) else {
         return part.clone();
     };
     // The tests are repeated so that Cedar's validator, too, sees that they guard the part.
@@ -1239,7 +1244,7 @@ struct Needed<'a> {
     outside: &'a [Value],
     /// Tests that do not hold, so what the expression reads after one of them is never read.
     absent: &'a [Value],
-    certain: &'a dyn Fn(&Value) -> bool,
+    to_make: &'a dyn Fn(&Value) -> Option<Value>,
     /// Outermost first.
     tests: Vec<Value>,
     /// The first test that the expression makes itself before it reads something further in without
@@ -1274,7 +1279,7 @@ impl Needed<'_> {
             return;
         }
         let mut path = path_tests(expression, ".");
-        path.retain(|test| !self.outside.contains(test) && !(self.certain)(test));
+        path.retain(|test| !self.outside.contains(test) && (self.to_make)(test).is_some());
         if let Some(last) = path.iter().rposition(|test| !known.contains(test)) {
             // A test for a field reads the record it is in, so it needs the tests before it too.
             let made = path[..last].iter().position(|test| known.contains(test));
@@ -2974,6 +2979,51 @@ mod tests {
         assert!(ask_server(&store, "eng", ("files", "share"), None).decision);
         // The argument is absent for a tool that does not declare it.
         assert!(ask_server(&store, "eng", ("files", "new"), Some(json!({}))).decision);
+    }
+
+    /// Tools may declare one argument as different things. What one of them does not declare in it
+    /// counts as absent for that tool, and a rule still cannot be got around for the other.
+    #[test]
+    fn an_attribute_that_only_some_tools_require_counts_as_absent_for_the_others() {
+        let group = json!({"type": "Group", "id": "anyone"});
+        for (owner, given) in [
+            ("{ name?: String }", json!({"name": "anyone"})),
+            ("Group", group),
+        ] {
+            for kind in ["McpServer", "McpTool"] {
+                let store = store_with(
+                    &format!(
+                        r#"{VOCABULARY} entity McpServer; entity Group {{ roles?: Set<String> }};
+                           action "files/share" appliesTo {{ principal: User, resource: McpTool,
+                             context: {{ input: {{ owner: User }} }} }};
+                           action "files/give" appliesTo {{ principal: User, resource: {kind},
+                             context: {{ input: {{ owner: {owner} }} }} }};"#
+                    ),
+                    r#"permit (principal, action, resource);
+                       forbid (principal, action == Action::"call_tool", resource)
+                       when { context has input && context.input has owner &&
+                              context.input.owner.roles.contains("guest") };"#,
+                );
+                let ask = |tool: &str, owner: &Value| {
+                    let arguments = Some(json!({"owner": owner}));
+                    let decision = ask_server(&store, "eng", ("files", tool), arguments);
+                    reason(&decision).to_owned()
+                };
+                assert_eq!(ask("give", &given), "permitted", "{owner} {kind}");
+                assert_eq!(ask("new", &given), "permitted", "{owner} {kind}");
+                for (user, expected) in [
+                    ("issuer|someone", "permitted"),
+                    ("issuer|other", "evaluation_error"),
+                ] {
+                    let user = json!({"type": "User", "id": user});
+                    assert_eq!(ask("share", &user), expected, "{owner} {kind}");
+                }
+                for tool in ["give", "share", "new"] {
+                    let shown = ask_server(&store, "eng", ("files", tool), None);
+                    assert!(shown.decision, "{owner} {kind} {tool} {shown:?}");
+                }
+            }
+        }
     }
 
     #[test]

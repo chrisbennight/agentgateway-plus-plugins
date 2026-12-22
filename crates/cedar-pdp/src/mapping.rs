@@ -541,10 +541,12 @@ impl ToolSchema {
         })
     }
 
-    /// [`Self::asked`] if these tools, with these arguments, were the only ones to ask about.
-    /// Whether a `has` test, in Cedar's JSON policy format, is for an attribute that the schema says
-    /// an entity among the arguments of some tool always has.
-    pub fn requires_of_an_entity(&self, test: &Value) -> bool {
+    /// The test to make in place of a `has` test on the arguments, in Cedar's JSON policy format,
+    /// before reading what it is for. An attribute that an entity always has needs none: it is
+    /// missing only when this service does not know the entity, and then the read has to fail, so
+    /// that the call is refused. Where only some tools declare such an entity, the test counts as
+    /// passed for those.
+    pub fn test_before_reading(&self, test: &Value) -> Option<Value> {
         let mut path = Vec::new();
         let mut step = &test["has"];
         while let Some(name) = step["attr"].as_str() {
@@ -553,12 +555,28 @@ impl ToolSchema {
         }
         path.reverse();
         // A path from anything but the context does not begin with this.
-        path.first() == Some(&INPUT)
-            && self.arguments.declared().any(|fields| {
-                arguments::is_required_of_an_entity(&self.asked_json, fields, &path[1..])
-            })
+        let Some((&INPUT, path)) = path.split_first() else {
+            return Some(test.clone());
+        };
+        let (mut always, mut others) = (Vec::new(), false);
+        for (tool, fields) in self.arguments.declared() {
+            if arguments::is_required_of_an_entity(&self.asked_json, fields, path) {
+                always.push(json!({"Value": {"__entity": {"type": ACTION, "id": tool}}}));
+            } else {
+                others |= path.first().is_some_and(|name| fields.contains_key(*name));
+            }
+        }
+        match (always.is_empty(), others) {
+            (true, _) => Some(test.clone()),
+            (false, false) => None,
+            (false, true) => {
+                let of_these = json!({"in": {"left": {"Var": "action"}, "right": {"Set": always}}});
+                Some(json!({"||": {"left": test, "right": of_these}}))
+            }
+        }
     }
 
+    /// [`Self::asked`] if these tools, with these arguments, were the only ones to ask about.
     pub fn asked_about(&self, tools: &Declarations) -> Result<Schema, String> {
         let mut schema = self.asked_json.clone();
         for (name, action) in object(&mut schema[""]["actions"])? {
