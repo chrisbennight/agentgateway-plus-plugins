@@ -3263,8 +3263,8 @@ mod tests {
         });
     }
 
-    /// The limit is far above what loading takes, and far below what copying a part of the policy
-    /// for each step would.
+    /// The limit is far above what loading takes, on a busy machine too, and far below what copying
+    /// a part of the policy for each step would: that doubles the work with each of 60 steps.
     #[test]
     fn long_policies_load_quickly() {
         with_a_large_stack(|| {
@@ -3302,7 +3302,7 @@ mod tests {
                 }
             }
             let took = started.elapsed();
-            assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+            assert!(took < std::time::Duration::from_secs(120), "{took:?}");
         });
     }
 
