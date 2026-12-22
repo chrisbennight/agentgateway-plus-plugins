@@ -1639,7 +1639,16 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
 
     let database = Database::migrated().await;
     database
-        .execute("ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%')")
+        .execute(
+            "ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%');
+             CREATE FUNCTION cut_off() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM pg_terminate_backend(pg_backend_pid());
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER cut_off BEFORE UPDATE ON mcp_tool_reviews
+                 FOR EACH ROW WHEN (NEW.definition LIKE '%breaking%') EXECUTE FUNCTION cut_off();",
+        )
         .await;
     for (mode, expected) in [
         (ReviewMode::Record, Reviewed::AsListed),
@@ -1739,6 +1748,10 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
         database.execute(approve).await;
         let called = records.withheld(server, "fresh").await.expect("answered");
         assert_eq!(called, stopped);
+        // The same holds when the connection breaks while the change is recorded.
+        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
+        let breaking = json!({"inputSchema": {"const": "breaking"}});
+        assert_eq!(list(breaking).await, (expected.clone(), stopped));
         // Of several definitions of one name, callers see at most one.
         let mut values = [
             json!({"description": "unstorable"}),
@@ -1753,6 +1766,75 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             _ => Reviewed::Repeated,
         };
         assert_eq!(reviewed, [first, expected], "{mode:?}");
+    }
+}
+
+/// A change that cannot be recorded is held back as well when, just before that shows, an admin
+/// approves the earlier definition or another instance records the change. List and call agree,
+/// and the next list that is recorded settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_cannot_be_recorded_is_compared_with_what_is_recorded_by_then() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::migrated().await;
+    let first = r#"{"inputSchema":{"const":1}}"#;
+    database
+        .execute(&format!(
+            "ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%');
+             INSERT INTO mcp_tool_reviews
+                 (server, tool, fingerprint, definition, state, last_approved)
+             VALUES ('docs', 'pending', 'a', '{first}', 'pending', NULL),
+                    ('docs', 'approved', 'a', '{first}', 'approved', '{first}')"
+        ))
+        .await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: ToolReviewSettings {
+            mode: Some(ReviewMode::Require),
+            ..Default::default()
+        },
+        metrics: Default::default(),
+    };
+    let list = async |tool: &str, mut value: Value| {
+        let reviewed = records
+            .review(&[Definition::new("docs", tool, &mut value)])
+            .await
+            .expect("answered");
+        let called = records.withheld("docs", tool).await.expect("answered");
+        (reviewed[0].clone(), called)
+    };
+    let waits = Withheld::AwaitingReview;
+    for (tool, meanwhile) in [
+        ("pending", "state = 'approved', last_approved = definition"),
+        (
+            "approved",
+            r#"id = DEFAULT, state = 'pending', fingerprint = 'b',
+               definition = '{"inputSchema":{"const":2}}'"#,
+        ),
+    ] {
+        let mut client = database.pool.get().await.expect("connection");
+        let change = client.transaction().await.expect("transaction");
+        change
+            .batch_execute(&format!(
+                "UPDATE mcp_tool_reviews SET {meanwhile} WHERE tool = '{tool}'"
+            ))
+            .await
+            .expect("the change made meanwhile");
+        let changed = json!({"inputSchema": {"const": 2}, "description": "unstorable"});
+        let commit = async {
+            wait_for_a_blocked_statement(&database).await;
+            change.commit().await.expect("committed");
+        };
+        let (answer, ()) = tokio::join!(list(tool, changed), commit);
+        assert_eq!(answer, (Reviewed::Withheld(waits), Some(waits)), "{tool}");
+        let first = serde_json::from_str(first).expect("a definition");
+        assert_eq!(
+            list(tool, first).await,
+            (Reviewed::AsListed, None),
+            "{tool}"
+        );
     }
 }
 

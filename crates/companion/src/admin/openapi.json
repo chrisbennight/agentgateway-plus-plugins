@@ -2246,7 +2246,7 @@
             "session": []
           }
         ],
-        "description": "Sets the mode of one server or, without `server`, of every server that has no mode of its own. It applies to the next request at every instance and keeps every decision made. `inherit` removes the choice, so the settings file or the deployment's mode applies again. Before choosing `require` for a server already in use, approve its pending definitions, or its tools stop until someone does.",
+        "description": "Sets the mode of one server or, without `server`, of every server that has no mode of its own. It applies to the next request at every instance and keeps every decision made. `inherit` removes the choice, so the settings file or the deployment's mode applies again. Before choosing `require` for a server already in use, review what `needs_approval` counts: tools that are new, or changed in more than text, stop until someone approves them. An edited text and a tool rejected earlier need no decision for this.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
