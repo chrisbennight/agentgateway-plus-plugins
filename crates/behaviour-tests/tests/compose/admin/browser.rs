@@ -268,6 +268,11 @@ impl Browser {
 
     pub(crate) async fn save(&self, message: &str) {
         self.click("//dialog//button[@type='submit']").await;
+        self.notice(message).await;
+    }
+
+    /// Waits for `message` above the page.
+    pub(crate) async fn notice(&self, message: &str) {
         self.wait_for(
             message,
             "return document.getElementById('notice').textContent===arguments[0]",
