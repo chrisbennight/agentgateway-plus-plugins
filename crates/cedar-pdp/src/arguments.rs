@@ -5,6 +5,7 @@
 //! left out, at any depth, and the call is decided without it. A declared argument must have its
 //! declared type, because a rule that reads it could not be decided otherwise.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -41,6 +42,32 @@ pub struct Field {
 pub type Fields = BTreeMap<String, Field>;
 /// The arguments of the tools that declare any, by the name of the tool's action.
 pub type Declarations = BTreeMap<String, Fields>;
+
+/// Whether `path`, the names of an argument and of fields within it, leads through an entity to an
+/// attribute that the schema says is always there. `schema` is in Cedar's JSON format.
+pub fn is_required_of_an_entity(schema: &Value, arguments: &Fields, path: &[&str]) -> bool {
+    let mut fields = Cow::Borrowed(arguments);
+    let mut within_an_entity = false;
+    let Some((last, steps)) = path.split_last() else {
+        return false;
+    };
+    for step in steps {
+        let inner = match fields.get(*step).map(|field| &field.kind) {
+            Some(Type::Record(inner)) => inner.clone(),
+            Some(Type::Entity { name, .. }) => {
+                within_an_entity = true;
+                let (namespace, name) = name.rsplit_once("::").unwrap_or(("", name));
+                match read_type(schema, &schema[namespace]["entityTypes"][name]["shape"]) {
+                    Ok(Type::Record(attributes)) => attributes,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        fields = Cow::Owned(inner);
+    }
+    within_an_entity && fields.get(*last).is_some_and(|field| field.required)
+}
 
 /// Written as in a Cedar schema.
 impl fmt::Display for Type {
@@ -182,6 +209,11 @@ impl DeclaredArguments {
         declared
             .filter_map(|(name, fields)| Some((name.clone(), fields.clone()?)))
             .collect()
+    }
+
+    /// What each tool that declares arguments declares.
+    pub fn declared(&self) -> impl Iterator<Item = &Fields> {
+        self.0.values().flatten()
     }
 
     fn fields(&self, name: &str) -> Option<&Fields> {

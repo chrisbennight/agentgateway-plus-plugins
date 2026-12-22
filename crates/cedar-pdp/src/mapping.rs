@@ -542,6 +542,23 @@ impl ToolSchema {
     }
 
     /// [`Self::asked`] if these tools, with these arguments, were the only ones to ask about.
+    /// Whether a `has` test, in Cedar's JSON policy format, is for an attribute that the schema says
+    /// an entity among the arguments of some tool always has.
+    pub fn requires_of_an_entity(&self, test: &Value) -> bool {
+        let mut path = Vec::new();
+        let mut step = &test["has"];
+        while let Some(name) = step["attr"].as_str() {
+            path.push(name);
+            step = &step["left"]["."];
+        }
+        path.reverse();
+        // A path from anything but the context does not begin with this.
+        path.first() == Some(&INPUT)
+            && self.arguments.declared().any(|fields| {
+                arguments::is_required_of_an_entity(&self.asked_json, fields, &path[1..])
+            })
+    }
+
     pub fn asked_about(&self, tools: &Declarations) -> Result<Schema, String> {
         let mut schema = self.asked_json.clone();
         for (name, action) in object(&mut schema[""]["actions"])? {

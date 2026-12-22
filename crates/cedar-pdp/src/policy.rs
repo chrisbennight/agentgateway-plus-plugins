@@ -711,7 +711,8 @@ fn tool_policies(
         let mut taken_whole = false;
         let mut changed = covered.changed;
         changed |= limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
-            where_present(part, bound, known, &mut taken_whole)
+            let certain = |test: &Value| schema.requires_of_an_entity(test);
+            where_present(part, bound, known, &certain, &mut taken_whole)
         });
         if taken_whole {
             about.taken_whole.insert(id.clone());
@@ -879,10 +880,16 @@ fn cover_in(
 /// A comparison of two lists, or of a list with an entity, in which `action` or `resource` is a
 /// member of a list, in terms of comparisons of that variable: `[action].contains(x)` is
 /// `action == x`, and `[action].containsAny([x, y])` is `[x, y].contains(action)`. The members it
-/// stands beside are compared as before.
+/// stands beside are compared as before. That uses `x` twice, so nothing is done if `x` is
+/// more than a name: within one another, such comparisons would double the policy each time.
 fn without_variables_in_lists(expression: &Value) -> Option<Value> {
     let is_variable =
         |member: &Value| matches!(member["Var"].as_str(), Some("action" | "resource"));
+    let is_name = |value: &Value| value.get("Var").or(value.get("Value")).is_some();
+    let are_names = |list: &Value| {
+        let members = list["Set"].as_array();
+        members.is_some_and(|members| members.iter().all(is_name))
+    };
     let either = |left: Value, right: Value| json!({"||": {"left": left, "right": right}});
     // The first variable in a list, and the list without it.
     let taken = |list: &Value| {
@@ -901,10 +908,14 @@ fn without_variables_in_lists(expression: &Value) -> Option<Value> {
         let (list, item) = (&sides["left"], &sides["right"]);
         let (variable, others) = taken(list)?;
         let same = json!({"==": {"left": variable, "right": item}});
-        return Some(match others {
-            Some(others) => either(same, json!({"contains": {"left": others, "right": item}})),
-            None => same,
-        });
+        return match others {
+            Some(others) if is_name(item) => Some(either(
+                same,
+                json!({"contains": {"left": others, "right": item}}),
+            )),
+            Some(_) => None,
+            None => Some(same),
+        };
     }
     if let Some(sides) = expression.get("containsAny") {
         let (left, right) = (&sides["left"], &sides["right"]);
@@ -914,13 +925,14 @@ fn without_variables_in_lists(expression: &Value) -> Option<Value> {
             _ => return None,
         };
         let contained = json!({"contains": {"left": other_list, "right": variable}});
-        return Some(match others {
-            Some(others) => either(
+        return match others {
+            Some(others) if are_names(other_list) => Some(either(
                 contained,
                 json!({"containsAny": {"left": others, "right": other_list}}),
-            ),
-            None => contained,
-        });
+            )),
+            Some(_) => None,
+            None => Some(contained),
+        };
     }
     let sides = expression.get("containsAll")?;
     let [item] = sides["right"]["Set"].as_array()?.as_slice() else {
@@ -1141,65 +1153,143 @@ fn tests_held(expression: &Value, value: bool, known: &mut Vec<Value>) {
     }
 }
 
+/// The most tests within one part that are decided before it. Each one doubles the part.
+const MAX_TESTS_DECIDED: usize = 2;
+
 /// A part that reads an argument, or an attribute of the resource, counts only where the call has
-/// it. Sets `taken_whole` if some of the part may not need it.
+/// it. A test for which `certain` is true is not made. Sets `taken_whole` if some of the part may
+/// not need the argument.
+///
+/// In `(if input has a then input.a.b else 0) < 5` the read of `a.b` needs `a`, but the part does
+/// not: it tests for `a` itself. Such a test is decided first, and the part is then taken as it is
+/// with `a` and as it is without.
 fn where_present(
     part: &Value,
     bound: Bound,
     known: &[Value],
+    certain: &dyn Fn(&Value) -> bool,
     taken_whole: &mut bool,
 ) -> Option<Value> {
-    let mut tests = Vec::new();
-    untested(part, known, &mut known.to_vec(), &mut tests);
-    let present = all(tests)?;
+    let counted = where_decided(part, bound, known, &[], 0, certain)?;
     *taken_whole |= any_part(part, &|part| {
         ["&&", "||", "if-then-else"]
             .iter()
             .any(|operator| part.get(operator).is_some())
     });
-    // The tests are repeated so that Cedar's validator, too, sees that they guard the part.
-    let counts = json!({"&&": {"left": present, "right": part}});
-    Some(match bound {
-        Bound::AtMost => counts,
-        Bound::AtLeast => json!({"||": {"left": {"!": {"arg": present}}, "right": counts}}),
-    })
+    Some(counted)
 }
 
-/// Adds the `has` tests to make before an expression because it reads something from the arguments
-/// or the resource without testing for it, outermost first. `known` hold where it is read, and
-/// `outside` hold already where the tests are made.
-fn untested(expression: &Value, outside: &[Value], known: &mut Vec<Value>, tests: &mut Vec<Value>) {
-    for (operator, when_left) in [("&&", true), ("||", false)] {
-        if let Some(sides) = expression.get(operator) {
-            untested(&sides["left"], outside, known, tests);
-            let before = known.len();
-            tests_held(&sides["left"], when_left, known);
-            untested(&sides["right"], outside, known, tests);
-            known.truncate(before);
+/// [`where_present`] where the tests `absent` were decided not to hold. Returns nothing if the part
+/// can stay as it is.
+fn where_decided(
+    part: &Value,
+    bound: Bound,
+    known: &[Value],
+    absent: &[Value],
+    decisions: usize,
+    certain: &dyn Fn(&Value) -> bool,
+) -> Option<Value> {
+    let mut needed = Needed {
+        outside: known,
+        absent,
+        certain,
+        tests: Vec::new(),
+        made_within: None,
+    };
+    needed.find(part, &mut known.to_vec());
+    if let Some((before, test)) = needed.made_within
+        && decisions < MAX_TESTS_DECIDED
+    {
+        let known = [known, &before[..]].concat();
+        let side = |known: &[Value], absent: &[Value]| {
+            where_decided(part, bound, known, absent, decisions + 1, certain)
+                .unwrap_or_else(|| part.clone())
+        };
+        let with = side(&[&known[..], std::slice::from_ref(&test)].concat(), absent);
+        let without = side(&known, &[absent, std::slice::from_ref(&test)].concat());
+        let decided = json!({"if-then-else": {"if": test, "then": with, "else": without}});
+        return Some(guarded(before, &decided, bound));
+    }
+    // So that Cedar's validator, too, sees that what such a test guards is never read.
+    let mut part = part.clone();
+    for test in absent {
+        replace(&mut part, test, &json!({"Value": false}));
+    }
+    let stays = needed.tests.is_empty() && absent.is_empty();
+    (!stays).then(|| guarded(needed.tests, &part, bound))
+}
+
+/// A part that counts only where all of these tests hold.
+fn guarded(tests: Vec<Value>, part: &Value, bound: Bound) -> Value {
+    let Some(present) = all(tests) else {
+        return part.clone();
+    };
+    // The tests are repeated so that Cedar's validator, too, sees that they guard the part.
+    let counts = json!({"&&": {"left": present, "right": part}});
+    match bound {
+        Bound::AtMost => counts,
+        Bound::AtLeast => json!({"||": {"left": {"!": {"arg": present}}, "right": counts}}),
+    }
+}
+
+/// The `has` tests to make before an expression because it reads something from the arguments or the
+/// resource without testing for it.
+struct Needed<'a> {
+    /// Tests that hold already where these are made.
+    outside: &'a [Value],
+    /// Tests that do not hold, so what the expression reads after one of them is never read.
+    absent: &'a [Value],
+    certain: &'a dyn Fn(&Value) -> bool,
+    /// Outermost first.
+    tests: Vec<Value>,
+    /// The first test that the expression makes itself before it reads something further in without
+    /// a test, and the tests to make before that one.
+    made_within: Option<(Vec<Value>, Value)>,
+}
+
+impl Needed<'_> {
+    /// Adds those of `expression`. `known` hold where it is evaluated.
+    fn find(&mut self, expression: &Value, known: &mut Vec<Value>) {
+        if self.absent.iter().any(|test| known.contains(test)) {
             return;
         }
-    }
-    if let Some(choice) = expression.get("if-then-else") {
-        untested(&choice["if"], outside, known, tests);
-        for (branch, when_test) in [("then", true), ("else", false)] {
-            let before = known.len();
-            tests_held(&choice["if"], when_test, known);
-            untested(&choice[branch], outside, known, tests);
-            known.truncate(before);
-        }
-        return;
-    }
-    let path = path_tests(expression, ".");
-    if path.iter().any(|test| !known.contains(test)) {
-        // A test for a field reads the record it is in, so it needs the tests before it too.
-        for test in path {
-            if !outside.contains(&test) && !tests.contains(&test) {
-                tests.push(test);
+        for (operator, when_left) in [("&&", true), ("||", false)] {
+            if let Some(sides) = expression.get(operator) {
+                self.find(&sides["left"], known);
+                let before = known.len();
+                tests_held(&sides["left"], when_left, known);
+                self.find(&sides["right"], known);
+                known.truncate(before);
+                return;
             }
         }
-    }
-    for child in children(expression) {
-        untested(child, outside, known, tests);
+        if let Some(choice) = expression.get("if-then-else") {
+            self.find(&choice["if"], known);
+            for (branch, when_test) in [("then", true), ("else", false)] {
+                let before = known.len();
+                tests_held(&choice["if"], when_test, known);
+                self.find(&choice[branch], known);
+                known.truncate(before);
+            }
+            return;
+        }
+        let mut path = path_tests(expression, ".");
+        path.retain(|test| !self.outside.contains(test) && !(self.certain)(test));
+        if let Some(last) = path.iter().rposition(|test| !known.contains(test)) {
+            // A test for a field reads the record it is in, so it needs the tests before it too.
+            let made = path[..last].iter().position(|test| known.contains(test));
+            if let Some(made) = made.filter(|_| self.made_within.is_none()) {
+                self.made_within = Some((path[..made].to_vec(), path[made].clone()));
+            }
+            for test in path {
+                if !self.tests.contains(&test) {
+                    self.tests.push(test);
+                }
+            }
+        }
+        for child in children(expression) {
+            self.find(child, known);
+        }
     }
 }
 
@@ -2823,6 +2913,69 @@ mod tests {
         }
     }
 
+    /// The default is for the record, and what is read is a field of it.
+    #[test]
+    fn a_rule_with_a_default_for_an_omitted_record_is_kept() {
+        const LIMIT: &str =
+            "(if context.input has options then context.input.options.limit else 0) < 10";
+        let schema = r#"entity McpServer;
+            action "files/list" appliesTo { principal: User, resource: McpServer,
+              context: { input: { options?: { limit: Long } } } };
+            entity McpTool in [McpServer];
+            action "files/find" appliesTo { principal: User, resource: McpTool,
+              context: { input: { options?: { depth: Long } } } };"#;
+        let permit = format!(
+            r#"permit (principal, action, resource == McpServer::"files") when {{ {LIMIT} }};"#
+        );
+        let forbid = format!(
+            r#"permit (principal, action, resource == McpServer::"files");
+               forbid (principal, action, resource == McpServer::"files") when {{ {LIMIT} }};"#
+        );
+        for (rule, when_low) in [(permit, true), (forbid, false)] {
+            let store = store_with(schema, &rule);
+            for (tool, arguments, low) in [
+                ("list", json!({}), Some(true)),
+                ("list", json!({"options": {"limit": 9}}), Some(true)),
+                ("list", json!({"options": {"limit": 10}}), Some(false)),
+                ("find", json!({}), Some(true)),
+                // The record is there, and what the rule compares is not: it does not apply.
+                ("find", json!({"options": {"depth": 1}}), None),
+                ("new", json!({}), Some(true)),
+            ] {
+                let expected = low.map_or(!when_low, |low| low == when_low);
+                let decision = ask_server(&store, "eng", ("files", tool), Some(arguments.clone()));
+                assert_eq!(
+                    decision.decision, expected,
+                    "{tool} {arguments} {rule} {decision:?}"
+                );
+            }
+        }
+    }
+
+    /// The service knows the attributes of the caller only. A rule about those of another entity
+    /// cannot be decided, and must not be skipped for that.
+    #[test]
+    fn a_rule_on_a_required_attribute_of_an_unknown_entity_refuses_the_call() {
+        let store = store_with(
+            r#"entity McpServer; action "files/share" appliesTo { principal: User, resource: McpServer,
+                 context: { input: { owner: User } } };"#,
+            r#"permit (principal, action, resource == McpServer::"files");
+               forbid (principal, action, resource == McpServer::"files")
+               when { context.input.owner.roles.contains("guest") };"#,
+        );
+        for (owner, expected) in [
+            ("issuer|someone", "permitted"),
+            ("issuer|other", "evaluation_error"),
+        ] {
+            let arguments = Some(json!({"owner": {"type": "User", "id": owner}}));
+            let decision = ask_server(&store, "eng", ("files", "share"), arguments);
+            assert_eq!(reason(&decision), expected, "{owner} {decision:?}");
+        }
+        assert!(ask_server(&store, "eng", ("files", "share"), None).decision);
+        // The argument is absent for a tool that does not declare it.
+        assert!(ask_server(&store, "eng", ("files", "new"), Some(json!({}))).decision);
+    }
+
     #[test]
     fn a_condition_may_ask_for_a_tool_in_a_server() {
         for schema in [
@@ -3216,7 +3369,8 @@ mod tests {
             .expect("passes");
     }
 
-    /// What the service makes of a policy when it loads grows in step with the policy.
+    /// What the service makes of a policy when it loads grows in step with the policy, by the same
+    /// factor for a short and a long one.
     #[test]
     fn changed_policies_stay_in_proportion() {
         with_a_large_stack(|| {
@@ -3233,9 +3387,27 @@ mod tests {
                     format!(r#"(if {test} then principal in Team::"t{step}" else true)"#)
                 })
             };
+            // Each comparison in the test of an `if` in the next.
+            let lists = (0..60).fold("true".to_owned(), |test, _| {
+                format!(
+                    r#"[resource, McpServer::"docs"].contains(
+                         if {test} then McpServer::"files" else McpServer::"docs")"#
+                )
+            });
+            // One part with a default for each of several arguments.
+            let defaults = |count: usize| {
+                let defaults = (0..count).map(|step| {
+                    format!("(if context.input has a{step} then context.input.a{step}.x else 0)")
+                });
+                format!("{} < 3", defaults.collect::<Vec<_>>().join(" + "))
+            };
             let nested = [
                 nested(r#"context.input.path like "/a/*""#),
                 nested("context.input has path"),
+                lists,
+                defaults(3),
+                defaults(10),
+                defaults(40),
             ];
             let conditions = long_conditions().into_iter().chain(a_thousand_servers());
             for condition in conditions.chain(nested) {
@@ -3252,7 +3424,7 @@ mod tests {
                 for about in [about_servers, about_tools] {
                     for changed in [about.calls, about.could_permit] {
                         assert!(
-                            size(&changed) < 10 * size(&policies),
+                            size(&changed) < 40 * size(&policies),
                             "{} from {}",
                             size(&changed),
                             size(&policies)
@@ -3327,6 +3499,7 @@ mod tests {
         size: Option<i64>,
         kind: &'static str,
         note: Option<&'static str>,
+        low: Option<i64>,
     }
 
     impl Sample {
@@ -3340,6 +3513,7 @@ mod tests {
                     size: [None, Some(1), Some(9)][number / 8 % 3],
                     kind: ["a", "b"][number / 24 % 2],
                     note: [None, Some("a")][number / 48],
+                    low: [None, Some(1), Some(9)][(number / 8 + number / 2) % 3],
                 });
             }
             samples
@@ -3354,6 +3528,9 @@ mod tests {
             if let Some(note) = self.note {
                 arguments["filter"]["note"] = json!(note);
             }
+            if let Some(low) = self.low {
+                arguments["range"] = json!({"low": low});
+            }
             arguments
         }
     }
@@ -3363,7 +3540,7 @@ mod tests {
     /// nothing if that depends on an argument.
     type Leaf = (&'static str, fn(Sample) -> bool, fn(bool) -> Option<bool>);
 
-    const ON_ARGUMENTS: [Leaf; 12] = [
+    const ON_ARGUMENTS: [Leaf; 13] = [
         (r#"principal in Team::"eng""#, |call| call.eng, Some),
         (
             r#"context.input.path like "s*""#,
@@ -3384,6 +3561,11 @@ mod tests {
         (
             "(if context.input has size then context.input.size else 0) < 3",
             |call| call.size.unwrap_or(0) < 3,
+            |_| Some(true),
+        ),
+        (
+            "(if context.input has range then context.input.range.low else 0) < 3",
+            |call| call.low.unwrap_or(0) < 3,
             |_| Some(true),
         ),
         // Tests for an argument, and reads it outside that test.
@@ -3626,7 +3808,8 @@ mod tests {
             action "call_tool" appliesTo { principal: User, resource: McpTool };
             action "files/read" in [Action::"call_tool"] appliesTo {
               principal: User, resource: McpServer, context: { input: {
-                path: String, count: Long, size?: Long, filter: { kind: String, note?: String } } } };"#;
+                path: String, count: Long, size?: Long, filter: { kind: String, note?: String },
+                range?: { low: Long } } } };"#;
         let with_others = format!(
             r#"{SCHEMA}
                action "files/search" in [Action::"call_tool"] appliesTo {{
