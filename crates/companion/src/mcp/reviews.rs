@@ -587,13 +587,12 @@ impl Reviews for Records {
                          next tool list tries again"
                     );
                     for (key, definitions) in &changed {
-                        // What an earlier release recorded is only not compared yet.
-                        if let Some(recorded) = recorded.get_mut(key)
-                            && definitions
+                        if let Some(recorded) = recorded.get_mut(key) {
+                            // An approval by an earlier release still holds for the same definition,
+                            // which is here only because it has not been compared yet.
+                            recorded.standing.approved &= definitions
                                 .iter()
-                                .any(|definition| definition.fingerprint != recorded.fingerprint)
-                        {
-                            recorded.standing.approved = false;
+                                .all(|definition| definition.fingerprint == recorded.fingerprint);
                             recorded.standing.wording_only = false;
                         }
                     }

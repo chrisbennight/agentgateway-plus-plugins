@@ -1665,18 +1665,28 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
                 .collect();
             records.review(&definitions).await.expect("answered")
         };
-        list(&[("same", "first"), ("changed", "first")]).await;
+        list(&[("same", "first"), ("changed", "first"), ("edited", "first")]).await;
+        // An earlier release left two approved tools and one whose changed text is pending, and it
+        // compared none of them.
         database
             .execute(
-                // As an earlier release leaves it, which compares nothing.
                 "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition,
                      compared = NULL, content = NULL;
+                 UPDATE mcp_tool_reviews SET state = 'pending',
+                     last_approved = '{\"description\":\"old\",\"inputSchema\":{\"const\":\"first\"}}'
+                     WHERE tool = 'edited';
                  ALTER TABLE mcp_tool_reviews ADD CONSTRAINT refuse
                      CHECK (definition NOT LIKE '%second%') NOT VALID",
             )
             .await;
-        let later = [("same", "first"), ("changed", "second"), ("new", "first")];
-        let answer = [Reviewed::AsListed, expected.clone(), expected];
+        let later = [
+            ("same", "first"),
+            ("changed", "second"),
+            ("new", "first"),
+            ("edited", "first"),
+        ];
+        let mut answer = vec![expected; 4];
+        answer[0] = Reviewed::AsListed;
         assert_eq!(list(&later).await, answer, "{mode:?}");
         let called = records.withheld(server, "same").await.expect("asked");
         assert_eq!(called, None, "{mode:?}");
@@ -1684,6 +1694,10 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
         database
             .execute("ALTER TABLE mcp_tool_reviews DROP CONSTRAINT refuse")
             .await;
+        if mode == ReviewMode::Require {
+            let old = json!({"description": "old", "inputSchema": {"const": "first"}});
+            answer[3] = Reviewed::AsApproved(old);
+        }
         assert_eq!(list(&later).await, answer, "{mode:?}");
         let client = database.pool.get().await.expect("connection");
         let pending: i64 = client
@@ -1694,7 +1708,7 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
             .await
             .expect("count")
             .get(0);
-        assert_eq!(pending, 2, "{mode:?}");
+        assert_eq!(pending, 3, "{mode:?}");
     }
 }
 
