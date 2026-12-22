@@ -155,7 +155,7 @@ fn check_policy(host: &str, context: Value, entry: &str) -> Value {
                 TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
             },
         }},
-        "policies": {"http": {"requestTimeout": "600ms"}},
+        "policies": {"http": {"requestTimeout": "2s"}},
     })
 }
 

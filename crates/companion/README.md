@@ -54,7 +54,7 @@ group-k = ["fraud-detector"]
 [policy]
 kind = "cedar"
 url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
-timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shortest example check timeout of 300 ms
+timeout_ms = 150              # optional; 1 to 250, well inside the time agentgateway allows a check
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
@@ -207,6 +207,10 @@ connections only as needed. The defaults without live voice use up to 48 + 8 + 4
 Postgres's `max_connections` (100 by default, 3 of them reserved for superusers) with room
 for administration and migrations. The example with `pool_size = 16` needs 34 per instance
 or 40 with live voice enabled.
+
+When all of a pool's connections are in use, a request waits up to 250 ms for one, and is then
+refused with 503. Audit records wait up to 1 second, because model lists are recorded on the audit
+writers' connections too and can use all of them while writes are slow.
 
 ## Stopping
 
@@ -1651,8 +1655,8 @@ time is the separate `pg_test_fsync` measurement of a single `fdatasync` call.
 
 **Startup and storage.** With Cedar, the first 20 seconds at 32 concurrent requests returned
 102,985 successes and three bursts of 32 HTTP 403s. By the first histogram snapshot, eight
-audit batches had taken over 500 ms. Checks wait for those writes and the gateway waits only
-300 ms for a check. The audit log recorded only allows. The counts are consistent with
+audit batches had taken over 500 ms. Checks wait for those writes, and the gateway waited only
+300 ms for a check in this benchmark. The audit log recorded only allows. The counts are consistent with
 timeouts, but do not identify the cause of each refusal.
 
 The benchmark starts the timer for the first histogram snapshot before launching the load

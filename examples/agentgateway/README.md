@@ -17,7 +17,7 @@ server group"), and every setting the project relies on is explained by a commen
   when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
   as a default header in an OpenAI client; Anthropic clients send it already).
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, through the
-  [check relay](#the-check-relay), with a 600 ms timeout. Individual server checks use 300 ms. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
+  [check relay](#the-check-relay), with a 2 second timeout. Individual server checks have the same. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
   text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
   model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
   `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
@@ -399,7 +399,13 @@ Each keeps a request from getting around the companion service's checks:
 
 - Every gateway and model server keeps its check, sent to the [check relay](#the-check-relay)
   (`127.0.0.1:9001`) and never straight to an instance, with no decision cache, `failureMode` left out or set to `deny`, and an
-  explicit `requestTimeout` so a slow companion gets the request refused quickly.
+  explicit `requestTimeout`, so that a companion that does not answer gets the request refused. The
+  example allows each check 2 seconds. A check waits until its audit record is saved, so a much
+  shorter limit refuses permitted requests with 403 whenever the database is slow for a moment. A
+  longer one makes people wait longer for the refusal when the companion hangs: here 2 seconds at the
+  gateway check. If only a server check hangs, its 2 seconds come after the time already spent on the
+  gateway check and on model servers that failed before it. For live voice, the companion does both
+  checks in one call, so they share 2 seconds.
 - `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
   `optional` mode and reads a header of its own.
 - `frontendPolicies.http.maxBufferSize` stays written out, so the gateway check sees each body it

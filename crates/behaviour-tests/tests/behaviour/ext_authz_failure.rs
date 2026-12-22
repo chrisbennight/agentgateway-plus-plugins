@@ -1,6 +1,6 @@
 //! What agentgateway does when the external authorization service cannot answer in time.
 //!
-//! The deployment gives authorization checks 300 ms and keeps the default failure mode, which
+//! These tests give authorization checks 300 ms and keep the default failure mode, which
 //! must refuse the request (403) when the service is slow or unreachable. This must hold for the
 //! route-level check and for the backend-level check that runs before each server attempt.
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::support::{config_with_routes, get};
 
-/// The check timeout this deployment uses.
+/// The check timeout these tests set.
 const CHECK_TIMEOUT: &str = "300ms";
 
 /// How long the slow service waits before answering. It is longer than agentgateway's built-in
@@ -35,7 +35,7 @@ enum Level {
     Backend,
 }
 
-/// An `extAuthz` policy calling `address` over gRPC with the deployment's timeout and the default
+/// An `extAuthz` policy calling `address` over gRPC with these tests' timeout and the default
 /// failure mode.
 fn ext_authz(address: &str) -> Value {
     json!({

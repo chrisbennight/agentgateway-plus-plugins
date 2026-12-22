@@ -56,7 +56,7 @@ the other items, such as token exchange and custom prices.
 - **External authorization calls** on the listener, route, and backend. The backend call runs on
   every server attempt, including retries and fallbacks; this is not documented. By default, the
   gateway rejects the request if the authorization service is slow or unreachable. The default
-  timeout is 2 seconds; the example uses 300 ms for server checks and 600 ms for gateway checks. (Tested.)
+  timeout is 2 seconds; the example sets the same 2 seconds for its gateway and server checks. (Tested.)
 - **OAuth token exchange** (RFC 8693) per server group, each with its own audience. (Tested.)
 - **Token rate limits per user** through an external rate-limit service. These count tokens, not
   dollars.
