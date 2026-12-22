@@ -126,9 +126,11 @@
 
   // What review does to a tool under the mode in force. The policy still decides who may use it.
   // During an upgrade an instance of an earlier release may answer, which does not say.
+  // An approval alone does not release a tool of which a list showed a behaviour that is not recorded.
+  const unrecorded = r => r.withheld==='awaiting_review' && (r.state==='approved' || r.change==='wording');
   const effect = r => r.withheld===undefined ? status('pending','Not known until the upgrade is complete') :
     r.withheld==='rejected' ? status('critical','Rejected, not usable') :
-    r.withheld ? status('pending',r.state==='approved' || r.change==='wording' ? 'Changed again, waits for the next tool list' : 'Waits for approval') :
+    r.withheld ? status('pending',unrecorded(r) ? 'Held back, another behaviour was listed' : 'Waits for approval') :
     r.change==='wording' && r.mode==='require' ? status('good','Usable, approved text shown') : status('good','Usable');
   const changes = {new:'Never approved',wording:'Text only',behaviour:'Behaviour'};
   const modeNotes = {
@@ -235,6 +237,7 @@
         ' · '+text(r.server)+' / '+text(r.tool)+' · '+text(r.state)+(r.change?' · '+text(changes[r.change]):'')+
         (r.rejected_before?' · Rejected earlier':''),effect(r)+actions) +
         (r.withheld==='rejected' ? '<p>This tool stays unusable, also when its server changes it, until an admin approves it.</p>' : '') +
+        (unrecorded(r) ? '<p>A tool list showed a behaviour that is not recorded here, so no approval releases the tool yet. Either recording it failed, or the server lists this name more than once with different behaviour, which must be corrected at the server. The next tool list that is recorded and shows only one behaviour settles it.</p>' : '') +
         `<div class="grid cols-2"><section class="panel"><h2>Last approved</h2>${data(r.last_approved)}</section>
         <section class="panel"><h2>Submitted definition</h2>${data(r.definition)}</section></div>`;
       return {html,bind(root) {
