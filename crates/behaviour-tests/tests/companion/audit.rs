@@ -304,6 +304,7 @@ async fn a_stuck_audit_log_refuses_checks_within_the_deadline_and_reports_not_re
         .into_inner();
     assert_eq!(status(answer), 200, "allowed before the lock");
 
+    database.wait_until_indexes_are_built().await;
     let mut holder = database.pool.get().await.expect("connection");
     let lock = holder.transaction().await.expect("transaction");
     lock.batch_execute("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
