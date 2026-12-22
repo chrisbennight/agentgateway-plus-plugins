@@ -81,13 +81,21 @@ impl Reviews for Records {
             .await?
             .execute(
                 "INSERT INTO mcp_tool_reviews AS current (server, tool, fingerprint, definition)
-                 SELECT DISTINCT ON (t.server, t.tool) t.server, t.tool, t.fingerprint, t.definition
-                 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                     WITH ORDINALITY AS t(server, tool, fingerprint, definition, renamed, position)
-                 LEFT JOIN mcp_tool_reviews AS previous USING (server, tool)
-                 WHERE previous.fingerprint IS DISTINCT FROM t.renamed
-                 ORDER BY t.server, t.tool,
-                     (t.definition IS DISTINCT FROM previous.last_approved) DESC, t.position DESC
+                 SELECT server, tool, fingerprint, definition FROM (
+                     SELECT DISTINCT ON (t.server, t.tool) t.server, t.tool, t.fingerprint,
+                         t.definition, t.renamed, previous.fingerprint AS recorded
+                     FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+                         WITH ORDINALITY AS t(server, tool, fingerprint, definition, renamed, position)
+                     LEFT JOIN mcp_tool_reviews AS previous USING (server, tool)
+                     CROSS JOIN LATERAL (
+                         SELECT encode(sha256(convert_to(previous.last_approved, 'UTF8')), 'hex')
+                     ) AS approved(fingerprint)
+                     ORDER BY t.server, t.tool,
+                         (approved.fingerprint IS DISTINCT FROM t.fingerprint
+                             AND approved.fingerprint IS DISTINCT FROM t.renamed) DESC,
+                         t.position DESC
+                 ) AS chosen
+                 WHERE recorded IS DISTINCT FROM renamed
                  ON CONFLICT (server, tool) DO UPDATE
                  SET id = DEFAULT, first_seen_at = DEFAULT, fingerprint = EXCLUDED.fingerprint,
                      definition = EXCLUDED.definition, state = 'pending'

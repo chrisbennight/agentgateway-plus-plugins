@@ -700,34 +700,56 @@ async fn a_client_finds_sign_in_from_the_mcp_address_alone() {
         },
     )
     .await;
+    // Requests arrive as from the HTTPS proxy in front of the gateway, which passes on the public
+    // host. A client goes where each answer sends it, so every address must be on that host.
+    let public = reqwest::Url::parse(RESOURCE).expect("a URL");
     let gateway = &slice.gateway;
-    let get = |path: String| async move {
-        let answer = gateway.client().get(gateway.url(&path)).send().await;
-        let answer = answer.expect("answered");
-        assert_eq!(answer.status(), StatusCode::OK, "{path}");
-        answer.json::<Value>().await.expect("JSON")
+    let ask = |method: Method, url: &str| {
+        let url = reqwest::Url::parse(url).expect("a URL");
+        assert_eq!(url.origin(), public.origin(), "{url}");
+        gateway
+            .client()
+            .request(method, gateway.url(url.path()))
+            .header("host", public.host_str().expect("a host"))
+            .header("x-forwarded-proto", public.scheme())
     };
-    // The client follows each answer to the next address.
-    let path_of = |url: &Value| {
-        reqwest::Url::parse(url.as_str().expect("a URL"))
-            .expect("a URL")
-            .path()
-            .to_owned()
+    let get = |url: String| {
+        let request = ask(Method::GET, &url);
+        async move {
+            let answer = request.send().await.expect("answered");
+            assert_eq!(answer.status(), StatusCode::OK, "{url}");
+            answer.json::<Value>().await.expect("JSON")
+        }
     };
-    let resource = get(METADATA_PATH.to_owned()).await;
+    let refused = McpClient::stateless(gateway, None).list_tools().await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let challenge = refused.header("www-authenticate").expect("a challenge");
+    let metadata_url = challenge
+        .split_once("resource_metadata=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("the metadata address")
+        .0;
+    let resource = get(metadata_url.to_owned()).await;
     assert_eq!(resource["resource"], RESOURCE);
-    let server_path = path_of(&resource["authorization_servers"][0]);
-    let server = get(format!(
-        "/.well-known/oauth-authorization-server{server_path}"
-    ))
-    .await;
+    // The metadata of an issuer is at a well-known address before the issuer's path.
+    let mut server_url = reqwest::Url::parse(
+        resource["authorization_servers"][0]
+            .as_str()
+            .expect("an issuer"),
+    )
+    .expect("a URL");
+    let path = format!(
+        "/.well-known/oauth-authorization-server{}",
+        server_url.path()
+    );
+    server_url.set_path(&path);
+    let server = get(server_url.into()).await;
     assert_eq!(
         server["token_endpoint"],
         format!("{}/token", slice.issuer.issuer())
     );
-    let registered: Value = gateway
-        .client()
-        .post(gateway.url(&path_of(&server["registration_endpoint"])))
+    let registration = server["registration_endpoint"].as_str().expect("a URL");
+    let registered: Value = ask(Method::POST, registration)
         .json(&json!({"redirect_uris": ["http://127.0.0.1/callback"]}))
         .send()
         .await
