@@ -538,6 +538,13 @@ async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer(
         // The answer has begun, so its status is sent and the gateway cannot name the server.
         let failed = search(&mut new_client()).await;
         assert_eq!(failed.error()["message"], "upstream stream failed");
+        // The gateway's log can.
+        let logs = slice.gateway.logs_now().await;
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("mcp.target=docs") && line.contains("mcp.error.code=")),
+            "{logs}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5), "{version}");
 
         slice.docs.fail(Some(Failure::GoesSilentInCalls));
@@ -672,4 +679,31 @@ fn the_routes_stay_in_step() {
             }
         }
     }
+}
+
+/// A client keeps the version it agreed on while a server was down. If that server knows only an
+/// older one, its tools come back when the client reconnects, and until then only the other
+/// servers work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_server_of_an_older_version_needs_the_client_to_reconnect() {
+    let (newer, older) = (OLDER_VERSIONS[0], OLDER_VERSIONS[1]);
+    let transports = (Transport::Dual, Transport::LegacyOnly(older));
+    let mut slice = Slice::start_set_up(transports, Setup::default(), str::to_owned).await;
+    let token = slice.token("dave", "support");
+    slice
+        .list_and_approve(&mut client(&slice, Some(&token), older))
+        .await;
+    slice.tickets.stop().await;
+    let mut dave = client(&slice, Some(&token), newer);
+    let connected = dave.initialize().await;
+    assert_eq!(connected.result()["protocolVersion"], newer);
+    drop(dave);
+    slice.tickets.restart().await.expect("the port is free");
+
+    let mut dave = client(&slice, Some(&token), newer);
+    assert_eq!(dave.list_tools().await.tool_names(), ["docs_search"]);
+    let reconnected = dave.initialize().await;
+    assert_eq!(reconnected.result()["protocolVersion"], older);
+    let mut dave = client(&slice, Some(&token), older);
+    assert_eq!(dave.list_tools().await.tool_names(), ALL_TOOLS);
 }

@@ -73,6 +73,7 @@ A failed server is left out of tool lists, and people see only that its tools ar
 - **Since when:** `companion_mcp_server_last_listed_timestamp` is the last time that a list had the server's tools. It changes only when someone lists tools.
 - **How often:** `companion_mcp_server_lists_total` with `outcome="missing"` counts the lists without the server.
 - **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
+- **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
 
 These Prometheus rules alert when a server has been missing for five minutes, and when whole lists fail:
 
