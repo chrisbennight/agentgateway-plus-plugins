@@ -545,8 +545,8 @@ fn failing(result: &ValidationResult) -> HashSet<PolicyId> {
 struct ToolPolicies {
     /// Decide a call of a tool with its own action.
     calls: PolicySet,
-    /// These do too, in Cedar's JSON format. They read something that not every tool with an action
-    /// has, so each counts only as far as it does not depend on what the call lacks.
+    /// These decide both too, in Cedar's JSON format. They read something that not every tool with an action
+    /// has, so each counts only as far as it does not depend on what the tool or call lacks.
     uneven: Vec<(PolicyId, Value)>,
     /// Decide whether some call of a tool with its own action could be permitted.
     could_permit: PolicySet,
@@ -561,27 +561,31 @@ struct ToolPolicies {
 impl ToolPolicies {
     /// The policies that decide a question, or the id of one that cannot be used.
     fn asked(&self, question: &ToolQuestion) -> Result<Cow<'_, PolicySet>, String> {
-        Ok(match question.kind {
-            ToolQuestionKind::General => Cow::Borrowed(&self.general),
-            ToolQuestionKind::CouldPermit => Cow::Borrowed(&self.could_permit),
-            ToolQuestionKind::Call if self.uneven.is_empty() => Cow::Borrowed(&self.calls),
-            ToolQuestionKind::Call => {
-                let mut policies = self.calls.clone();
-                let lacks = |expression: &Value| {
-                    reads_absent(expression, &question.context)
-                        || reads_resource_attribute(expression)
-                };
-                for (id, json) in &self.uneven {
-                    let mut json = json.clone();
-                    limit_policy(&mut json, Bound::AtMost, &lacks);
-                    Policy::from_json(Some(id.clone()), json)
-                        .ok()
-                        .and_then(|policy| policies.add(policy).ok())
-                        .ok_or_else(|| id.to_string())?;
-                }
-                Cow::Owned(policies)
+        let policies = match question.kind {
+            ToolQuestionKind::General => return Ok(Cow::Borrowed(&self.general)),
+            ToolQuestionKind::Call => &self.calls,
+            ToolQuestionKind::CouldPermit => &self.could_permit,
+        };
+        if self.uneven.is_empty() {
+            return Ok(Cow::Borrowed(policies));
+        }
+        let mut policies = policies.clone();
+        let lacks = |expression: &Value| {
+            reads_absent(expression, &question.context) || reads_resource_attribute(expression)
+        };
+        for (id, json) in &self.uneven {
+            let mut json = json.clone();
+            limit_policy(&mut json, Bound::AtMost, &lacks);
+            if question.kind == ToolQuestionKind::CouldPermit {
+                let bound = Bound::for_some_arguments(&json);
+                limit_policy(&mut json, bound, &reads_context);
             }
-        })
+            Policy::from_json(Some(id.clone()), json)
+                .ok()
+                .and_then(|policy| policies.add(policy).ok())
+                .ok_or_else(|| id.to_string())?;
+        }
+        Ok(Cow::Owned(policies))
     }
 }
 
@@ -611,18 +615,6 @@ fn tool_policies(
             .map_err(|error| cannot_derive(&id, &error))?;
     }
     let build = |calls: PolicySet| {
-        let (could_permit, loosened) = derive(&calls, |policy| {
-            Ok(policy_json(policy)?["conditions"]
-                .as_array()
-                .is_some_and(|conditions| conditions.iter().any(reads_context))
-                .then_some((
-                    match policy.effect() {
-                        Effect::Permit => Bound::AtLeast,
-                        Effect::Forbid => Bound::AtMost,
-                    },
-                    reads_context as fn(&Value) -> bool,
-                )))
-        })?;
         let unfit = failing(&validate(&schema.general, &calls));
         let (general, partial) = derive(&calls, |policy| {
             Ok(unfit
@@ -640,6 +632,17 @@ fn tool_policies(
                     .map_err(|error| cannot_derive(id, &error))?;
             }
         }
+        let (could_permit, mut loosened) = derive(&even, |policy| {
+            let json = policy_json(policy)?;
+            Ok(json["conditions"]
+                .as_array()
+                .is_some_and(|conditions| conditions.iter().any(reads_context))
+                .then_some((
+                    Bound::for_some_arguments(&json),
+                    reads_context as fn(&Value) -> bool,
+                )))
+        })?;
+        loosened.extend(uneven.iter().map(|(id, _)| id.clone()));
         Ok(ToolPolicies {
             calls: even,
             uneven,
@@ -785,11 +788,10 @@ fn widen_expression(expression: &mut Value, covers_more: &dyn Fn(&str, &Value) -
                 return changed;
             }
         }
-        // `in` covers what belongs to the entity already.
-        if fields
-            .get("in")
-            .is_some_and(|operands| operands["left"]["Var"].is_string())
-        {
+        // `action in Action::"call_tool"` covers what belongs to the entity already.
+        if fields.get("in").is_some_and(|operands| {
+            operands["left"]["Var"].is_string() && operands["right"]["Value"].is_object()
+        }) {
             return false;
         }
     }
@@ -800,19 +802,38 @@ fn widen_expression(expression: &mut Value, covers_more: &dyn Fn(&str, &Value) -
         let mut entities = Vec::new();
         entities_in(expression, &mut entities);
         entities.retain(|entity| covers_more(variable, entity));
-        for entity in entities {
-            let entity = json!({"Value": {"__entity": entity}});
-            let mut named = expression.clone();
-            replace(&mut named, &json!({"Var": variable}), &entity);
-            *expression = json!({"if-then-else": {
-                "if": {"in": {"left": {"Var": variable}, "right": entity}},
-                "then": named,
-                "else": expression,
-            }});
-            changed = true;
+        if entities.is_empty() {
+            continue;
         }
+        let entities: Vec<Value> = entities
+            .into_iter()
+            .map(|entity| json!({"Value": {"__entity": entity}}))
+            .collect();
+        let variable = json!({"Var": variable});
+        *expression = json!({"if-then-else": {
+            "if": {"in": {"left": variable, "right": {"Set": entities}}},
+            "then": in_place_of(&variable, &entities, expression),
+            "else": expression,
+        }});
+        changed = true;
     }
     changed
+}
+
+/// The expression with the one of `entities` that the variable is in in its place. The list is
+/// halved at each step, so that a long one does not make a deeply nested expression.
+fn in_place_of(variable: &Value, entities: &[Value], expression: &Value) -> Value {
+    if let [entity] = entities {
+        let mut named = expression.clone();
+        replace(&mut named, variable, entity);
+        return named;
+    }
+    let (first, second) = entities.split_at(entities.len() / 2);
+    json!({"if-then-else": {
+        "if": {"in": {"left": variable, "right": {"Set": first}}},
+        "then": in_place_of(variable, first, expression),
+        "else": in_place_of(variable, second, expression),
+    }})
 }
 
 fn children(expression: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
@@ -864,6 +885,16 @@ enum Bound {
 }
 
 impl Bound {
+    /// For a policy, in Cedar's JSON format, that is to say whether some arguments could be
+    /// permitted.
+    fn for_some_arguments(policy: &Value) -> Self {
+        if policy["effect"] == "permit" {
+            Self::AtLeast
+        } else {
+            Self::AtMost
+        }
+    }
+
     fn opposite(self) -> Self {
         match self {
             Self::AtLeast => Self::AtMost,
@@ -1728,6 +1759,9 @@ mod tests {
                when { [Action::"call_tool", Action::"list"].containsAny([action]) };"#,
             r#"permit (principal, action, resource)
                when { if action == Action::"call_tool" then true else false };"#,
+            r#"permit (principal, action, resource)
+               when { principal in
+                      (if action == Action::"call_tool" then Team::"eng" else Team::"ops") };"#,
             r#"permit (principal, action, resource);
                forbid (principal, action == Action::"call_tool", resource == McpTool::"files/read");"#,
             r#"permit (principal, action, resource);
@@ -1969,6 +2003,55 @@ mod tests {
             assert_eq!(
                 decision.decision, expected,
                 "{team} {tool} {arguments:?} {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_is_not_shown_for_a_rule_on_an_argument_it_does_not_have() {
+        let schema = format!(
+            "{DECLARED}\nentity McpTool in [McpServer];\n\
+             action \"files/search\" appliesTo {{\n\
+               principal: User, resource: McpTool,\n\
+               context: {{ input: {{ query: String, options?: {{ path?: String }} }} }},\n\
+             }};"
+        );
+        let store = store_with(
+            &schema.replace(
+                "action \"files/plain\" appliesTo { principal: User, resource: McpServer };",
+                "",
+            ),
+            r#"permit (principal, action, resource == McpServer::"files")
+               when { context.input.path like "/tmp/*" };"#,
+        );
+        assert!(ask_server(&store, "eng", ("files", "read"), None).decision);
+        for arguments in [None, Some(json!({"query": "a", "path": "/tmp/a"}))] {
+            assert!(!ask_server(&store, "eng", ("files", "search"), arguments).decision);
+        }
+    }
+
+    #[test]
+    fn a_policy_may_compare_with_many_servers() {
+        let servers: Vec<String> = (0..50).map(|n| format!("McpServer::\"s{n}\"")).collect();
+        let store = store_with(
+            "",
+            &format!(
+                r#"permit (principal, action, resource)
+                   when {{ resource is McpServer && [{}].contains(resource)
+                           || resource == McpTool::"docs/x" }};"#,
+                servers.join(", ")
+            ),
+        );
+        for (server, tool, expected) in [
+            ("s0", "a", true),
+            ("s49", "a", true),
+            ("docs", "x", true),
+            ("docs", "y", false),
+        ] {
+            assert_eq!(
+                ask_server(&store, "eng", (server, tool), None).decision,
+                expected,
+                "{server}/{tool}"
             );
         }
     }

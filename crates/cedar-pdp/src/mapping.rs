@@ -111,7 +111,8 @@ pub struct ToolQuestion {
     /// The request whose resource is the tool.
     pub request: Request,
     pub kind: ToolQuestionKind,
-    /// The request's context, in JSON.
+    /// The request's context, in JSON. When the arguments are unknown, one with every argument the
+    /// tool declares, whatever their values.
     pub context: Value,
     /// The call has arguments the schema does not declare, which no policy saw.
     pub unexamined_arguments: bool,
@@ -373,6 +374,7 @@ fn tool_query(
         // The arguments are unknown, so there is no context to check against the schema; the
         // policies this question is decided with never read the context.
         let kind = ToolQuestionKind::CouldPermit;
+        context_json = tools.arguments.everything(&name);
         (uid(ACTION, &name), Context::empty(), kind, false)
     };
     let schema = match kind {

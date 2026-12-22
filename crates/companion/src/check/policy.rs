@@ -104,6 +104,10 @@ pub fn max_listing_bytes(count: usize) -> usize {
 /// short fixed texts; the limit keeps audit records small.
 const MAX_POLICY_TEXT_BYTES: usize = 256;
 
+/// The longest explanation of a refusal kept from the policy service, in bytes. One that names a
+/// deeply nested argument can be long; the rest of a longer one is cut off.
+const MAX_POLICY_MESSAGE_BYTES: usize = 1024;
+
 /// Every signed-in caller may use every model that has a server group.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AllowSignedIn;
@@ -651,8 +655,8 @@ fn decision_from(answer: EvaluationAnswer) -> Result<PolicyDecision, Error> {
             .context
             .message
             .as_str()
-            .filter(|message| storable(message))
-            .map(str::to_owned),
+            .filter(|message| !message.is_empty() && !message.contains('\0'))
+            .map(shortened),
         unexamined_arguments: answer.context.unexamined_arguments == Value::Bool(true),
     })
 }
@@ -680,6 +684,15 @@ struct AnswerContext {
     message: Value,
     #[serde(default)]
     unexamined_arguments: Value,
+}
+
+/// The start of a message, at most [`MAX_POLICY_MESSAGE_BYTES`] long.
+fn shortened(message: &str) -> String {
+    let mut end = message.len().min(MAX_POLICY_MESSAGE_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
 }
 
 /// Short non-empty text Postgres can store.
@@ -1097,6 +1110,12 @@ mod tests {
         assert_eq!(
             read(r#", "message": "argument \"id\" is missing", "unexamined_arguments": true"#),
             (Some("argument \"id\" is missing".to_owned()), true)
+        );
+        // A long one keeps its start, whole characters only.
+        let long = format!("{}é", "a".repeat(MAX_POLICY_MESSAGE_BYTES - 1));
+        assert_eq!(
+            read(&format!(r#", "message": "{long}""#)).0,
+            Some("a".repeat(MAX_POLICY_MESSAGE_BYTES - 1))
         );
         // Another policy service may use the names for something else.
         assert_eq!(

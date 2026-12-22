@@ -238,7 +238,9 @@ when { context.input.id like "SEC-*" };
   `forbid (principal, action, resource == McpServer::"files") when { context.input.path like "*secret*" }`,
   counts for a tool that does not declare the argument only as far as it does not depend on it:
   that example does nothing for such a tool, while a part about the caller that is enough by
-  itself, such as one joined with `||`, still applies. The service logs a warning naming such a `forbid` when it loads.
+  itself, such as one joined with `||`, still applies. This is followed through `&&`, `||`, `!`,
+  and `if`; inside another expression, such as `(a || b) == true`, the whole of it is taken to
+  depend on the argument. The service logs a warning naming such a `forbid` when it loads.
 
 Actions can still be grouped (`action "tickets/close" in [Action::"writes"]`) and a group named in
 a policy (`action in Action::"writes"`). A group covers only the tools declared in it.

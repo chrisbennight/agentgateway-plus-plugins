@@ -100,6 +100,15 @@ impl DeclaredArguments {
         }
     }
 
+    /// A context with everything the tool action `name` declares, for telling what a call can have.
+    /// Only the names in it mean anything.
+    pub fn everything(&self, name: &str) -> Value {
+        match self.fields(name) {
+            Some(fields) => json!({ INPUT: every_field(fields) }),
+            None => json!({}),
+        }
+    }
+
     fn fields(&self, name: &str) -> Option<&BTreeMap<String, Field>> {
         self.0.get(name)?.as_ref()
     }
@@ -182,6 +191,20 @@ fn read_record(
         }
     }
     Ok(Value::Object(kept))
+}
+
+fn every_field(fields: &BTreeMap<String, Field>) -> Value {
+    fields
+        .iter()
+        .map(|(name, field)| {
+            let inner = match &field.kind {
+                Type::Record(fields) => every_field(fields),
+                _ => Value::Null,
+            };
+            (name.clone(), inner)
+        })
+        .collect::<Map<_, _>>()
+        .into()
 }
 
 fn record_has_undeclared(fields: &BTreeMap<String, Field>, values: &Map<String, Value>) -> bool {
