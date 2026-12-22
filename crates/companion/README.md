@@ -1648,7 +1648,7 @@ private network: the service has no authentication of its own on these ports.
 ## Logs
 
 Logs go to standard error. They carry the request id the service handed out, the check point,
-the failing stage, and SQLSTATE codes with a fixed category and the name of a broken constraint, but never Postgres's own message
+the failing stage, and SQLSTATE codes with a fixed category, but never Postgres's own message
 (which can quote the bytes it refused), a token, a claim, an API
 key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
 

@@ -299,6 +299,8 @@ impl Standing {
 
 /// A tool as recorded.
 struct Recorded {
+    /// [`Definition::fingerprint`] of the recorded definition.
+    fingerprint: String,
     /// [`Definition::content`] of the recorded definition, unless an instance of an earlier
     /// release recorded it: then the comparison with the approved definition is still to be made.
     content: Option<String>,
@@ -321,7 +323,7 @@ impl Records {
         let rows = client
             .query(
                 &format!(
-                    "SELECT asked.position,
+                    "SELECT asked.position, fingerprint,
                          CASE WHEN compared = fingerprint THEN content END, {},
                          CASE WHEN state = 'pending' AND wording_only AND server = ANY($3)
                              THEN last_approved END
@@ -343,9 +345,10 @@ impl Records {
                 Ok((
                     *key,
                     Recorded {
-                        content: row.try_get(1)?,
-                        standing: Standing::from_row(row, 2)?.ok_or("a review without a state")?,
-                        approved: row.try_get(2 + Standing::WIDTH)?,
+                        fingerprint: row.try_get(1)?,
+                        content: row.try_get(2)?,
+                        standing: Standing::from_row(row, 3)?.ok_or("a review without a state")?,
+                        approved: row.try_get(3 + Standing::WIDTH)?,
                     },
                 ))
             })
@@ -448,6 +451,7 @@ impl Records {
                 wording_only: state == "pending" && wording_only,
             };
             found[position] = Some(Recorded {
+                fingerprint: definition.fingerprint.clone(),
                 content: Some(definition.content.clone()),
                 standing,
                 approved: approved.filter(|_| standing.wording_only),
@@ -579,13 +583,16 @@ impl Reviews for Records {
                     tracing::warn!(
                         error = %crate::db::describe_any(&error),
                         tools = changed.len(),
-                        server = changed[0].0.0,
-                        tool = changed[0].0.1,
                         "could not record new and changed MCP tool definitions for review; the \
                          next tool list tries again"
                     );
-                    for (key, _) in &changed {
-                        if let Some(recorded) = recorded.get_mut(key) {
+                    for (key, definitions) in &changed {
+                        // What an earlier release recorded is only not compared yet.
+                        if let Some(recorded) = recorded.get_mut(key)
+                            && definitions
+                                .iter()
+                                .any(|definition| definition.fingerprint != recorded.fingerprint)
+                        {
                             recorded.standing.approved = false;
                             recorded.standing.wording_only = false;
                         }
@@ -594,11 +601,14 @@ impl Reviews for Records {
             }
         }
         drop(client);
+        // A list may repeat a name many times, and the approved definition may be long.
+        let mut handed_out = BTreeSet::new();
         tools
             .iter()
             .map(|definition| {
                 let mode = modes[definition.server];
-                let recorded = recorded.get(&(definition.server, definition.tool));
+                let key = (definition.server, definition.tool);
+                let recorded = recorded.get(&key);
                 let standing = recorded.map(|recorded| recorded.standing);
                 if let Some(withheld) = Standing::withheld(standing, mode) {
                     return Ok(Reviewed::Withheld(withheld));
@@ -606,7 +616,11 @@ impl Reviews for Records {
                 Ok(
                     match recorded.and_then(|recorded| recorded.approved.as_ref()) {
                         Some(approved) if mode == ReviewMode::Require => {
-                            Reviewed::AsApproved(serde_json::from_str(approved)?)
+                            if handed_out.insert(key) {
+                                Reviewed::AsApproved(serde_json::from_str(approved)?)
+                            } else {
+                                Reviewed::Withheld(Withheld::AwaitingReview)
+                            }
                         }
                         _ => Reviewed::AsListed,
                     },

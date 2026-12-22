@@ -1668,9 +1668,11 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
         list(&[("same", "first"), ("changed", "first")]).await;
         database
             .execute(
-                "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition;
+                // As an earlier release leaves it, which compares nothing.
+                "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition,
+                     compared = NULL, content = NULL;
                  ALTER TABLE mcp_tool_reviews ADD CONSTRAINT refuse
-                     CHECK (definition NOT LIKE '%second%')",
+                     CHECK (definition NOT LIKE '%second%') NOT VALID",
             )
             .await;
         let later = [("same", "first"), ("changed", "second"), ("new", "first")];
@@ -1825,10 +1827,11 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
         listed("Search", "object"),
     ])
     .await;
-    assert_eq!(answer, vec![waits; 3]);
+    assert_eq!(answer, vec![waits.clone(); 3]);
     let answer = review(&mut [listed("Edited", "object"), listed("Search", "object")]).await;
     let approved = Reviewed::AsApproved(listed("Search", "object"));
-    assert_eq!(answer, vec![approved; 2]);
+    // Callers see the approved definition once, not a copy for every repeat.
+    assert_eq!(answer, vec![approved, waits]);
     // The same list on a route that gives the tool another name is no new review.
     let review_id = async || -> i64 {
         let client = database.pool.get().await.expect("connection");
