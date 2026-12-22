@@ -200,8 +200,27 @@ with new migrations or settings, follow
 ## Changing access rules
 
 To change model access, edit the [Cedar policies or schema](../examples/cedar/README.md) and run
-`docker compose kill --signal SIGHUP cedar-pdp`. If validation fails, the service keeps the
-previous policies.
+`docker compose kill --signal SIGHUP cedar-pdp`, which reaches both copies of the policy service.
+If validation fails, the service keeps the previous policies. Each copy logs whether it took the
+new ones: `docker compose logs --tail 2 cedar-pdp` shows both, and after a successful change both
+name the same `policy_version`.
+
+## Restarting the policy service
+
+The stack runs two copies of the Cedar policy service. Either can stop without a refused request;
+while both are down, every request is refused. `docker compose restart cedar-pdp` restarts both
+together. So first make sure that both are healthy, then restart one container at a time:
+
+```sh
+both_healthy() { docker compose up --detach --wait --no-deps --no-recreate cedar-pdp; }
+both_healthy && for copy in $(docker compose ps --quiet cedar-pdp); do
+  docker restart "$copy" && both_healthy || break
+done
+```
+
+Two copies do not protect against a mistake in a policy, because both read the same files, or
+against the loss of the machine. See
+[The policy check](../crates/companion/README.md#the-policy-check) for the other limits.
 
 ## Upgrades and the open-source boundary
 

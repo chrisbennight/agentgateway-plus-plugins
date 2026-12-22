@@ -511,6 +511,33 @@ impl Drop for Stack {
     }
 }
 
+/// Sends the policy service the signal to read its files again, and waits until both copies have
+/// logged `line`. A copy uses the new policies before it says that it reloaded them.
+async fn reload_policies(stack: &Stack, line: &str) {
+    let logged = || {
+        let logs = stack.compose_ok(&["logs", "--no-color", "cedar-pdp"]);
+        (logs.matches(line).count(), logs)
+    };
+    let (before, _) = logged();
+    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
+    for _ in 0..40 {
+        if logged().0 >= before + 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("not both copies logged \"{line}\": {}", logged().1);
+}
+
+/// Runs a Docker command, which has to succeed.
+fn docker(args: &[&str]) {
+    let output = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker runs");
+    assert!(output.status.success(), "{args:?}: {}", shown(&output));
+}
+
 /// A finished command's exit status and output, for a failing test's message.
 fn shown(output: &Output) -> String {
     format!(
@@ -1709,24 +1736,9 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
 
     slow_audit_writes(&stack, &gateway, &alice).await;
 
-    // A changed policy file, put in use without touching agentgateway. The reload takes effect
-    // once the policy service has handled the signal, so the test waits for dave's chat to be
-    // refused.
+    // A changed policy file, put in use without touching agentgateway.
     set_policy(&policies, "test.cedar", Some(SUPPORT_SWAP));
-    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
-    let mut status = StatusCode::OK;
-    for _ in 0..40 {
-        (status, _) = post(&gateway, chat_path, &dave, chat.clone()).await;
-        if status != StatusCode::OK {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "the changed policies are in use"
-    );
+    reload_policies(&stack, "reloaded the Cedar schema and policies").await;
     let cutoff = last_audit_id(&stack);
     for (who, token, path, body, expected) in [
         ("dave", &dave, chat_path, &chat, StatusCode::FORBIDDEN),
@@ -1763,18 +1775,10 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
 
     // An invalid policy file is refused, and the previous policies stay in use.
     set_policy(&policies, "test-invalid.cedar", Some(INVALID));
-    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
-    let mut logs = String::new();
-    for _ in 0..40 {
-        logs = stack.compose_ok(&["logs", "--no-color", "cedar-pdp"]);
-        if logs.contains("cannot reload the Cedar schema and policies") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    reload_policies(&stack, "cannot reload the Cedar schema and policies").await;
+    let logs = stack.compose_ok(&["logs", "--no-color", "cedar-pdp"]);
     assert!(
-        logs.contains("cannot reload the Cedar schema and policies")
-            && logs.contains("test-invalid.cedar"),
+        logs.contains("test-invalid.cedar"),
         "the policy service refused the invalid file: {logs}"
     );
     let cutoff = last_audit_id(&stack);
@@ -1791,20 +1795,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
 
     // Policies that name servers.
     set_policy(&policies, "test.cedar", Some(BY_SERVER));
-    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
-    let mut status = StatusCode::OK;
-    for _ in 0..40 {
-        (status, _) = post(&gateway, embed_path, &carol, embed.clone()).await;
-        if status != StatusCode::OK {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "the server policies are in use"
-    );
+    reload_policies(&stack, "reloaded the Cedar schema and policies").await;
 
     // carol is refused at the primary's server check, again and again; the request does not
     // move on to the fallback, and the refusals do not take the primary out of rotation: bob's

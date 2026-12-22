@@ -388,6 +388,20 @@ failure of the policy step, which refuses the request with 503. The service is c
 HTTP, without a proxy or redirects. Each audit record stores the policy service's
 `policy_version` and `reason` (empty when it was not asked).
 
+Every request is refused while the policy service cannot answer, so run two copies of it under
+one host name, as [`compose.yaml`](../../compose.yaml) does with `replicas: 2`. The policy step
+connects to a copy that accepts the connection. When a connection breaks before the answer
+arrives, it asks the question once more on a new connection, within the same time limit, and logs a
+warning. The limit is `timeout_ms`, or one of the two [limits for MCP](#limits-for-mcp).
+
+| What happens | Result |
+|---|---|
+| Either copy stops, crashes or restarts | Tool lists, tool calls and model requests keep working. |
+| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls with a JSON-RPC error. |
+| A copy accepts connections but does not answer | Questions sent to it are refused after the time limit; the other copy is not asked. |
+| A policy has a mistake | Both copies read the same files, so both apply it. |
+| The machine or its Docker service stops | Both copies stop with it. |
+
 ### The audit writer
 
 Checks queue their records; writer tasks each take everything queued (up to 2,000 records) and
@@ -597,8 +611,8 @@ The defaults allow many servers with thousands of tools behind one address, and 
 | `mcp.max_message_bytes` | 17 MiB | One call, or one list of all servers together, as the gateway sends it here | At least 1 MiB more than `maxBufferSize`, for the metadata sent with it. Raise it further if the lists of all servers together are larger. |
 | `--max-request-bytes` of the [policy service](../cedar-pdp/README.md) | 17 MiB | The question about one call, with its arguments | As `mcp.max_message_bytes` |
 | `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list | |
-| `policy.tool_call_timeout_ms` | 1.5 s | The policy's answer about one call | Below `requestTimeout` of the processor for `tools/call` |
-| `policy.tool_list_timeout_ms` | 5 s | All answers about one list, asked in batches of 1,000 tools | Below `requestTimeout` of the processor for `tools/list` |
+| `policy.tool_call_timeout_ms` | 1.5 s | The policy's answer about one call, including a second attempt if a copy of the service stops | Below `requestTimeout` of the processor for `tools/call` |
+| `policy.tool_list_timeout_ms` | 5 s | All answers about one list together, asked in batches of 1,000 tools, including second attempts | Below `requestTimeout` of the processor for `tools/list` |
 | `requestTimeout` of each `mcpGuardrails` processor | 2 s for calls, 10 s for lists | The whole check: sending the message to the companion, the policy, the review and the audit record. The tool's own work is not included. | |
 
 When the companion refuses for a limit, its log names the setting.

@@ -1,24 +1,35 @@
 //! Both kinds of pre-registered client use one MCP resource. Only the issuer
 //! runs in Compose. The checked listener reaches local test services.
+//!
+//! Tools also stay usable while either copy of the policy service is stopped. There the companion
+//! and what it needs run in Compose.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use behaviour_tests::{
     address_from_gateway,
     gateway::Gateway,
+    issuer::{ACCESS_TOKEN_TYPE, TokenIssuer},
     mcp_server::{McpServer, Transport},
 };
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::{
     Stack,
     admin::browser,
+    docker,
     mcp_client::McpClient,
     policy::PolicyService,
     provider::{IdentityProvider, token_request, use_navikt},
     support::{Database, config_with_policy, wait_until_ready},
-    tls,
+    tls, write_config, write_file,
 };
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";
@@ -238,30 +249,9 @@ async fn human_and_service_grants_reach_the_same_tool() {
         .await
         .expect("tickets");
     let server = tls::Listener::start(tickets.port()).await;
-    // Use the stored-key target alone. The provider's public keys come from
-    // discovery and the gateway checks the signature on each call.
-    let example = include_str!("../../../../examples/agentgateway/mcp.yaml");
-    let (before, targets) = example.split_once("      - name: docs").expect("docs");
-    let (_, tickets_config) = targets.split_once("      - &tickets").expect("tickets");
-    let config = format!("{before}      - &tickets{tickets_config}")
-        .replace(
-            "url: https://identity.example.test/jwks",
-            "file: /etc/agentgateway/jwks.json",
-        )
-        .replace("https://identity.example.test", provider.issuer())
-        .replace("companion:9000", &check)
-        .replace("https://tickets.example.test/mcp", &server.url);
-    let key = random();
-    let gateway = Gateway::start_with_text(
-        &config,
-        &[
-            ("tickets.key", key.as_bytes()),
-            ("tickets.crt", server.certificate.as_bytes()),
-            ("jwks.json", jwks.as_bytes()),
-        ],
-    )
-    .await
-    .expect("checked gateway");
+    // The provider's public keys come from discovery and the gateway checks the signature on
+    // each call.
+    let gateway = checked_gateway(provider.issuer(), &jwks, &check, &server).await;
     for token in &tokens {
         let mut client = McpClient::stateless(&gateway, Some(token));
         assert_eq!(client.list_tools().await.tool_names(), ["read"]);
@@ -281,4 +271,160 @@ async fn human_and_service_grants_reach_the_same_tool() {
         .expect("task")
         .expect("companion stops");
     policy.stop().await;
+}
+
+/// A gateway with the example's MCP configuration and only its stored-key server, `server`.
+async fn checked_gateway(issuer: &str, jwks: &str, check: &str, server: &tls::Listener) -> Gateway {
+    let example = include_str!("../../../../examples/agentgateway/mcp.yaml");
+    let (before, targets) = example.split_once("      - name: docs").expect("docs");
+    let (_, tickets_config) = targets.split_once("      - &tickets").expect("tickets");
+    let config = format!("{before}      - &tickets{tickets_config}")
+        .replace(
+            "url: https://identity.example.test/jwks",
+            "file: /etc/agentgateway/jwks.json",
+        )
+        .replace("https://identity.example.test", issuer)
+        .replace("companion:9000", check)
+        .replace("https://tickets.example.test/mcp", &server.url);
+    let key = random();
+    Gateway::start_with_text(
+        &config,
+        &[
+            ("tickets.key", key.as_bytes()),
+            ("tickets.crt", server.certificate.as_bytes()),
+            ("jwks.json", jwks.as_bytes()),
+        ],
+    )
+    .await
+    .expect("checked gateway")
+}
+
+/// Lists the tools and calls one, over and over, until `running` is false. Every request has to
+/// succeed. Returns how often it did both.
+async fn use_tools(gateway: &Gateway, token: &str, expected: &str, running: &AtomicBool) -> usize {
+    let mut client = McpClient::stateless(gateway, Some(token));
+    let mut rounds = 0;
+    while running.load(Ordering::Relaxed) {
+        let list = client.list_tools().await;
+        assert_eq!(list.tool_names(), ["read"], "round {rounds}: {list:?}");
+        let call = client.call_tool("read", json!({"id": "T-1"})).await;
+        assert_eq!(call.tool_text(), expected, "round {rounds}: {call:?}");
+        rounds += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rounds
+}
+
+/// The example runs two copies of the policy service. Either one can stop, or crash, and no tool
+/// list and no call is refused. With both stopped, every one is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the companion and two policy service copies with Docker Compose"]
+async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
+    let mut stack = Stack::new("policy-copies");
+    let issuer = TokenIssuer::start().await.expect("issuer");
+    let settings = format!(
+        r#"
+        [listen]
+        checks = "0.0.0.0:9000"
+        cost_reports = "0.0.0.0:4317"
+        http = "0.0.0.0:9100"
+        [database]
+        url = "postgres://companion@postgres:5432/companion"
+        [model_groups]
+        general = ["general-chat"]
+        [policy]
+        kind = "cedar"
+        url = "http://cedar-pdp:8180"
+        timeout_ms = 150
+        [sign_in]
+        model_resource = "http://127.0.0.1:3000"
+        mcp_resource = "{RESOURCE}"
+        [[sign_in.issuers]]
+        issuer = "{}"
+        "#,
+        issuer.issuer()
+    );
+    let settings = write_file(&stack.project, "mcp.toml", &settings);
+    let services = format!(
+        "services:\n\
+         \x20 companion-1:\n\
+         \x20   ports: [\"127.0.0.1:0:9000\"]\n\
+         \x20   volumes: [\"{}:/etc/companion/companion.toml:ro\"]\n",
+        settings.display()
+    );
+    stack.override_file = Some(write_config(&stack.project, "override", &services));
+    stack.build_and_pull();
+    let services = ["postgres", "cedar-pdp", "companion-1"];
+    let up = ["up", "--wait", "--wait-timeout", "600"];
+    stack.compose_ok(&[&up[..], &services].concat());
+    let copies = stack.compose_ok(&["ps", "--quiet", "cedar-pdp"]);
+    assert_eq!(copies.lines().count(), 2, "{copies}");
+
+    // The gateway runs outside the stack, so the test passes its checks on.
+    let (check, _relay) = relay(stack.published("companion-1", "9000")).await;
+    let tickets = McpServer::with_transport("tickets", &["read"], Transport::Stateless)
+        .await
+        .expect("tickets");
+    let server = tls::Listener::start(tickets.port()).await;
+    let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
+    let gateway = Arc::new(checked_gateway(&issuer.issuer(), &jwks, &check, &server).await);
+    let mut claims = issuer.standard_claims("dave");
+    claims["aud"] = json!(RESOURCE);
+    claims["team"] = json!("support");
+    let token = issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("token");
+
+    // The clients run in tasks of their own, so they go on while a Docker command runs here.
+    let running = Arc::new(AtomicBool::new(true));
+    let mut using = JoinSet::new();
+    for _ in 0..2 {
+        let (gateway, running) = (gateway.clone(), running.clone());
+        let (token, expected) = (token.clone(), tickets.result_text("read"));
+        using.spawn(async move { use_tools(&gateway, &token, &expected, &running).await });
+    }
+    // One copy finishes what it is doing, and the other is cut off.
+    for (copy, how) in copies.lines().zip(["stop", "kill"]) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        docker(&[how, copy]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        docker(&["start", copy]);
+        stack.compose_ok(&[&up[..], &["--no-recreate", "--no-deps", "cedar-pdp"]].concat());
+    }
+    running.store(false, Ordering::Relaxed);
+    let rounds = using.join_all().await;
+    assert!(rounds.iter().all(|rounds| *rounds > 50), "{rounds:?}");
+
+    stack.compose_ok(&["stop", "cedar-pdp"]);
+    let calls = tickets.tool_calls().len();
+    let mut client = McpClient::stateless(&gateway, Some(&token));
+    let list = client.list_tools().await;
+    assert!(list.error()["message"].is_string(), "{list:?}");
+    let call = client.call_tool("read", json!({"id": "T-1"})).await;
+    assert!(call.error()["message"].is_string(), "{call:?}");
+    assert_eq!(
+        tickets.tool_calls().len(),
+        calls,
+        "no call reached the server"
+    );
+}
+
+/// Passes connections on to `address`, until the tasks are dropped. Returns where the gateway
+/// reaches it.
+async fn relay(address: String) -> (String, JoinSet<()>) {
+    let listener = TcpListener::bind(("0.0.0.0", 0)).await.expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let mut connections = JoinSet::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let address = address.clone();
+            connections.spawn(async move {
+                // An error closes the connection, and the check fails.
+                let mut upstream = TcpStream::connect(address).await?;
+                tokio::io::copy_bidirectional(&mut socket, &mut upstream).await
+            });
+        }
+    });
+    (address_from_gateway(port), tasks)
 }

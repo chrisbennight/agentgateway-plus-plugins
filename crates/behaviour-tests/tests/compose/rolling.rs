@@ -1,5 +1,6 @@
-//! Restarting the companion service one instance at a time, under steady traffic, refuses no
-//! request (crates/companion/README.md, "Restarting and upgrading").
+//! Restarting the companion service one instance at a time, and then stopping each copy of the
+//! policy service in turn, under steady traffic, refuses no request (crates/companion/README.md,
+//! "Restarting and upgrading").
 //!
 //! The test sends model requests and model list requests with an API key from several clients
 //! at once for the whole run, and checks afterwards that every one was answered, that each was
@@ -194,6 +195,16 @@ fn gateway_cost(stack: &Stack) -> f64 {
 
 /// Checks what the traffic and the database show after a roll (see the top of this file).
 async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outcome: &Outcome) {
+    if !outcome.refused.is_empty() {
+        // A failed test prints only the end of each log, which may leave these lines out.
+        let log = stack.compose_ok(&["logs", "--no-color", "agentgateway"]);
+        for line in log
+            .lines()
+            .filter(|line| !line.contains("\"http.status\":200"))
+        {
+            eprintln!("{line}");
+        }
+    }
     assert!(
         outcome.refused.is_empty(),
         "{} requests were refused, of {} answered: {:?}",
@@ -272,6 +283,13 @@ async fn a_rolling_restart_refuses_no_request() {
         stack.compose_ok(&["restart", instance]);
         wait_until_serving(&stack, instance).await;
         step(&format!("{instance} serves again"));
+    }
+    for copy in ["cedar-pdp-1", "cedar-pdp-2"] {
+        step(&format!("stopping {copy}"));
+        crate::docker(&["stop", &format!("{}-{copy}", stack.project)]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        wait_until_serving(&stack, "cedar-pdp").await;
+        step(&format!("{copy} serves again"));
     }
     let outcome = traffic.stop().await;
     assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
