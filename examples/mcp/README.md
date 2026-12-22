@@ -106,8 +106,10 @@ http_headers = { "x-api-key" = "agw-plus-demo-tools-key" }
 
 ### What was tried
 
-- **The official Python library,** in a current and an older generation, calls tools on every server in the automated tests of every change.
-- **Claude Code and Codex** are checked [each week and when this demo changes](../../.github/workflows/mcp-clients.yml), in the versions in [package.json](../../crates/behaviour-tests/mcp-demo/agents/package.json). Both connect and list the tools, by signing in and with the key, and see a server added as in step 4. Codex also calls the database tool, started by a program and not by a model.
+- **On every change,** the automated tests start this demo and run `connect.py` with the API key.
+- **Once, on 22 December 2026,** as [recorded with this demo](https://github.com/chrisbennight/agentgateway-plus-plugins/pull/235) and with a script in place of the browser:
+  - The official Python library, versions 2.4.0 and 1.30.0, called tools on every server, by signing in and with the key.
+  - Claude Code 2.1.348 and Codex 0.177.4 connected and listed the tools, by signing in and with the key, and saw a server added as in step 4. Codex also called the database tool, started by a program and not by a model.
 - **Not tried:** a model choosing and calling a tool in either of them, because that needs a paid account.
 
 ### Other clients

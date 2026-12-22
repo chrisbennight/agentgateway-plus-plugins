@@ -47,13 +47,12 @@ See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for wha
 The end-to-end tests build and start the whole Docker Compose stack in
 [`compose.yaml`](compose.yaml), sign in at Keycloak as the demo users, send real requests through
 agentgateway, and check what the callers receive, what reaches the model servers, and what the
-companion service writes to the audit log and the spend ledger. CI runs them on every push and
-pull request. Install the pinned browser accessibility checker with npm and the official MCP client
-library (Python 3.10 or later) with its script, and run the tests from the repository root.
+companion service writes to the audit log and the spend ledger. CI runs them on every pull
+request. Install the pinned browser accessibility checker with npm and run the tests from the
+repository root.
 
 ```sh
 npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts
-crates/behaviour-tests/mcp-demo/install.sh
 cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
     --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
 ```

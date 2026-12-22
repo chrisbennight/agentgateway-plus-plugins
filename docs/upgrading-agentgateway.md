@@ -135,11 +135,9 @@ Run each command from the repository root. `NEW` is the release tag being consid
    the design before going on; never change a test to accept the new behaviour without updating
    the design.
 
-6. **Run the end-to-end tests**, which build and start the whole Compose stack. The first command
-   installs the MCP client libraries that they use:
+6. **Run the end-to-end tests**, which build and start the whole Compose stack:
 
    ```sh
-   crates/behaviour-tests/mcp-demo/install.sh
    cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
        --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
    ```
