@@ -38,6 +38,8 @@ pub async fn explain(
             id,
         ),
     };
+    // Only records of requests count: that of an answer to a slow list can come after a newer
+    // request, and every list has a request.
     let (identity, seen_at, listed) = {
         let client = pool.get().await?;
         let last = client
@@ -46,7 +48,7 @@ pub async fn explain(
                     "SELECT caller_kind, user_id, team_id, org_id, roles::text,
                             to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
                      FROM audit_log
-                     WHERE {column} = $1 AND point IN ('mcp', 'mcp_list')
+                     WHERE {column} = $1 AND point = 'mcp'
                        AND caller_kind IS NOT NULL
                      ORDER BY id DESC LIMIT 1"
                 ),

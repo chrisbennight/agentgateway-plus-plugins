@@ -120,22 +120,25 @@ async fn a_definition_the_gateway_cannot_read_fails_the_whole_list() {
         logs.contains("upstream returned a result incompatible with `tools/list`"),
         "{logs}"
     );
-    // The alert for this counts these outcomes, by these names.
-    let metrics = super::failures::gateway_metrics(&slice).await;
-    let outcome = |outcome: &str| {
+    // The alert for this counts these outcomes of each route, by these names.
+    let counted = |metrics: &str, outcome: &str| {
         metrics.lines().any(|line| {
             line.starts_with("agentgateway_mcp_requests_total{")
                 && line.contains("method=\"tools/list\"")
+                && line.contains("route=\"default/tools\"")
                 && line.contains(&format!("outcome=\"{outcome}\""))
         })
     };
-    assert!(outcome("protocol_error"), "{metrics}");
-    assert!(!outcome("success"), "{metrics}");
+    let metrics = super::failures::gateway_metrics(&slice).await;
+    assert!(counted(&metrics, "protocol_error"), "{metrics}");
+    assert!(!counted(&metrics, "success"), "{metrics}");
     slice.docs.set_tools(vec![tool("search")]);
     assert_eq!(
         newest.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
+    let metrics = super::failures::gateway_metrics(&slice).await;
+    assert!(counted(&metrics, "success"), "{metrics}");
 }
 
 /// A server whose own list is over the gateway's `maxBufferSize` is left out like one that is down,

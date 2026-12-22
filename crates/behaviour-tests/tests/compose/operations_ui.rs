@@ -201,11 +201,14 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//button[@type='submit']").await;
     page.dialog("have changed since you saw them").await;
     page.click("//dialog//button[text()='Cancel']").await;
-    // A person asked for the list and sees fewer tools than the server has.
+    // A person asked for the list and sees fewer tools than the server has. The request and its
+    // answer each have a record.
     stack.sql(
         r#"INSERT INTO audit_log (recorded_at,request_id,point,caller_kind,user_id,team_id,roles,
              allowed,status,reason,tool_counts)
-           VALUES (now(),'0000000000000000000000000000abcd','mcp_list','token','https://issuer.example#sam',
+           VALUES (now(),'0000000000000000000000000000abcc','mcp','token','https://issuer.example#sam',
+             'support','["agent"]',true,200,'allowed: reaches no tool',NULL),
+             (now(),'0000000000000000000000000000abcd','mcp_list','token','https://issuer.example#sam',
              'support','["agent"]',true,200,'tools listed',
              '[{"server":"tickets","offered":3,"shown":2,"hidden_by_policy":1,"awaiting_review":0,"rejected":0}]')"#,
     );
