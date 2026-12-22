@@ -218,8 +218,9 @@ routes:
     # older client it can carry the id of agentgateway's own handshake, which makes some clients
     # drop the connection. Turn it into a result of the caller's own request that names the server.
     # Unchanged are successful answers, sign-in failures (a caller whose token has expired must
-    # sign in again), a refusal by `directResponse`, and an error in which a 2026-07-28 server
-    # says what is wrong with the call. Do not read `response.body` here (see the `tools` route).
+    # sign in again), a refusal by `directResponse`, and a 400 or 422 in which a 2026-07-28 server
+    # says what is wrong with the call. A 404 is not among them, because many web frameworks and
+    # proxies answer a missing app with a 404 in JSON. Do not read `response.body` here (see the `tools` route).
     transformations: &failed-server
       request:
         metadata:
@@ -232,7 +233,7 @@ routes:
             response.code >= 400 && coalesce(metadata.server, '') != '' &&
             !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'APIKeyAuth']) &&
             !('mcp-session-id' in request.headers) && coalesce(json(request.body).id, null) != null &&
-            !(response.code in [400, 404, 422] &&
+            !(response.code in [400, 422] &&
               coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28' &&
               coalesce(response.headers['content-type'], '').startsWith('application/json'))
             ? {'server': metadata.server, 'status': response.code} : null

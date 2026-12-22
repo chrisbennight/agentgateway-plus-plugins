@@ -403,8 +403,9 @@ async fn only_the_gateway_asks_a_caller_to_sign_in() {
     }
 }
 
-/// A 2026-07-28 server that refuses a call can say what is wrong with it, and that reaches the
-/// caller. For an older client the refusal names the server and the status.
+/// A 2026-07-28 server that refuses a call with 400 or 422 can say what is wrong with it, and that
+/// reaches the caller. For an older client the refusal names the server and the status. So does a
+/// 404 for everyone, because a proxy or web framework may have sent it for a missing server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
     let slice = approved_slice().await;
@@ -416,8 +417,12 @@ async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
     ] {
         slice.docs.fail(Some(Failure::Explains(status)));
         let newer = search(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
-        assert_eq!(newer.status, status);
-        assert_eq!(newer.error()["message"], EXPLANATION);
+        if status == StatusCode::NOT_FOUND {
+            assert_names("docs", &newer, STATELESS_VERSION, "explains");
+        } else {
+            assert_eq!(newer.status, status);
+            assert_eq!(newer.error()["message"], EXPLANATION);
+        }
         let older = search(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
         assert_names("docs", &older, OLDER_VERSIONS[0], "explains");
         assert!(older.content_text().contains(status.as_str()));

@@ -782,3 +782,27 @@ async fn a_client_uses_the_oldest_version_among_the_servers() {
         assert_eq!(answer.tool_text(), server.result_text(name));
     }
 }
+
+/// Two servers may each speak only one older version, and not the same one. The client then uses
+/// the older of the two, and the server that refuses it is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_refuses_the_oldest_version_is_left_out() {
+    let [new, old] = [OLDER_VERSIONS[0], OLDER_VERSIONS[1]];
+    let slice = Slice::start_with(
+        Transport::LegacyOnly(new),
+        Transport::LegacyOnly(old),
+        str::to_owned,
+    )
+    .await;
+    let token = slice.token("dave", "support");
+    let mut dave = client(&slice, Some(&token), new);
+    assert_eq!(dave.initialize().await.result()["protocolVersion"], old);
+    let mut dave = client(&slice, Some(&token), old);
+    slice.list_and_approve(&mut dave).await;
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    let answer = dave.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(answer.tool_text(), slice.tickets.result_text("read"));
+}
