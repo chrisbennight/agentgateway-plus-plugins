@@ -124,6 +124,10 @@ jobs:
       - run: cargo test -p behaviour-tests --locked --test behaviour mcp_conformance -- --ignored --nocapture
         env:
           MCP_CONFORMANCE_DIR: ${{ runner.temp }}/mcp-conformance
+      # The official client and server libraries through the MCP example.
+      - run: docker pull "$(cat deploy/postgres-test.image)"
+      - run: npm ci --prefix crates/behaviour-tests/mcp-clients --ignore-scripts --no-audit
+      - run: cargo test -p behaviour-tests --locked --test companion official_libraries -- --ignored --nocapture
 
   spending-performance:
     name: Spending reports answer within 2 seconds on the full generated data set

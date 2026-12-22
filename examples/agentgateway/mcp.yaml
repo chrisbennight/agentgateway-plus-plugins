@@ -8,13 +8,22 @@ frontendPolicies:
 gateways:
   default:
     port: 3000
+    # Names the method in the body, for the routes below to match. It replaces any value the
+    # caller sent.
+    transformations:
+      request:
+        set:
+          x-agw-plus-mcp-method: "coalesce(json(request.body).method, '')"
+# Tool calls have a route of their own, `tool-calls`. The two routes serve the same servers with
+# the same sign-in and checks, which the second takes from the first by reference, so change them
+# in the first.
 routes:
 - name: tools
   matches:
   - path: {exact: /mcp}
   - path: {exact: /.well-known/oauth-protected-resource/mcp}
   policies:
-    mcpAuthentication:
+    mcpAuthentication: &sign-in
       mode: strict
       issuer: https://identity.example.test
       jwks: {url: https://identity.example.test/jwks}
@@ -22,28 +31,108 @@ routes:
         resource: &resource https://mcp.example.test/mcp
         mcp_protocol_version: "2026-07-28"
       audiences: [*resource]
-    authorization:
+    # Every request here has passed sign-in. agentgateway answers GET and DELETE on /mcp with
+    # 405, because there are no sessions, and `directResponse` below answers every POST that no
+    # server should see. A refusal here is a 403, which clients take for a failed sign-in.
+    authorization: &transport
       rules:
       - allow: |-
           (request.method == 'GET' && request.path == '/.well-known/oauth-protected-resource/mcp') ||
-          (request.method == 'POST' && request.path == '/mcp' &&
-           request.headers['mcp-protocol-version'] == '2026-07-28' &&
-           !('mcp-session-id' in request.headers) &&
-           json(request.body).method in ['server/discover', 'tools/list', 'tools/call'] &&
-           has(json(request.body).id))
-    mcpGuardrails:
+          (request.path == '/mcp' && request.method in ['GET', 'DELETE', 'POST'])
+    # What the gateway answers itself. Only `initialize`, `server/discover`, `tools/list` and
+    # `tools/call` go on to a server. The first matching entry answers, and the last two match
+    # every other method, so a method that is not listed never reaches a server.
+    directResponse: &gateway-answers
+      conditional:
+      # Larger than `maxBufferSize`, so the entries below could not read it.
+      - condition: request.method == 'POST' && !has(request.body)
+        status: 413
+      # A session ID left over from another gateway. 404 tells the client to start again.
+      - condition: request.method == 'POST' && 'mcp-session-id' in request.headers
+        status: 404
+        headers: &json {content-type: "'application/json'"}
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32001, 'message': 'Session not found'}})"
+      - condition: request.method == 'POST' && coalesce(json(request.body).method, '') == ''
+        status: 400
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'Send one JSON-RPC request or notification at a time'}})"
+      # Notifications need no answer, and no server has a session to apply them to.
+      - condition: |-
+          request.method == 'POST' && coalesce(json(request.body).id, null) == null &&
+          json(request.body).method.startsWith('notifications/')
+        status: 202
+      - condition: request.method == 'POST' && coalesce(json(request.body).id, null) == null
+        status: 400
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'The request needs an id'}})"
+      # Protocol 2026-07-28 has no ping.
+      - condition: |-
+          request.method == 'POST' && json(request.body).method == 'ping' &&
+          coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28'
+        status: 200
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {}})"
+      # agentgateway tells clients it has prompts and resources, so clients ask for them. This
+      # gateway serves tools only, so the lists are empty.
+      - condition: |-
+          request.method == 'POST' &&
+          json(request.body).method in ['prompts/list', 'resources/list', 'resources/templates/list']
+        status: 200
+        headers: *json
+        bodyExpression: |-
+          toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result':
+            {{'prompts/list': 'prompts', 'resources/list': 'resources',
+              'resources/templates/list': 'resourceTemplates'}[json(request.body).method]: []}.merge(
+              coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+              ? {'resultType': 'complete', 'ttlMs': 0, 'cacheScope': 'private'} : {})})
+      # Any other method. Older clients take 404 to mean that their session ended, so they get
+      # the same error with status 200.
+      - condition: |-
+          request.method == 'POST' &&
+          !(json(request.body).method in ['initialize', 'server/discover', 'tools/list', 'tools/call']) &&
+          coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+        status: 404
+        headers: *json
+        bodyExpression: &method-not-found "toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'error': {'code': -32601, 'message': 'Method not found'}})"
+      - condition: |-
+          request.method == 'POST' &&
+          !(json(request.body).method in ['initialize', 'server/discover', 'tools/list', 'tools/call'])
+        status: 200
+        headers: *json
+        bodyExpression: *method-not-found
+    # For older clients, agentgateway sends a handshake of its own before `tools/list`. When that
+    # handshake is refused, the answer carries its id, 0, and the client would wait for an answer
+    # to its own id until it times out. Put the client's id back. An expression that reads
+    # `response.body` makes agentgateway hold every answer on the route until it is complete, so
+    # this must stay off the route for tool calls, which would lose their progress messages.
+    transformations:
+      conditional:
+      - condition: |-
+          request.method == 'POST' && json(request.body).method == 'tools/list' &&
+          coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28'
+        response:
+          body: |-
+            coalesce(json(response.body).id, json(request.body).id) != json(request.body).id
+            ? toJson(json(response.body).merge({'id': json(request.body).id})) : null
+    mcpGuardrails: &checks
       processors:
       - kind: remote
         host: companion:9000
-        methods: {server/discover: request, tools/list: full, tools/call: request}
+        # When the companion cannot answer, refuse the request. This is not the backend's
+        # `failureMode` below, which only decides what happens when an MCP server fails.
+        failureMode: failClosed
+        methods: {initialize: request, server/discover: request, tools/list: full, tools/call: request}
         metadata:
           claims: jwt
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
           http: {requestTimeout: 300ms}
-  backends:
+  backends: &servers
   - mcp:
       statefulMode: stateless
+      # When a server fails, leave out its tools and keep serving the others. This allows
+      # nothing past the access check, which has its own `failureMode` above.
+      failureMode: failOpen
       targets:
       - name: docs
         mcp: {host: http://docs:8080/mcp}
@@ -60,3 +149,15 @@ routes:
         policies:
           backendTLS: {root: /etc/agentgateway/tickets.crt}
           backendAuth: {key: {file: /etc/agentgateway/tickets.key}}
+- name: tool-calls
+  matches:
+  - path: {exact: /mcp}
+    headers:
+    - name: x-agw-plus-mcp-method
+      value: {exact: tools/call}
+  policies:
+    mcpAuthentication: *sign-in
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+  backends: *servers

@@ -65,7 +65,7 @@ into its virtual machine, and the project checkout is normally one of them.
 
 ### The MCP conformance suite
 
-The MCP session and conformance tests describe the pinned gateway in isolation, including historical session behavior. The companion tests cover the supported stateless transport.
+The MCP session and conformance tests describe the pinned gateway in isolation, including sessions. The companion tests cover the MCP example, which serves current and older protocol versions without sessions.
 
 `mcp_conformance` runs the official [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 through the gateway against the suite's own reference server, for each protocol revision the
@@ -93,6 +93,17 @@ agentgateway is known to fail are listed, each with its reason, in
 [`mcp-conformance/`](mcp-conformance/), one file per revision. The suite fails the test for any
 other failure and for a listed check that passes, so the lists stay current; scenarios the suite
 only reports (extensions such as tasks, and pending ones) never fail it.
+
+### The official MCP libraries
+
+`official_libraries` runs the official TypeScript client and server libraries, at the versions
+pinned in [`mcp-clients/`](mcp-clients/), through the MCP example. CI's `mcp-conformance` job runs
+it. To run it locally, with Node.js 24:
+
+```sh
+npm ci --prefix crates/behaviour-tests/mcp-clients --ignore-scripts
+cargo test -p behaviour-tests --locked --test companion official_libraries -- --ignored
+```
 
 ## What is tested
 
@@ -406,9 +417,13 @@ They live here because they need Docker. Run them alone with
 | The model list through agentgateway, with the example Cedar policies: a researcher in ml-platform sees all four models (chat and KServe), a support user with no role only the two general ones, on `/v1/models` and `/models`; a request without sign-in gets 401; each list is a gateway record and one list record per model, shown or hidden with the policy service's reason, under one request id, with the caller's roles and the policies' version; asked directly, without a request id the gateway check handed out or with one already used, the service refuses with 403; with the policy service down the list gets 503. | `first_slice::the_model_list_shows_each_caller_only_the_models_they_may_use` |
 | A token for the model or admin API receives a 401 challenge pointing to the canonical MCP metadata. A token naming MCP and another API is rejected before reaching either server. | `mcp::mcp_sign_in_refuses_other_api_audiences_before_dispatch` |
 | Stateless requests sign in independently. New definitions stay hidden until approved. Direct calls require approval and Cedar permission. The companion records decisions without arguments. Each server receives its own credential. Calls and tool lists fail if the hook is unavailable. | `mcp::cedar_decides_every_mcp_tool_call_through_the_companion` |
-| The checked MCP example serves the advertised metadata URL and rejects the old protocol without a session. One incoming token authorizes calls to both targets, and each target receives separate credentials. Allowed and refused calls appear in the caller's admin history and request lookup without arguments or results. | `mcp::only_stateless_requests_reach_servers`, `mcp::cedar_decides_every_mcp_tool_call_through_the_companion` |
-| Session requests, event streams, unsupported methods, notifications, and conflicting method headers stop before either server acts. | `mcp::only_stateless_requests_reach_servers` |
-| A legacy-only server requires initialization. The gateway skips initialization for modern clients, so discovery and listing fail. | `mcp::modern_requests_cannot_initialize_a_legacy_only_target` |
+| The MCP example's sign-in metadata names the MCP address and the issuer, whatever `Host` the caller used. One incoming token authorizes calls to both servers, and each server receives separate credentials. Allowed and refused calls appear in the caller's admin history and request lookup without arguments or results. | `mcp::generations::the_sign_in_metadata_names_the_address_and_the_issuer`, `mcp::cedar_decides_every_mcp_tool_call_through_the_companion` |
+| Clients of 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 each connect, see exactly the tools their caller may use, call one, and are refused another, with no session ID handed out and each call and refusal recorded. | `mcp::generations::every_client_version_works_when_the_servers_speak_both_generations` |
+| A server that speaks only an older version, with sessions, is served beside one that speaks both. Discovery fails with an error that clients fall back from. Where some servers do not speak a client's version, it sees the others. | `mcp::generations::an_older_server_is_served_with_a_newer_one`, `mcp::generations::an_older_client_is_served_by_the_servers_that_speak_its_version`, `mcp::generations::servers_without_a_common_version_are_not_served_together` |
+| With one MCP server down, both generations list and call the others' tools; with the companion down as well, lists and calls are refused before any server is reached. | `mcp::generations::a_stopped_server_does_not_stop_the_others_or_the_checks` |
+| A tool's progress messages reach the caller while the tool is still running, in both generations. | `mcp::generations::progress_reaches_the_caller_while_the_tool_runs` |
+| Session IDs, event streams, batches, unsupported methods and versions, notifications, oversized bodies and conflicting method headers are answered by the gateway, after sign-in, with the status and error clients expect, and reach no server. | `mcp::generations::the_gateway_answers_what_no_server_should_see` |
+| The official TypeScript client, with default and automatic version choice, lists and calls tools of servers built with the current and the older official library, answers a tool that asks for input, and is refused a hidden tool (run by CI's `mcp-conformance` job). | `mcp::official_libraries::official_clients_reach_a_current_server_without_choosing_a_version`, `mcp::official_libraries::official_clients_reach_an_older_server_with_sessions_beside_a_newer_one` (ignored by default) |
 | KServe's metadata, readiness, and health paths through agentgateway, with the example Cedar policies: per model (`/v2/models/{name}`, `.../ready`) a researcher gets the KServe server's answers and a support user with no role 403 at the gateway check, with no server reached; server-level (`/v2`, `/v2/health/live`, `/v2/health/ready`) every signed-in caller gets the companion service's answers; without sign-in, 401 on every one; a request that does not read a server-level path gets 405; the gateway checks are recorded with the actions `list` and `server_status`; nothing is charged; asked directly, without a request id the gateway check handed out or with one already used, the service refuses with 403. | `first_slice::kserve_metadata_readiness_and_health_paths_check_access` |
 | Every rate kind is charged from the usage counts: token kinds split so nothing counts twice (input text is input less cache reads, cache writes, audio and image tokens; reasoning apart only with a reasoning rate), images, characters and seconds of audio from the checks and reports, and a price per request for KServe; a service tier rate and a minimum input size rate apply over the plain rate; each charge records its route, price version, served model and split counts, and each part its quantity, rate and amount. Usage with no route, no price or no rate, and counts that contradict each other, is recorded as unpriced and counted, never refuses, and is not charged when a price is added later; a report delivered again charges nothing. | `charging::every_rate_kind_and_tier_is_charged_from_the_counts_and_the_rest_is_unpriced` |
 | Through the pinned agentgateway, with two companion instances on one database: a chat at the priority tier, a streamed chat at a minimum-input-size tier, an Anthropic message with cache writes, an embedding with a price per request, an image generation (the number of images from the gateway check), speech (characters from the gateway check) and a transcription (seconds of audio) are each charged from their counts at their route's price; a route without a price and a model without a route are served and their usage recorded as unpriced and counted; the same reports delivered again to either instance, after the unpriced route gets a price, change nothing. | `usage_charges::requests_are_charged_from_their_counts_once_and_unpriced_usage_never_refuses` |
