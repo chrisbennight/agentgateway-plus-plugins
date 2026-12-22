@@ -15,6 +15,8 @@ mod embeddings;
 mod examples;
 mod ext_authz_failure;
 mod kserve;
+// Shared with the companion tests, which also use the parts these tests do not.
+#[allow(dead_code)]
 mod mcp_client;
 mod mcp_conformance;
 mod mcp_guardrails;

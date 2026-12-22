@@ -1,6 +1,2 @@
-(request.method == 'GET' && request.path == '/.well-known/oauth-protected-resource/mcp') ||
-(request.method == 'POST' && request.path == '/mcp' &&
- request.headers['mcp-protocol-version'] == '2026-07-28' &&
- !('mcp-session-id' in request.headers) &&
- json(request.body).method in ['server/discover', 'tools/list', 'tools/call'] &&
- has(json(request.body).id))
+request.method == 'GET' ||
+(request.method in ['DELETE', 'POST'] && (request.path == '/mcp' || request.path.startsWith('/mcp/')))

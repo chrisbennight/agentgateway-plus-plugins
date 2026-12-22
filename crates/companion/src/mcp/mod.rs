@@ -7,12 +7,13 @@
 //!    sends the token's claims and type header ([`CLAIMS_ENTRY`] and [`TOKEN_TYPE_ENTRY`]), or the
 //!    key's metadata ([`KEY_ENTRY`]), which counts only when the settings turn keys on for MCP. The sign-in rule applies as for a model request (see
 //!    [`SignInRule::identify_mcp`]), and a blocked user or team is refused.
-//! 2. **Stateless requests.** The route rejects legacy transports before dispatch. The hook
-//!    also refuses any request carrying a session id.
+//! 2. **No sessions.** The route answers requests carrying a session id before they get here.
+//!    The hook also refuses them.
 //! 3. **What it may do.** Cedar decides each `tools/call` with the caller, the server, the
 //!    tool, and the arguments. A permit for the server or tool is enough: neither the tool nor
-//!    its arguments need to be declared to Cedar. `server/discover` and `tools/list` reach no tool and are allowed (the tool list is
-//!    filtered when it comes back). Every other request, such as reading a resource or getting a
+//!    its arguments need to be declared to Cedar. `initialize`, `server/discover` and `tools/list`
+//!    reach no tool and are allowed (the tool list is filtered when it comes back). Every other
+//!    request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
 //! Tool calls require current approval and a Cedar decision for the caller, server, tool, and arguments. The hook records tool definitions before asking Cedar to filter a list, and returns only approved definitions that Cedar could permit.
@@ -107,7 +108,7 @@ const METHODS: [&str; 22] = [
 ];
 
 /// The methods allowed without a decision: they reach no tool.
-const WITHOUT_TOOL: [&str; 2] = ["server/discover", "tools/list"];
+const WITHOUT_TOOL: [&str; 3] = ["initialize", "server/discover", "tools/list"];
 
 /// The methods agentgateway checks only after the server has answered: it never runs the
 /// request phase for them. The hook refuses their answers, since no policy can permit them.
@@ -1251,7 +1252,7 @@ mod tests {
     async fn requests_that_reach_no_tool_pass_and_others_are_refused() {
         let world = world(|_| {});
         let hook = hook(&world);
-        for method in ["server/discover", "tools/list"] {
+        for method in ["initialize", "server/discover", "tools/list"] {
             let answer = hook
                 .check_request(request(method, &["files", "docs"], Value::Null, None))
                 .await
@@ -1259,7 +1260,6 @@ mod tests {
             assert!(passed(&answer), "{method}");
         }
         for method in [
-            "initialize",
             "ping",
             "logging/setLevel",
             "resources/read",
@@ -1276,7 +1276,8 @@ mod tests {
         }
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 10);
-        assert_eq!(records[0].action, Some("server/discover"));
+        assert_eq!(records[0].action, Some("initialize"));
+        assert_eq!(records[1].action, Some("server/discover"));
         assert_eq!(
             records[9].action, None,
             "an unknown method is not recorded by name"

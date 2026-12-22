@@ -146,6 +146,8 @@ pub struct McpClient<'a> {
     pub session: Option<String>,
     next_id: u64,
     stateless: bool,
+    /// The protocol version of a client that is not stateless.
+    version: &'static str,
 }
 
 impl<'a> McpClient<'a> {
@@ -169,14 +171,28 @@ impl<'a> McpClient<'a> {
             session: None,
             next_id: 1,
             stateless: false,
+            version: PROTOCOL_VERSION,
+        }
+    }
+
+    /// A client of `version`, one of the versions that use `initialize`.
+    pub fn older(gateway: &'a Gateway, token: Option<&str>, version: &'static str) -> Self {
+        Self {
+            version,
+            ..Self::new(gateway, token)
         }
     }
 
     /// A 2026-07-28 client. Each request carries its own protocol metadata.
     pub fn stateless(gateway: &'a Gateway, token: Option<&str>) -> Self {
+        Self::new(gateway, token).newest()
+    }
+
+    /// The same client, speaking 2026-07-28.
+    pub fn newest(self) -> Self {
         Self {
             stateless: true,
-            ..Self::new(gateway, token)
+            ..self
         }
     }
 
@@ -222,7 +238,7 @@ impl<'a> McpClient<'a> {
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": self.version,
                     "capabilities": {},
                     "clientInfo": {"name": "behaviour-tests", "version": "1.0.0"},
                 }),
@@ -238,15 +254,36 @@ impl<'a> McpClient<'a> {
     pub async fn request(&mut self, method: &str, mut params: Value) -> Answer {
         let id = self.next_id;
         self.next_id += 1;
-        if self.stateless {
-            params["_meta"] = json!({
-                "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
-                "io.modelcontextprotocol/clientInfo": {"name":"behaviour-tests", "version":"1.0.0"},
-                "io.modelcontextprotocol/clientCapabilities": {},
-            });
-        }
+        self.add_metadata(&mut params);
         self.post(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await
+    }
+
+    /// Calls `tool` asking for progress, and returns the answer unread, so a test can see what
+    /// arrives while the tool is still running.
+    pub async fn call_tool_with_progress(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+    ) -> reqwest::Response {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut params =
+            json!({"name": tool, "arguments": arguments, "_meta": {"progressToken": "progress"}});
+        self.add_metadata(&mut params);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}))
+            .await
+    }
+
+    /// Adds the protocol metadata a 2026-07-28 request carries.
+    fn add_metadata(&self, params: &mut Value) {
+        if self.stateless {
+            let meta = &mut params["_meta"];
+            meta["io.modelcontextprotocol/protocolVersion"] = json!(STATELESS_VERSION);
+            meta["io.modelcontextprotocol/clientInfo"] =
+                json!({"name": "behaviour-tests", "version": "1.0.0"});
+            meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        }
     }
 
     /// Lists the tools.
@@ -274,6 +311,21 @@ impl<'a> McpClient<'a> {
     /// Posts one JSON-RPC message and reads the answer, which the gateway may send as JSON or as
     /// an event stream.
     pub async fn post(&self, message: &Value) -> Answer {
+        let response = self.send(message).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.text().await.expect("response body is readable");
+        let message = parse_message(&body, message.get("id"));
+        Answer {
+            status,
+            headers,
+            message,
+            body,
+        }
+    }
+
+    /// Posts one JSON-RPC message and returns the answer unread.
+    async fn send(&self, message: &Value) -> reqwest::Response {
         let mut request = self
             .client
             .post(&self.endpoint)
@@ -287,29 +339,20 @@ impl<'a> McpClient<'a> {
                 request = request.header("mcp-name", name);
             }
         } else {
-            request = request.header("mcp-protocol-version", PROTOCOL_VERSION);
+            request = request.header("mcp-protocol-version", self.version);
         }
         let response = self
             .with_credentials(request)
             .send()
             .await
             .expect("request reaches the gateway");
-        let status = response.status();
-        let headers = response.headers().clone();
         if self.stateless {
             assert!(
-                !headers.contains_key(SESSION_HEADER),
+                !response.headers().contains_key(SESSION_HEADER),
                 "unexpected MCP session"
             );
         }
-        let body = response.text().await.expect("response body is readable");
-        let message = parse_message(&body, message.get("id"));
-        Answer {
-            status,
-            headers,
-            message,
-            body,
-        }
+        response
     }
 
     fn with_credentials(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
