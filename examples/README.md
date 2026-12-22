@@ -12,6 +12,7 @@ together (see the [README quick start](../README.md#quick-start)).
 | [`cedar`](cedar/README.md) | Cedar schema and example policies | `cedar-pdp --check` |
 | [`companion`](companion/README.md) | Companion service settings for the first slice, with its one-dollar team budget | `/readyz` on port 9100 |
 | [`agentgateway`](agentgateway/README.md) | agentgateway configuration with every setting the project relies on | `/healthz/ready` on port 15021 |
+| [`mcp`](mcp/README.md) | Three public MCP servers behind the gateway, and how to connect an agent to them | `docker compose --profile mcp up --wait` |
 | [`clients`](clients/README.md) | curl and Python requests against the running stack: sign in, chat, embeddings, KServe, a refused request, and an over-budget request | CI runs both against a fresh stack |
 
 Build the images from the repository root, for example

@@ -1,0 +1,5 @@
+# An older release of the MCP demo's MongoDB server, for the test that upgrades it. Renovate skips
+# files under tests/, so it stays the older one.
+services:
+  mongodb-mcp:
+    image: docker.io/mongodb/mongodb-mcp-server:1.9.0@sha256:79012d2bf78755ea1a6dbff7cefd10c232d4aacb49977f7ffc975a4c70abfef0

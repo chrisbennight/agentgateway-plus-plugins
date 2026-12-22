@@ -1,5 +1,7 @@
 services:
   keycloak: !reset null
+  # The MCP demo signs people in with Keycloak.
+  agentgateway-mcp: !reset null
   oauth:
     image: ${AGW_PLUS_NAVIKT_IMAGE:?missing Navikt image}
     environment:

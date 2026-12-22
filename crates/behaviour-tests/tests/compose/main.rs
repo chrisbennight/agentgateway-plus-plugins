@@ -34,6 +34,7 @@ mod mcp;
 #[allow(dead_code)]
 #[path = "../behaviour/mcp_client.rs"]
 mod mcp_client;
+mod mcp_demo;
 mod operations_ui;
 #[allow(dead_code)]
 #[path = "../companion/policy.rs"]
@@ -73,12 +74,13 @@ fn repository() -> PathBuf {
 /// The variables the environment file sets, and those Compose reads from the environment that
 /// would change what the tests run. They are removed from the environment of every `docker
 /// compose` call, because the caller's environment takes priority over the environment file.
-const CLEARED_VARIABLES: [&str; 10] = [
+const CLEARED_VARIABLES: [&str; 11] = [
     "POSTGRES_PASSWORD",
     "KEYCLOAK_ADMIN_PASSWORD",
     "TOKEN_EXCHANGE_CLIENT_SECRET",
     "DASHBOARD_CLIENT_SECRET",
     "AGW_PLUS_GATEWAY_CONFIG",
+    "AGW_PLUS_MCP_GATEWAY_CONFIG",
     "COMPOSE_FILE",
     "COMPOSE_PROJECT_NAME",
     "COMPOSE_PROFILES",
@@ -167,6 +169,23 @@ fn write_file(project: &str, file_name: &str, text: &str) -> PathBuf {
     path
 }
 
+/// Copies the example policies to the directory `policies` in the test's directory under
+/// `target/`, where the test can change them.
+fn copy_policies(stack: &Stack) -> PathBuf {
+    let policies = repository()
+        .join("target/behaviour-tests/compose")
+        .join(&stack.project)
+        .join("policies");
+    std::fs::create_dir_all(&policies).expect("policy directory");
+    for entry in std::fs::read_dir(repository().join("examples/cedar/policies")).expect("examples")
+    {
+        let path = entry.expect("an example").path();
+        std::fs::copy(&path, policies.join(path.file_name().expect("a file name")))
+            .expect("copy an example policy");
+    }
+    policies
+}
+
 /// Stops and removes every container, network, and volume of a project, including those of
 /// services that start only on request (a Compose profile).
 const DOWN: [&str; 5] = ["--profile", "*", "down", "--volumes", "--remove-orphans"];
@@ -201,6 +220,8 @@ struct Stack {
     provider_settings: Option<PathBuf>,
     /// A Compose file read after `compose.yaml`, changing or adding services for a test, if any.
     override_file: Option<PathBuf>,
+    /// The MCP demo, if the test starts it too.
+    mcp_demo: Option<mcp_demo::Demo>,
 }
 
 impl Stack {
@@ -210,6 +231,7 @@ impl Stack {
             gateway_config: None,
             provider_settings: None,
             override_file: None,
+            mcp_demo: None,
         };
         if provider::use_navikt() {
             stack.gateway_config = Some(write_config(
@@ -291,12 +313,21 @@ impl Stack {
         if let Some(file) = &self.override_file {
             command.arg("--file").arg(file);
         }
+        // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
+        let (mut keycloak_port, mut mcp_port) = (0, 0);
+        if let Some(demo) = &self.mcp_demo {
+            for file in &demo.files {
+                command.arg("--file").arg(file);
+            }
+            command.args(["--profile", "mcp"]);
+            (keycloak_port, mcp_port) = (demo.keycloak_port, demo.mcp_port);
+        }
         command
             .args(["--env-file", ".env.example"])
             .args(args)
-            // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
             .env("AGW_PLUS_GATEWAY_PORT", "0")
-            .env("AGW_PLUS_KEYCLOAK_PORT", "0")
+            .env("AGW_PLUS_KEYCLOAK_PORT", keycloak_port.to_string())
+            .env("AGW_PLUS_MCP_PORT", mcp_port.to_string())
             .env("AGW_PLUS_ADMIN_PORT", "0");
         for variable in CLEARED_VARIABLES {
             command.env_remove(variable);
@@ -656,10 +687,12 @@ fn assert_compose_runs_the_pinned_agentgateway_image() {
     let compose =
         std::fs::read_to_string(root.join("compose.yaml")).expect("compose.yaml in the root");
     let documents = YamlLoader::load_from_str(&compose).expect("compose.yaml is YAML");
-    let image = documents[0]["services"]["agentgateway"]["image"]
-        .as_str()
-        .expect("the agentgateway service names its image");
-    assert_eq!(image, pinned.trim());
+    for service in ["agentgateway", "agentgateway-mcp"] {
+        let image = documents[0]["services"][service]["image"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the service {service} names its image"));
+        assert_eq!(image, pinned.trim(), "{service}");
+    }
 }
 
 /// The whole stack from a clean state, with the example environment file as the only setting:
@@ -1590,17 +1623,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
 
     // The example policies, copied where the test can change them, mounted in place of the
     // example directory; and a policy service that answers unclearly, started only on request.
-    let directory = repository()
-        .join("target/behaviour-tests/compose")
-        .join(&stack.project);
-    let policies = directory.join("policies");
-    std::fs::create_dir_all(&policies).expect("policy directory");
-    for entry in std::fs::read_dir(repository().join("examples/cedar/policies")).expect("examples")
-    {
-        let path = entry.expect("an example").path();
-        std::fs::copy(&path, policies.join(path.file_name().expect("a file name")))
-            .expect("copy an example policy");
-    }
+    let policies = copy_policies(&stack);
     // The BusyBox image the stack already pins (for its volume setup), run as a policy service
     // that answers every question unclearly.
     let busybox = stack.service_image("volume-setup");
@@ -1834,7 +1857,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     // The primary chat server fails: it answers 503 while the file the test copies into it
     // exists. carol's chat fails over to the fallback; the first requests after the failure may
     // still be answered by the primary, until agentgateway has taken it out of rotation.
-    let fail = directory.join("fail");
+    let fail = policies.with_file_name("fail");
     std::fs::write(&fail, "").expect("fail file");
     let fail_source = fail.to_str().expect("a UTF-8 path");
     stack.compose_ok(&["cp", fail_source, "mock-model:/tmp/fail"]);

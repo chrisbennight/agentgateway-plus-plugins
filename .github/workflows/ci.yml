@@ -291,14 +291,14 @@ jobs:
       # the image verified above (a test in this run checks that). One test also drives the admin
       # web page in headless Chromium, from the image pinned in deploy/browser-test.image.
       # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
-      # in key-rotation.yml instead.
+      # in key-rotation.yml instead. The MCP demo has a job of its own below.
       # Run the same Compose scenarios with each provider, giving each run its own timeout and leaving time for cleanup.
       - name: Install the pinned dashboard accessibility checker
         run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
       - name: Keycloak
         run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
-          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
+          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart --skip mcp_demo::
         # Ends the tests well before the job's limit, so the step below still runs.
         timeout-minutes: 45
       - name: Save dashboard screenshots
@@ -312,7 +312,7 @@ jobs:
           AGW_PLUS_TEST_PROVIDER: navikt
         run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
-          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
+          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart --skip mcp_demo::
         timeout-minutes: 45
       - name: Verify the same service images were used throughout
         run: |
@@ -328,6 +328,59 @@ jobs:
               logs --no-color --tail 200 || echo "could not read the logs of ${project}"
             docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
               down --volumes --remove-orphans
+          done
+
+  mcp-demo:
+    name: MCP demo with public servers and the official client libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The other jobs verify the signature of the same pinned image. The test below checks that
+      # the demo runs that image.
+      # Runs the commands of examples/mcp/README.md as a newcomer would, before anything else that
+      # starts containers, so the time in the job summary includes every download and build. The
+      # test below covers signing in, which needs a browser.
+      - name: Follow the MCP guide from nothing
+        run: |
+          cp .env.example .env
+          SECONDS=0
+          docker compose --profile mcp up --wait
+          echo "The MCP demo's first start took ${SECONDS} s, with every download and build." | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet "$(grep --only-matching --max-count=1 'mcp==[0-9.]*' examples/mcp/README.md)"
+          .venv/bin/python examples/mcp/connect.py --key agw-plus-demo-tools-key | tee "$RUNNER_TEMP/mcp-guide.txt"
+          # The note the memory server keeps, and an order that MongoDB's nested filter finds.
+          grep --quiet '^memory_read_graph: ' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet 'likes tea' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet '^mongodb_find: .*resulted in 2 documents' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet 'Oslo' "$RUNNER_TEMP/mcp-guide.txt"
+          # The public registry may be down, so any answer from the Terraform server counts.
+          grep --quiet '^terraform_get_latest_provider_version: ' "$RUNNER_TEMP/mcp-guide.txt"
+        shell: bash
+        timeout-minutes: 20
+      - name: Remove the guide's stack
+        if: always()
+        run: |
+          docker compose --env-file .env.example --profile mcp logs --no-color --tail 200 || echo "could not read the logs"
+          docker compose --env-file .env.example --profile mcp down --volumes --remove-orphans
+          rm -f .env
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: crates/behaviour-tests/mcp-demo/install.sh
+      - run: >-
+          cargo test -p behaviour-tests --locked --test compose mcp_demo:: -- --include-ignored --nocapture
+        timeout-minutes: 20
+      - name: Remove any stack a cancelled run left behind
+        if: always()
+        run: |
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-test-); do
+            docker compose --project-name "$project" --file compose.yaml --env-file .env.example \
+              --profile mcp down --volumes --remove-orphans
           done
 
   client-examples:
