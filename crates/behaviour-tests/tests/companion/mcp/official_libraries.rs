@@ -83,7 +83,7 @@ async fn slice_with_docs(port: u16) -> Slice {
 
 /// The same, with `edit` applied to the configuration afterwards.
 async fn slice_with_docs_and(port: u16, edit: impl FnOnce(&str) -> String) -> Slice {
-    let slice = Slice::start_with(Transport::Dual, Transport::Dual, |config| {
+    Slice::start_with(Transport::Dual, Transport::Dual, |config| {
         let docs = config
             .lines()
             .find(|line| line.contains("mcp: {host: http://"))
@@ -94,12 +94,7 @@ async fn slice_with_docs_and(port: u16, edit: impl FnOnce(&str) -> String) -> Sl
             &format!("        mcp: {{host: http://{address}/mcp}}"),
         ))
     })
-    .await;
-    let token = slice.token("dave", "support");
-    let mut dave = McpClient::new(&slice.gateway, Some(&token));
-    dave.list_tools().await;
-    slice.approve_all().await;
-    slice
+    .await
 }
 
 /// Every client connects, lists exactly the tools its caller may use, calls one on each server,

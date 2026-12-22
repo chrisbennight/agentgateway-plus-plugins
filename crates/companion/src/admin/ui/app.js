@@ -97,6 +97,8 @@
   }
 
   function notify(message) { $('#notice').textContent = message; }
+  // What to say on the page an action leads to.
+  let arrival = '';
   function dialog(title, fields, action, save) {
     const modal = $('#dialog');
     modal.innerHTML = `<form><h2 id="dialog-title">${esc(title)}</h2>${fields}
@@ -110,11 +112,13 @@
       if (button.disabled) return;
       button.disabled = true;
       try {
-        const message = await save(new FormData(form));
+        const page = location.hash;
+        const message = await save(new FormData(form)) || 'Saved.';
         if (!form.isConnected) return;
         modal.close();
+        if (location.hash !== page) { arrival = message; return; }
         refresh();
-        notify(message || 'Saved.');
+        notify(message);
       } catch (error) {
         $('[role=alert]',form).textContent = error.message;
       } finally { button.disabled = false; }
@@ -190,6 +194,6 @@
   $('#theme').onchange = () => { localStorage.setItem('agw-theme', $('#theme').value); theme(); };
   matchMedia('(prefers-color-scheme:dark)').addEventListener('change', theme);
   theme();
-  addEventListener('hashchange', refresh);
+  addEventListener('hashchange', () => { refresh(); notify(arrival); arrival = ''; });
   addEventListener('DOMContentLoaded', refresh, {once:true});
 })();

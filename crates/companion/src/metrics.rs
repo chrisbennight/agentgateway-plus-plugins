@@ -5,8 +5,9 @@
 //! spending and token counters are labelled with the user, team, organization, and model each
 //! charge was recorded under, as the audit log names them (a verified identity and a configured
 //! model), so they have one series for each combination that has spent money. The MCP server
-//! metrics are labelled with the server names in agentgateway's configuration. The count of
-//! unpriced usage is labelled with the usage kind and the reason, both fixed words.
+//! metrics and the count of tool definitions to review are labelled with the server names in
+//! agentgateway's configuration. The count of unpriced usage is labelled with the usage kind and
+//! the reason, both fixed words.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -55,6 +56,15 @@ pub enum Stage {
     Audit,
 }
 
+/// How a tool definition recorded for review differs from the one recorded before it.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Change {
+    /// The tool was not recorded before.
+    New,
+    Wording,
+    Behaviour,
+}
+
 /// What happened to a cost report record.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ReportOutcome {
@@ -98,6 +108,7 @@ label_values! {
         Budget => "budget",
         Audit => "audit",
     }
+    Change { New => "new", Wording => "wording", Behaviour => "behaviour" }
     ReportOutcome {
         Charged => "charged",
         Duplicate => "duplicate",
@@ -181,6 +192,13 @@ pub struct CheckLabels {
     pub outcome: CheckOutcome,
 }
 
+/// An MCP server, by the name agentgateway's configuration gives it, and what changed.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ToolChangeLabels {
+    pub server: String,
+    pub change: Change,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct PointLabels {
     pub point: Point,
@@ -213,6 +231,7 @@ pub struct Metrics {
     pub checks: Family<CheckLabels, Counter>,
     pub check_seconds: Family<PointLabels, Histogram>,
     pub stage_errors: Family<StageLabels, Counter>,
+    pub tool_changes: Family<ToolChangeLabels, Counter>,
     pub audit_records: Family<AuditLabels, Counter>,
     pub audit_statements: Counter,
     pub audit_batch_seconds: Histogram,
@@ -269,6 +288,12 @@ impl Default for Metrics {
             "stage_errors",
             "Checks refused because a pipeline stage failed, by stage",
             stage_errors.clone(),
+        );
+        let tool_changes = Family::<ToolChangeLabels, Counter>::default();
+        registry.register(
+            "mcp_tool_changes",
+            "New and changed MCP tool definitions recorded for review, by server and what changed",
+            tool_changes.clone(),
         );
         let audit_records = Family::<AuditLabels, Counter>::default();
         registry.register(
@@ -406,6 +431,7 @@ impl Default for Metrics {
             checks,
             check_seconds,
             stage_errors,
+            tool_changes,
             audit_records,
             audit_statements,
             audit_batch_seconds,
@@ -487,6 +513,15 @@ impl Metrics {
     pub fn count_stage_error(&self, stage: Stage) {
         self.stage_errors
             .get_or_create(&StageLabels { stage })
+            .inc();
+    }
+
+    pub fn count_tool_change(&self, server: &str, change: Change) {
+        self.tool_changes
+            .get_or_create(&ToolChangeLabels {
+                server: server.to_owned(),
+                change,
+            })
             .inc();
     }
 

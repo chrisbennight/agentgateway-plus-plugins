@@ -137,6 +137,12 @@ daily_months = 14             # daily totals
 weekly_months = 27            # weekly totals
 monthly_months = 38           # monthly totals
 
+[mcp.tool_reviews]            # optional (see "Review MCP tool definitions" below)
+mode = "record"               # off, record (the default) or require
+
+[mcp.tool_reviews.servers]    # optional: MCP servers with a mode of their own
+payments = "require"
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
@@ -543,8 +549,8 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `server/discover`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked, and the hook refuses any that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. The companion does not see `server/discover` on paths where [the gateway answers it itself](../../examples/agentgateway/README.md#a-server-that-answers-404). With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
-- **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. The companion does not see `server/discover` on paths where [the gateway answers it itself](../../examples/agentgateway/README.md#a-server-that-answers-404). With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
+- **Calls.** On each `tools/call`, the companion checks that review does not withhold the tool and asks Cedar to evaluate the caller, server, tool, and arguments. A tool the policy permits can be called without being listed first, unless its server requires approval. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
 
 The processor checks each supported request and filters the returned tool list.
@@ -564,7 +570,7 @@ mcpGuardrails:
       apiKey: apiKey
       tokenType: >-
         unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
-    policies: {http: {requestTimeout: 300ms}}
+    policies: {http: {requestTimeout: 2s}}
 ```
 
 The tested configuration is in
@@ -572,15 +578,53 @@ The tested configuration is in
 
 ### Review MCP tool definitions
 
-Every server requires review. For each ordinary `tools/list` response, the companion creates a fingerprint of the entire tool definition, including descriptions, schemas, annotations, and extra fields. It sorts object keys before computing the SHA-256 digest. After PostgreSQL records a new or changed version, that version receives a new review ID and calls are blocked. Discovering the same version again keeps the existing decision. A rejected version stays hidden until PostgreSQL records another version.
+The companion records the definition of every tool a server lists: its title, description, schemas, behaviour hints and any extra fields. A new tool or a changed definition appears for review. Reviewing never grants access: the policy decides who may use a tool, in every mode.
 
-If the database cannot record discovery, the companion rejects the list. After recovery, calls continue using the last recorded approval until discovery succeeds. Each server must give its tools distinct names. If a server returns multiple definitions for the same name, only one version is available for review. Before returning any definition, the companion checks every one against the approved fingerprint.
+**Modes.** Choose how strictly review applies, for the whole deployment and for single servers:
 
-Run the [review command](../../examples/clients/mcp-review.py) with Python 3. Pass the admin service origin using `--url`. HTTPS works for remote access, while plain HTTP works only on loopback. Pipe an admin API access token to standard input for each command. The examples use 42 as the review ID.
+| | `off` | `record` (default) | `require` |
+|---|---|---|---|
+| New tool | Usable, not recorded | Usable, listed for review | Hidden and refused until approved |
+| Icons, whitespace in text, or key order changed | Usable | Usable, no review | Usable, no review |
+| Titles, descriptions or examples changed, at any depth of the schemas | Usable | Usable, listed for review | Usable. Callers see the last approved definition until the change is approved |
+| Input or output schema, behaviour hints or `execution` changed | Usable | Usable, listed for review | Hidden and refused until approved |
+| Rejected tool | Usable | Hidden and refused | Hidden and refused |
 
-Run `pending` to find a review, and pass `--before` with `next_before` to fetch another page. Run `compare 42` to view the current definition alongside the last approved version. Treat the content as untrusted data. Run `approve 42` or `reject 42` only after checking the definition. A stale decision returns 409. Read `/changes?target_kind=mcp_tool` to see who made each decision, when it happened, and which server, tool, review ID, and fingerprint were involved.
+```toml
+[mcp.tool_reviews]
+mode = "record"               # optional: off, record or require
 
-This check covers only versions seen during normal discovery. The companion trusts the server to run the tool and does not monitor tool code, inspect tool results, poll for updates, or fetch definitions on each call.
+[mcp.tool_reviews.servers]    # optional: servers with a mode of their own
+payments = "require"
+```
+
+A mode chosen in the dashboard, the admin API or the MCP interface comes before the one in this file, and a server's own mode comes before the deployment's. You can set a server's mode before it has listed any tools. It applies to the next request at every instance, without a restart, and keeps every decision already made. Choose `inherit` to return to the file's mode.
+
+**What `record` means for safety.** With `record`, an agent can see a changed description or use a new tool before a person has looked at it. A server that turns malicious could use that to mislead a model. Security guidance such as OWASP's advises pinning, which means using only definitions someone approved. `record` is looser than that, because pinning by default stops everyone's work each time a server ships a routine release. Use `require` for servers where you want pinning, and [alert on recorded changes](#metrics) for the rest.
+
+**Rejecting.** A rejection belongs to the tool, not to one version of it. The tool stays unusable when its server changes the definition, until an admin approves it. The dashboard and `rejected` list these tools, and either decision can be reversed. If a server returns to the last approved definition, no new approval is needed unless the tool was rejected since.
+
+**Approving together.** One action approves everything pending for a server. It names the set of pending definitions that was shown and is refused with 409 if any was added, changed or decided since.
+
+Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), the [MCP interface](#agents-and-the-mcp-interface) or the [review command](../../examples/clients/mcp-review.py), which needs Python 3. Pass it the admin service's origin with `--url`: HTTPS for remote access, or plain HTTP on loopback. Pipe an admin API access token to standard input for each command.
+
+| Command | Does |
+|---|---|
+| `pending [--server NAME]` | Lists definitions waiting for review, and with `--server` the `pending_set` that `approve-all` needs. Pass `--before` with `next_before` for the next page. |
+| `rejected [--server NAME]` | Lists rejected tools. |
+| `compare 42` | Shows the current definition beside the last approved one. Treat both as untrusted text. |
+| `approve 42`, `reject 42` | Decides one definition. To reverse an earlier decision, add `--version` with the version shown. |
+| `approve-all NAME PENDING_SET` | Approves everything pending for a server. |
+| `modes` | Shows the modes, how many tools of each server are pending, approved and rejected, and the `version` that `mode` needs. |
+| `mode MODE VERSION [--server NAME]` | Changes a mode. Refused if any mode changed since `modes` showed that version. |
+
+`/changes?target_kind=mcp_tool` and `/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. The `target_id` of a mode is `server:NAME`, or `deployment` for the whole deployment. Approving together records one change for each tool.
+
+**When recording fails.** If new and changed definitions cannot be recorded, the log says so, the caller still gets the list, and the next list tries again. With `record`, the tools are shown as listed. With `require`, the list leaves out the new and changed tools, even if only an icon changed, and the others stay usable. No note is kept of a change that could not be recorded, so until a list is recorded a call by name to a changed tool is checked against the definition recorded before. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
+
+**Limits.** Definitions are recorded when a caller lists tools, not on a schedule. So with `require` a tool must be listed once before it can be approved, and if a server changes an approved tool, the tool can still be called by name until the next list shows the change. If a server lists one name several times with different definitions, they share one review, which shows the one that differs most from the approved definition, or the last one if none is approved. Which of them a call reaches is up to the server, and the companion cannot know it. So with `require`, a name listed with two behaviours comes up for review again after each approval, until the server lists only one. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
+
+**Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. If its server changed the tool after that, the rejection is found in the change history, so reject the tool again if you have deleted that record. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Until every instance runs the new release, calls that reach an earlier one follow its rules. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
 
 ## Budgets
 
@@ -1079,7 +1123,9 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 3. **A release whose migration changes or removes something says "stop all instances" in its
    release notes**, and is upgraded that way.
 
-During a roll both versions read the same settings file, so it must be one both accept.
+During a roll both versions read the same settings file, so it must be one both accept. The one
+exception is `mode = "require"` for [tool reviews](#review-mcp-tool-definitions): to keep strict
+review, add it before the roll that brings review modes, or pending tools become usable.
 
 The first move from a single `companion` service to two instances changes agentgateway's
 configuration too: run `docker compose up --detach --wait --remove-orphans`, then
@@ -1120,7 +1166,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   `read_spending` over its teams only. Every human role holds `read_identity`. The developer also holds
   `read_own_usage`. The admin role holds every permission (`read`, `read_access`, `read_health`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
-  `set_prices`, `block_callers`, `review_tool_definitions`,
+  `set_prices`, `block_callers`, `review_tool_definitions`, `manage_tool_review_modes`,
   `manage_role_mappings`, `manage_agents`, and the read permissions above).
 - **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
   marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
@@ -1162,9 +1208,12 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
 | `GET /decisions?request_id=` | `read` | All audit decisions for one request with retained charges and price versions. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /decisions?view=decisions` | `read` | Search decisions by `user`, `team`, `model`, `server`, `tool`, `outcome` (allowed or refused), `reason`, `from` (inclusive) and `until` (exclusive), in Unix seconds. Page with `before` and `limit`. Use `view=refusals` for totals by UTC day and reason. Team leads see their teams only. |
-| `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Use `before` and `limit` for paging. |
+| `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Filter by `server`, or use `state=rejected` for rejected tools. Page with `before` and `limit`. With `server`, `pending_set` identifies everything pending for it. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
-| `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Returns 409 if the review changed or was already decided. |
+| `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending definition. To reverse a decision, send the `version` you saw: `{"version": 2}`. Returns 409 if the review changed since. |
+| `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
+| `GET /tool-review-modes` | `read` | The `version` of the modes, the deployment's review mode, each server's, where each comes from, how many tools are pending, approved and rejected, and the `pending_set` of each server. |
+| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require", "version": "..."}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. `version` is required: the one `GET` showed. Returns 409 if any mode has changed since. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |
@@ -1299,7 +1348,8 @@ from this address. Sign out ends the session at both instances.
 - Audit log searches decisions, counts refusals by day and opens a request's checks in
   order. Times are UTC. Team leads see only their own teams.
 - Administrators and viewers can inspect the change history, tool definitions, access and
-  health. Administrators can approve or reject a pending definition, add or remove a role
+  health. Administrators can approve or reject a tool definition, approve everything pending for
+  a server, reverse a decision, change the review mode, add or remove a role
   mapping and change an agent's permission sets. Treat tool definitions as untrusted text.
 - System health shows the companion instances, report delays, reconciliation results,
   spending rollup lag and job status. A missing comparison does not confirm delivery.
@@ -1475,6 +1525,7 @@ and HTTP API access. The setting grants no permissions.
 | `approve_models` | Approve models so they are served, and disable them | No |
 | `set_prices` | Save a route's price directly, without a proposal, as people with the permission do | No |
 | `review_tool_definitions` | Approve or reject MCP tool definitions | No |
+| `manage_tool_review_modes` | Change the review modes of MCP tool definitions, which can switch review off for every server | No |
 
 A platform admin may grant an agent any of these sets; a name outside them in an agent's row
 grants nothing. Only two permissions are never available to agents: changing role mappings
@@ -1534,13 +1585,14 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 ## Metrics
 
-`GET /metrics` serves, in the Prometheus text format. Labels carry only fixed words, except those of the three spending metrics, which carry the user, team, organization, and model each charge was recorded under, and of the MCP server and price source metrics, which carry names from your configuration:
+`GET /metrics` serves, in the Prometheus text format. Labels carry only fixed words, except those of the three spending metrics, which carry the user, team, organization, and model each charge was recorded under, and of the MCP server, tool change and price source metrics, which carry names from your configuration:
 
 | Metric | Labels | Meaning |
 |---|---|---|
 | `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP a gRPC error). |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
 | `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
+| `companion_mcp_tool_changes_total` | `server`, `change` (`new`, `wording`, `behaviour`) | New and changed MCP tool definitions recorded for review. |
 | `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |
 | `companion_audit_insert_statements_total` | | Insert statements for audit batches, including those that split a refused batch. |
 | `companion_audit_batch_duration_seconds` | | Time to write one audit batch. |
@@ -1577,7 +1629,13 @@ instance that charged it, however often its report is delivered.
 Alerts should watch `failed` checks, `unmatched` and `rejected` usage records, failed exports,
 `companion_unpriced_usage_total`, and a `companion_price_source_last_success_timestamp` older
 than a few of the source's intervals. If you serve MCP tools, add the alerts for
-[MCP servers that fail](../../docs/operating.md#mcp-servers-that-fail).
+[MCP servers that fail](../../docs/operating.md#mcp-servers-that-fail). To hear about MCP tools that changed while in use, alert on
+`sum by (server) (increase(companion_mcp_tool_changes_total{change!="new"}[1h])) > 0`. A counter
+that first appears with a value is not an increase to Prometheus, so also watch for a new series:
+`companion_mcp_tool_changes_total{change!="new"} unless companion_mcp_tool_changes_total offset 1h`.
+A server that returns to the approved definition is not counted, because that needs no review.
+A change is counted once the database confirms that it is stored. If the connection breaks before
+that answer, the change may appear for review without being counted.
 
 ## Container image
 

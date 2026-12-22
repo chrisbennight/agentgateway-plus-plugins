@@ -169,7 +169,9 @@ routes:
           apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
-          http: {requestTimeout: 300ms}
+          # How long the gateway waits for one check before it refuses the request. A check usually
+          # takes milliseconds, but longer on a busy machine or while the database is slow.
+          http: {requestTimeout: 2s}
     # How long a server that has started its answer may be silent. After that the whole list
     # fails, with the other servers' tools. Lower fails sooner, but also fails a list that a
     # healthy server is slow to put together. Clients give up after 30 s.

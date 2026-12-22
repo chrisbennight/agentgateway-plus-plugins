@@ -10,7 +10,7 @@ use companion::migrations::{self, MIGRATIONS, Migration};
 use crate::support::{Database, config};
 
 /// The tables the migrations create.
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "budgets",
     "budget_usage",
     "audit_log",
@@ -20,6 +20,7 @@ const TABLES: [&str; 9] = [
     "organizations",
     "default_budgets",
     "mcp_tool_reviews",
+    "mcp_review_modes",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -47,6 +48,206 @@ async fn adding_tool_reviews_preserves_existing_admin_changes() {
         .unwrap();
     assert_eq!(row.get::<_, &str>(0), "alice");
     assert_eq!(row.get::<_, &str>(1), "true");
+}
+
+/// A tool that worked before the upgrade to review modes works after it, in the default mode and
+/// where approval is required, without being listed again, and a rejection still holds, also one
+/// whose tool had changed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 35);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    // As the release before recorded an approved tool whose text has changed since.
+    let mut edited = serde_json::json!({"name": "docs_edited", "description": "New"});
+    let definition = edited.to_string();
+    let fingerprint: String = {
+        use sha2::{Digest, Sha256};
+        edited.sort_all_objects();
+        Sha256::digest(edited.to_string().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    database
+        .execute(&format!(
+            "INSERT INTO mcp_tool_reviews
+                 (server, tool, fingerprint, definition, last_approved, state)
+             VALUES ('docs', 'approved', 'a', '{{}}', '{{}}', 'approved'),
+                    ('docs', 'new', 'b', '{{}}', NULL, 'pending'),
+                    ('docs', 'edited', '{fingerprint}', '{definition}',
+                     '{{\"name\":\"edited\",\"description\":\"Old\"}}', 'pending'),
+                    ('docs', 'rejected', 'c', '{{}}', NULL, 'rejected'),
+                    ('docs', 'changed', 'd', '{{}}', NULL, 'pending'),
+                    ('docs', 'forgiven', 'e', '{{}}', NULL, 'pending');
+             INSERT INTO admin_changes (admin, action, target_kind, target_id, after)
+             SELECT 'ada', action, 'mcp_tool', '1', jsonb_build_object('server', 'docs', 'tool', tool)
+             FROM (VALUES ('mcp_tool.approve', 'changed'), ('mcp_tool.reject', 'changed'),
+                          ('mcp_tool.reject', 'forgiven'), ('mcp_tool.approve', 'forgiven'))
+                 AS decision(action, tool)"
+        ))
+        .await;
+    migrations::apply(&mut client, MIGRATIONS).await.unwrap();
+    let records = |mode| Records {
+        pool: database.pool.clone(),
+        reviews: ToolReviewSettings {
+            mode,
+            ..Default::default()
+        },
+        metrics: Default::default(),
+    };
+    let (default, require) = (records(None), records(Some(ReviewMode::Require)));
+    let (waiting, rejected) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
+    for (tool, by_default, required) in [
+        ("approved", None, None),
+        ("new", None, waiting),
+        // Edited text does not block, even before the definition is listed again.
+        ("edited", None, None),
+        ("rejected", rejected, rejected),
+        ("changed", rejected, rejected),
+        ("forgiven", None, waiting),
+    ] {
+        assert_eq!(default.withheld("docs", tool).await.unwrap(), by_default);
+        assert_eq!(
+            require.withheld("docs", tool).await.unwrap(),
+            required,
+            "{tool}"
+        );
+    }
+    // The edited text is not counted as waiting for approval either.
+    let modes = companion::admin::store::review_modes(&database.pool, &require.reviews)
+        .await
+        .unwrap();
+    assert_eq!(modes["servers"][0]["pending"], 4);
+    assert_eq!(modes["servers"][0]["needs_approval"], 2);
+    // An instance of the release before may go on running for a while. It sets a changed
+    // definition to pending without knowing of the rejection, which holds all the same, until
+    // an approval, by that instance too, ends it.
+    for (change, by_default) in [
+        ("state = 'pending', fingerprint = 'c2'", rejected),
+        ("state = 'pending', fingerprint = 'c3'", rejected),
+        ("state = 'approved', last_approved = definition", None),
+        ("state = 'pending', fingerprint = 'c4'", None),
+        ("state = 'rejected'", rejected),
+        ("state = 'pending', fingerprint = 'c5'", rejected),
+    ] {
+        let update = format!("UPDATE mcp_tool_reviews SET {change} WHERE tool = 'rejected'");
+        database.execute(&update).await;
+        assert_eq!(
+            default.withheld("docs", "rejected").await.unwrap(),
+            by_default,
+            "{change}"
+        );
+    }
+    // Nor does a comparison made for one definition count again when that definition comes back
+    // after the earlier release recorded another, which was then approved.
+    let schema = |kind: &str, text: &str| serde_json::json!({"description": text, "inputSchema": {"type": kind}});
+    let approve = "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition
+                   WHERE tool = 'returning'";
+    let mut first = schema("object", "Old");
+    let mut second = schema("object", "New");
+    let list = async |value: &mut serde_json::Value| {
+        let definition = Definition::new("docs", "returning", value);
+        require.review(&[definition]).await.unwrap()
+    };
+    list(&mut first).await;
+    database.execute(approve).await;
+    assert!(matches!(
+        &list(&mut second).await[..],
+        [Reviewed::AsApproved(_)]
+    ));
+    let client = database.pool.get().await.unwrap();
+    let recorded = client
+        .query_one(
+            "SELECT fingerprint, definition FROM mcp_tool_reviews WHERE tool = 'returning'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let as_earlier_release = async |fingerprint: &str, definition: &str| {
+        client
+            .execute(
+                "UPDATE mcp_tool_reviews SET state = 'pending', fingerprint = $1, definition = $2
+                 WHERE tool = 'returning'",
+                &[&fingerprint, &definition],
+            )
+            .await
+            .unwrap();
+    };
+    as_earlier_release("another", &schema("string", "New").to_string()).await;
+    database.execute(approve).await;
+    as_earlier_release(recorded.get(0), recorded.get(1)).await;
+    assert_eq!(
+        require.withheld("docs", "returning").await.unwrap(),
+        waiting
+    );
+    assert_eq!(
+        list(&mut second).await,
+        [Reviewed::Withheld(Withheld::AwaitingReview)]
+    );
+    // Callers see the approved text of the edited tool.
+    let listed = require
+        .review(&[Definition::new("docs", "edited", &mut edited)])
+        .await
+        .unwrap();
+    assert!(matches!(&listed[..], [Reviewed::AsApproved(shown)] if shown["description"] == "Old"));
+    assert_eq!(require.withheld("docs", "edited").await.unwrap(), None);
+}
+
+/// While the upgrade to review modes waits for a long administrative change to end, such as an
+/// import of budgets, a price update or a review, the running instances go on reading the reviews.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_review_modes_waits_for_a_change_without_holding_up_requests() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 35);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition, state)
+             VALUES ('docs', 'search', 'a', '{}', 'pending')",
+        )
+        .await;
+    let record = "INSERT INTO admin_changes (admin, action, target_kind, target_id, after)
+                  VALUES ('ada', 'user.block', 'user', 'alice', '{}')";
+    let decide = "UPDATE mcp_tool_reviews SET state = 'approved'";
+    let mut running = database.pool.get().await.unwrap();
+    let change = running.transaction().await.unwrap();
+    change.batch_execute(record).await.unwrap();
+    let upgrade =
+        tokio::spawn(async move { migrations::apply(&mut client, MIGRATIONS).await.unwrap() });
+    // A request that waits for longer than this is refused.
+    let reader = database.pool.get().await.unwrap();
+    reader
+        .batch_execute("SET lock_timeout = '300ms'")
+        .await
+        .unwrap();
+    let read = async || {
+        for _ in 0..30 {
+            reader
+                .query("SELECT state FROM mcp_tool_reviews", &[])
+                .await
+                .expect("the reviews can be read");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    read().await;
+    // The change also holds a review, and then records more: neither waits for the other for good.
+    change.batch_execute(decide).await.unwrap();
+    read().await;
+    change.batch_execute(record).await.unwrap();
+    assert!(!upgrade.is_finished());
+    change.commit().await.unwrap();
+    assert!(upgrade.await.unwrap().applied.contains(&35));
 }
 
 async fn table_count(database: &Database) -> i64 {

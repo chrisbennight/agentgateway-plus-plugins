@@ -20,14 +20,13 @@ const TICKETS_TOOLS: [&str; 2] = ["tickets_close", "tickets_read"];
 /// How long the official clients wait for an answer to a list.
 const CLIENTS_WAIT: Duration = Duration::from_secs(30);
 
-/// A slice whose tools are approved.
-async fn approved_slice() -> Slice {
+/// A slice whose tools have been listed once, as a client does first. Nobody has reviewed them.
+async fn listed_slice() -> Slice {
     let slice = Slice::start(Transport::Dual).await;
     let token = slice.token("dave", "support");
     client(&slice, Some(&token), STATELESS_VERSION)
         .list_tools()
         .await;
-    slice.approve_all().await;
     slice
 }
 
@@ -155,7 +154,7 @@ async fn metric(slice: &Slice, name: &str, labels: &[&str]) -> f64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers() {
     use Failure::{BreaksOff, Refuses, SendsOtherJson, SendsWebPage};
-    let mut slice = approved_slice().await;
+    let mut slice = listed_slice().await;
     let cases = [
         ("stopped", None),
         ("401", Some(Refuses(StatusCode::UNAUTHORIZED))),
@@ -219,7 +218,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
 /// when the healthy server beside it is slow, and the healthy server's tools can be called.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     slice.docs.fail(Some(Failure::Hangs));
     slice
         .tickets
@@ -313,7 +312,7 @@ async fn waited_for(slice: &Slice) -> Vec<String> {
 /// that goes silent in a list: agentgateway waits for every server to choose a version.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_goes_silent_in_the_handshake_fails_connecting_in_the_documented_time() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     slice.docs.fail(Some(Failure::GoesSilentIn("initialize")));
     slice
@@ -350,7 +349,7 @@ async fn a_server_that_goes_silent_in_the_handshake_fails_connecting_in_the_docu
 /// other servers keep working, and lists return when the server recovers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_goes_silent_fails_lists_but_not_calls_to_others() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     slice.docs.fail(Some(Failure::GoesSilentIn("tools/list")));
     for version in VERSIONS {
@@ -401,7 +400,7 @@ async fn a_server_that_goes_silent_fails_lists_but_not_calls_to_others() {
 /// refusal of the caller's token may do that.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_gateway_asks_a_caller_to_sign_in() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     // Passes sign-in, which allows for clocks that differ, and is then refused by the exchange.
     let mut claims = slice.issuer.standard_claims("late");
@@ -458,7 +457,7 @@ async fn only_the_gateway_asks_a_caller_to_sign_in() {
 /// 404 for everyone, because a proxy or web framework may have sent it for a missing server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     for status in [
         StatusCode::BAD_REQUEST,
@@ -484,7 +483,7 @@ async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
 /// of tickets in a list, and her calls to it are refused as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("alice", "ml-platform");
     slice
         .tickets
@@ -510,7 +509,7 @@ async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
 /// An operator can see which server is left out and since when.
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_and_logs_name_the_missing_server_and_since_when() {
-    let mut slice = approved_slice().await;
+    let mut slice = listed_slice().await;
     let token = slice.token("dave", "support");
     let count = async |slice: &Slice, server: &str, outcome: &str| {
         metric(
@@ -557,7 +556,7 @@ async fn metrics_and_logs_name_the_missing_server_and_since_when() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
     for broken in ["audit log", "policy service", "database", "companion"] {
-        let mut slice = approved_slice().await;
+        let mut slice = listed_slice().await;
         let token = slice.token("dave", "support");
         slice.docs.stop().await;
         assert_tickets_usable(&slice, &token, STATELESS_VERSION, broken).await;
@@ -607,7 +606,7 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
 /// until it is done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_may_take_longer_than_a_list() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     slice
         .tickets
@@ -622,7 +621,7 @@ async fn a_tool_may_take_longer_than_a_list() {
 /// another, finish either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer() {
-    let slice = approved_slice().await;
+    let slice = listed_slice().await;
     let token = slice.token("dave", "support");
     for version in VERSIONS {
         let new_client = || client(&slice, Some(&token), version);
@@ -700,9 +699,7 @@ async fn callers_with_a_key_are_told_about_a_failed_server_too() {
         bot.api_key = Some(key.to_owned());
         bot
     };
-    slice
-        .list_and_approve(&mut with_key(&key, STATELESS_VERSION))
-        .await;
+    with_key(&key, STATELESS_VERSION).list_tools().await;
     let read = async |mut bot: McpClient<'_>| bot.call_tool("read", json!({"id": "T-1"})).await;
     slice
         .tickets
@@ -762,8 +759,8 @@ pub(super) async fn discovery_slice(key: &str, on_main_path: bool) -> Slice {
     })
     .await;
     let token = slice.token("dave", "support");
-    slice
-        .list_and_approve(&mut client(&slice, Some(&token), STATELESS_VERSION))
+    client(&slice, Some(&token), STATELESS_VERSION)
+        .list_tools()
         .await;
     slice
 }
@@ -988,9 +985,7 @@ async fn a_recovered_server_of_an_older_version_needs_the_client_to_reconnect() 
     let transports = (Transport::Dual, Transport::LegacyOnly(older));
     let mut slice = Slice::start_set_up(transports, Setup::default(), str::to_owned).await;
     let token = slice.token("dave", "support");
-    slice
-        .list_and_approve(&mut client(&slice, Some(&token), older))
-        .await;
+    client(&slice, Some(&token), older).list_tools().await;
     slice.tickets.stop().await;
     let mut dave = client(&slice, Some(&token), newer);
     let connected = dave.initialize().await;
