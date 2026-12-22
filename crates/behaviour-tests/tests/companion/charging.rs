@@ -554,6 +554,7 @@ async fn an_export_in_progress_when_the_service_stops_is_still_charged_and_ackno
     .await;
     assert!(ready.is_some(), "the service never became ready");
 
+    database.wait_until_indexes_are_built().await;
     // Hold a lock that the charge must wait for.
     let mut blocker = database.pool.get().await.expect("connection");
     let lock = blocker.transaction().await.expect("transaction");
