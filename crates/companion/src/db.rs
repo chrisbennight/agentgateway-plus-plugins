@@ -8,8 +8,9 @@ use tokio_postgres::error::SqlState;
 
 use crate::Error;
 
-/// How long a check may wait for a free connection before it fails (and is refused). The
-/// gateway refuses a check after 600 ms anyway; failing sooner frees the task.
+/// How long a caller of a pool waits for a free connection, unless the pool has a wait of its own
+/// ([`pool_that_waits`]). It is shorter than the time any example gateway allows a check, so a
+/// check that finds no connection is refused and recorded by the service itself.
 const WAIT_FOR_CONNECTION: Duration = Duration::from_millis(250);
 
 /// How long opening a new connection may take.
@@ -26,6 +27,16 @@ pub fn pool_with_settings(
     config: tokio_postgres::Config,
     size: usize,
     settings: &[&str],
+) -> Result<Pool, Error> {
+    pool_that_waits(config, size, settings, WAIT_FOR_CONNECTION)
+}
+
+/// Like [`pool_with_settings`], waiting up to `wait` for a free connection.
+pub fn pool_that_waits(
+    config: tokio_postgres::Config,
+    size: usize,
+    settings: &[&str],
+    wait: Duration,
 ) -> Result<Pool, Error> {
     let mut config = config;
     config.connect_timeout(CONNECT_TIMEOUT);
@@ -50,7 +61,7 @@ pub fn pool_with_settings(
     Ok(Pool::builder(manager)
         .max_size(size)
         .timeouts(Timeouts {
-            wait: Some(WAIT_FOR_CONNECTION),
+            wait: Some(wait),
             create: Some(CONNECT_TIMEOUT),
             recycle: Some(CONNECT_TIMEOUT),
         })

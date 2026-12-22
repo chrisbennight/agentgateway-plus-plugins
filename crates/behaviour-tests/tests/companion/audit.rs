@@ -656,3 +656,54 @@ async fn records_written_together_are_all_or_nothing() {
     audit.record_together(&records).await.expect("written");
     assert_eq!(audit_rows(&database).await, 10);
 }
+
+/// Model lists record their decisions on the audit writers' connections. While the database is
+/// slow and lists hold all of them, a permitted check waits for one and is recorded, not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_is_recorded_while_model_lists_use_every_connection() {
+    use companion::audit::{AuditLog, writer_pool};
+    use companion::check::pipeline::AuditStage;
+    use std::sync::Arc;
+
+    const WRITERS: usize = 4;
+    let database = Database::migrated().await;
+    database
+        .execute(
+            "CREATE FUNCTION slow_audit_write() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(0.5); RETURN NULL; END $$;
+             CREATE TRIGGER slow BEFORE INSERT ON audit_log
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_audit_write()",
+        )
+        .await;
+    let pool = writer_pool(database.url.parse().expect("url"), WRITERS).expect("pool");
+    let connections = pool.status().max_size;
+    let lists = connections + connections / 2;
+    // Opened beforehand, so that only the writes take time below.
+    let opened = futures_util::future::join_all((0..connections).map(|_| pool.get())).await;
+    assert!(opened.iter().all(Result::is_ok), "connections");
+    drop(opened);
+    let audit = AuditLog::start(pool, WRITERS, Arc::new(Metrics::default()));
+
+    // The lists ask for their connections first, so the check has to wait for one.
+    let list_records: Vec<[AuditRecord; 1]> = (0..lists).map(|index| [record(index)]).collect();
+    let started = Instant::now();
+    let (listed, checked) = tokio::join!(
+        futures_util::future::join_all(
+            list_records
+                .iter()
+                .map(|records| audit.record_together(records))
+        ),
+        audit.record(record(lists)),
+    );
+    let took = started.elapsed();
+    assert!(checked.is_ok(), "the check after {took:?}: {checked:?}");
+    assert!(listed.iter().all(Result::is_ok), "the lists: {listed:?}");
+    assert!(
+        took >= Duration::from_secs(1),
+        "nothing waited for a connection: {took:?}"
+    );
+    assert_eq!(
+        audit_rows(&database).await,
+        i64::try_from(lists + 1).expect("a small number")
+    );
+}

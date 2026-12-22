@@ -218,14 +218,13 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
     // Give both checks enough time to run the fifty concurrent requests on a small CI machine.
     let mut example = example;
-    for timeout in ["requestTimeout: 600ms", "requestTimeout: 300ms"] {
-        assert_eq!(
-            example.matches(timeout).count(),
-            1,
-            "one definition for {timeout}"
-        );
-        example = example.replacen(timeout, "requestTimeout: 3s", 1);
-    }
+    let timeout = "requestTimeout: 2s";
+    assert_eq!(
+        example.matches(timeout).count(),
+        2,
+        "one definition for the gateway checks and one for the server checks"
+    );
+    example = example.replace(timeout, "requestTimeout: 3s");
     let gateway_config = write_config(
         &stack.project,
         "gateway",

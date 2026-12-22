@@ -56,7 +56,7 @@ pub(crate) fn check_policy(host: &str, context: Value, model: &str) -> Value {
                 KEY_ENTRY: "{'apiKey': apiKey}",
             },
         }},
-        "policies": {"http": {"requestTimeout": "300ms"}},
+        "policies": {"http": {"requestTimeout": "2s"}},
     })
 }
 
