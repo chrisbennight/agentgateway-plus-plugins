@@ -244,7 +244,7 @@ struct AuditRow {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
-    let slice = Slice::start(Transport::Stateless).await;
+    let slice = Slice::start(Transport::Dual).await;
     for api in [MODEL_RESOURCE, ADMIN_RESOURCE] {
         let mut claims = slice.issuer.standard_claims("dave");
         claims["team"] = json!("support");
@@ -280,6 +280,28 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
     );
     assert!(slice.docs.requests().is_empty());
     assert!(slice.tickets.requests().is_empty());
+
+    // An older client is refused too. agentgateway greets the server before it asks about the
+    // call, but the server never sees the call.
+    let mut claims = slice.issuer.standard_claims("dave");
+    claims["aud"] = json!([RESOURCE, MODEL_RESOURCE]);
+    let token = slice
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("token");
+    let mut older = McpClient::new(&slice.gateway, Some(&token));
+    assert_eq!(older.initialize().await.error()["code"], -32001);
+    assert_eq!(older.list_tools().await.error()["code"], -32001);
+    let call = older.call_tool("docs_search", json!({"query": "x"})).await;
+    assert!(
+        !call
+            .content_text()
+            .contains(&slice.docs.result_text("search"))
+    );
+    for server in [&slice.docs, &slice.tickets] {
+        assert!(server.tool_calls().is_empty());
+        assert!(server.requests_for("tools/list").is_empty());
+    }
 }
 
 /// Cedar decides every tool call and filters every tool list through the hook; a hidden tool and

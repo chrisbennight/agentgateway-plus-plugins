@@ -31,14 +31,15 @@ routes:
         resource: &resource https://mcp.example.test/mcp
         mcp_protocol_version: "2026-07-28"
       audiences: [*resource]
-    # Every request here has passed sign-in. agentgateway answers GET and DELETE on /mcp with
+    # Every request here has passed sign-in, and `matches` decides which paths get here, such as
+    # one below /mcp for a second route. agentgateway answers GET and DELETE on an MCP path with
     # 405, because there are no sessions, and `directResponse` below answers every POST that no
     # server should see. A refusal here is a 403, which clients take for a failed sign-in.
     authorization: &transport
       rules:
       - allow: |-
-          (request.method == 'GET' && request.path == '/.well-known/oauth-protected-resource/mcp') ||
-          (request.path == '/mcp' && request.method in ['GET', 'DELETE', 'POST'])
+          request.method == 'GET' ||
+          (request.method in ['DELETE', 'POST'] && (request.path == '/mcp' || request.path.startsWith('/mcp/')))
     # What the gateway answers itself. Only `initialize`, `server/discover`, `tools/list` and
     # `tools/call` go on to a server. The first matching entry answers, and the last two match
     # every other method, so a method that is not listed never reaches a server.

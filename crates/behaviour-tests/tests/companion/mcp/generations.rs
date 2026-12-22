@@ -1,6 +1,7 @@
 //! Clients and servers of every supported protocol version through the checked example: which
 //! combinations work, what the gateway answers itself, and what happens when a server is down.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use super::*;
@@ -45,6 +46,22 @@ async fn assert_works(slice: &Slice, version: &'static str) {
         connect(client, version).await.result();
         assert!(client.session.is_none(), "a session ID was handed out");
     }
+    // Both connections are recorded before anything else is asked. A server that speaks only an
+    // older version makes no difference: the record is of the caller's own request.
+    let connected = slice.audit().await;
+    let action = if version == STATELESS_VERSION {
+        "server/discover"
+    } else {
+        "initialize"
+    };
+    for user in ["dave", "alice"] {
+        assert!(
+            connected.iter().any(|row| row.allowed
+                && row.action.as_deref() == Some(action)
+                && user_name(row) == user),
+            "{user}'s {action} was not recorded"
+        );
+    }
     // The first list asks for the tools to be reviewed.
     dave.list_tools().await;
     slice.approve_all().await;
@@ -65,22 +82,21 @@ async fn assert_works(slice: &Slice, version: &'static str) {
     assert_eq!(slice.tickets.tool_calls().len(), calls);
 }
 
-/// The calls recorded as `(user, tool, allowed)`, and whether connecting was recorded as `action`.
-async fn assert_recorded(slice: &Slice, action: &str) {
+/// The user of a record, without the issuer.
+fn user_name(row: &AuditRow) -> &str {
+    let user = row.user.as_deref().unwrap_or_default();
+    user.rsplit('#').next().unwrap_or_default()
+}
+
+/// The calls [`assert_works`] made are recorded as `(user, tool, allowed)`.
+async fn assert_calls_recorded(slice: &Slice) {
     let records = slice.audit().await;
-    assert!(
-        records
-            .iter()
-            .any(|row| row.action.as_deref() == Some(action) && row.allowed && row.user.is_some()),
-        "no record of {action}"
-    );
-    let calls: Vec<(String, &str, bool)> = records
+    let calls: Vec<(&str, &str, bool)> = records
         .iter()
         .filter(|row| row.action.as_deref() == Some("tools/call"))
         .map(|row| {
-            let user = row.user.as_deref().unwrap_or_default();
             (
-                user.rsplit('#').next().unwrap_or_default().to_owned(),
+                user_name(row),
                 row.tool.as_deref().unwrap_or_default(),
                 row.allowed,
             )
@@ -89,9 +105,9 @@ async fn assert_recorded(slice: &Slice, action: &str) {
     assert_eq!(
         calls,
         [
-            ("dave".to_owned(), "search", true),
-            ("dave".to_owned(), "read", true),
-            ("alice".to_owned(), "read", false),
+            ("dave", "search", true),
+            ("dave", "read", true),
+            ("alice", "read", false),
         ]
     );
 }
@@ -101,43 +117,53 @@ async fn every_client_version_works_when_the_servers_speak_both_generations() {
     for version in [STATELESS_VERSION].into_iter().chain(OLDER_VERSIONS) {
         let slice = Slice::start(Transport::Dual).await;
         assert_works(&slice, version).await;
-        let connected_with = if version == STATELESS_VERSION {
-            "server/discover"
-        } else {
-            "initialize"
-        };
-        assert_recorded(&slice, connected_with).await;
+        assert_calls_recorded(&slice).await;
     }
 }
 
-/// A server that only speaks an older version, with sessions, beside one that speaks both. A
-/// client that tries discovery first is told the method is not found, which is what makes the
-/// official clients fall back to `initialize`; the same address then serves both servers.
+/// A server that only speaks an older version, with sessions, beside one that speaks both, and
+/// beside another older one. A client that tries discovery first is told the method is not found, which is what makes the
+/// official clients fall back to `initialize`; the same address then serves both servers. No
+/// session or credential at a server is shared between callers.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_server_is_served_with_a_newer_one() {
-    let slice = Slice::start_with(Transport::Legacy, Transport::Dual, str::to_owned).await;
-    let token = slice.token("dave", "support");
-    let mut newer = client(&slice, Some(&token), STATELESS_VERSION);
-    let discover = connect(&mut newer, STATELESS_VERSION).await;
-    assert_eq!(discover.error()["code"], -32601);
-    assert!(
-        ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&discover.status),
-        "clients do not fall back after {}",
-        discover.status
-    );
-    assert_works(&slice, OLDER_VERSIONS[0]).await;
-    assert!(
-        slice
-            .docs
-            .requests_for("tools/call")
-            .iter()
-            .all(|request| request.header(SESSION_HEADER).is_some()),
-        "the older server was called without the session it requires"
-    );
+    for other in [Transport::Dual, Transport::Legacy] {
+        let slice = Slice::start_with(Transport::Legacy, other, str::to_owned).await;
+        let token = slice.token("dave", "support");
+        let mut newer = client(&slice, Some(&token), STATELESS_VERSION);
+        let discover = newer.request("server/discover", json!({})).await;
+        assert_eq!(discover.error()["code"], -32601);
+        assert!(
+            ![StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&discover.status),
+            "clients do not fall back after {}",
+            discover.status
+        );
+        assert_works(&slice, OLDER_VERSIONS[0]).await;
+
+        let mut callers: HashMap<String, HashSet<String>> = HashMap::new();
+        for method in ["tools/list", "tools/call"] {
+            for request in slice.docs.requests_for(method) {
+                let session = request
+                    .header(SESSION_HEADER)
+                    .expect("the server's session");
+                let credential = request.header("authorization").expect("a credential");
+                let caller = subject_of(credential.trim_start_matches("Bearer "))
+                    .expect("a token exchanged for the caller");
+                callers
+                    .entry(session.to_owned())
+                    .or_default()
+                    .insert(caller);
+            }
+        }
+        assert!(callers.values().all(|callers| callers.len() == 1));
+        let seen: HashSet<&String> = callers.values().flatten().collect();
+        assert_eq!(seen.len(), 2, "both callers reached the server: {seen:?}");
+    }
 }
 
 /// Two servers with no version in common cannot be served to one client: each generation sees
-/// only the server that speaks it. The example's README says to put them on separate routes.
+/// only the server that speaks it. The example's README gives the servers that speak only the
+/// newest version a path of their own, which the next test runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn servers_without_a_common_version_are_not_served_together() {
     let slice = Slice::start_with(Transport::Legacy, Transport::Stateless, str::to_owned).await;
@@ -167,6 +193,89 @@ async fn an_older_client_is_served_by_the_servers_that_speak_its_version() {
         older.list_tools().await.tool_names(),
         ["tickets_close", "tickets_read"]
     );
+}
+
+/// When no server speaks an older client's version, the client gets the servers' own refusal, not
+/// a 401 or 403, which it would take for a failed sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_client_cannot_connect_when_no_server_speaks_its_version() {
+    let slice = Slice::start(Transport::Stateless).await;
+    let token = slice.token("dave", "support");
+    let answer = client(&slice, Some(&token), OLDER_VERSIONS[0])
+        .initialize()
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+}
+
+/// The route the example's README adds for servers that speak only the newest version.
+fn route_from_readme() -> &'static str {
+    include_str!("../../../../../examples/agentgateway/README.md")
+        .split_once("- name: current-tools\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .map(|(route, _)| route)
+        .expect("the README's route")
+}
+
+/// The README's second path serves a server that the main address cannot, with the same sign-in
+/// and token, and the same checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
+    // Stands in for the README's `notes`. Its target takes the name of the docs server, which the
+    // example policies know, and the main address keeps only the tickets server.
+    let current = McpServer::with_transport("docs", &["search"], Transport::Stateless)
+        .await
+        .expect("current server");
+    let route = route_from_readme()
+        .replace("http://notes:8080/mcp", &current.url_from_gateway())
+        .replace("- name: notes", "- name: docs")
+        .replace("notes.key", TICKETS_KEY_FILE);
+    let slice = Slice::start_with(Transport::Dual, Transport::Legacy, |config| {
+        let (before, rest) = config.split_once("      - name: docs").expect("docs");
+        let (_, tickets) = rest.split_once("      - name: tickets").expect("tickets");
+        format!("{before}      - name: tickets{tickets}- name: current-tools\n{route}")
+    })
+    .await;
+    let gateway = &slice.gateway;
+    let address = gateway.url("/mcp/current");
+
+    // The sign-in challenge leads to metadata that names the parent address.
+    let challenge = McpClient::at(gateway.client().clone(), address.clone(), None)
+        .newest()
+        .list_tools()
+        .await;
+    assert_eq!(challenge.status, StatusCode::UNAUTHORIZED);
+    let metadata_path = "/.well-known/oauth-protected-resource/mcp/current";
+    assert!(
+        challenge
+            .header("www-authenticate")
+            .is_some_and(|value| value.contains(metadata_path)),
+        "{:?}",
+        challenge.header("www-authenticate")
+    );
+    let metadata = gateway
+        .client()
+        .get(gateway.url(metadata_path))
+        .send()
+        .await
+        .expect("metadata");
+    assert_eq!(metadata.status(), StatusCode::OK);
+    let metadata: Value = metadata.json().await.expect("JSON metadata");
+    assert_eq!(metadata["resource"], RESOURCE);
+
+    let token = slice.token("dave", "support");
+    let mut second = McpClient::at(gateway.client().clone(), address, Some(&token)).newest();
+    let mut main = client(&slice, Some(&token), OLDER_VERSIONS[0]);
+    second.list_tools().await;
+    main.list_tools().await;
+    slice.approve_all().await;
+    assert_eq!(second.list_tools().await.tool_names(), ["search"]);
+    assert_eq!(main.list_tools().await.tool_names(), ["close", "read"]);
+    let search = second.call_tool("search", json!({"query": "x"})).await;
+    assert_eq!(search.tool_text(), current.result_text("search"));
+    // A call the policies refuse, because its arguments do not fit, is refused here too.
+    let refused = second.call_tool("search", json!({"other": 1})).await;
+    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(current.tool_calls().len(), 1);
 }
 
 /// One server is down. The others are still served to both generations, and the access check is

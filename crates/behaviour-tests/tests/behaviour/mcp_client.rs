@@ -182,9 +182,14 @@ impl<'a> McpClient<'a> {
 
     /// A 2026-07-28 client. Each request carries its own protocol metadata.
     pub fn stateless(gateway: &'a Gateway, token: Option<&str>) -> Self {
+        Self::new(gateway, token).newest()
+    }
+
+    /// The same client, speaking 2026-07-28.
+    pub fn newest(self) -> Self {
         Self {
             stateless: true,
-            ..Self::new(gateway, token)
+            ..self
         }
     }
 

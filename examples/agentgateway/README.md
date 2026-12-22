@@ -156,9 +156,9 @@ For MCP sign-in, fetch public signing keys over HTTPS without credentials in the
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, the two routes with the exact paths above, the [transport rule](mcp-transport.cel), and the companion as the only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, exact paths at or below `/mcp`, the [transport rule](mcp-transport.cel), and the companion as the only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
 
-Both MCP routes keep these settings, which the companion's checks depend on. The `tool-calls` route takes them from the `tools` route by reference, so change them there:
+All MCP routes keep these settings, which the companion's checks depend on. The other routes take them from the `tools` route by reference, so change them there:
 
 - No `mcpAuthorization`. The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
 - The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt` and the `tokenType` expression, sends `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
@@ -181,7 +181,7 @@ Point clients at the one address, `/mcp`. A client chooses the protocol version 
 | Some support both, some only 2026-07-28 | Works, on 2026-07-28 | Sees only the servers with older versions |
 | Some support only 2026-07-28, some only older versions | Sees only the servers with older versions | Sees only the servers with older versions |
 
-Where a client sees only some servers, nothing tells it that others are missing. To serve everyone, put the servers that support only 2026-07-28 on a separate gateway instance with its own address. agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28".
+Where a client sees only some servers, nothing tells it that others are missing. To serve everyone, give [the servers that support only 2026-07-28 a path of their own](#servers-that-support-only-2026-07-28). agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28".
 
 Servers built with the current official Python and TypeScript libraries support both. Servers that hand out session IDs work: agentgateway opens a session with the server for each request and never passes the ID to the client. A server that keeps something in a session between requests, such as a login or an open document, does not keep it here. The older HTTP+SSE transport is not supported.
 
@@ -194,6 +194,33 @@ What else to expect:
 - **Questions from a tool.** A tool can ask the person for more input during a call on 2026-07-28 only. On older versions the server is told that the client cannot answer, and the call ends with the server's error.
 - **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the server's credential, before it asks the companion. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
 - **A server that is down is left out.** Its tools are missing from the list and the others keep working. If the companion cannot answer, lists and calls are refused.
+
+### Servers that support only 2026-07-28
+
+When you also run servers that support only older versions, add this at the end of `mcp.yaml`, with your own server under `targets`. Clients reach these servers at `https://mcp.example.test/mcp/current`.
+
+```yaml
+- name: current-tools
+  matches:
+  - path: {exact: /mcp/current}
+  - path: {exact: /.well-known/oauth-protected-resource/mcp/current}
+  policies:
+    mcpAuthentication: *sign-in
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+  backends:
+  - mcp:
+      statefulMode: stateless
+      failureMode: failOpen
+      targets:
+      - name: notes
+        mcp: {host: http://notes:8080/mcp}
+        policies:
+          backendAuth: {key: {file: /etc/agentgateway/notes.key}}
+```
+
+Nothing else changes. The route uses the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
 
 `companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, approvals, Cedar decisions, a stopped server, a stopped companion and the admin history.
 
