@@ -183,6 +183,9 @@ its one address.
 - **See only your own tools.** A list holds what the caller may use. Every call that reaches a
   server, and every call that a policy refuses, is recorded with the person or key that made it,
   without arguments or results.
+- **Learn why a call was refused.** The agent gets
+  [a reason, what to do next and a request ID](crates/companion/README.md#why-an-mcp-request-was-refused).
+  An administrator finds the refusal in the audit log by that ID.
 - **Keep working when a server fails.** It is left out, the others stay, and it is back when it
   recovers. An error names the server.
 - **Add a server** with one gateway entry and one policy. When a server's release changes a tool,
@@ -202,9 +205,12 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
   Give one of them a path of its own.
 - A server that starts its answer to a tool list and then goes silent
   [makes that list fail for everyone](examples/agentgateway/README.md#a-server-that-goes-silent)
-  until it recovers. There is a setup that prevents this for a server that tends to hang.
-- A server that lists a tool whose definition breaks the protocol, for example one without an
-  `inputSchema`, also [makes that list fail for everyone](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232).
+  until it recovers. So does a server that lists a tool whose definition breaks the protocol, for
+  example one without an `inputSchema`
+  ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)). If you
+  give such a server
+  [routes of its own](examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble),
+  only its own tools are missing.
 - While a server answers 404, as a proxy does for a stopped app, clients that speak only MCP
   2026-07-28 [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404). Where
   every server supports that version, a setting prevents this.

@@ -126,6 +126,22 @@ docker compose exec postgres psql -U companion -d companion -c "
   FROM audit_log WHERE action = 'tools/call' ORDER BY id DESC LIMIT 10"
 ```
 
+A refused agent is told why and what to do next. For example, `bob` may not use the database. If his agent calls `demo-mongodb_find` anyway, it reads this, with another ID:
+
+```text
+unknown_tool: You have no tool with this name. List the tools again and use a name from that list. Request ID: 0123456789abcdef0123456789abcdef
+```
+
+The answer is the same for a tool that does not exist, so `bob` does not learn that there is a database. An administrator finds out more with the request ID:
+
+```sh
+docker compose exec postgres psql -U companion -d companion -c "
+  SELECT user_id, team_id, server_label, tool, allowed, reason
+  FROM audit_log WHERE request_id = '0123456789abcdef0123456789abcdef'"
+```
+
+The reason recorded there is `the policy does not allow the call; the caller is not shown the tool`. The admin page shows the same record at `http://127.0.0.1:9200/dashboard#/audit/<request ID>` once you are signed in as below. [All codes and what they mean](../../crates/companion/README.md#why-an-mcp-request-was-refused) are in the companion's guide.
+
 The [admin page](http://127.0.0.1:9200/dashboard) shows the tools on its Tool reviews page. Add `127.0.0.1 keycloak` to your computer's hosts file once, as [Operating the stack](../../docs/operating.md#ports-and-access) explains, and sign in as `erin` with `erin-demo-password`. New tools and changed definitions are listed there and stay usable. To make a server's tools wait for approval instead, choose `require` for it, as described in [Review MCP tool definitions](../../crates/companion/README.md#review-mcp-tool-definitions).
 
 ## 4. Add a server
