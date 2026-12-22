@@ -355,22 +355,25 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     }
 }
 
+/// `config` with a docs server that needs no credential, so that callers with an API key can use
+/// it too.
+pub(super) fn docs_without_a_credential(config: &str) -> String {
+    let (before, rest) = config.split_once("      - name: docs\n").expect("docs");
+    let (docs, rest) = rest.split_once("      - &tickets\n").expect("tickets");
+    let address = docs.lines().next().expect("the address");
+    assert!(docs.contains("backendAuth") && !address.contains("backendAuth"));
+    let rest = rest.replace("      - *tickets\n", "      - *docs\n      - *tickets\n");
+    format!("{before}      - &docs\n        name: docs\n{address}\n      - &tickets\n{rest}")
+}
+
 /// A server that needs no credential can have none in the example. It gets nothing of the
 /// caller's: not the token, and not the API key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_credential_does_not_get_the_callers() {
     let key = random_hex();
     let transports = (Transport::Dual, Transport::Dual);
-    let slice = Slice::start_set_up(transports, with_support_key(&key), |config| {
-        let (before, rest) = config.split_once("      - name: docs\n").expect("docs");
-        let (docs, rest) = rest.split_once("      - &tickets\n").expect("tickets");
-        let address = docs.lines().next().expect("the address");
-        assert!(docs.contains("backendAuth") && !address.contains("backendAuth"));
-        // Keys may use the server too, now that it needs no token exchange.
-        let rest = rest.replace("      - *tickets\n", "      - *docs\n      - *tickets\n");
-        format!("{before}      - &docs\n        name: docs\n{address}\n      - &tickets\n{rest}")
-    })
-    .await;
+    let setup = with_support_key(&key);
+    let slice = Slice::start_set_up(transports, setup, docs_without_a_credential).await;
     let token = slice.token("dave", "support");
     for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
         let mut bot = client(&slice, None, version);

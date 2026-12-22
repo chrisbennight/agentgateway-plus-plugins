@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use behaviour_tests::mcp_server::Failure;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -44,8 +45,20 @@ async fn start_docs(kind: &str) -> (Child, u16) {
 /// Runs the client of `kind` (see `client.mjs`) as the caller with `token`, and returns what it
 /// saw.
 async fn run_client(slice: &Slice, token: &str, kind: &str, ask: bool) -> Value {
+    let connected = run_client_at(slice, GATEWAY_MCP_PATH, token, kind, ask).await;
+    connected.unwrap_or_else(|error| panic!("the {kind} client failed: {error}"))
+}
+
+/// The same at another `path`. Returns what the client wrote about its failure if it failed.
+async fn run_client_at(
+    slice: &Slice,
+    path: &str,
+    token: &str,
+    kind: &str,
+    ask: bool,
+) -> Result<Value, String> {
     let output = Command::new("node")
-        .args(["client.mjs", &slice.gateway.url(GATEWAY_MCP_PATH), kind])
+        .args(["client.mjs", &slice.gateway.url(path), kind])
         .args(ask.then_some("ask"))
         .env("MCP_TOKEN", token)
         .current_dir(programs())
@@ -54,12 +67,13 @@ async fn run_client(slice: &Slice, token: &str, kind: &str, ask: bool) -> Value 
         .output()
         .await
         .expect("run the client");
-    assert!(
-        output.status.success(),
-        "the {kind} client failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("the client prints JSON")
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    // The library may print remarks of its own before it.
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let seen = printed.lines().last().expect("the client prints a line");
+    Ok(serde_json::from_str(seen).expect("the client prints JSON"))
 }
 
 /// A slice whose docs server is an official library's, listening on `port`.
@@ -200,6 +214,48 @@ async fn official_clients_go_on_after_calling_a_stopped_server() {
         }),
     )
     .await;
+}
+
+/// While a server answers 404, the official clients can connect only where the gateway answers
+/// discovery itself, and they accept its answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
+async fn official_clients_connect_while_a_server_answers_404() {
+    for on_main_path in [false, true] {
+        let slice = failures::discovery_slice(&random_hex(), on_main_path).await;
+        let token = slice.token("dave", "support");
+        slice
+            .docs
+            .fail(Some(Failure::Refuses(StatusCode::NOT_FOUND)));
+        // The automatic client falls back to `initialize`, which no server here accepts.
+        for (kind, failure) in [
+            ("automatic", "Error POSTing to endpoint"),
+            ("pinned", "Version negotiation failed"),
+        ] {
+            for (path, connects) in [(GATEWAY_MCP_PATH, on_main_path), ("/mcp/current", true)] {
+                let seen = run_client_at(&slice, path, &token, kind, false).await;
+                if !connects {
+                    let error = seen.expect_err("no version in common");
+                    assert!(error.contains(failure), "{kind} {path}: {error}");
+                    continue;
+                }
+                let seen = seen.unwrap_or_else(|error| panic!("{kind} {path}: {error}"));
+                assert_eq!(seen["version"], STATELESS_VERSION, "{kind} {path}");
+                assert_eq!(seen["tools"], json!(["tickets_close", "tickets_read"]));
+                assert_eq!(
+                    seen["read"],
+                    json!({"text": slice.tickets.result_text("read"), "refused": false})
+                );
+                assert_eq!(seen["search"]["refused"], true, "{kind} {path}");
+                assert!(
+                    seen["search"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("The MCP server \"docs\" ")),
+                    "{kind} {path}: {seen}"
+                );
+            }
+        }
+    }
 }
 
 /// The README's gateway and routes for the docs server, which listens on `port`, put into

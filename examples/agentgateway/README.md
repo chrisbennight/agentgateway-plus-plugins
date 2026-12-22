@@ -189,7 +189,7 @@ Among the older versions, the client uses the oldest that any of the servers ans
 
 A server that treats an empty `_meta` object as a sign of 2026-07-28, as the protocol's own reference server does, refuses older clients, because agentgateway adds one to every request. Servers built with the official Python and TypeScript libraries do not.
 
-Where a client sees only some servers, nothing tells the person using it that others are missing. To serve everyone, give [the servers that support only 2026-07-28 a path of their own](#servers-that-support-only-2026-07-28). agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28".
+Where a client sees only some servers, nothing tells the person using it that others are missing. To serve everyone, give [the servers that support only 2026-07-28 a path of their own](#servers-that-support-only-2026-07-28). agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28". While a server answers 404, it cannot connect there either, unless [the gateway answers discovery itself](#a-server-that-answers-404).
 
 Servers built with the current official Python and TypeScript libraries support both. Servers that hand out session IDs work: agentgateway opens a session with the server for each request and never passes the ID to the client. A server that keeps something in a session between requests, such as a login or an open document, does not keep it here. The older HTTP+SSE transport is not supported.
 
@@ -220,8 +220,8 @@ The other servers keep working, and the failed one is back on the first request 
 - **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
 - **A shorter list looks like a complete one.** Clients do not show that tools are missing. The list names the missing servers that its caller may use in `_meta`, under `io.github.chrisbennight.agentgateway-plus/missingServers`, for clients and scripts that look for it.
 - **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400, 404 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead, with a hint that the arguments may be wrong.
-- **When no server answers, connecting fails** with an error, not with a request to sign in.
-- **A server that answers 404 to everything** looks like one that does not know the newest version, so clients that can fall back use an older version until it recovers.
+- **When no server answers, connecting fails** with an error, not with a request to sign in. Where [the gateway answers discovery itself](#a-server-that-answers-404), connecting works and the tool list fails with the error.
+- **A server that answers 404 to everything** looks like one that does not know 2026-07-28. That can [stop clients from connecting](#a-server-that-answers-404).
 - **A caller who may not use a failed server** is not told about it. The exception is a client of an older version that calls a tool there by name: it learns that the server is failing, because agentgateway greets the server before the check. It already sent the server's name, except on a route with one server, where tool names have no prefix and the error tells it the name.
 - **Nothing gets past the checks.** While the companion, the policy service or the database with the audit log cannot answer, every list and call is refused, whatever the servers do. The setting that leaves out a server is the backend's `failureMode`. The one that refuses is the processor's.
 
@@ -232,6 +232,28 @@ Three limits in `mcp.yaml` decide the waiting times. The routes for API keys tak
 - `requestTimeout: 600s` on `tool-calls` is how long a tool may run before it begins its answer. After that, only the client's own limit applies. The gateway cannot tell a tool that is still working from one that hangs.
 
 A `requestTimeout` under one target's `policies.http` replaces the first and the third for that server, because the routes share their targets.
+
+### A server that answers 404
+
+A reverse proxy often answers 404 for an app that is stopped. When one server answers `server/discover`, the first request of a 2026-07-28 client, with 400, 404 or 405, agentgateway tells the client that the whole path does not know that version. It does not say which server it was, and has no setting to change this. Until that server recovers:
+
+- Clients that can fall back use an older version, and lose the servers that support only 2026-07-28.
+- Clients that use only 2026-07-28 cannot connect. Those that are connected already keep the other servers.
+
+To prevent this, the gateway can answer `server/discover` itself. It always does on `/mcp/current`, the path for [servers that support only 2026-07-28](#servers-that-support-only-2026-07-28). For `/mcp`, add the path to the list in the `directResponse` entry of `mcp.yaml`:
+
+```yaml
+          request.path in ['/mcp', '/mcp/current']
+```
+
+Do this if every server on `/mcp` supports 2026-07-28. Take it out again as soon as one supports only older versions, because clients of 2026-07-28 would no longer fall back, and would not see that server's tools. With such a server on `/mcp`, clients use an older version all the time, so a server that answers 404 takes nothing more from them. That is why `/mcp` is not in the list from the start.
+
+Where the gateway answers itself:
+
+- **Sign-in is needed as before.** The answer is the same for every caller. It names version 2026-07-28 and says that there are tools.
+- **The companion is not asked, and writes no audit record for `server/discover`.** A blocked caller can connect, but learns nothing about servers or tools. Each list and call is checked as before, so theirs are refused and recorded.
+- **Connecting works while every server, or the companion, is down.** It does not wait for a server that hangs either. The tool list then fails or waits as described above.
+- **Clients do not get the `instructions` that servers send** with their own answers.
 
 ### A server that goes silent
 

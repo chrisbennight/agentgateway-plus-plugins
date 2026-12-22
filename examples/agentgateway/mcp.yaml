@@ -80,6 +80,20 @@ routes:
         status: 400
         headers: *json
         bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'The request needs an id'}})"
+      # The paths where every server supports 2026-07-28. The gateway answers `server/discover` for
+      # them itself. Elsewhere one server that answers it with 404, as a proxy does for a stopped
+      # app, makes agentgateway tell clients that the whole path does not know 2026-07-28. Add
+      # '/mcp' if all its servers support 2026-07-28. Leave it out as soon as one supports only
+      # older versions, or clients of 2026-07-28 no longer see that server's tools.
+      - condition: |-
+          request.method == 'POST' && json(request.body).method == 'server/discover' &&
+          request.path in ['/mcp/current']
+        status: 200
+        headers: *json
+        bodyExpression: |-
+          toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {
+            'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {}}, 'ttlMs': 0, 'cacheScope': 'private'}})
       # Protocol 2026-07-28 has no ping.
       - condition: |-
           request.method == 'POST' && json(request.body).method == 'ping' &&

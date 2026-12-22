@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use behaviour_tests::mcp_server::{EXPLANATION, Failure};
 use companion::mcp::MISSING_SERVERS;
 
-use super::generations::{OLDER_VERSIONS, client, connect, with_support_key};
+use super::generations::{
+    OLDER_VERSIONS, client, connect, docs_without_a_credential, routes_from_readme,
+    with_support_key,
+};
 use super::*;
 use crate::mcp_client::{Answer, GATEWAY_MCP_PATH};
 
@@ -90,8 +93,8 @@ pub(super) fn assert_names(server: &str, answer: &Answer, version: &str, case: &
 async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str, case: &str) {
     let mut dave = client(slice, Some(token), version);
     if (version, case) == (STATELESS_VERSION, "404") {
-        // A server that speaks only older versions may answer 404 as well, so a client that can
-        // fall back does.
+        // To the gateway this looks like a server that speaks only older versions, so a client
+        // that can fall back does. `discovery_slice` shows the setup that prevents it.
         let answer = dave.request("server/discover", json!({})).await;
         assert_eq!(answer.error()["code"], -32601);
     } else {
@@ -638,12 +641,208 @@ async fn callers_with_a_key_are_told_about_a_failed_server_too() {
     assert_eq!(slow.tool_text(), slice.tickets.result_text("read"));
 }
 
+/// The two paths of `discovery_slice`.
+const PATHS: [&str; 2] = [GATEWAY_MCP_PATH, "/mcp/current"];
+
+/// Two servers that speak only the newest version, on the main path and on the README's second
+/// path, for callers with a token or with `key`. On the second path the gateway answers
+/// `server/discover` itself, and with `on_main_path` it does so on the main one too, as the
+/// README describes.
+pub(super) async fn discovery_slice(key: &str, on_main_path: bool) -> Slice {
+    let mut setup = with_support_key(key);
+    if on_main_path {
+        setup.gateway.push((
+            "request.path in ['/mcp/current']",
+            "request.path in ['/mcp', '/mcp/current']".to_owned(),
+        ));
+    }
+    let transports = (Transport::Stateless, Transport::Stateless);
+    let slice = Slice::start_set_up(transports, setup, |config| {
+        let routes = routes_from_readme();
+        let (before, rest) = routes.split_once("      - name: notes\n").expect("notes");
+        let (_, after) = rest
+            .split_once("- name: current-tool-calls\n")
+            .expect("the calls");
+        format!(
+            "{}{before}      - *docs\n      - *tickets\n- name: current-tool-calls\n{after}",
+            docs_without_a_credential(config)
+        )
+    })
+    .await;
+    let token = slice.token("dave", "support");
+    slice
+        .list_and_approve(&mut client(&slice, Some(&token), STATELESS_VERSION))
+        .await;
+    slice
+}
+
+/// A 2026-07-28 client at `path` with a token or an API key.
+fn client_at<'a>(
+    slice: &'a Slice,
+    path: &str,
+    token: Option<&str>,
+    key: Option<&str>,
+) -> McpClient<'a> {
+    let url = slice.gateway.url(path);
+    let mut client = McpClient::at(slice.gateway.client().clone(), url, token).newest();
+    client.api_key = key.map(str::to_owned);
+    client
+}
+
+/// What the gateway answers to `server/discover` itself: only what it serves.
+fn own_discovery_answer() -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": [STATELESS_VERSION],
+        "capabilities": {"tools": {}},
+        "ttlMs": 0,
+        "cacheScope": "private",
+    })
+}
+
+/// A proxy answers 404 for a stopped app. agentgateway takes that for a server that does not know
+/// the newest version, and then no client can connect to servers that speak only that. Where the
+/// gateway answers discovery itself, clients connect and use the other server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_answers_404_does_not_stop_clients_where_the_gateway_answers_discovery() {
+    let key = random_hex();
+    for on_main_path in [false, true] {
+        let slice = discovery_slice(&key, on_main_path).await;
+        let token = slice.token("dave", "support");
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
+            StatusCode::METHOD_NOT_ALLOWED,
+        ] {
+            slice.docs.fail(Some(Failure::Refuses(status)));
+            for (token, key) in [(Some(&*token), None), (None, Some(&*key))] {
+                for path in PATHS {
+                    let case = format!("{status} at {path}, with a key: {}", key.is_some());
+                    let mut caller = client_at(&slice, path, token, key);
+                    let connected = connect(&mut caller, STATELESS_VERSION).await;
+                    if path == GATEWAY_MCP_PATH && !on_main_path {
+                        assert_eq!(connected.error()["code"], -32601, "{case}");
+                        // Falling back does not help, because no server speaks an older version.
+                        let mut older = client(&slice, token, OLDER_VERSIONS[0]);
+                        older.api_key = key.map(str::to_owned);
+                        let refused = older.initialize().await;
+                        assert!(!refused.status.is_success(), "{case}: {}", refused.body);
+                        continue;
+                    }
+                    assert_eq!(connected.result(), &own_discovery_answer(), "{case}");
+                    let list = caller.list_tools().await;
+                    assert_eq!(list.tool_names(), TICKETS_TOOLS, "{case}");
+                    assert_eq!(missing(&list), json!(["docs"]), "{case}");
+                    assert_eq!(
+                        read(&mut caller).await.tool_text(),
+                        slice.tickets.result_text("read"),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The gateway's own answer to discovery comes after the sign-in and before the companion. So it
+/// tells a blocked caller nothing that others do not get, and their lists and calls are still
+/// refused and recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateways_discovery_answer_needs_a_sign_in_and_tells_everyone_the_same() {
+    let key = random_hex();
+    let slice = discovery_slice(&key, true).await;
+    let mut claims = slice.issuer.standard_claims("dave");
+    claims["aud"] = json!(RESOURCE);
+    claims["team"] = json!("support");
+    claims["exp"] = json!(claims["iat"].as_i64().expect("a time") - 3600);
+    let expired = slice
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("token");
+    let dave = format!("{}#dave", slice.issuer.issuer());
+    slice.set_blocked(Records::Users, &dave, true).await;
+    let token = slice.token("dave", "support");
+    let wrong_key = random_hex();
+    let at_servers = || (slice.docs.requests().len(), slice.tickets.requests().len());
+    let before = at_servers();
+    for path in PATHS {
+        for token in [None, Some(&*expired)] {
+            let answer =
+                connect(&mut client_at(&slice, path, token, None), STATELESS_VERSION).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert!(
+                answer
+                    .header("www-authenticate")
+                    .is_some_and(|value| value.contains("resource_metadata=")),
+                "{path}"
+            );
+        }
+        let mut wrong = client_at(&slice, path, None, Some(&wrong_key));
+        let answer = connect(&mut wrong, STATELESS_VERSION).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
+
+        let recorded = slice.audit().await.len();
+        for (token, key) in [(Some(&*token), None), (None, Some(&*key))] {
+            let mut caller = client_at(&slice, path, token, key);
+            let answer = connect(&mut caller, STATELESS_VERSION).await;
+            assert_eq!(answer.result(), &own_discovery_answer(), "{path}");
+        }
+        assert_eq!(slice.audit().await.len(), recorded, "{path}");
+        let mut blocked = client_at(&slice, path, Some(&token), None);
+        blocked.list_tools().await.error();
+        let refused = read(&mut blocked).await;
+        assert_eq!(refused.result()["isError"], true, "{path}");
+        let records = slice.audit().await;
+        let refusals: Vec<_> = records[recorded..]
+            .iter()
+            .map(|row| (row.user.as_deref(), row.action.as_deref(), row.allowed))
+            .collect();
+        assert_eq!(
+            refusals,
+            [
+                (Some(&*dave), Some("tools/list"), false),
+                (Some(&*dave), Some("tools/call"), false),
+            ],
+            "{path}"
+        );
+    }
+    assert_eq!(at_servers(), before, "no request reached a server");
+}
+
+/// A client can connect while every server is down when the gateway answers discovery itself. The
+/// list must then fail, because an empty one would say that there are no tools.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_fails_when_every_server_is_down() {
+    let key = random_hex();
+    let mut slice = discovery_slice(&key, true).await;
+    let token = slice.token("dave", "support");
+    for case in ["404", "stopped"] {
+        if case == "stopped" {
+            slice.docs.stop().await;
+            slice.tickets.stop().await;
+        } else {
+            let not_found = Failure::Refuses(StatusCode::NOT_FOUND);
+            slice.docs.fail(Some(not_found));
+            slice.tickets.fail(Some(not_found));
+        }
+        for path in PATHS {
+            for (token, key) in [(Some(&*token), None), (None, Some(&*key))] {
+                let mut caller = client_at(&slice, path, token, key);
+                connect(&mut caller, STATELESS_VERSION).await.result();
+                let list = caller.list_tools().await;
+                assert!(!list.status.is_success(), "{case} {path}: {}", list.body);
+                assert!(list.header("www-authenticate").is_none(), "{case} {path}");
+            }
+        }
+    }
+}
+
 /// The example's four routes, and the four the README adds for a second path, each have the same
 /// rules, checks and limits as the others of their kind.
 #[test]
 fn the_routes_stay_in_step() {
     let example = include_str!("../../../../../examples/agentgateway/mcp.yaml");
-    let text = format!("{example}{}", super::generations::routes_from_readme());
+    let text = format!("{example}{}", routes_from_readme());
     let config = yaml_rust2::YamlLoader::load_from_str(&text).expect("YAML");
     let routes = config[0]["routes"].as_vec().expect("routes");
     let named = |name: &str| {
