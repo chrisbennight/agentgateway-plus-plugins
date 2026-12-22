@@ -667,9 +667,9 @@ pub enum Policy {
     Cedar(CedarSettings),
 }
 
-/// The longest time limit for one question to the policy service, in milliseconds. agentgateway
-/// allows 300 ms per check inside the shared 600 ms deadline, and the budget and the audit record still need time after the
-/// policy answers.
+/// The longest time limit for one question to the policy service, in milliseconds. It is
+/// well inside the time agentgateway allows a check, because the budget and the audit record
+/// still need time after the policy answers.
 pub const MAX_POLICY_TIMEOUT_MS: u64 = 250;
 
 /// Where the Cedar policy service is, and how long to wait for it.

@@ -62,15 +62,23 @@ type Splitting<'a> = Pin<Box<dyn Future<Output = Outcomes> + Send + 'a>>;
 /// refuses the waiting checks rather than letting them pile up past the gateway's timeout.
 pub const STATEMENT_TIMEOUT_MILLISECONDS: u32 = 3_000;
 
+/// How long the audit writers wait for a free connection. Model lists are recorded on the same
+/// connections, so while writes are slow, all of them can be in use for a moment. A check's record is
+/// queued before this wait, so it is written even when the gateway stops waiting. The wait is
+/// shorter than the 2 seconds the example gateway gives a model check, so that after one such wait
+/// the caller still gets the service's 503.
+const WAIT_FOR_CONNECTION: Duration = Duration::from_secs(1);
+
 /// Opens the pool the audit writers use: `writers` writers, each of which may run two statements
 /// at once while it splits a batch, with [`STATEMENT_TIMEOUT_MILLISECONDS`] on every statement.
 pub fn writer_pool(config: tokio_postgres::Config, writers: usize) -> Result<Pool, Error> {
-    crate::db::pool_with_settings(
+    crate::db::pool_that_waits(
         config,
         writers.max(1) * 2,
         &[&format!(
             "statement_timeout={STATEMENT_TIMEOUT_MILLISECONDS}"
         )],
+        WAIT_FOR_CONNECTION,
     )
 }
 

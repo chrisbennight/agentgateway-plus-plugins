@@ -532,7 +532,7 @@ fn gateway_config(issuer: &TokenIssuer, checks_port: u16, server: &ModelServer) 
                         TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
                     },
                 }},
-                "policies": {"http": {"requestTimeout": "300ms"}},
+                "policies": {"http": {"requestTimeout": "2s"}},
             },
         }},
         "routes": [{
