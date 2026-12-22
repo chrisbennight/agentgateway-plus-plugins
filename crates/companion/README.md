@@ -619,11 +619,12 @@ A program can rely on the codes. These are all of them, with their texts:
 | `invalid_argument` | Argument "id" must be a string. Correct it and call the tool again. | A policy that names the tool cannot compare the argument, because it has another type. |
 | `invalid_argument` | Argument "id" is missing. Add it and call the tool again. | A `permit` that names the tool needs the argument. |
 | `not_permitted` | Policy does not permit this call. Do not repeat it unchanged. If you need it, ask an administrator. | The caller is shown the tool, and the policy refuses this call of it. |
-| `awaiting_review` | This tool is not approved yet, or it does not exist. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
+| `awaiting_review` | This tool is not approved yet. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
 | `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
 | `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
 | `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway accepted the credential and the companion does not, for example because of the token's type. |
-| `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer, or a tool list is over a [limit](#limits-for-mcp). |
+| `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer. |
+| `list_too_large` | The tool list is over a limit of the gateway. Do not retry; ask an administrator. | The list has more tools than [`mcp.max_tools_per_list`](#limits-for-mcp). |
 | `invalid_request` | Says what is wrong with the request. | For example, the arguments are not a JSON object, or the request has a session ID. The example gateway answers these itself, so clients rarely see this code. |
 | `not_supported` | This gateway serves tools only. Do not retry. | A method that no policy can permit. As above, clients rarely see this code. |
 
@@ -644,7 +645,7 @@ The defaults allow many servers with thousands of tools behind one address, and 
 | `frontendPolicies.http.maxBufferSize` of agentgateway | 16 MiB in [mcp.yaml](../../examples/agentgateway/mcp.yaml) | One request, one tool result, or the list of one server | The gateway holds each such message in memory. |
 | `mcp.max_message_bytes` | 17 MiB | One call, or one list of all servers together, as the gateway sends it here | At least 1 MiB more than `maxBufferSize`, for the metadata sent with it. Raise it further if the lists of all servers together are larger. |
 | `--max-request-bytes` of the [policy service](../cedar-pdp/README.md) | 17 MiB | The question about one call, with its arguments | As `mcp.max_message_bytes` |
-| `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list | |
+| `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list. Over it, callers are told `list_too_large`. | |
 | `policy.tool_call_timeout_ms` | 1.5 s | The policy's answer about one call, including a second attempt if a copy of the service stops | Below `requestTimeout` of the processor for `tools/call` |
 | `policy.tool_list_timeout_ms` | 5 s | All answers about one list together, asked in batches of 1,000 tools, including second attempts | Below `requestTimeout` of the processor for `tools/list` |
 | `requestTimeout` of each `mcpGuardrails` processor | 2 s for calls, 10 s for lists | The whole check: sending the message to the companion, the policy, the review and the audit record. The tool's own work is not included. | |

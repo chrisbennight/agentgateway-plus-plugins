@@ -75,7 +75,7 @@ A failed server is left out of tool lists, and people see only that its tools ar
 - **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
 - **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
 
-The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail, and the third when agentgateway cannot read a server's list:
+The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail, and the third when nobody got a list although the servers answered:
 
 ```yaml
 groups:
@@ -112,7 +112,13 @@ Keep the two times in `McpServerMissing` equal, or it can alert for a server tha
 
 The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If lists failed at some time and Prometheus later missed ten minutes of samples, this half can fire for up to ten minutes after the gap although lists work.
 
-`McpToolListsFail` means that no server answered, or that one server started its answer and then went silent, which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent). A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
+`McpToolListsFail` has three causes:
+
+- **The companion refused the list before the servers were asked.** Its log says why: `could not write the audit record of an MCP check` or `an MCP check step failed` when the database or the audit log fails. Without such a line, the caller is blocked or their token is not valid for MCP, which concerns only them; the audit log has the refusal. If the companion itself is down, it logs nothing.
+- **No server answered.**
+- **One server started its answer and then went silent,** which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent).
+
+A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
 
 1. List the tools with any client. The list waits 20 seconds before it fails.
 2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example):
@@ -129,7 +135,7 @@ The second half of `McpToolListsFail` is for the first failed list after agentga
 
 Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent). It is then left out like any other failed server, and the first alert names it.
 
-`McpToolListsUnreadable` usually means that one server lists a [tool that breaks the protocol](../examples/agentgateway/README.md#when-a-server-fails), which fails the list for everyone. agentgateway's log then says ``upstream returned a result incompatible with `tools/list` ``, without the server's name. `McpToolListsFail` does not see this, because agentgateway counts it as a protocol error. The alert starts about ten minutes after the last list that worked. It can also mean that every list in that time was refused, for example because only a blocked person asked. The log line tells the two apart.
+`McpToolListsUnreadable` usually means that one server lists a [tool that breaks the protocol](../examples/agentgateway/README.md#when-a-server-fails), which fails the list for everyone. agentgateway's log then says ``upstream returned a result incompatible with `tools/list` ``, without the server's name. Without that line, the companion refused every list after the servers had answered, and its log says `an MCP tool list could not be filtered` with the reason: the policy service does not answer, or the list is over [`mcp.max_tools_per_list`](../crates/companion/README.md#limits-for-mcp). `McpToolListsFail` does not see any of this, because agentgateway counts it as a protocol error. The alert starts about ten minutes after the last list that worked.
 
 ## Applying gateway changes
 

@@ -206,10 +206,16 @@ enum Decided {
 struct Failure {
     stage: Stage,
     error: Error,
+    /// What the caller is told.
+    cause: Cause,
 }
 
 fn failed(stage: Stage) -> impl FnOnce(Error) -> Failure {
-    move |error| Failure { stage, error }
+    move |error| Failure {
+        stage,
+        error,
+        cause: Cause::TemporarilyUnavailable,
+    }
 }
 
 impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
@@ -440,14 +446,16 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             ));
         }
         if tools.len() > self.max_tools_per_list {
-            return Err(failed(Stage::Request)(
-                format!(
+            return Err(Failure {
+                stage: Stage::Request,
+                error: format!(
                     "the tool list holds {} tools, more than mcp.max_tools_per_list allows ({})",
                     tools.len(),
                     self.max_tools_per_list
                 )
                 .into(),
-            ));
+                cause: Cause::ListTooLarge,
+            });
         }
         let asked: Vec<(String, String)> = names
             .iter()
@@ -666,7 +674,11 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
         let (mut decided, mut outcome) = match decided {
             Ok(Decided::Pass) => (Decided::Pass, CheckOutcome::Allowed),
             Ok(refused) => (refused, CheckOutcome::Refused),
-            Err(Failure { stage, error }) => {
+            Err(Failure {
+                stage,
+                error,
+                cause,
+            }) => {
                 self.metrics.count_stage_error(stage);
                 tracing::warn!(
                     stage = stage.name(),
@@ -674,10 +686,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                     "an MCP check step failed; refusing"
                 );
                 record.reason = format!("the {} stage failed", stage.name());
-                (
-                    Decided::Refuse(Cause::TemporarilyUnavailable),
-                    CheckOutcome::Failed,
-                )
+                (Decided::Refuse(cause), CheckOutcome::Failed)
             }
         };
         (record.allowed, record.status) = match &decided {
@@ -731,7 +740,11 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                     )?)),
                 })
             }
-            Err(Failure { stage, error }) => {
+            Err(Failure {
+                stage,
+                error,
+                cause,
+            }) => {
                 self.metrics.count_stage_error(stage);
                 self.metrics.count_check(
                     Point::Mcp,
@@ -753,9 +766,12 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                 {
                     record.name_caller(&caller);
                 }
-                let cause = Cause::TemporarilyUnavailable;
                 record.status = cause.status();
-                record.reason = format!("the {} stage failed", stage.name());
+                record.reason = if cause == Cause::ListTooLarge {
+                    "the tool list has more tools than mcp.max_tools_per_list allows".to_owned()
+                } else {
+                    format!("the {} stage failed", stage.name())
+                };
                 if stage == Stage::Audit {
                     request_id = None;
                 } else if let Err(error) = self.audit.record(record).await {
@@ -1552,7 +1568,19 @@ mod tests {
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
         names.push("files_read");
         let healthy = self::world(|_| {});
-        unavailable(&healthy, list(&["files", "docs"], &names)).await;
+        let answer = hook(&healthy)
+            .check_response(list(&["files", "docs"], &names))
+            .await;
+        let (code, id) = refused(answer.expect("answered").result.as_ref());
+        assert_eq!(code, "list_too_large");
+        {
+            let records = healthy.records.lock().unwrap();
+            assert_eq!(records[0].request_id, id);
+            assert_eq!(
+                records[0].reason,
+                "the tool list has more tools than mcp.max_tools_per_list allows"
+            );
+        }
         assert_eq!(*healthy.observed.lock().unwrap(), 1);
         assert_eq!(
             healthy.records.lock().unwrap().len(),

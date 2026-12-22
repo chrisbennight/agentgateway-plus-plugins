@@ -38,6 +38,8 @@ pub enum Cause {
     CredentialNotValid,
     /// A check could not be made, so nothing was decided.
     TemporarilyUnavailable,
+    /// The tool list has more tools than the settings allow, which only an administrator can change.
+    ListTooLarge,
     /// The request itself is malformed; the text says how.
     InvalidRequest(&'static str),
     /// A method that no policy can permit.
@@ -66,6 +68,7 @@ impl Cause {
             Self::CallerBlocked => "caller_blocked",
             Self::CredentialNotValid => "credential_not_valid",
             Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::ListTooLarge => "list_too_large",
             Self::InvalidRequest(_) => "invalid_request",
             Self::NotSupported => "not_supported",
         }
@@ -75,7 +78,7 @@ impl Cause {
     pub fn status(&self) -> i16 {
         match self {
             Self::CredentialNotValid => 401,
-            Self::TemporarilyUnavailable => 503,
+            Self::TemporarilyUnavailable | Self::ListTooLarge => 503,
             _ => 403,
         }
     }
@@ -97,8 +100,8 @@ impl Cause {
                  an administrator."
             }
             Self::AwaitingReview => {
-                "This tool is not approved yet, or it does not exist. An administrator has to \
-                 approve it before you can use it. Do not retry until then."
+                "This tool is not approved yet. An administrator has to approve it before you can \
+                 use it. Do not retry until then."
             }
             Self::RejectedInReview => {
                 "An administrator rejected this tool. Do not retry; use another tool or ask an \
@@ -119,6 +122,9 @@ impl Cause {
             Self::TemporarilyUnavailable => {
                 "The gateway could not check this request. Wait a few seconds and try again; if it \
                  keeps failing, ask an administrator."
+            }
+            Self::ListTooLarge => {
+                "The tool list is over a limit of the gateway. Do not retry; ask an administrator."
             }
             Self::InvalidRequest(how) => how,
             Self::NotSupported => "This gateway serves tools only. Do not retry.",
@@ -206,6 +212,7 @@ mod tests {
                 "temporarily_unavailable",
                 "try again",
             ),
+            (Cause::ListTooLarge, "list_too_large", "ask an admin"),
             (
                 Cause::InvalidRequest("Name one tool."),
                 "invalid_request",
@@ -255,6 +262,7 @@ mod tests {
             Cause::CallerBlocked,
             Cause::CredentialNotValid,
             Cause::TemporarilyUnavailable,
+            Cause::ListTooLarge,
             Cause::InvalidRequest("Says what is wrong with the request."),
             Cause::NotSupported,
         ] {

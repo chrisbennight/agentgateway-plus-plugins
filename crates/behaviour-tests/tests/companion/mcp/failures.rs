@@ -608,7 +608,46 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
             // The other checks record or decide a list once the servers have answered.
             assert_eq!(reached().1, before.1);
         }
+        // The alerts go by these outcomes. Only the policy service is asked after the servers.
+        let expected = if broken == "policy service" {
+            "protocol_error"
+        } else {
+            "gateway_error"
+        };
+        assert_eq!(failed_lists(&slice).await, [(expected, 2.0)], "{broken}");
     }
+    // A list for a caller who may not use the gateway counts like one that could not be checked.
+    let slice = listed_slice().await;
+    let token = slice.token("dave", "support");
+    let dave = format!("{}#dave", slice.issuer.issuer());
+    slice.set_blocked(Records::Users, &dave, true).await;
+    let list = client(&slice, Some(&token), STATELESS_VERSION)
+        .list_tools()
+        .await;
+    assert_eq!(list.error()["data"]["code"], "caller_blocked");
+    assert_eq!(failed_lists(&slice).await, [("gateway_error", 1.0)]);
+}
+
+/// How many tool lists agentgateway counts as failed, by the outcomes that the alerts go by.
+async fn failed_lists(slice: &Slice) -> Vec<(&'static str, f64)> {
+    let metrics = gateway_metrics(slice).await;
+    let count = |outcome: &str| -> f64 {
+        metrics
+            .lines()
+            .filter(|line| {
+                line.starts_with("agentgateway_mcp_requests_total{")
+                    && line.contains("method=\"tools/list\"")
+                    && line.contains(&format!("outcome=\"{outcome}\""))
+            })
+            .filter_map(|line| line.rsplit(' ').next())
+            .map(|value| value.parse::<f64>().expect("a number"))
+            .sum()
+    };
+    ["gateway_error", "protocol_error"]
+        .map(|outcome| (outcome, count(outcome)))
+        .into_iter()
+        .filter(|(_, count)| *count > 0.0)
+        .collect()
 }
 
 /// A tool may run longer than agentgateway's own limit of 10 seconds, although it sends nothing
