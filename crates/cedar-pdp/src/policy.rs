@@ -288,6 +288,25 @@ impl PolicyStore {
                 unknown_arguments.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
+        let mut alternatives = Vec::new();
+        for policy in policies.policies() {
+            if policy.effect() == Effect::Forbid
+                && policy
+                    .to_json()
+                    .is_ok_and(|policy| tools::may_miss_an_alternative(&policy["conditions"]))
+            {
+                alternatives.push(policy.id().to_string());
+            }
+        }
+        if !alternatives.is_empty() {
+            alternatives.sort();
+            warnings.push(format!(
+                "policies forbid by one argument or another (`||`) without testing for them with \
+                 `has`, and do not apply to a call without the first one, whatever the other says; \
+                 write one policy for each argument: {}",
+                alternatives.join(", ")
+            ));
+        }
         for warning in result.validation_warnings() {
             let id = warning.policy_id();
             // The schema need not say that a tool takes the argument a policy tests for with `has`,
@@ -374,9 +393,10 @@ impl PolicyStore {
         // so it refuses the request, with two exceptions that keep a policy about one tool's
         // argument from stopping other tools:
         // - The call lacks the argument the forbid reads: the forbid is not about this call.
-        // - The argument has another type than the forbid expects, and the forbid is about a whole
-        //   server: its author cannot have known every tool that uses the name for something else.
-        //   The answer says that it was skipped.
+        // - The argument has another type than the forbid expects, or is a text that is no address,
+        //   decimal or time where the forbid reads one, and the forbid is about a whole server: its
+        //   author cannot have known every tool that uses the name for something else. The answer
+        //   says that it was skipped.
         let mut failed = BTreeMap::new();
         let mut skipped = BTreeSet::new();
         for cedar_policy::AuthorizationError::PolicyEvaluationError(error) in diagnostics.errors() {
@@ -389,7 +409,10 @@ impl PolicyStore {
                 .is_none_or(|policy| !matches!(policy.action_constraint(), ActionConstraint::Any));
             match error.inner() {
                 EvaluationError::RecordAttrDoesNotExist(_) if tool => {}
-                EvaluationError::TypeError(_) if tool && !names_the_tool => {
+                EvaluationError::TypeError(_)
+                | EvaluationError::FailedExtensionFunctionExecution(_)
+                    if tool && !names_the_tool =>
+                {
                     skipped.insert(id.to_string());
                 }
                 // A type error names only types. The text of other errors can repeat a value.
@@ -1411,6 +1434,123 @@ mod tests {
         );
         assert!(tools.callable("pay", json!({"a": 1, "b": 1})));
         assert!(tools.callable("status", json!({})));
+    }
+
+    /// A policy is decided as a whole, so an argument that is missing or has another type takes the
+    /// other side of its `||` with it.
+    #[test]
+    fn a_forbid_on_one_argument_or_another_needs_a_policy_for_each() {
+        let secret = |name: &str| {
+            format!(r#"context.input has {name} && context.input.{name} like "*secret*""#)
+        };
+        let forbid = |id: &str, condition: &str| {
+            format!(
+                r#"@id("{id}") forbid (principal, action, resource == McpServer::"files")
+                when {{ {condition} }};"#
+            )
+        };
+        let bare = r#"context.input.path like "*secret*" || context.input.file like "*secret*""#;
+        let tested = format!("{} || {}", secret("path"), secret("file"));
+        let separate = [
+            forbid("path", r#"context.input.path like "*secret*""#),
+            forbid("file", r#"context.input.file like "*secret*""#),
+        ];
+        // The policies, then whether they refuse a secret `file`: without a `path`, and with a
+        // `path` of another type.
+        for (policies, refused) in [
+            (forbid("bare", bare), [false, false]),
+            (forbid("tested", &tested), [true, false]),
+            (separate.concat(), [true, true]),
+        ] {
+            let tools = Undeclared::new(&format!("{PERMIT_FILES}{policies}"));
+            let actual = [
+                json!({"file": "secret"}),
+                json!({"path": 7, "file": "secret"}),
+            ]
+            .map(|arguments| !tools.callable("read", arguments));
+            assert_eq!(actual, refused, "{policies}");
+            assert!(!tools.callable("read", json!({"path": "secret"})));
+            assert!(tools.callable("read", json!({"path": "/a", "file": "/b"})));
+            assert!(tools.callable("status", json!({})));
+
+            let warned = tools
+                .0
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("(`||`)") && warning.ends_with(": bare"));
+            assert_eq!(warned, policies.contains("bare"), "{policies}");
+        }
+        // Both arguments are needed, or both sides read the same one: nothing to warn about.
+        for condition in [
+            r#"context.input.path like "/a*" && context.input.mode == "w""#,
+            r#"context.input.path like "/a*" || context.input.path like "/b*""#,
+            r#"principal in Team::"eng" || context.input.path like "/a*""#,
+        ] {
+            let tools = Undeclared::new(&forbid("fine", condition));
+            assert!(
+                !tools
+                    .0
+                    .warnings()
+                    .iter()
+                    .any(|text| text.contains("(`||`)")),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forbid_on_an_address_reads_a_text_argument_with_ip() {
+        let forbid = |scope: &str, condition: &str| {
+            format!(
+                r#"{PERMIT_FILES} @id("private") forbid (principal, {scope})
+                when {{ {condition}.isInRange(ip("10.0.0.0/8")) }};"#
+            )
+        };
+        let server = r#"action, resource == McpServer::"files""#;
+        let tool = r#"action == Action::"files/get", resource"#;
+        let text = "context.input has host && ip(context.input.host)";
+
+        for scope in [server, tool] {
+            let tools = Undeclared::new(&forbid(scope, text));
+            let private = tools.call("get", json!({"host": "10.1.2.3"}));
+            assert_eq!(reason(&private), "forbidden");
+            assert!(tools.callable("get", json!({"host": "192.0.2.1"})));
+            assert!(tools.callable("get", json!({})));
+            assert!(tools.callable("other", json!({"host": "example.com"})));
+        }
+        // A text that is no address is like another type.
+        let name = json!({"host": "example.com"});
+        let decision = Undeclared::new(&forbid(server, text)).call("get", name.clone());
+        assert!(decision.decision, "{decision:?}");
+        assert_eq!(decision.context["skipped_policies"], json!(["private"]));
+        let decision = Undeclared::new(&forbid(tool, text)).call("get", name);
+        assert_eq!(reason(&decision), "evaluation_error");
+        assert_eq!(
+            decision.context["message"],
+            json!("policy private cannot be decided: it failed to evaluate"),
+            "the argument is not repeated"
+        );
+
+        // Without `has`, or when a tool declares the argument, the validator refuses `ip` on
+        // anything but a fixed text.
+        for (schema, argument) in [
+            (schema_file(), "ip(context.input.host)"),
+            (
+                tool_schema(),
+                "context.input has path && ip(context.input.path)",
+            ),
+        ] {
+            let policy = file("p.cedar", &forbid(server, argument));
+            let error = PolicyStore::from_sources(schema, vec![policy]).expect_err(argument);
+            assert!(error.0.contains("policy private"), "{error}");
+            assert!(error.0.contains("non-literal"), "{error}");
+        }
+
+        // Without `ip`, an undeclared argument is a text and never an address.
+        let decision = Undeclared::new(&forbid(server, "context.input.host"))
+            .call("get", json!({"host": "10.1.2.3"}));
+        assert!(decision.decision);
+        assert_eq!(decision.context["skipped_policies"], json!(["private"]));
     }
 
     #[test]

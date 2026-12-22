@@ -207,6 +207,29 @@ pub fn may_lack_argument(error: &ValidationError) -> bool {
     ) && error.to_string().contains(&format!("attribute `{INPUT}."))
 }
 
+/// Whether `expression`, in Cedar's JSON format, reads one argument or else another (`||`) without
+/// testing for the first with `has`. A call without the first never gets to the second.
+pub fn may_miss_an_alternative(expression: &Value) -> bool {
+    let sides = &expression["||"];
+    let names = |side: &str| {
+        let mut read = ReadArguments::default();
+        read.add(&sides[side]);
+        read.names
+    };
+    let first = names("left");
+    if !first.is_empty()
+        && !names("right").is_subset(&first)
+        && !sides["left"].to_string().contains(r#"{"has":"#)
+    {
+        return true;
+    }
+    match expression {
+        Value::Object(fields) => fields.values().any(may_miss_an_alternative),
+        Value::Array(items) => items.iter().any(may_miss_an_alternative),
+        _ => false,
+    }
+}
+
 fn record<'a>(
     fields: impl IntoIterator<Item = (&'a String, &'a Value)>,
     declared: Option<&Declared>,

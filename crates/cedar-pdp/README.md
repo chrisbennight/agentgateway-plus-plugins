@@ -54,6 +54,8 @@ policy id:
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
 Two more warnings help to find spelling mistakes: one lists the MCP tools that policies name and the
 schema does not declare, the other the policies that read an argument the schema does not declare.
+A third names each `forbid` on one argument or another that a call can avoid by leaving out the first
+(see [Missing arguments and other types](#missing-arguments-and-other-types)).
 
 A policy is identified by its `@id("...")` annotation. A policy without one is named
 `<file name>#<position>`, for example `general.cedar#2`. An id longer than 256 bytes stops
@@ -244,10 +246,42 @@ policy says `context.input.id like "SEC-*"`:
 | `forbid` that names tools in its action (`action == ...` or `action in ...`) | The call is refused with reason `evaluation_error`, and `message` names the policy. |
 | `forbid` with just `action`, about a whole server | It is skipped, because the tools of a server can use one name for different things. The other policies decide, and `skipped_policies` names it, which the companion writes to the audit log. |
 
+A text that is not an address, decimal or time where the policy reads one with `ip`, `decimal`,
+`datetime` or `duration` is treated like another type.
+
 So a caller can avoid a `forbid` about a whole server by sending another type. Name the tool where
 that matters. Two limits of Cedar itself: `==` between two types is false and not an error, so
 `context.input.id == "7"` does not match the number 7, and a sum that is too large makes a `forbid`
 refuse that call, whether it names the tool or not.
+
+**Write one `forbid` for each argument.** A policy applies as a whole or not at all. If one policy says
+`context.input.path like "*secret*" || context.input.file like "*secret*"`, a call with only a secret
+`file` passes, because the policy does not apply without `path`:
+
+```cedar
+forbid (principal, action, resource == McpServer::"files")
+when { context.input.path like "*secret*" };
+
+forbid (principal, action, resource == McpServer::"files")
+when { context.input.file like "*secret*" };
+```
+
+Testing for each argument in a single policy (`context.input has path && ... || context.input has file
+&& ...`) solves this for a missing argument, but not for a `path` of another type.
+
+**Addresses, decimals and times.** An argument that the schema does not declare is a text, so convert it
+after testing for it with `has`:
+
+```cedar
+// No tool of the net server may be given a private address.
+forbid (principal, action, resource == McpServer::"net")
+when { context.input has host && ip(context.input.host).isInRange(ip("10.0.0.0/8")) };
+```
+
+Without `ip(...)` around the argument, the policy never matches, because a text is not an address. Cedar
+allows `ip(...)` on an argument only behind `has`, and only if no tool in the schema declares an argument
+of that name; otherwise the service does not start and names the policy. For a declared argument, see the
+next section.
 
 #### Declaring tools
 
@@ -258,7 +292,8 @@ three ways:
 - tools can be put in a group (`action in Action::"tickets"`). A group holds only the tools declared
   in it, so for all tools of a server use `resource == McpServer::"tickets"` instead;
 - an argument declared as `ipaddr`, `decimal`, `datetime` or `duration` is read as that type if its
-  value allows, for example `context.input.host.isInRange(ip("10.0.0.0/8"))`.
+  value allows, so a policy that names the tool can say
+  `context.input.host.isInRange(ip("10.0.0.0/8"))`.
 
 ```cedarschema
 entity McpServer;
