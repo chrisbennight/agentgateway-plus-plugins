@@ -597,6 +597,10 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
 - **Check first, charge after.** Nothing is reserved and the budget check uses recorded spending: the cost is
   charged when agentgateway's usage report arrives (see [Usage reports](#usage-reports)). A caller can
   therefore go over a limit by the cost of their requests not yet charged when it ran out.
+- **A request can cross into a new period.** Each server check uses the budget period of the moment
+  it runs, and the charge goes to the period in which the request started (its gateway check). A
+  request that is in progress when a period changes can therefore be allowed against the new period
+  and charged to the old one, even if the old period's budget was used up.
 - **Periods start in one time zone.** `budgets.time_zone` (an IANA name, UTC by default) decides
   where hours, days, weeks, and months start, so a daily budget in `Europe/Berlin` resets at
   midnight in Berlin, and the hours of `Asia/Kolkata` start at half past in UTC. On the days the
