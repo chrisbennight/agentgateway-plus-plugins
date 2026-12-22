@@ -426,6 +426,7 @@ pub async fn start_with_indexes(
             policy: pipeline.policy.clone(),
             audit: pipeline.audit.clone(),
             metrics: metrics.clone(),
+            max_tools_per_list: config.mcp.max_tools_per_list,
         };
         let checks_listener = checks_socket.listen(LISTEN_BACKLOG)?;
         let cost_reports_listener = cost_reports_socket.listen(LISTEN_BACKLOG)?;
@@ -433,7 +434,10 @@ pub async fn start_with_indexes(
         tracing::info!(address = %cost_reports, "cost report receiver listening");
         let checks_task = tokio::spawn(
             Server::builder()
-                .add_service(crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook)))
+                .add_service(
+                    crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook))
+                        .max_message_bytes(config.mcp.max_message_bytes),
+                )
                 .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
                 .serve_with_incoming_shutdown(
                     TcpIncoming::from(checks_listener).with_nodelay(Some(true)),

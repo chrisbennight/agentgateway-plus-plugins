@@ -22,6 +22,7 @@ cargo run --release -p cedar-pdp -- \
 | `--schema` | `CEDAR_PDP_SCHEMA` | Cedar schema file, in Cedar schema syntax. Required. |
 | `--policies` | `CEDAR_PDP_POLICIES` | A policy file, or a directory whose entries ending in `.cedar` are all loaded (subdirectories are not searched). Required. |
 | `--pdp-url` | `CEDAR_PDP_URL` | The URL callers use to reach this service, published as the PDP identifier in the metadata document. Scheme, host, and port only: no path, and no user name or password. Required, except with `--check`. AuthZEN expects `https`; `http` is accepted with a warning for private networks. |
+| `--max-request-bytes` | `CEDAR_PDP_MAX_REQUEST_BYTES` | Largest request body accepted, in bytes. Default 17825792 (17 MiB). A question about a tool call carries the call's arguments, so keep this at or above the largest request the gateway passes on (see [Limits for MCP](../companion/README.md#limits-for-mcp)). |
 | `--log-level` | `CEDAR_PDP_LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, or `trace`. |
 | `--check` | | Validate the schema and policies, print the policy version, and exit. Useful in CI for policy repositories. |
 | `--health-check` | | Ask the running service at the listen address for `GET /healthz` and exit 0 only on a 200 answer. The container image uses this as its health check. Needs no schema, policies, or URL. |
@@ -36,7 +37,8 @@ policy id:
   `.cedar` is read, so a broken link or a subdirectory with that name stops startup instead of
   being skipped;
 - a schema or policy that does not parse;
-- a policy that fails Cedar's validator in strict mode against the schema;
+- a policy that fails Cedar's validator in strict mode against the schema. MCP tools and their
+  arguments are the exception: they need no declaration (see [MCP tools](#mcp-tools));
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
   `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
@@ -50,6 +52,8 @@ policy id:
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.
+Two more warnings help to find spelling mistakes: one lists the MCP tools that policies name and the
+schema does not declare, the other the policies that read an argument the schema does not declare.
 
 A policy is identified by its `@id("...")` annotation. A policy without one is named
 `<file name>#<position>`, for example `general.cedar#2`. An id longer than 256 bytes stops
@@ -100,16 +104,18 @@ An `X-Request-ID` request header is copied to the response.
 - A request that is well formed but cannot be turned into a Cedar request (an unknown action, a
   subject that is not a user, a missing model group, a property of the wrong type) is denied with
   reason `unmappable_request`.
-- If any policy fails while being evaluated, the request is denied with reason
+- If a `forbid` fails while being evaluated, the request is denied with reason
   `evaluation_error`, even if another policy permits it. (Cedar on its own skips the failing
-  policy, which could let a request through that a broken `forbid` was meant to stop.)
+  policy, which could let a request through that the `forbid` was meant to stop.) For the arguments
+  of a tool call there are exceptions, see [Missing arguments and other
+  types](#missing-arguments-and-other-types). A `permit` that fails permits nothing.
 - A body that is not JSON or not a JSON object is `400` with a plain-text message. So is a
   `subject`, `action`, `resource`, or `context` that is present but not a JSON object (`null`
   included), and a missing required field (`subject`, `action`, `resource`, `type`, `id`,
   `name`). On the batch endpoint the same rules apply to each `evaluations` entry, and `options`
   and each entry must be objects; an entry that leaves a field out inherits the top-level value.
   The single endpoint ignores fields it does not use. A content type other than
-  `application/json` is `415`. A body over 1 MiB is `413`. None of these is ever an allow.
+  `application/json` is `415`. A body over `--max-request-bytes` is `413`. None of these is ever an allow.
 
 ### Decision context
 
@@ -119,9 +125,10 @@ Every decision's `context` has:
 |---|---|
 | `policy_version` | The version of the loaded policies (see above). |
 | `reason` | `permitted`, `no_permitting_policy`, `forbidden`, `evaluation_error`, or `unmappable_request`. |
-| `policies` | When relevant, the ids of the policies that decided: the permits for `permitted`, the forbids for `forbidden`, the failing policies for `evaluation_error`. At most 32 ids, the first in sorted order, so a decision stays small however many policies matched. |
+| `policies` | When relevant, the ids of the policies that decided: the permits for `permitted`, the forbids for `forbidden`, the `forbid` policies that failed for `evaluation_error`. At most 32 ids, the first in sorted order, so a decision stays small however many policies matched. |
 | `policies_truncated` | `true` when more policies decided than `policies` lists; absent otherwise. |
-| `message` | A short fixed explanation, for `unmappable_request` and `evaluation_error`. It never repeats values from the request, so a decision stays small whatever the request contains. |
+| `skipped_policies` | For a tool call, the ids of `forbid` policies about a whole server that had no say because an argument has another type than they expect; absent when there are none. At most 32. |
+| `message` | A short explanation, for `unmappable_request` and `evaluation_error`. It never repeats values from the request, so a decision stays small whatever the request contains. |
 
 ### Batches
 
@@ -162,17 +169,96 @@ permit (principal in Team::"ml-platform", action == Action::"chat", resource == 
 
 ### MCP tools
 
-A question about an MCP tool call names the MCP server as the resource and the tool as the
-action, following Cedar's own MCP schema generator
+A new MCP server needs one policy, which says who may use it. It covers every tool of the server,
+also those it adds later:
+
+```cedar
+permit (principal in Team::"support", action, resource == McpServer::"tickets");
+```
+
+Rules about one tool name it as `<server>/<tool>`, and rules about a call read its arguments:
+
+```cedar
+// Nobody may delete a ticket, so nobody sees the tool.
+forbid (principal, action == Action::"tickets/delete", resource);
+
+// Nobody may close a security ticket.
+forbid (principal, action == Action::"tickets/close", resource)
+when { context.input.id like "SEC-*" };
+
+// No tool of the files server that takes a path may be given a secret one.
+forbid (principal, action, resource == McpServer::"files")
+when { context.input.path like "*secret*" };
+```
+
+A policy only reaches what it is about. The last one never hides or blocks a tool of the files server
+that has no `path`. A policy that reads arguments must name a server or say `resource is McpServer`,
+because questions about models have none.
+
+Following Cedar's own MCP schema generator
 ([`cedar-policy/cedar-for-agents`](https://github.com/cedar-policy/cedar-for-agents)) and Amazon
-Bedrock AgentCore: each tool is a Cedar action, and the call's arguments are its context's
-`input`, with the types the schema declares for that action. The subject is mapped as above.
+Bedrock AgentCore, each tool is a Cedar action, and the call's arguments are its context's `input`.
+The subject is mapped as above.
 
 | AuthZEN | Cedar |
 |---|---|
 | `resource.type` `"mcp_server"`, `resource.id` | `McpServer::"<server>"`, the target name in the gateway configuration; it must not contain `/` |
-| `action.name` | `Action::"<server>/<tool>"`, the tool as its server names it; it must be declared in the schema for `User` and `McpServer` |
-| `context.input` (object) | context `{input: ...}`, read with the schema's types for that action |
+| `action.name` | `Action::"<server>/<tool>"`, the tool as its server names it |
+| `context.input` (object) | context `{input: ...}`, the arguments as they were sent |
+
+**How values are read.** Objects, arrays, texts, and true or false keep their type, at any depth. An
+argument that is `null` counts as not given. Cedar compares only whole numbers, so a number with a
+fraction counts as the next whole number up. So `> 100` and `<= 100` are exact, while `>= 100`,
+`< 100` and `== 100` take 99.5 for 100. A number too large for Cedar counts as its largest, 9223372036854775807. Nothing in the
+arguments is taken for a Cedar entity or function.
+
+**Which tools are listed.** A question with no `input` (no `context`, or an empty one) asks whether
+the tool could be permitted for some arguments, which is what a client needs to show a caller only the
+tools they may use. It is decided with the policies changed so that nothing depends on the arguments:
+a `permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
+`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` loses the terms that read it of
+a `when`'s top-level `||` or an `unless`'s top-level `&&`, so a forbid on the caller alone still
+applies when written as its own term; a forbid with a condition left empty is left out, even if part
+of that condition was about the caller. So a tool may be listed although the conditions on its
+arguments can never all hold. A call is asked this question first, so a tool that is not listed cannot
+be called. A context with anything else than `input` is denied.
+
+#### Missing arguments and other types
+
+A policy that reads an argument does not apply to a call without it. **So a caller can avoid a
+`forbid` by leaving the argument out**, and the server then does whatever it does without it. To
+require the argument, say so with `has`:
+
+```cedar
+// Closing a ticket needs a reason.
+forbid (principal, action == Action::"tickets/close", resource)
+unless { context.input has reason };
+```
+
+An argument can also have another type than the policy expects, for example `"id": 7` where the
+policy says `context.input.id like "SEC-*"`:
+
+| Policy | What happens |
+|---|---|
+| `permit` | It permits nothing. Another `permit` still can. |
+| `forbid` that names tools in its action (`action == ...` or `action in ...`) | The call is refused with reason `evaluation_error`, and `message` names the policy. |
+| `forbid` with just `action`, about a whole server | It is skipped, because the tools of a server can use one name for different things. The other policies decide, and `skipped_policies` names it, which the companion writes to the audit log. |
+
+So a caller can avoid a `forbid` about a whole server by sending another type. Name the tool where
+that matters. Two limits of Cedar itself: `==` between two types is false and not an error, so
+`context.input.id == "7"` does not match the number 7, and a sum that is too large makes a `forbid`
+refuse that call, whether it names the tool or not.
+
+#### Declaring tools
+
+Declaring tools in the schema is optional and never makes the service refuse a call. It is useful in
+three ways:
+
+- the startup warnings then point to a tool or argument name that is misspelled in a policy;
+- tools can be put in a group (`action in Action::"tickets"`). A group holds only the tools declared
+  in it, so for all tools of a server use `resource == McpServer::"tickets"` instead;
+- an argument declared as `ipaddr`, `decimal`, `datetime` or `duration` is read as that type if its
+  value allows, for example `context.input.host.isInRange(ip("10.0.0.0/8"))`.
 
 ```cedarschema
 entity McpServer;
@@ -184,23 +270,25 @@ action "tickets/close" in [Action::"tickets"] appliesTo {
 };
 ```
 
-A tool not declared in the schema is always denied, and so is a call whose arguments do not
-match the declared `input`: an argument not declared, a value of another type, or a number with
-a fraction (Cedar has no such numbers). An action with no `appliesTo`, such as `tickets` above,
-groups a server's tools so a policy can name them all (`action in Action::"tickets"`). Cedar's
-generator can write the `input` types from a server's tool list.
+Cedar's generator can write these from a server's tool list.
 
-A question with no `input` (no `context`, or an empty one) asks whether the tool could be
-permitted for some arguments, which is what a client needs to show a caller only the tools they
-may use. It is decided with the policies changed so that nothing depends on the arguments: a
-`permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
-`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` loses the terms that read
-it of a `when`'s top-level `||` or an `unless`'s top-level `&&`, so a forbid on the caller
-alone still applies when written as its own term; a forbid with a condition left empty is left
-out, even if part of that condition was about the caller. A policy whose remaining conditions fail to evaluate (because a
-term that was left out decided first) is skipped rather than denying the question. So a tool is
-shown if some arguments could be permitted, and also when the conditions on the arguments can
-never all hold. A context with anything else is denied.
+#### Upgrading from 1.1 or earlier
+
+Existing schemas and policies load as before, and calls that were permitted still are. Earlier
+versions refused every tool, argument and type that the schema does not declare. That is no longer so:
+
+- A `permit` for a server covers all its tools, not only the declared ones. A tool that was hidden
+  because nobody declared it is now listed and can be called by whoever may use the server. To keep
+  it hidden, `forbid` it by name.
+- A `forbid` on a declared group of tools does not cover the server's undeclared tools.
+- Missing, additional and differently typed arguments no longer refuse a call by themselves. If a
+  policy relied on that, for example on `id` being required, add a rule with `has`.
+- A misspelled tool or argument name no longer stops startup. The service logs a warning, and until it
+  is corrected, a `forbid` with a misspelled name blocks nothing.
+- A `permit` that fails to evaluate no longer refuses the request; it permits nothing.
+- `null` counts as an argument that was not given, and fractions are accepted.
+- An argument declared as an entity type is read as the plain object that was sent, so a policy can no
+  longer compare it with an entity.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

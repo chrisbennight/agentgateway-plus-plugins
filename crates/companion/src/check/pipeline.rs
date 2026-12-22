@@ -128,6 +128,11 @@ pub struct PolicyDecision {
     pub policy_version: Option<String>,
     /// The policy service's reason, such as `permitted` or `no_permitting_policy`.
     pub policy_reason: Option<String>,
+    /// The policy service's explanation of a refusal, such as why a policy cannot be decided.
+    pub policy_message: Option<String>,
+    /// The policies about a whole MCP server that the policy service left out of a tool call's
+    /// decision, because an argument has another type than they expect.
+    pub skipped_policies: Option<String>,
 }
 
 impl From<Verdict> for PolicyDecision {
@@ -137,6 +142,8 @@ impl From<Verdict> for PolicyDecision {
             verdict,
             policy_version: None,
             policy_reason: None,
+            policy_message: None,
+            skipped_policies: None,
         }
     }
 }
@@ -654,9 +661,9 @@ mod tests {
             _target: &Target<'_>,
         ) -> Result<PolicyDecision, Error> {
             Ok(PolicyDecision {
-                verdict: self.verdict()?,
                 policy_version: Some("sha256:test".to_owned()),
                 policy_reason: Some(self.name.to_owned()),
+                ..self.verdict()?.into()
             })
         }
     }

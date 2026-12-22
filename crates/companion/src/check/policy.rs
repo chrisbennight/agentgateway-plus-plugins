@@ -42,9 +42,12 @@
 //! A tool call is asked about with the same subject, except that a named API key is
 //! `key:<team>#<name>`, so a policy can permit one key as well as its team; the tool as the action (its name as the
 //! server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
-//! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in one batch,
+//! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in batches,
 //! whether each tool could be permitted: the same questions without a context (see
 //! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.
+//! From the answer to a call, two optional context members go to the audit log: `message`, which
+//! explains a refusal, and `skipped_policies`, the ids of policies left out of the decision because
+//! an argument has another type than they expect.
 //! Only the Cedar policy decides MCP requests: with the allow-signed-in policy every MCP question
 //! is an error, which refuses the request.
 
@@ -77,9 +80,9 @@ pub const SERVER_STATUS_ACTION: &str = "server_status";
 /// The AuthZEN resource type of an MCP server.
 pub const MCP_SERVER_RESOURCE: &str = "mcp_server";
 
-/// The most tools one tool list may hold; a larger list is refused. It is the most questions the
-/// policy service answers in one batch.
-pub const MAX_TOOLS: usize = 1000;
+/// The most questions the policy service answers in one batch. A longer tool list is asked about
+/// in several.
+pub const MAX_BATCH: usize = 1000;
 
 /// The largest answer read from the policy service. Its answers are a few hundred bytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
@@ -98,6 +101,9 @@ pub fn max_listing_bytes(count: usize) -> usize {
 /// The longest policy version or reason accepted from the policy service, in bytes. Both are
 /// short fixed texts; the limit keeps audit records small.
 const MAX_POLICY_TEXT_BYTES: usize = 256;
+
+/// The longest explanation or list of skipped policies kept from the policy service, in bytes.
+const MAX_POLICY_MESSAGE_BYTES: usize = 1024;
 
 /// Every signed-in caller may use every model that has a server group.
 #[derive(Clone, Copy, Debug, Default)]
@@ -127,6 +133,10 @@ pub struct Listing {
 
 /// The policy the settings chose.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the service holds a few of these, not many"
+)]
 pub enum ConfiguredPolicy {
     AllowSignedIn(AllowSignedIn),
     Cedar(CedarAuthzen),
@@ -174,13 +184,13 @@ impl ConfiguredPolicy {
         }
     }
 
-    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call. Only the
-    /// Cedar policy answers.
+    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call: the answers
+    /// of each batch, in the order asked. Only the Cedar policy answers.
     pub async fn list_tools(
         &self,
         caller: &Caller,
         tools: &[(String, String)],
-    ) -> Result<Listing, Error> {
+    ) -> Result<Vec<Listing>, Error> {
         match self {
             Self::AllowSignedIn(_) => Err(ONLY_CEDAR.into()),
             Self::Cedar(policy) => policy.list_tools(caller, tools).await,
@@ -220,6 +230,8 @@ pub struct CedarAuthzen {
     endpoint: reqwest::Url,
     batch_endpoint: reqwest::Url,
     timeout: Duration,
+    tool_call_timeout: Duration,
+    tool_list_timeout: Duration,
 }
 
 impl CedarAuthzen {
@@ -239,6 +251,8 @@ impl CedarAuthzen {
             endpoint,
             batch_endpoint,
             timeout,
+            tool_call_timeout: Duration::from_millis(settings.tool_call_timeout_ms),
+            tool_list_timeout: Duration::from_millis(settings.tool_list_timeout_ms),
         })
     }
 
@@ -289,55 +303,39 @@ impl CedarAuthzen {
         arguments: &Map<String, Value>,
     ) -> Result<PolicyDecision, Error> {
         let request = tool_call_request(caller, server, tool, arguments)?;
-        match tokio::time::timeout(self.timeout, self.ask(&request)).await {
-            Ok(decision) => decision,
-            Err(_) => Err(format!(
-                "the policy service did not answer within {} ms",
-                self.timeout.as_millis()
-            )
-            .into()),
-        }
+        within(
+            self.tool_call_timeout,
+            "policy.tool_call_timeout_ms",
+            self.ask(&request),
+        )
+        .await
     }
 
-    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call, in one
-    /// batch request within the time limit. Anything but a clear answer for every tool is an
-    /// error.
+    /// Which of `tools` (each a server and a tool) `caller` could be permitted to call, asked in
+    /// batches of [`MAX_BATCH`] that share one time limit. Anything but a clear answer for every
+    /// tool is an error. Each batch has a policy version of its own, because the policies can
+    /// change between two of them.
     pub async fn list_tools(
         &self,
         caller: &Caller,
         tools: &[(String, String)],
-    ) -> Result<Listing, Error> {
-        if tools.is_empty() {
-            return Ok(Listing {
-                allowed: Vec::new(),
-                reasons: Vec::new(),
-                policy_version: None,
-            });
-        }
-        if tools.len() > MAX_TOOLS {
-            return Err(format!("the tool list holds more than {MAX_TOOLS} tools").into());
-        }
-        let request = tool_listing_request(caller, tools)?;
-        let body = match tokio::time::timeout(
-            self.timeout,
-            self.post(
-                self.batch_endpoint.clone(),
-                &request,
-                max_listing_bytes(tools.len()),
-            ),
+    ) -> Result<Vec<Listing>, Error> {
+        within(
+            self.tool_list_timeout,
+            "policy.tool_list_timeout_ms",
+            async {
+                let mut listings = Vec::new();
+                for batch in tools.chunks(MAX_BATCH) {
+                    let request = tool_listing_request(caller, batch)?;
+                    let limit = max_listing_bytes(batch.len());
+                    let endpoint = self.batch_endpoint.clone();
+                    let body = self.post(endpoint, &request, limit).await?;
+                    listings.push(read_listing(&body, batch.len())?);
+                }
+                Ok(listings)
+            },
         )
         .await
-        {
-            Ok(body) => body?,
-            Err(_) => {
-                return Err(format!(
-                    "the policy service did not answer within {} ms",
-                    self.timeout.as_millis()
-                )
-                .into());
-            }
-        };
-        read_listing(&body, tools.len())
     }
 
     /// Sends one evaluation request and reads the decision.
@@ -381,6 +379,20 @@ impl CedarAuthzen {
         }
         Ok(body)
     }
+}
+
+/// The answer of `asked`, or an error naming `setting` once `limit` has passed.
+async fn within<T>(
+    limit: Duration,
+    setting: &str,
+    asked: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::time::timeout(limit, asked).await.map_err(|_| {
+        format!(
+            "the policy service did not answer within {} ms ({setting})",
+            limit.as_millis()
+        )
+    })?
 }
 
 impl PolicyStage for CedarAuthzen {
@@ -643,6 +655,13 @@ fn decision_from(answer: EvaluationAnswer) -> Result<PolicyDecision, Error> {
         verdict,
         policy_version: Some(answer.context.policy_version),
         policy_reason: answer.context.reason,
+        policy_message: answer.context.message.as_str().and_then(kept),
+        skipped_policies: answer
+            .context
+            .skipped_policies
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .and_then(|ids| kept(&ids.join(", "))),
     })
 }
 
@@ -663,6 +682,22 @@ struct EvaluationAnswer {
 struct AnswerContext {
     policy_version: String,
     reason: Option<String>,
+    // AuthZEN leaves the context to each policy service, so another one may use these names for
+    // something else. That must not make its decision unreadable.
+    #[serde(default)]
+    message: Value,
+    #[serde(default)]
+    skipped_policies: Value,
+}
+
+/// As much of `text` as the audit log takes: at most [`MAX_POLICY_MESSAGE_BYTES`], and nothing of a
+/// text that is empty or that Postgres cannot store.
+fn kept(text: &str) -> Option<String> {
+    let mut end = text.len().min(MAX_POLICY_MESSAGE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (!text.is_empty() && !text.contains('\0')).then(|| text[..end].to_owned())
 }
 
 /// Short non-empty text Postgres can store.
@@ -930,6 +965,8 @@ mod tests {
             CedarAuthzen::new(&CedarSettings {
                 url: format!("http://{address}"),
                 timeout_ms: 30_000,
+                tool_call_timeout_ms: 30_000,
+                tool_list_timeout_ms: 30_000,
             })
             .expect("stage")
         };
@@ -1069,6 +1106,33 @@ mod tests {
     }
 
     #[test]
+    fn what_a_policy_service_says_about_a_call_is_optional() {
+        let read = |extra: &str| {
+            let body =
+                format!(r#"{{"decision": false, "context": {{"policy_version": "v1"{extra}}}}}"#);
+            let decision = read_decision(body.as_bytes()).expect("a clear decision");
+            (decision.policy_message, decision.skipped_policies)
+        };
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(read(""), (None, None));
+        assert_eq!(
+            read(r#", "message": "policy a cannot be decided", "skipped_policies": ["b", "c"]"#),
+            (text("policy a cannot be decided"), text("b, c"))
+        );
+        // Whole characters only.
+        let long = "\u{e9}".repeat(MAX_POLICY_MESSAGE_BYTES);
+        assert_eq!(
+            read(&format!(r#", "message": "x{long}""#)).0,
+            Some(format!("x{}", &long[..MAX_POLICY_MESSAGE_BYTES - 2]))
+        );
+        // Another policy service may use the names for something else.
+        assert_eq!(
+            read(r#", "message": {"en": "No."}, "skipped_policies": true"#),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn answers_are_read_strictly() {
         let allowed = read_decision(
             br#"{"decision": true, "context": {"policy_version": "sha256:ab", "reason": "permitted"}}"#,
@@ -1203,6 +1267,8 @@ mod tests {
         CedarAuthzen::new(&CedarSettings {
             url: format!("http://{address}"),
             timeout_ms: 150,
+            tool_call_timeout_ms: 1_500,
+            tool_list_timeout_ms: 5_000,
         })
         .expect("stage")
     }
@@ -1319,5 +1385,63 @@ mod tests {
             Verdict::Allow => panic!("a path no action covers was allowed"),
         }
         assert!(service.bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_list_is_asked_about_in_batches_that_each_name_their_policies() {
+        // Every batch is answered by another version of the policies.
+        let versions = Arc::new(Mutex::new(0));
+        let app = Router::new().route(
+            EVALUATIONS_PATH,
+            post(move |body: Bytes| async move {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let count = body["evaluations"].as_array().unwrap().len();
+                let mut version = versions.lock().unwrap();
+                *version += 1;
+                let entry = json!({"decision": true,
+                    "context": {"policy_version": format!("v{version}")}});
+                axum::Json(json!({"evaluations": vec![entry; count]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stage = stage(listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let tools: Vec<(String, String)> = (0..2 * MAX_BATCH + 1)
+            .map(|n| ("docs".to_owned(), format!("tool{n}")))
+            .collect();
+        let listings = stage.list_tools(&alice(), &tools).await.expect("answered");
+        let batches: Vec<(usize, Option<&str>)> = listings
+            .iter()
+            .map(|batch| (batch.allowed.len(), batch.policy_version.as_deref()))
+            .collect();
+        assert_eq!(
+            batches,
+            [
+                (MAX_BATCH, Some("v1")),
+                (MAX_BATCH, Some("v2")),
+                (1, Some("v3"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_about_tools_over_its_time_limit_names_the_setting() {
+        // It takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stage = stage(listener.local_addr().unwrap());
+        stage.tool_call_timeout = Duration::from_millis(50);
+        stage.tool_list_timeout = Duration::from_millis(50);
+        let tools = [("docs".to_owned(), "read".to_owned())];
+        let list = stage.list_tools(&alice(), &tools).await.expect_err("late");
+        let call = stage.call_tool(&alice(), "docs", "read", &Map::new()).await;
+        for (error, setting) in [
+            (list, "tool_list_timeout_ms"),
+            (call.expect_err("late"), "tool_call_timeout_ms"),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                format!("the policy service did not answer within 50 ms (policy.{setting})")
+            );
+        }
     }
 }

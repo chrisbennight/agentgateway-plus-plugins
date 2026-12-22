@@ -69,6 +69,12 @@ timeout_ms = 150
 # model = "gpt-realtime"
 # max_seconds = 3600
 
+# Optional: the limits for MCP tool lists and calls, with their defaults (see "Limits for MCP" in
+# crates/companion/README.md, which says how they relate to the gateway's limits).
+# [mcp]
+# max_tools_per_list = 10000
+# max_message_bytes = 17825792
+
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
 # For MCP (examples/agentgateway/mcp.yaml), uncomment these three lines:

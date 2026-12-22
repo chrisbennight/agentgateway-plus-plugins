@@ -4,7 +4,9 @@ config:
   session: {key: disabled}
 frontendPolicies:
   http:
-    maxBufferSize: 1048576
+    # The largest request, tool result or tool list that the gateway holds in memory, in bytes.
+    # `mcp.max_message_bytes` of the companion must be a little larger.
+    maxBufferSize: 16777216
 gateways:
   default:
     port: 3000
@@ -131,18 +133,31 @@ routes:
             ? toJson(json(response.body).merge({'id': json(request.body).id})) : null
     mcpGuardrails: &checks
       processors:
+      # Every method that `directResponse` does not answer must be in one of these two entries.
       - kind: remote
         host: companion:9000
         # When the companion cannot answer, refuse the request. This is not the backend's
         # `failureMode` below, which only decides what happens when an MCP server fails.
         failureMode: failClosed
-        methods: {initialize: request, server/discover: request, tools/list: full, tools/call: request}
-        metadata:
+        methods: {tools/call: request}
+        metadata: &metadata
           claims: jwt
           apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
-          http: {requestTimeout: 300ms}
+          # How long the gateway waits for the check of one call before it refuses the call. It covers
+          # sending the arguments to the companion, the policy's answer and the audit record, not the
+          # tool's own work. A check usually takes milliseconds; arguments of several megabytes or a
+          # slow disk under the audit log take longer.
+          http: {requestTimeout: 2s}
+      # Checking a list of thousands of tools takes longer than checking a call.
+      - kind: remote
+        host: companion:9000
+        failureMode: failClosed
+        methods: {initialize: request, server/discover: request, tools/list: full}
+        metadata: *metadata
+        policies:
+          http: {requestTimeout: 10s}
   backends: &servers
   - mcp:
       statefulMode: stateless

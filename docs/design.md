@@ -496,13 +496,18 @@ every MCP request and again on each tool list (tested end to end against the pin
 companion service, and the example Cedar policies: `companion::mcp`).
 
 - **Vocabulary.** Each tool is a Cedar action `<server>/<tool>` on resource
-  `McpServer::"<server>"`, and the call's arguments are the context's `input`, typed by the
-  schema, as Cedar's own MCP schema generator (`cedar-policy/cedar-for-agents`) and Amazon
-  Bedrock AgentCore do. The caller is the same `User` as for models, with team, organization,
-  and roles. A tool the schema does not declare, or arguments that do not match its types, are
-  refused. See the Cedar policy service's [MCP tools](../crates/cedar-pdp/README.md#mcp-tools).
+  `McpServer::"<server>"`, and the call's arguments are the context's `input`, as in Cedar's own
+  MCP schema generator (`cedar-policy/cedar-for-agents`) and Amazon Bedrock AgentCore. The caller
+  is the same `User` as for models, with team, organization, and roles. A policy that permits a
+  server is enough to use it: tools and arguments need no declaration, and policies see the
+  arguments as they were sent. See the Cedar policy service's
+  [MCP tools](../crates/cedar-pdp/README.md#mcp-tools).
+- **One rule, one reach.** A policy about one tool or argument never hides or blocks another tool. It
+  does not apply to a call without the argument it reads. If the argument has another type, a
+  `forbid` that names the tool refuses the call, and one about a whole server is skipped and the
+  audit log says so.
 - **Definition review.** Ordinary discovery records the full definition of each tool on each server. Any change suspends approval until an admin reviews the new version. Each direct call requires both recorded approval and Cedar permission. See [Review MCP tool definitions](../crates/companion/README.md#review-mcp-tool-definitions).
-- **Tool lists.** For approved definitions, Cedar checks whether any set of arguments could be permitted. It removes conditions that depend on `context` from `permit` rules. In a `forbid` rule, it keeps only terms that do not depend on `context`, and omits the rule if none remain.
+- **Tool lists.** For approved definitions, Cedar checks whether any set of arguments could be permitted. It removes conditions that depend on `context` from `permit` rules. In a `forbid` rule, it keeps only terms that do not depend on `context`, and omits the rule if none remain. Each call is asked the same question first, so a tool that is not listed cannot be called.
 - **Current and older clients, without sessions.** One address serves clients of 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26, because most clients and servers in use speak the older versions. Each request carries its own token or API key, `statefulMode: stateless` hands out no session ID, and one sent by a client is refused. Only `initialize`, `server/discover`, `tools/list` and `tools/call` reach the hook and the servers. Some other methods bypass the hook or reach it only after the server acts, so the gateway answers them itself with the errors that clients expect. A 401 or 403 would make a client treat its sign-in as failed, instead of falling back to an older version.
 - **Tool calls have routes of their own.** agentgateway holds an answer until it is complete when any expression on the route reads the answer's body. Correcting the id of a refused tool list needs such an expression, so tool calls have a route without it and their progress messages arrive as they are sent. Callers with a token and callers with an API key each have such a pair of routes on the one address. The pair shares its sign-in, checks and servers by reference.
 - **Which servers work together.** Older clients reach servers that support an older version, and agentgateway makes the handshake with each server for them. A 2026-07-28 client gets 2026-07-28 only when every working server supports it, and otherwise falls back. Servers with no version in common need separate routes, because agentgateway does not translate between versions. A second path below `/mcp` uses the same sign-in and token audience, and can take API keys too. See [which clients and servers work](../examples/agentgateway/README.md#which-clients-and-servers-work).

@@ -35,8 +35,11 @@ pub const EVALUATIONS_PATH: &str = "/access/v1/evaluations";
 pub const METADATA_PATH: &str = "/.well-known/authzen-configuration";
 /// Path of the health check.
 pub const HEALTH_PATH: &str = "/healthz";
-/// Largest request body accepted. A full batch of evaluations fits comfortably.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Largest request body accepted unless the service is told otherwise. A tool call's question
+/// carries the call's arguments, so this must be at least the largest request the gateway accepts,
+/// or a permitted call would be refused for its size. The example gateway accepts 16 MiB at most;
+/// the rest is room for the question around the arguments.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 17 * 1024 * 1024;
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -47,6 +50,8 @@ pub struct AppState {
     /// when it starts and answers every question in it from that one set.
     store: RwLock<Arc<PolicyStore>>,
     pub metadata: Metadata,
+    /// Largest request body accepted, in bytes.
+    pub max_body_bytes: usize,
 }
 
 impl AppState {
@@ -54,6 +59,7 @@ impl AppState {
         Self {
             store: RwLock::new(Arc::new(store)),
             metadata,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
 
@@ -78,7 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(EVALUATIONS_PATH, post(evaluations))
         .route(METADATA_PATH, get(metadata))
         .route(HEALTH_PATH, get(health))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(state.max_body_bytes))
         .layer(middleware::from_fn(request_id_and_log))
         .with_state(state)
 }

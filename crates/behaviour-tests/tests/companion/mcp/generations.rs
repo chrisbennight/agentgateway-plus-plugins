@@ -598,7 +598,7 @@ async fn the_gateway_answers_what_no_server_should_see() {
         (
             Method::POST,
             vec![older],
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"x": "x".repeat(1 << 20)}})
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"x": "x".repeat(16 << 20)}})
                 .to_string(),
             413,
             None,

@@ -407,11 +407,12 @@ async fn request_id_is_echoed() {
 #[tokio::test]
 async fn oversized_body_is_rejected() {
     let (app, _) = app();
-    let huge = format!(
-        "{{\"padding\": \"{}\"}}",
-        "x".repeat(cedar_pdp::http::MAX_BODY_BYTES)
-    );
-    let reply = send(&app, post("/access/v1/evaluation", huge)).await;
+    let body = |padding: usize| format!("{{\"padding\": \"{}\"}}", "x".repeat(padding));
+    let limit = cedar_pdp::http::DEFAULT_MAX_BODY_BYTES;
+    // Read in full, and refused only because it is no question.
+    let reply = send(&app, post("/access/v1/evaluation", body(limit - 100))).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let reply = send(&app, post("/access/v1/evaluation", body(limit))).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 

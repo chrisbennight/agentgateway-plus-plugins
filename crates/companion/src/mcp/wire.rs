@@ -20,6 +20,8 @@ use tonic::codegen::{Body, BoxFuture, StdError};
 use tonic::server::{Grpc, NamedService, UnaryService};
 use tonic::{Code, Request, Response, Status};
 
+use crate::check::service::MAX_CHECK_BYTES;
+
 /// The gRPC service name agentgateway calls.
 pub const SERVICE_NAME: &str = "agentgateway.dev.ext_mcp.ExtMcp";
 
@@ -187,17 +189,36 @@ pub trait ExtMcp: Send + Sync + 'static {
 }
 
 /// The gRPC service around an [`ExtMcp`], routing the two methods the way generated code would.
-pub struct ExtMcpService<T>(Arc<T>);
+///
+/// A request carries all of a call's arguments, and a response a whole tool list, so the size of the
+/// messages it takes matters. Unless told otherwise it takes those the model check takes.
+pub struct ExtMcpService<T> {
+    inner: Arc<T>,
+    max_message_bytes: usize,
+}
 
 impl<T> ExtMcpService<T> {
     pub fn new(inner: Arc<T>) -> Self {
-        Self(inner)
+        Self {
+            inner,
+            max_message_bytes: MAX_CHECK_BYTES,
+        }
+    }
+
+    pub fn max_message_bytes(self, max_message_bytes: usize) -> Self {
+        Self {
+            max_message_bytes,
+            ..self
+        }
     }
 }
 
 impl<T> Clone for ExtMcpService<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            inner: self.inner.clone(),
+            max_message_bytes: self.max_message_bytes,
+        }
     }
 }
 
@@ -254,20 +275,34 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let inner = self.0.clone();
+        let Self {
+            inner,
+            max_message_bytes,
+        } = self.clone();
         let path = request.uri().path().to_owned();
         Box::pin(async move {
             let response = if path == format!("/{SERVICE_NAME}/CheckRequest") {
                 Grpc::new(tonic_prost::ProstCodec::default())
+                    .max_decoding_message_size(max_message_bytes)
                     .unary(CheckRequestMethod(inner), request)
                     .await
             } else if path == format!("/{SERVICE_NAME}/CheckResponse") {
                 Grpc::new(tonic_prost::ProstCodec::default())
+                    .max_decoding_message_size(max_message_bytes)
                     .unary(CheckResponseMethod(inner), request)
                     .await
             } else {
                 Status::new(Code::Unimplemented, "unknown method").into_http()
             };
+            // A message over the limit is refused before the hook sees it, so it is logged here.
+            if let Some(status) = Status::from_header_map(response.headers())
+                && status.code() == Code::OutOfRange
+            {
+                tracing::warn!(
+                    error = status.message(),
+                    "a message from the gateway is over mcp.max_message_bytes; refusing the MCP request"
+                );
+            }
             Ok(response)
         })
     }

@@ -121,6 +121,42 @@ async fn the_hook_sees_every_tool_call_and_can_refuse_or_change_it() {
     );
 }
 
+/// The hook takes calls and tool lists larger than the 4 MiB that a gRPC service accepts unless told
+/// otherwise, so the gateway's own limits decide how large they can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hook_takes_calls_and_lists_over_4_mib() {
+    let large = "x".repeat(5 * 1024 * 1024);
+    let server = McpServer::start("alpha", &["search"])
+        .await
+        .expect("start alpha");
+    let policy = ExtMcpServer::start().await.expect("start policy service");
+    let mut config = config_with_routes(json!([mcp_route(
+        &[&server],
+        Value::Null,
+        hook(
+            &policy.address_from_gateway(),
+            json!({"tools/call": "request", "tools/list": "response"}),
+            json!({}),
+        )
+    )]));
+    config["frontendPolicies"]["http"]["maxBufferSize"] = json!(16 * 1024 * 1024);
+    let gateway = Gateway::start(config).await.expect("start gateway");
+    let mut client = McpClient::connect(&gateway, None).await;
+
+    let arguments = json!({"attachment": large});
+    let answer = client.call_tool("search", arguments.clone()).await;
+    assert_eq!(answer.tool_text(), server.result_text("search"));
+    let (_, received) = server.tool_calls().pop().expect("a call");
+    assert!(received == arguments, "the call arrived changed");
+
+    server.set_tools(vec![json!({
+        "name": "search", "description": large, "inputSchema": {"type": "object"}
+    })]);
+    assert_eq!(client.list_tools().await.tool_names(), ["search"]);
+    let seen = policy.responses().pop().expect("a list");
+    assert_eq!(seen.result()["tools"][0]["description"], large.as_str());
+}
+
 /// The response hook on `tools/list` runs once on the combined list, with prefixed names and
 /// every server in `service_names`, and the list it returns is what the client sees. Hiding a
 /// tool from the list does not stop calls to it: a client that knows the name can still call it

@@ -18,14 +18,18 @@ previous one kept.
 | [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |
 | | `mcp-tickets-support` | Only the `support` team may use the tools of the MCP server `tickets`. |
+| | `mcp-tickets-no-delete` | Nobody may delete a ticket, so nobody sees the tool. |
 | | `mcp-tickets-read-ticket-digest` | One API key, `ticket-digest` of the team `reports`, may read tickets. |
 | | `mcp-tickets-keep-security-open` | Nobody may close a ticket whose id starts with `SEC-`; support still sees the close tool. |
+| | `mcp-tickets-close-with-reason` | Closing a ticket needs the argument `reason`. |
 
 Anything no policy permits is denied.
 
-Each MCP tool is an action named `<server>/<tool>` in the schema, with the types of its arguments
-(see [MCP tools](../../crates/cedar-pdp/README.md#mcp-tools)); a tool the schema does not declare,
-or a call whose arguments do not match, is denied.
+To add an MCP server, start with one policy that permits it, like `mcp-docs-everyone` or
+`mcp-tickets-support`. That covers all its tools, and nothing has to be declared in the schema. Then
+add policies for single tools, named `<server>/<tool>`, and for arguments. A policy that reads an
+argument does not apply to a call that leaves it out, so add one with `has` where the argument must be
+there. See [MCP tools](../../crates/cedar-pdp/README.md#mcp-tools).
 
 The model group is not in the token or the request: the companion service looks it up by model
 name, and uses the same group to choose the server group in the example agentgateway

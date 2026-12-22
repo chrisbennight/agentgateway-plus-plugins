@@ -20,24 +20,21 @@
 //!
 //! A question about an MCP tool names the MCP server as the resource and the tool as the action,
 //! as Cedar's own MCP schema generator (`cedar-policy/cedar-for-agents`) does: each tool is a
-//! Cedar action whose context holds the call's arguments as `input`, typed by the schema.
+//! Cedar action whose context holds the call's arguments as `input`.
 //!
 //! | AuthZEN                                       | Cedar                                     |
 //! |-----------------------------------------------|-------------------------------------------|
 //! | resource `{"type": "mcp_server", "id": ...}`  | resource `McpServer::"<server>"`          |
 //! | action `name` (the tool, as the server names it) | `Action::"<server>/<tool>"`            |
-//! | context `{"input": {...}}` (the arguments)    | context `{input: ...}`, read with the schema's types for that action |
+//! | context `{"input": {...}}` (the arguments)    | context `{input: ...}`, as they were sent (see [`crate::tools`]) |
 //!
-//! The action must be declared in the schema for principal `User` and resource `McpServer`, so
-//! a tool nobody declared is always refused. The arguments must match the types the schema
-//! declares for the action's `input`; arguments that do not (an argument the schema does not
-//! list, a value of another type, or a number with a fraction, which Cedar cannot hold) refuse the
-//! call.
+//! Neither the tool nor its arguments need to be declared in the schema.
 //!
 //! A question whose context has no `input` (no context, or an empty one) asks whether the tool
 //! *could* be permitted for some arguments, which decides whether a caller is shown the tool. It
 //! is decided with the policies changed so that no condition can depend on the arguments (see
-//! [`crate::policy`]), and never decides a call.
+//! [`crate::policy`]). A call is asked the same question first, so a tool that is not shown cannot
+//! be called.
 //!
 //! Anything that does not fit this mapping is an error, and the caller turns every error into a
 //! denial.
@@ -52,6 +49,7 @@ use cedar_policy::{
 use serde_json::{Map, Value};
 
 use crate::authzen::{Action, Evaluation, Resource, Subject};
+use crate::tools::ToolSchema;
 
 /// The AuthZEN subject type the service accepts.
 pub const SUBJECT_TYPE: &str = "user";
@@ -91,9 +89,12 @@ pub const MCP_SERVER: &str = "McpServer";
 pub struct CedarQuery {
     pub request: Request,
     pub entities: Entities,
-    /// A tool question without arguments: may some arguments be permitted? It is decided with
-    /// the policies that leave out every condition on the arguments.
-    pub could_permit: bool,
+    /// Whether the question is about a tool. `request` then has no arguments and asks whether some
+    /// could be permitted. It is decided with the policies that leave out every condition on them.
+    pub tool: bool,
+    /// The question about one call of the tool, with its arguments, to decide after `request` with
+    /// the policies as they were written.
+    pub call: Option<Request>,
 }
 
 /// Why a request could not be mapped.
@@ -133,7 +134,8 @@ fn schema_mismatch(message: &str, error: &dyn std::error::Error) -> MappingError
 }
 
 /// Maps an AuthZEN request to Cedar and checks the result against the schema.
-pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, MappingError> {
+pub fn to_cedar(request: Evaluation<'_>, tools: &ToolSchema) -> Result<CedarQuery, MappingError> {
+    let schema = &tools.schema;
     let subject = request.subject;
     if subject.kind != SUBJECT_TYPE {
         return Err("subject type must be \"user\"".into());
@@ -148,7 +150,7 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
 
     let (user_uid, mut entities) = user_entities(subject, team, organization, &roles)?;
     if request.resource.kind == MCP_SERVER_RESOURCE_TYPE {
-        return tool_query(request, schema, user_uid, entities);
+        return tool_query(request, tools, user_uid, entities);
     }
 
     let action_name = request.action.name.as_str();
@@ -201,7 +203,8 @@ pub fn to_cedar(request: Evaluation<'_>, schema: &Schema) -> Result<CedarQuery, 
     Ok(CedarQuery {
         request,
         entities,
-        could_permit: false,
+        tool: false,
+        call: None,
     })
 }
 
@@ -257,7 +260,7 @@ fn user_entities(
 /// Maps a question about an MCP tool (see the module documentation).
 fn tool_query(
     request: Evaluation<'_>,
-    schema: &Schema,
+    tools: &ToolSchema,
     user_uid: EntityUid,
     mut entities: Vec<Entity>,
 ) -> Result<CedarQuery, MappingError> {
@@ -272,10 +275,8 @@ fn tool_query(
     if tool.is_empty() {
         return Err("action name is empty".into());
     }
-    let action_uid = uid("Action", &format!("{server}{TOOL_SEPARATOR}{tool}"));
-    if !tool_actions(schema).any(|declared| *declared == action_uid) {
-        return Err("the tool is not declared in the schema as an action on McpServer".into());
-    }
+    let name = format!("{server}{TOOL_SEPARATOR}{tool}");
+    let action_uid = uid("Action", &name);
     let input = match request.context {
         None => None,
         Some(context) if context.is_empty() => None,
@@ -292,31 +293,33 @@ fn tool_query(
 
     let server_uid = uid(MCP_SERVER, server);
     entities.push(Entity::new_no_attrs(server_uid.clone(), HashSet::new()));
-    let entities = Entities::from_entities(entities, Some(schema))
+    let entities = Entities::from_entities(entities, Some(&tools.schema))
         .map_err(|error| schema_mismatch("entities do not match the schema", &error))?;
-    let request = match input {
-        Some(input) => {
-            let mut context = Map::new();
-            context.insert(INPUT.to_owned(), Value::Object(input.clone()));
-            let context =
-                Context::from_json_value(Value::Object(context), Some((schema, &action_uid)))
-                    .map_err(|error| {
-                        schema_mismatch(
-                            "the arguments do not match the tool's input in the schema",
-                            &error,
-                        )
-                    })?;
-            Request::new(user_uid, action_uid, server_uid, context, Some(schema))
-        }
-        // The arguments are unknown, so there is no context to check against the schema; the
-        // policies this question is decided with never read the context.
-        None => Request::new(user_uid, action_uid, server_uid, Context::empty(), None),
-    }
-    .map_err(|error| schema_mismatch("request does not match the schema", &error))?;
+    // The schema has no say in what a tool may be asked with, so the request is not checked against
+    // it.
+    let ask = |context| {
+        Request::new(
+            user_uid.clone(),
+            action_uid.clone(),
+            server_uid.clone(),
+            context,
+            None,
+        )
+        .map_err(|error| schema_mismatch("cannot build the request", &error))
+    };
+    let call = input
+        .map(|input| {
+            let context = tools
+                .context(&name, input)
+                .map_err(|_| MappingError::from("the arguments cannot be read"))?;
+            ask(context)
+        })
+        .transpose()?;
     Ok(CedarQuery {
-        request,
+        request: ask(Context::empty())?,
         entities,
-        could_permit: input.is_none(),
+        tool: true,
+        call,
     })
 }
 
@@ -339,7 +342,7 @@ pub fn tool_actions(schema: &Schema) -> impl Iterator<Item = &EntityUid> {
 /// attribute the mapping never sets; such a schema would deny every request. Each action is tried
 /// with the fewest values the mapping allows (no team, organization, roles, or server) and with
 /// all of them.
-pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), String> {
+pub fn check_schema_accepts_mapped_entities(tools: &ToolSchema) -> Result<(), String> {
     let text_map = |pairs: &[(&str, Value)]| -> Map<String, Value> {
         pairs
             .iter()
@@ -365,38 +368,6 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
             ]),
         ),
     ];
-    // Every declared tool, asked whether it could be permitted, so the schema must accept the
-    // McpServer entity the mapping builds (with no attributes).
-    let subject = Subject {
-        kind: SUBJECT_TYPE.to_owned(),
-        id: "example-user".to_owned(),
-        properties: None,
-    };
-    for tool in tool_actions(schema) {
-        let name = tool.id().unescaped();
-        let Some((server, tool)) = name.split_once(TOOL_SEPARATOR) else {
-            continue;
-        };
-        let action = Action {
-            name: tool.to_owned(),
-            properties: None,
-        };
-        let resource = Resource {
-            kind: MCP_SERVER_RESOURCE_TYPE.to_owned(),
-            id: server.to_owned(),
-            properties: None,
-        };
-        let request = Evaluation {
-            subject: &subject,
-            action: &action,
-            resource: &resource,
-            context: None,
-        };
-        to_cedar(request, schema).map_err(|error| {
-            let detail = error.schema_detail.unwrap_or_default();
-            format!("tool action {name:?}: {}: {detail}", error.message)
-        })?;
-    }
     for (description, subject_properties, resource_properties) in cases {
         let subject = Subject {
             kind: SUBJECT_TYPE.to_owned(),
@@ -419,7 +390,7 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
                 resource: &resource,
                 context: None,
             };
-            to_cedar(request, schema).map_err(|error| {
+            to_cedar(request, tools).map_err(|error| {
                 let detail = error.schema_detail.unwrap_or_default();
                 format!(
                     "action {name:?} with {description}: {}: {detail}",
@@ -427,6 +398,38 @@ pub fn check_schema_accepts_mapped_entities(schema: &Schema) -> Result<(), Strin
                 )
             })?;
         }
+    }
+    // Every tool in the schema, asked whether it could be permitted, so the schema must accept the
+    // McpServer entity the mapping builds (with no attributes).
+    let subject = Subject {
+        kind: SUBJECT_TYPE.to_owned(),
+        id: "example-user".to_owned(),
+        properties: None,
+    };
+    for tool in tool_actions(&tools.schema) {
+        let name = tool.id().unescaped();
+        let Some((server, tool)) = name.split_once(TOOL_SEPARATOR) else {
+            continue;
+        };
+        let action = Action {
+            name: tool.to_owned(),
+            properties: None,
+        };
+        let resource = Resource {
+            kind: MCP_SERVER_RESOURCE_TYPE.to_owned(),
+            id: server.to_owned(),
+            properties: None,
+        };
+        let request = Evaluation {
+            subject: &subject,
+            action: &action,
+            resource: &resource,
+            context: None,
+        };
+        to_cedar(request, tools).map_err(|error| {
+            let detail = error.schema_detail.unwrap_or_default();
+            format!("tool action {name:?}: {}: {detail}", error.message)
+        })?;
     }
     Ok(())
 }
@@ -491,13 +494,17 @@ fn string_list<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cedar_policy::{PolicySet, schema_str_to_json_with_resolved_types};
     use serde_json::json;
 
-    fn schema() -> Schema {
-        let text = include_str!("../tests/fixtures/schema.cedarschema");
-        Schema::from_cedarschema_str(text)
-            .expect("fixture schema")
-            .0
+    fn schema() -> ToolSchema {
+        tool_schema(include_str!("../tests/fixtures/schema.cedarschema"))
+    }
+
+    fn tool_schema(text: &str) -> ToolSchema {
+        let (json, _) = schema_str_to_json_with_resolved_types(text).expect("schema parses");
+        let (tools, _) = ToolSchema::new(json, &PolicySet::new()).expect("schema");
+        tools
     }
 
     fn request(value: Value) -> crate::authzen::EvaluationRequest {
@@ -693,10 +700,7 @@ mod tests {
             ),
         ];
         for (text, expected) in cases {
-            let schema = Schema::from_cedarschema_str(&text)
-                .expect("schema parses")
-                .0;
-            let error = check_schema_accepts_mapped_entities(&schema).expect_err(&text);
+            let error = check_schema_accepts_mapped_entities(&tool_schema(&text)).expect_err(&text);
             assert!(error.contains(expected), "{error}");
             assert!(
                 error.contains("entities do not match the schema"),
@@ -708,15 +712,13 @@ mod tests {
     #[test]
     fn schema_mismatch_is_an_error() {
         // A schema whose action does not apply to models cannot accept the mapped request.
-        let narrow = Schema::from_cedarschema_str(
+        let narrow = tool_schema(
             "entity Organization; entity Team in [Organization];
              entity User in [Team, Organization] { team?: String, organization?: String, roles: Set<String> };
              entity Model { group: String, server?: String };
              entity Other;
              action chat appliesTo { principal: User, resource: Other };",
-        )
-        .expect("schema")
-        .0;
+        );
         let mut value = full_request();
         value["action"]["name"] = json!("chat");
         let error = to_cedar(request(value).view(), &narrow).expect_err("does not match");

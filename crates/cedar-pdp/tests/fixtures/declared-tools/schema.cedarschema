@@ -1,0 +1,48 @@
+// A schema written when every tool and argument had to be declared. It must keep working.
+
+entity Organization;
+entity Team in [Organization];
+
+entity User in [Team, Organization] {
+  // From the token's `team` and `organization` claims. Absent when the identity provider does
+  // not set them, so policies must test `principal has team` before reading it.
+  team?: String,
+  organization?: String,
+  // From the token's `roles` claim. Empty when the claim is absent.
+  roles: Set<String>,
+};
+
+entity Model {
+  // The model group, which the companion service looks up by model name.
+  group: String,
+  // The server about to be tried: absent on the route check, set on each server check.
+  server?: String,
+};
+
+action chat, responses, speech, realtime, transcribe, generate_image, edit_image, embeddings, messages, infer, list appliesTo {
+  principal: User,
+  resource: Model,
+};
+
+// An MCP server behind the gateway, named as the gateway configuration names its target.
+entity McpServer;
+
+action "docs", "tickets";
+
+action "docs/search" in [Action::"docs"] appliesTo {
+  principal: User,
+  resource: McpServer,
+  context: { input: { query: String } },
+};
+
+action "tickets/read" in [Action::"tickets"] appliesTo {
+  principal: User,
+  resource: McpServer,
+  context: { input: { id: String } },
+};
+
+action "tickets/close" in [Action::"tickets"] appliesTo {
+  principal: User,
+  resource: McpServer,
+  context: { input: { id: String, reason?: String } },
+};

@@ -10,7 +10,8 @@
 //! 2. **No sessions.** The route answers requests carrying a session id before they get here.
 //!    The hook also refuses them.
 //! 3. **What it may do.** Cedar decides each `tools/call` with the caller, the server, the
-//!    tool, and the arguments. `initialize`, `server/discover` and `tools/list` reach no tool and
+//!    tool, and the arguments. A policy that permits the server or the tool is enough: neither the
+//!    tool nor its arguments need a declaration. `initialize`, `server/discover` and `tools/list` reach no tool and
 //!    are allowed (the tool list is filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
@@ -64,6 +65,10 @@ pub const REFUSED: &str = "This request is not allowed.";
 
 /// What a caller without a usable token is told.
 const SIGN_IN: &str = "Sign in with an access token.";
+
+/// Comes before the policies named in a call's recorded reason because they had no say in it.
+pub const SKIPPED: &str =
+    "policies skipped because an argument has another type than they expect: ";
 
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
@@ -165,7 +170,7 @@ pub trait ToolPolicy: Send + Sync + 'static {
         &self,
         caller: &Caller,
         tools: &[(String, String)],
-    ) -> impl Future<Output = Result<Listing, Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<Listing>, Error>> + Send;
 }
 
 impl ToolPolicy for ConfiguredPolicy {
@@ -183,7 +188,7 @@ impl ToolPolicy for ConfiguredPolicy {
         &self,
         caller: &Caller,
         tools: &[(String, String)],
-    ) -> Result<Listing, Error> {
+    ) -> Result<Vec<Listing>, Error> {
         ConfiguredPolicy::list_tools(self, caller, tools).await
     }
 }
@@ -195,6 +200,8 @@ pub struct McpHook<S, P, A> {
     pub policy: P,
     pub audit: A,
     pub metrics: Arc<Metrics>,
+    /// The most tools one answer to a tool list may hold.
+    pub max_tools_per_list: usize,
 }
 
 /// What the hook decided about one request.
@@ -249,11 +256,11 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         if let [server] = request.service_names.as_slice() {
             record.server_label = Some(server.clone());
         }
-        let call = (request.method == "tools/call")
-            .then(|| tool_call(request.mcp_request.as_deref()))
-            .flatten();
+        let mut params = Value::Null;
         if request.method == "tools/call" {
-            record.tool = tool_name(request.mcp_request.as_deref());
+            params = serde_json::from_slice(request.mcp_request.as_deref().unwrap_or_default())
+                .unwrap_or_default();
+            record.tool = tool_name(&params);
         }
         let caller = match self.identify(request.metadata_context.as_ref()) {
             Identified::Caller(caller) => caller,
@@ -308,7 +315,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         };
-        let Some((tool, arguments)) = call else {
+        let Some((tool, arguments)) = tool_call(params) else {
             "the tool call names no tool or its arguments are not an object"
                 .clone_into(&mut record.reason);
             return Ok(Decided::Refuse {
@@ -335,19 +342,28 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         }
-        match decision.verdict {
-            Verdict::Allow => {
-                "allowed".clone_into(&mut record.reason);
-                Ok(Decided::Pass)
-            }
+        // Which policies had no say in the decision, whatever it is.
+        let skipped = decision
+            .skipped_policies
+            .map(|policies| format!("; {SKIPPED}{policies}"))
+            .unwrap_or_default();
+        record.reason = match &decision.verdict {
+            Verdict::Allow => format!("allowed{skipped}"),
             Verdict::Refuse(_) => {
-                "the policy does not allow the call".clone_into(&mut record.reason);
-                Ok(Decided::Refuse {
-                    told: REFUSED,
-                    status: 403,
-                })
+                let why = decision
+                    .policy_message
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                format!("the policy does not allow the call{why}{skipped}")
             }
-        }
+        };
+        Ok(match decision.verdict {
+            Verdict::Allow => Decided::Pass,
+            Verdict::Refuse(_) => Decided::Refuse {
+                told: REFUSED,
+                status: 403,
+            },
+        })
     }
 
     /// Filters a tool list, writing one record per tool. Returns the result to send instead.
@@ -401,23 +417,35 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .map(|(server, tool)| reviews::Definition::new(server, tool, value))
             })
             .collect();
-        // Observe changes before enforcing the policy batch limit. Oversized lists still receive a single refusal record instead of an audit record for each tool.
+        // Observe changes before enforcing the limit on the number of tools. Oversized lists still receive a single refusal record instead of an audit record for each tool.
         self.standing
             .observe(&definitions)
             .await
             .map_err(failed(Stage::Policy))?;
-        if tools.len() > crate::check::policy::MAX_TOOLS {
+        if tools.len() > self.max_tools_per_list {
             return Err(failed(Stage::Request)(
-                "the tool list holds more tools than the hook decides at once".into(),
+                format!(
+                    "the tool list holds {} tools, more than mcp.max_tools_per_list allows ({})",
+                    tools.len(),
+                    self.max_tools_per_list
+                )
+                .into(),
             ));
         }
         let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
-        let listing = self
+        let listings = self
             .policy
             .list_tools(&caller, &asked)
             .await
             .map_err(failed(Stage::Policy))?;
-        if listing.allowed.len() != asked.len() {
+        let answers: Vec<_> = listings
+            .iter()
+            .flat_map(|batch| {
+                let answers = batch.allowed.iter().zip(&batch.reasons);
+                answers.map(|(shown, reason)| (*shown, reason, &batch.policy_version))
+            })
+            .collect();
+        if answers.len() != asked.len() {
             return Err(failed(Stage::Policy)(
                 "the policy answered for another number of tools".into(),
             ));
@@ -427,28 +455,23 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .visible(&definitions)
             .await
             .map_err(failed(Stage::Policy))?;
-        let mut answers = listing
-            .allowed
-            .iter()
-            .zip(listing.reasons.iter())
-            .zip(approved);
+        let mut answers = answers.into_iter().zip(approved);
         let mut records = Vec::with_capacity(names.len());
         let mut keep = Vec::with_capacity(names.len());
         for (name, raw) in names.iter().zip(raw_names.iter()) {
-            let (shown, reason) = match name {
-                Some(_) => match answers.next() {
-                    Some(((shown, reason), approved)) => (*shown && approved, reason.clone()),
-                    None => (false, None),
-                },
-                // A name that names no server the list came from cannot be called.
-                None => (false, None),
+            // A name that names no server the list came from cannot be called.
+            let answer = name.as_ref().and_then(|_| answers.next());
+            let (shown, reason, version) = match answer {
+                Some(((shown, reason, version), approved)) => {
+                    (shown && approved, reason.clone(), version.clone())
+                }
+                None => (false, None, None),
             };
             keep.push(shown);
-            let (server_label, tool, policy_version, reason_text) = match name {
+            let (server_label, tool, reason_text) = match name {
                 Some((server, tool)) => (
                     Some(server.clone()),
                     Some(tool.clone()),
-                    listing.policy_version.clone(),
                     if shown {
                         "shown in the tool list"
                     } else {
@@ -459,7 +482,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 None => (
                     None,
                     raw.clone(),
-                    None,
                     "hidden from the tool list: it names no server of the list",
                 ),
             };
@@ -469,7 +491,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 allowed: shown,
                 status: 200,
                 reason: reason_text.to_owned(),
-                policy_version,
+                policy_version: version,
                 policy_reason: reason,
                 ..record.clone()
             });
@@ -531,8 +553,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
 }
 
 /// The tool name of a `tools/call`'s params, if it is non-empty text, whatever the arguments.
-fn tool_name(params: Option<&[u8]>) -> Option<String> {
-    let params: Value = serde_json::from_slice(params?).ok()?;
+fn tool_name(params: &Value) -> Option<String> {
     let tool = params.get("name")?.as_str()?;
     storable_name(tool).then(|| tool.to_owned())
 }
@@ -546,17 +567,13 @@ fn storable_name(name: &str) -> bool {
 }
 
 /// The tool name and arguments of a `tools/call`'s params: the name must be text and the
-/// arguments, when present, an object.
-fn tool_call(params: Option<&[u8]>) -> Option<(String, Map<String, Value>)> {
-    let params: Value = serde_json::from_slice(params?).ok()?;
-    let tool = params.get("name")?.as_str()?.to_owned();
-    if !storable_name(&tool) {
-        return None;
-    }
-    // Absent arguments are none; any other value but an object, `null` included, is malformed.
-    let arguments = match params.get("arguments") {
-        None => Map::new(),
-        Some(Value::Object(arguments)) => arguments.clone(),
+/// arguments, when present and not `null`, an object.
+fn tool_call(mut params: Value) -> Option<(String, Map<String, Value>)> {
+    let tool = tool_name(&params)?;
+    // Clients leave out empty arguments or send `null` for them.
+    let arguments = match params.get_mut("arguments").map(Value::take) {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(arguments)) => arguments,
         Some(_) => return None,
     };
     Some((tool, arguments))
@@ -727,6 +744,9 @@ mod tests {
     struct World {
         blocked: bool,
         policy_fails: bool,
+        /// What the policy service adds to every answer about a call.
+        policy_message: Option<String>,
+        skipped_policies: Option<String>,
         audit_fails: bool,
         /// Tool calls the policy permits, as `server/tool`, whatever the arguments.
         permitted: HashSet<String>,
@@ -778,6 +798,8 @@ mod tests {
             ));
             let allowed = self.0.permitted.contains(&format!("{server}/{tool}"));
             Ok(PolicyDecision {
+                policy_message: self.0.policy_message.clone(),
+                skipped_policies: self.0.skipped_policies.clone(),
                 verdict: if allowed {
                     Verdict::Allow
                 } else {
@@ -799,19 +821,22 @@ mod tests {
             &self,
             _caller: &Caller,
             tools: &[(String, String)],
-        ) -> Result<Listing, Error> {
+        ) -> Result<Vec<Listing>, Error> {
             if self.0.policy_fails {
                 return Err("the policy service is down".into());
             }
-            let allowed: Vec<bool> = tools
-                .iter()
-                .map(|(server, tool)| self.0.could_permit.contains(&format!("{server}/{tool}")))
-                .collect();
-            Ok(Listing {
-                reasons: vec![None; allowed.len()],
-                allowed,
-                policy_version: Some("sha256:v1".to_owned()),
-            })
+            // In batches of two, between which the policies change.
+            let could = |(server, tool): &(String, String)| {
+                self.0.could_permit.contains(&format!("{server}/{tool}"))
+            };
+            let batches = tools.chunks(2).enumerate();
+            Ok(batches
+                .map(|(position, batch)| Listing {
+                    allowed: batch.iter().map(could).collect(),
+                    reasons: vec![None; batch.len()],
+                    policy_version: Some(format!("sha256:v{}", position + 1)),
+                })
+                .collect())
         }
     }
 
@@ -846,6 +871,7 @@ mod tests {
             policy: Fake(world.clone()),
             audit: Fake(world.clone()),
             metrics: Arc::new(Metrics::default()),
+            max_tools_per_list: 5,
         }
     }
 
@@ -950,16 +976,41 @@ mod tests {
         assert_eq!(record.status, 200);
         assert_eq!(record.policy_reason.as_deref(), Some("permitted"));
         assert!(record.request_id.is_some());
-        // A call without arguments is asked about with empty ones.
-        hook.check_request(request(
-            "tools/call",
-            &["files"],
+        // A call without arguments, or with null ones, is asked about with empty ones.
+        for params in [
             json!({"name": "read"}),
-            None,
-        ))
-        .await
-        .expect("answered");
-        assert!(world.asked.lock().unwrap()[1].2.is_empty());
+            json!({"name": "read", "arguments": null}),
+        ] {
+            let answer = hook
+                .check_request(request("tools/call", &["files"], params, None))
+                .await
+                .expect("answered");
+            assert!(passed(&answer));
+            assert!(world.asked.lock().unwrap().last().unwrap().2.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audit_names_the_policies_that_had_no_say_and_says_why_a_call_was_refused() {
+        let world = world(|world| {
+            world.permitted.insert("files/read".to_owned());
+            world.policy_message = Some("policy a cannot be decided".to_owned());
+            world.skipped_policies = Some("b, c".to_owned());
+        });
+        let hook = hook(&world);
+        for tool in ["read", "write"] {
+            hook.check_request(call(tool, json!({"id": 7})))
+                .await
+                .expect("answered");
+        }
+        let records = world.records.lock().unwrap();
+        assert_eq!(records[0].reason, format!("allowed; {SKIPPED}b, c"));
+        assert_eq!(
+            records[1].reason,
+            format!(
+                "the policy does not allow the call: policy a cannot be decided; {SKIPPED}b, c"
+            )
+        );
     }
 
     #[tokio::test]
@@ -980,11 +1031,6 @@ mod tests {
             .check_request(call("write", json!("not an object")))
             .await
             .expect("answered");
-        let null_arguments = hook
-            .check_request(call("write", Value::Null))
-            .await
-            .expect("answered");
-        assert_eq!(null_arguments.result, Some(wire::refusal(REFUSED)));
         let nul_name = hook
             .check_request(call("wri\u{0}te", json!({})))
             .await
@@ -1013,7 +1059,7 @@ mod tests {
             world.permitted.insert("files/read".to_owned());
         });
         let hook = hook(&world);
-        for arguments in [Value::Null, json!("text"), json!([1])] {
+        for arguments in [json!(false), json!("text"), json!([1])] {
             let answer = hook
                 .check_request(call("read", arguments.clone()))
                 .await
@@ -1270,6 +1316,9 @@ mod tests {
         );
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 5);
+        // Each record names the policies that decided about its tool.
+        assert_eq!(records[1].policy_version.as_deref(), Some("sha256:v1"));
+        assert_eq!(records[2].policy_version.as_deref(), Some("sha256:v2"));
         assert!(records.iter().all(|record| record.point == MCP_LIST_POINT
             && record.request_id == records[0].request_id
             && record.user.as_deref() == Some(ALICE)));
@@ -1325,9 +1374,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let names: Vec<String> = (0..crate::check::policy::MAX_TOOLS)
-            .map(|index| format!("unknown_{index}"))
-            .collect();
+        let names: Vec<String> = (0..5).map(|index| format!("unknown_{index}")).collect();
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
         names.push("files_read");
         let healthy = self::world(|_| {});

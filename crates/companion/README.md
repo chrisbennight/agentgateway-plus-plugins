@@ -55,6 +55,8 @@ group-k = ["fraud-detector"]
 kind = "cedar"
 url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
 timeout_ms = 150              # optional; 1 to 250, well inside the time agentgateway allows a check
+tool_call_timeout_ms = 1500   # optional: for the question about one MCP tool call
+tool_list_timeout_ms = 5000   # optional: for all questions about one MCP tool list together
 # kind = "allow-signed-in"    # instead: every signed-in caller may use every model in a group.
 #                             # Only for tests and trying things out; never a default.
 
@@ -130,6 +132,10 @@ display_name = "Example ID"   # shown on the sign-in page as "Sign in with Examp
 idle_minutes = 30             # optional: a session ends after this long without use
 max_hours = 12                # optional: and this long after signing in, at most 720
 # The client secret is read from COMPANION_SIGN_IN_CLIENT_SECRET, never from this file.
+
+[mcp]                         # optional: limits for MCP (see "Limits for MCP" below)
+max_tools_per_list = 10000    # the most tools one tool list may hold
+max_message_bytes = 17825792  # the largest call or list taken from the gateway: 17 MiB
 
 [retention]                   # optional: how long spending data is kept (see "Spending" below)
 detail_days = 7               # each charged request's detail; at least 2
@@ -544,10 +550,10 @@ The service answers agentgateway's `ExtMcp` hook on the check address. Use the r
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
 - **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
-- **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
-- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
+- **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A policy that permits the server is enough: neither tools nor arguments need a declaration. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. The reason of a refused call names a policy that could not be decided, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603.
 
-The processor checks each supported request and filters the returned tool list.
+One processor checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
 
 ```yaml
 mcpGuardrails:
@@ -555,20 +561,41 @@ mcpGuardrails:
   - kind: remote
     host: companion:9000
     methods:
-      initialize: request
-      server/discover: request
       tools/call: request
-      tools/list: full
-    metadata:
+    metadata: &metadata
       claims: jwt
       apiKey: apiKey
       tokenType: >-
         unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
-    policies: {http: {requestTimeout: 300ms}}
+    policies: {http: {requestTimeout: 2s}}
+  - kind: remote
+    host: companion:9000
+    methods:
+      initialize: request
+      server/discover: request
+      tools/list: full
+    metadata: *metadata
+    policies: {http: {requestTimeout: 10s}}
 ```
 
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
+
+### Limits for MCP
+
+The defaults allow many servers with thousands of tools behind one address, and calls and results of several megabytes. Over a limit, the caller gets an error. A server whose own list is over `maxBufferSize` is left out of the list like a server that is down, and the others stay. No list is ever cut short.
+
+| Limit | Default | What it covers | How it relates to the others |
+|---|---|---|---|
+| `frontendPolicies.http.maxBufferSize` of agentgateway | 16 MiB in [mcp.yaml](../../examples/agentgateway/mcp.yaml) | One request, one tool result, or the list of one server | The gateway holds each such message in memory. |
+| `mcp.max_message_bytes` | 17 MiB | One call, or one list of all servers together, as the gateway sends it here | At least 1 MiB more than `maxBufferSize`, for the metadata sent with it. Raise it further if the lists of all servers together are larger. |
+| `--max-request-bytes` of the [policy service](../cedar-pdp/README.md) | 17 MiB | The question about one call, with its arguments | As `mcp.max_message_bytes` |
+| `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list | |
+| `policy.tool_call_timeout_ms` | 1.5 s | The policy's answer about one call | Below `requestTimeout` of the processor for `tools/call` |
+| `policy.tool_list_timeout_ms` | 5 s | All answers about one list, asked in batches of 1,000 tools | Below `requestTimeout` of the processor for `tools/list` |
+| `requestTimeout` of each `mcpGuardrails` processor | 2 s for calls, 10 s for lists | The whole check: sending the message to the companion, the policy, the review and the audit record. The tool's own work is not included. | |
+
+When the companion refuses for a limit, its log names the setting.
 
 ### Review MCP tool definitions
 

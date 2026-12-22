@@ -1011,6 +1011,40 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
         .await;
     assert_eq!(grouped["refusals"][0]["reason"], "budget");
     assert_eq!(grouped["refusals"][0]["count"], 1);
+    // A recorded reason can go on to say why a policy could not be decided, or which had no say. It
+    // is grouped and found with the others all the same.
+    admin
+        .database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, user_id, team_id,
+                                    tool, allowed, status, reason)
+             SELECT now(), NULL, 'mcp', 'docs', 'https://issuer#dave', 'green', 'search',
+                    reason LIKE 'allowed%', 403, reason
+             FROM unnest(ARRAY[
+                 'the policy does not allow the call',
+                 'the policy does not allow the call: policy a cannot be decided',
+                 'allowed',
+                 'allowed; policies skipped because an argument has another type than they expect: b'
+             ]) AS reason",
+        )
+        .await;
+    for (query, member, count) in [
+        ("view=refusals&team=green", "refusals", 1),
+        ("team=green&reason=policy", "items", 2),
+        ("team=green&reason=allowed", "items", 2),
+    ] {
+        let path = format!("/decisions?{query}");
+        let found = admin.api(&viewer, "GET", &path, None, StatusCode::OK).await;
+        assert_eq!(
+            found[member].as_array().map(Vec::len),
+            Some(count),
+            "{found}"
+        );
+        if member == "refusals" {
+            assert_eq!(found[member][0]["reason"], "policy");
+            assert_eq!(found[member][0]["count"], 2);
+        }
+    }
     let trail = admin
         .api(
             &viewer,
