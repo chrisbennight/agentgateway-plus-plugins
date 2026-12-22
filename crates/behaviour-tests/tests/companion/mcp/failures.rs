@@ -45,7 +45,7 @@ fn patient_client<'a>(slice: &'a Slice, token: &str, version: &'static str) -> M
     }
 }
 
-async fn gateway_metrics(slice: &Slice) -> String {
+pub async fn gateway_metrics(slice: &Slice) -> String {
     reqwest::get(slice.gateway.stats_url("/metrics"))
         .await
         .expect("metrics")

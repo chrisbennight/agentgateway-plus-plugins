@@ -224,7 +224,7 @@ The other servers keep working, and the failed one is back on the first request 
 | Closes the connection partway through an answer | The same | Fails at once. If the server had begun an event stream, the error is "upstream stream failed", without the server's name. The [gateway's log](../../docs/operating.md#mcp-servers-that-fail) has it |
 | Accepts requests and never answers | Lists the other servers' tools. Connecting and listing take about 16 seconds, or 32 for clients of older versions | Waits until the client gives up, or 10 minutes |
 | Lists more than 16 MiB of tools (`maxBufferSize`) | Lists the other servers' tools at once. The gateway's log names the server and says `body exceeded buffer limit` | Works |
-| Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" | Works |
+| Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)) | Works |
 | Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds | Waits until the client gives up |
 
 - **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
