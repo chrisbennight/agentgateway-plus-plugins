@@ -12,6 +12,7 @@ use crate::check::identity::{self, CallerKind};
 use crate::check::policy::ConfiguredPolicy;
 use crate::config::ToolReviewSettings;
 use crate::mcp::reviews::{self, Withheld};
+use crate::mcp::{MAX_NAME_BYTES, storable_name};
 
 /// Whether `caller` sees `tool` of `server` in a tool list now, and what each check says.
 pub async fn explain(
@@ -22,6 +23,12 @@ pub async fn explain(
     server: &str,
     tool: &str,
 ) -> Result<Value, StoreError> {
+    if !storable_name(tool) {
+        return Err(StoreError::Invalid(format!(
+            "Nobody sees or can call a tool with this name. A tool name has 1 to {MAX_NAME_BYTES} \
+             bytes and no zero character."
+        )));
+    }
     let (column, id) = match caller {
         Caller::User(id) => ("user_id", id),
         // A team stands for its API keys without a name: people and named keys are asked about by

@@ -6882,7 +6882,8 @@
             "description": "Null for tools whose name names no server of the list. Nobody can call those."
           },
           "offered": {
-            "type": "integer"
+            "type": "integer",
+            "description": "All tools of the server in the list. Tools that nobody can call, because their name is empty, longer than 512 bytes or holds a zero character, are counted only here."
           },
           "shown": {
             "type": "integer"

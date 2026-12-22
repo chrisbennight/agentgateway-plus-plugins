@@ -617,7 +617,7 @@ The defaults allow many servers with thousands of tools behind one address, and 
 | `policy.tool_list_timeout_ms` | 5 s | All answers about one list together, asked in batches of 1,000 tools, including second attempts | Below `requestTimeout` of the processor for `tools/list` |
 | `requestTimeout` of each `mcpGuardrails` processor | 2 s for calls, 10 s for lists | The whole check: sending the message to the companion, the policy, the review and the audit record. The tool's own work is not included. | |
 
-When the companion refuses for a limit, its log names the setting, its value and, for a number or a size, what was measured.
+When the companion refuses for a limit, its log names the setting, its value and, for a number or a size, what was measured. The policy service does the same in its own log for `--max-request-bytes`.
 
 ### Review MCP tool definitions
 

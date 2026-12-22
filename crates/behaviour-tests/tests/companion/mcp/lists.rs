@@ -217,6 +217,7 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
             .expect("an answer")
     };
     let record = ReviewMode::Record;
+    let tool_reviews = ToolReviewSettings::default();
 
     let seen = ask(dave, "tickets", "read", record).await;
     assert_eq!(seen["visible"], true, "{seen}");
@@ -269,16 +270,13 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
         .execute("UPDATE users SET blocked = true")
         .await;
     explained(dave, "docs", "search", record, "the user is blocked").await;
+    // Lists leave out a tool with such a name whatever the policy says.
+    for unusable in [String::new(), "n".repeat(5000), "a\u{0}b".to_owned()] {
+        let answer = explain(pool, &policy, &tool_reviews, dave, "docs", &unusable).await;
+        assert!(matches!(answer, Err(StoreError::Invalid(_))));
+    }
     let nobody = Caller::User("https://issuer.example#nobody".to_owned());
-    let unknown = explain(
-        pool,
-        &policy,
-        &ToolReviewSettings::default(),
-        &nobody,
-        "docs",
-        "search",
-    )
-    .await;
+    let unknown = explain(pool, &policy, &tool_reviews, &nobody, "docs", "search").await;
     assert!(matches!(unknown, Err(StoreError::NotFound(_))));
     // Asking records nothing.
     assert_eq!(slice.audit().await.len(), 8);

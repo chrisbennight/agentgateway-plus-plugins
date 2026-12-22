@@ -364,7 +364,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
     fn note_servers(
         &self,
         servers: &[String],
-        names: &[Option<(String, String)>],
+        names: &[Option<(String, Option<String>)>],
         now: SystemTime,
     ) {
         for server in servers {
@@ -414,7 +414,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             return Err(failed(Stage::Request)("the tool list has no tools".into()));
         };
         let prefixed = names_prefixed(response.metadata_context.as_ref());
-        let names: Vec<Option<(String, String)>> = tools
+        let names: Vec<Option<(String, Option<String>)>> = tools
             .iter()
             .map(|tool| {
                 let name = tool.get("name").and_then(Value::as_str)?;
@@ -426,8 +426,8 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             .iter()
             .zip(tools.iter_mut())
             .filter_map(|(name, value)| {
-                name.as_ref()
-                    .map(|(server, tool)| reviews::Definition::new(server, tool, value))
+                let (server, tool) = name.as_ref()?;
+                Some(reviews::Definition::new(server, tool.as_ref()?, value))
             })
             .collect();
         // Definitions are recorded even when the list is then refused, for whatever reason.
@@ -451,7 +451,11 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
                 .into(),
             ));
         }
-        let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
+        let asked: Vec<(String, String)> = names
+            .iter()
+            .flatten()
+            .filter_map(|(server, tool)| Some((server.clone(), tool.clone()?)))
+            .collect();
         let listings = self
             .policy
             .list_tools(&caller, &asked)
@@ -486,9 +490,10 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             let server = name.as_ref().map(|(server, _)| server.as_str());
             let counts = counts.entry(server).or_default();
             counts.offered += 1;
-            // A name that names no server the list came from cannot be called, and nobody was
-            // asked about it.
-            let answer = name.as_ref().and_then(|_| answers.next());
+            // A tool without a server of this list or without a usable name cannot be called, and
+            // nobody was asked about it.
+            let usable = matches!(name, Some((_, Some(_))));
+            let answer = usable.then(|| answers.next()).flatten();
             // The policy comes first: it says why most callers cannot see a tool.
             let shown = match answer {
                 None => false,
@@ -592,7 +597,7 @@ fn tool_name(params: &Value) -> Option<String> {
 pub(crate) const MAX_NAME_BYTES: usize = 512;
 
 /// A non-empty name short enough to record, without the NUL character Postgres text cannot hold.
-fn storable_name(name: &str) -> bool {
+pub(crate) fn storable_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.contains('\0')
 }
 
@@ -620,20 +625,24 @@ fn names_prefixed(metadata: Option<&Struct>) -> bool {
 /// the server's name and `_` before each name, and splits a called name at its first `_`. With
 /// one, it does so only if `prefixed`. A name without that beginning is then taken as the
 /// server's own, so that a gateway missing `prefixMode` costs nobody their tools. `None` if the
-/// name names none of `servers`.
-fn server_and_tool(name: &str, servers: &[String], prefixed: bool) -> Option<(String, String)> {
-    match servers {
+/// name names none of `servers`, and no tool if the rest is not a [`storable_name`].
+fn server_and_tool(
+    name: &str,
+    servers: &[String],
+    prefixed: bool,
+) -> Option<(String, Option<String>)> {
+    let (server, tool) = match servers {
         [server] => {
             let split = || name.strip_prefix(server.as_str())?.strip_prefix('_');
-            let tool = prefixed.then(split).flatten().unwrap_or(name);
-            storable_name(tool).then(|| (server.clone(), tool.to_owned()))
+            (server, prefixed.then(split).flatten().unwrap_or(name))
         }
         _ => {
             let (server, tool) = name.split_once('_')?;
-            (servers.iter().any(|known| known == server) && storable_name(tool))
-                .then(|| (server.to_owned(), tool.to_owned()))
+            (servers.iter().find(|known| *known == server)?, tool)
         }
-    }
+    };
+    let tool = storable_name(tool).then(|| tool.to_owned());
+    Some((server.clone(), tool))
 }
 
 /// The method as recorded: one of [`METHODS`], or `None` for any other.
@@ -908,7 +917,7 @@ mod tests {
             policy: Fake(world.clone()),
             audit: Fake(world.clone()),
             metrics: Arc::new(Metrics::default()),
-            max_tools_per_list: 5,
+            max_tools_per_list: 6,
         }
     }
 
@@ -1351,6 +1360,7 @@ mod tests {
                     "files_read",
                     "files_write",
                     "docs_search",
+                    "docs_",
                     "other_search",
                     "nounderscore",
                 ],
@@ -1384,9 +1394,10 @@ mod tests {
             counts(record),
             json!([
                 [null, 2, 0, 0, 0, 0],
-                ["docs", 1, 1, 0, 0, 0],
+                ["docs", 2, 1, 0, 0, 0],
                 ["files", 2, 1, 1, 0, 0],
-            ])
+            ]),
+            "a tool that nobody can call counts for its server, if that is known"
         );
 
         // With one server the names are the server's own, unless the gateway says otherwise.
@@ -1507,7 +1518,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let names: Vec<String> = (0..5).map(|index| format!("unknown_{index}")).collect();
+        let names: Vec<String> = (0..6).map(|index| format!("unknown_{index}")).collect();
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
         names.push("files_read");
         let healthy = self::world(|_| {});
