@@ -13,6 +13,7 @@ use behaviour_tests::mcp_server::Failure;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use super::failures::with_routes_of_its_own;
 use super::*;
 use crate::mcp_client::GATEWAY_MCP_PATH;
 
@@ -261,26 +262,6 @@ async fn official_clients_connect_while_a_server_answers_404() {
     }
 }
 
-/// The README's gateway and routes for the docs server, which listens on `port`, put into
-/// `config` as the README says.
-fn with_routes_of_its_own(config: &str, port: u16) -> String {
-    let readme = include_str!("../../../../../examples/agentgateway/README.md");
-    let block = |start: &str| {
-        let (_, rest) = readme.split_once(start).expect("the README's block");
-        let (block, _) = rest.split_once("```").expect("the end of the block");
-        format!("{start}{block}")
-    };
-    let address = address_from_gateway(port);
-    let routes = block("- name: docs-calls\n").replace("docs:8080", &address);
-    let gateway = block("  servers:\n    port: 3001\n");
-    let (gateways, rest) = config.split_once("routes:\n").expect("routes");
-    let rest = rest.replace(
-        &format!("http://{address}/mcp"),
-        "http://127.0.0.1:3001/docs",
-    );
-    format!("{gateways}{gateway}routes:\n{rest}{routes}")
-}
-
 /// A server built with the older official library starts its answer to a list and never finishes
 /// it. With the README's routes of its own, every client still gets the other servers' tools and
 /// can still call the silent server's.
@@ -288,7 +269,7 @@ fn with_routes_of_its_own(config: &str, port: u16) -> String {
 #[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
 async fn a_silent_official_server_with_routes_of_its_own_does_not_stop_the_others() {
     let (_docs, port) = start_docs("silent").await;
-    let slice = slice_with_docs_and(port, |config| with_routes_of_its_own(config, port)).await;
+    let slice = slice_with_docs_and(port, with_routes_of_its_own).await;
     let clients = [
         ("automatic", "2025-11-25"),
         ("default", "2025-11-25"),

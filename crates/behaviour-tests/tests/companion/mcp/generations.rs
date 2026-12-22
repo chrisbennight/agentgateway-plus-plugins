@@ -403,13 +403,13 @@ async fn progress_reaches_the_caller_while_the_tool_runs() {
     let token = slice.token("dave", "support");
     for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
         let mut dave = client(&slice, Some(&token), version);
-        assert_progress_arrives(&slice, &mut dave, "tickets_read", version).await;
+        assert_progress_arrives(&slice.tickets, &mut dave, "tickets_read", version).await;
     }
 }
 
-/// Calls `tool` of the tickets server, and checks that its progress arrives before its result.
-async fn assert_progress_arrives(
-    slice: &Slice,
+/// Calls `tool` of `server`, and checks that its progress arrives before its result.
+pub(super) async fn assert_progress_arrives(
+    server: &McpServer,
     client: &mut McpClient<'_>,
     tool: &str,
     version: &str,
@@ -431,9 +431,12 @@ async fn assert_progress_arrives(
     })
     .await
     .unwrap_or_else(|_| panic!("{version}: no progress while the tool was running"));
-    let result = slice.tickets.result_text("read");
+    let (_, own_name) = tool
+        .split_once('_')
+        .expect("the server's name before the tool's");
+    let result = server.result_text(own_name);
     assert!(!text.contains(&result), "{version}: finished early");
-    slice.tickets.finish_call();
+    server.finish_call();
     text.push_str(&answer.text().await.expect("readable"));
     assert!(text.contains(&result), "{version}: {text}");
 }
@@ -461,7 +464,7 @@ async fn api_keys_work_for_clients_of_both_generations() {
         for mut bot in [bot, with_key(&key, Some(&token))] {
             let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
             assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-            assert_progress_arrives(&slice, &mut bot, "tickets_read", version).await;
+            assert_progress_arrives(&slice.tickets, &mut bot, "tickets_read", version).await;
         }
         let records = slice.audit().await;
         let last = records.last().expect("a record of the call");

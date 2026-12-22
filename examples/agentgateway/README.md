@@ -161,7 +161,7 @@ Before deploying, replace the public MCP URL in the companion and gateway config
 
 Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
 
-All MCP routes keep these settings, which the companion's checks depend on. `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
+All MCP routes that callers use keep these settings, which the companion's checks depend on. (The internal routes [for a server that causes trouble](#routes-of-its-own-for-a-server-that-causes-trouble) do not: they have no checks.) `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
 - No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
 - The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
@@ -224,11 +224,11 @@ The other servers keep working, and the failed one is back on the first request 
 | Closes the connection partway through an answer | The same | Fails at once. If the server had begun an event stream, the error is "upstream stream failed", without the server's name. The [gateway's log](../../docs/operating.md#mcp-servers-that-fail) has it |
 | Accepts requests and never answers | Lists the other servers' tools. Connecting and listing take about 16 seconds, or 32 for clients of older versions | Waits until the client gives up, or 10 minutes |
 | Lists more than 16 MiB of tools (`maxBufferSize`) | Lists the other servers' tools at once. The gateway's log names the server and says `body exceeded buffer limit` | Works |
-| Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)) | Works |
-| Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds | Waits until the client gives up |
+| Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)), unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Works |
+| Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds, unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Waits until the client gives up |
 
 - **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
-- **To find a server with a tool that breaks the protocol,** ask each server for its tool list directly, or take servers out of `targets` one at a time. agentgateway 1.8.1 does not name the server: its log says only that an upstream returned a result incompatible with `tools/list`. Everyone else's lists work again as soon as that server is out. Unusual definitions that keep to the protocol cost nobody the other tools.
+- **To find a server with a tool that breaks the protocol,** ask each server for its tool list directly, or take servers out of `targets` one at a time. agentgateway 1.8.1 does not name the server: its log says only that an upstream returned a result incompatible with `tools/list`. Everyone else's lists work again as soon as that server is out, or has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble). Unusual definitions that keep to the protocol cost nobody the other tools.
 - **Only the answer in progress is lost.** When a server fails partway through one call, or goes silent in it, tool lists and all other calls go on.
 - **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
 - **A shorter list looks like a complete one.** Callers are not told that a server is missing. Administrators see it in the [metrics and alerts](../../docs/operating.md#mcp-servers-that-fail).
@@ -272,7 +272,13 @@ Where the gateway answers itself:
 
 agentgateway has no limit for one server's silence, only for the whole list. A server that starts an answer and then sends nothing therefore takes everyone's tool list with it until it recovers or is removed. If it does this in its answer to the handshake (`initialize` or `server/discover`), nobody can connect on that route: each attempt fails after 20 seconds, like the list. This is less likely, because the official libraries answer the handshake without waiting for the server's own code. Servers built with version 1 of the official Python and TypeScript libraries start every answer before the work is done, so they fail this way when a list hangs. Servers built with version 2 do so at most for clients of older versions.
 
-[Operating the MCP gateway](../../docs/operating.md#mcp-servers-that-fail) describes how to find the server. To stop one that tends to hang from affecting the others, send its requests through routes of its own, on a listener that only agentgateway itself can reach. A silent server then only delays the list, like one that never answers. For the `docs` server of the example, add this at the end of `gateways`:
+[Operating the MCP gateway](../../docs/operating.md#mcp-servers-that-fail) describes how to find the server. If it keeps happening, give the server routes of its own, as below.
+
+### Routes of its own for a server that causes trouble
+
+A server that often goes silent, or lists tools that break the protocol, need not cost everyone their tools. Send its requests through routes of its own, on a listener that only agentgateway itself can reach. When it fails in either way, only its own tools are missing. A silent server then delays the list like one that never answers. Administrators see the failed server by its name in the [metrics and alerts](../../docs/operating.md#mcp-servers-that-fail). You need this only for such a server.
+
+For the `docs` server of the example, add this at the end of `gateways`:
 
 ```yaml
   servers:
@@ -291,21 +297,25 @@ and this at the end of `routes`:
     headers:
     - name: x-agw-plus-mcp-method
       value: {exact: tools/call}
-  policies:
-    urlRewrite: &docs-address {authority: auto, path: {full: /mcp}}
-  backends: &docs-server
-  - host: docs:8080
+  backends:
+  - policies: *call-limit
+    mcp: &docs-server
+      statefulMode: stateless
+      targets:
+      - name: docs
+        mcp: {host: http://docs:8080/mcp}
 - name: docs-lists
   gateways: [servers]
   matches:
   - path: {exact: /docs}
   policies:
-    urlRewrite: *docs-address
     timeout: {responseIdleTimeout: 8s}
-  backends: *docs-server
+  backends:
+  - policies: *list-limit
+    mcp: *docs-server
 ```
 
-Then change the address of the `docs` target to `http://127.0.0.1:3001/docs`. The target keeps its name and its `backendAuth`. For a server with HTTPS, move the target's `backendTLS` to the `docs-server` backend, as `policies: {backendTLS: ...}`, so that the credential leaves agentgateway only over TLS. Keep `bindAddress`: this listener has no sign-in. Do not share the network of agentgateway's container with other programs.
+Then change the address of the `docs` target to `http://127.0.0.1:3001/docs`. The target keeps its name and its `backendAuth`. For a server with HTTPS, move `backendTLS` from the `docs` target under `servers` to the one under `docs-server`, as `policies: {backendTLS: ...}`, so that the credential leaves agentgateway only over TLS. Keep `bindAddress`: this listener has no sign-in and no checks. Every request still passes both on its way there, once, on the routes that callers use. Leave `prefixMode` out of `docs-server`, so that tools keep their names, and with them your policies and reviews. Do not share the network of agentgateway's container with other programs.
 
 ### Servers that support only 2026-07-28
 
