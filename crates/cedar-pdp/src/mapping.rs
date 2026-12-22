@@ -595,6 +595,42 @@ impl ToolSchema {
         }
         parse(schema)
     }
+
+    /// [`Self::asked`] without the calls of tools that the schema does not declare.
+    pub fn asked_about_declared(&self) -> Result<Schema, String> {
+        let mut schema = self.asked_json.clone();
+        object(&mut schema[""]["actions"][&self.call_tool])?.remove("appliesTo");
+        parse(schema)
+    }
+
+    /// For the action of each declared tool, and for [`Self::call_tool`], what [`Self::asked`] would
+    /// be if it were the only one to ask about. Each schema leaves out the other tools' actions, so
+    /// that many tools do not make each check slow, except those that `named` contains.
+    pub fn asked_one_by_one<'a>(
+        &'a self,
+        named: &HashSet<String>,
+    ) -> Result<impl Iterator<Item = Result<(&'a String, Schema), String>>, String> {
+        let mut others = self.asked_json.clone();
+        let actions = object(&mut others[""]["actions"])?;
+        let groups: HashSet<String> = actions
+            .values()
+            .filter_map(|action| action["memberOf"].as_array())
+            .flatten()
+            .filter_map(|group| group["id"].as_str().map(str::to_owned))
+            .collect();
+        actions.retain(|name, _| {
+            !self.arguments.declares(name) || named.contains(name) || groups.contains(name)
+        });
+        for action in actions.values_mut() {
+            object(action)?.remove("appliesTo");
+        }
+        let names = self.arguments.names().chain([&self.call_tool]);
+        Ok(names.map(move |name| {
+            let mut schema = others.clone();
+            schema[""]["actions"][name] = self.asked_json[""]["actions"][name].clone();
+            Ok((name, parse(schema)?))
+        }))
+    }
 }
 
 fn applies(action: &Value, list: &str, kind: &str) -> bool {

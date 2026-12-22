@@ -266,10 +266,10 @@ forbid (principal, action in [Action::"files/write", Action::"files/delete"], re
 unless { context.input has approved && context.input.approved };
 ```
 
-The service adds the missing `has` tests when it loads the policies. A policy that misses none is
-used as written. For any other, it finds what to test through `&&`, `||`, `!`, `if`, and a
-comparison with `true` or `false`. These forms are not followed, and a warning that names the policy
-is logged when it loads:
+The service adds the missing `has` tests when it loads the policies, for the tools that lack what
+the policy reads. For every tool whose declaration has it, the policy is used as written. The service
+finds what to test through `&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. These
+forms are not followed, and a warning that names the policy is logged when it loads:
 
 - **An `if`, `&&` or `||` inside a comparison**, such as `(a || b) == (c || d)`, **or an `if` whose
   test has an `if` with yet another in its test**, where one of the parts reads an argument. The

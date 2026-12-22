@@ -28,7 +28,8 @@
 //! load, so that the part never makes the policy apply where the argument is absent: in effect
 //! `context.input has path && part`, and the opposite under `!` and `unless`. The rest of the
 //! condition still counts. An attribute of the resource, which no server or tool has, is treated in
-//! the same way. A policy that itself tests for all it reads is asked as written.
+//! the same way. For each tool that has all a policy reads without a test, the policy is asked as
+//! written: the added tests only change what it does for the other tools.
 //!
 //! The parts are found through `&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. An
 //! `if` whose test cannot be decided without the argument makes the policy apply only if both
@@ -56,7 +57,7 @@
 //! call is decided with its own arguments. Every other tool is listed exactly when a call of it is
 //! permitted.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -703,22 +704,25 @@ fn tool_policies(
     schema: &ToolSchema,
     policies: &PolicySet,
 ) -> Result<(ToolPolicies, ToolPolicies), LoadError> {
-    let (mut about_servers, mut about_tools) = (ToolPolicies::default(), ToolPolicies::default());
     let mut covering = PolicySet::new();
+    let mut covered_policies = Vec::new();
     for policy in policies.policies() {
+        let id = policy.id();
         let mut json = policy_json(policy)?;
         let names_tools = names_tools(&json, &schema.tool_type);
-        cover_members(&mut json, schema, names_tools);
-        let policy = Policy::from_json(Some(policy.id().clone()), json)
-            .map_err(|error| cannot_derive(policy.id(), &error))?;
-        let id = policy.id().clone();
-        covering
-            .add(policy)
-            .map_err(|error| cannot_derive(&id, &error))?;
+        let covered = cover_members(&mut json, schema, names_tools);
+        Policy::from_json(Some(id.clone()), json.clone())
+            .map_err(|error| cannot_derive(id, &error))
+            .and_then(|policy| {
+                let added = covering.add(policy);
+                added.map_err(|error| cannot_derive(id, &error))
+            })?;
+        covered_policies.push((policy, json, names_tools, covered));
     }
-    // Any other policy tests for all it reads that some tool may lack, so it is asked as written.
-    let reads_untested = failing(&validate(&schema.asked, &covering));
-    for policy in policies.policies() {
+    let as_written = used_as_written(schema, &covering)
+        .map_err(|error| LoadError(format!("the schema for MCP tools does not load: {error}")))?;
+    let (mut about_servers, mut about_tools) = (ToolPolicies::default(), ToolPolicies::default());
+    for (policy, mut json, names_tools, covered) in covered_policies {
         let id = policy.id();
         let add = |set: &mut PolicySet, changed: bool, json: &Value| {
             let policy = if changed {
@@ -729,24 +733,27 @@ fn tool_policies(
             };
             set.add(policy).map_err(|error| cannot_derive(id, &error))
         };
-        let mut json = policy_json(policy)?;
-        let names_tools = names_tools(&json, &schema.tool_type);
         let about = if names_tools {
             &mut about_tools
         } else {
             &mut about_servers
         };
-        let covered = cover_members(&mut json, schema, names_tools);
         if covered.names_only {
             about.names_only.insert(id.clone());
         }
         let mut taken_whole = false;
         let mut changed = covered.changed;
-        if reads_untested.contains(id) {
-            changed |= limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
+        if let Some(as_written) = as_written.get(id) {
+            let written = json["conditions"].clone();
+            if limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
                 let to_make = |test: &Value| schema.test_before_reading(test);
                 where_present(part, bound, known, &to_make, &mut taken_whole)
-            });
+            }) {
+                changed = true;
+                if let Some(calls) = as_written {
+                    keep_for(calls, &written, &mut json);
+                }
+            }
         }
         if taken_whole {
             about.taken_whole.insert(id.clone());
@@ -766,6 +773,93 @@ fn tool_policies(
         add(&mut about.could_permit, changed, &json)?;
     }
     Ok((about_servers, about_tools))
+}
+
+/// For each policy that misses a test for something that some tool may lack, a condition that holds
+/// for calls of the tools for which it misses none, if there are any. Cedar's validator decides,
+/// so a policy that loads for the tools the schema declares is used as written for all of them.
+fn used_as_written(
+    schema: &ToolSchema,
+    policies: &PolicySet,
+) -> Result<HashMap<PolicyId, Option<Value>>, String> {
+    let action = |name: &str| json!({"Value": {"__entity": {"type": mapping::ACTION, "id": name}}});
+    let variable = json!({"Var": "action"});
+    let undeclared = json!({"==": {"left": variable, "right": action(&schema.call_tool)}});
+    let misses = failing(&validate(&schema.asked, policies));
+    if misses.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let misses_for_declared = failing(&validate(&schema.asked_about_declared()?, policies));
+    let (some, none): (Vec<PolicyId>, Vec<PolicyId>) = misses
+        .into_iter()
+        .partition(|id| misses_for_declared.contains(id));
+    let declared = json!({"!": {"arg": undeclared}});
+    let mut found: HashMap<PolicyId, Option<Value>> = none
+        .into_iter()
+        .map(|id| (id, Some(declared.clone())))
+        .collect();
+    if some.is_empty() {
+        return Ok(found);
+    }
+    let mut some_policies = PolicySet::new();
+    let mut named = HashSet::new();
+    for policy in some.iter().filter_map(|id| policies.policy(id)) {
+        let json = policy.to_json().map_err(|error| error.to_string())?;
+        actions_named(&json, &mut named);
+        some_policies
+            .add(policy.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    let mut tools: HashMap<PolicyId, Vec<&String>> =
+        some.into_iter().map(|id| (id, Vec::new())).collect();
+    for tool in schema.asked_one_by_one(&named)? {
+        let (name, only) = tool?;
+        let misses = failing(&validate(&only, &some_policies));
+        for (id, tools) in &mut tools {
+            if !misses.contains(id) {
+                tools.push(name);
+            }
+        }
+    }
+    found.extend(tools.into_iter().map(|(id, tools)| {
+        let (general, own): (Vec<&String>, Vec<&String>) = tools
+            .into_iter()
+            .partition(|name| **name == schema.call_tool);
+        // `in` covers the members of what it names, and every tool is a member of the general action.
+        let own: Vec<Value> = own.into_iter().map(|name| action(name)).collect();
+        let own =
+            (!own.is_empty()).then(|| json!({"in": {"left": variable, "right": {"Set": own}}}));
+        let general = (!general.is_empty()).then(|| undeclared.clone());
+        let calls = match (general, own) {
+            (Some(general), Some(own)) => Some(json!({"||": {"left": general, "right": own}})),
+            (general, own) => general.or(own),
+        };
+        (id, calls)
+    }));
+    Ok(found)
+}
+
+/// Adds the names of the actions that a policy, in Cedar's JSON policy format, names.
+fn actions_named(policy: &Value, named: &mut HashSet<String>) {
+    if policy["type"] == mapping::ACTION
+        && let Some(name) = policy["id"].as_str()
+    {
+        named.insert(name.to_owned());
+    }
+    children(policy).for_each(|part| actions_named(part, named));
+}
+
+/// Gives a changed policy its conditions as they were `written` for these calls.
+fn keep_for(calls: &Value, written: &Value, policy: &mut Value) {
+    let conditions = policy["conditions"].as_array_mut().into_iter().flatten();
+    for (condition, written) in conditions.zip(written.as_array().into_iter().flatten()) {
+        if condition["body"] != written["body"] {
+            let changed = condition["body"].take();
+            condition["body"] = json!({"if-then-else": {
+                "if": calls, "then": written["body"], "else": changed,
+            }});
+        }
+    }
 }
 
 fn cannot_derive(id: &PolicyId, what: &dyn fmt::Display) -> LoadError {
@@ -1452,7 +1546,14 @@ fn entities_read(expression: &Value, tests: &mut Vec<Value>) {
         }
     }
     if let Some(choice) = expression.get("if-then-else") {
-        return entities_read(&choice["if"], tests);
+        entities_read(&choice["if"], tests);
+        // And what both branches read.
+        let (mut then, mut otherwise) = (Vec::new(), Vec::new());
+        entities_read(&choice["then"], &mut then);
+        entities_read(&choice["else"], &mut otherwise);
+        then.retain(|test| otherwise.contains(test) && !tests.contains(test));
+        tests.append(&mut then);
+        return;
     }
     if let Some(access) = expression.get(".") {
         let (mut path, mut step) = (vec![json!({"has": access})], &access["left"]);
@@ -3203,6 +3304,45 @@ mod tests {
             }
             let shown = ask_server(&store, "eng", ("files", "read"), None);
             assert!(!shown.decision, "{kind} {condition}");
+        }
+    }
+
+    /// The tests added for tools that lack an argument change nothing for a tool that has it, whether
+    /// the others are declared or not.
+    #[test]
+    fn a_rule_on_a_server_means_what_it_says_for_a_tool_with_its_arguments() {
+        let list = r#"action "files/list" appliesTo { principal: User, resource: McpServer,
+            context: { input: { o: { a?: { v: Long }, b?: { v: Long }, c?: { v: Long } } } } };"#;
+        let other = r#"action "files/other" appliesTo { principal: User, resource: McpTool,
+            context: { input: { q: String } } };"#;
+        let default = |name: &str| {
+            format!("(if context.input.o has {name} then context.input.o.{name}.v else 0)")
+        };
+        let sum = ["a", "b", "c"].map(default).join(" + ");
+        for others in ["", other] {
+            let store = store_with(
+                &format!("{VOCABULARY} entity McpServer; {list} {others}"),
+                &format!(
+                    r#"permit (principal, action, resource);
+                       forbid (principal, action, resource == McpServer::"files")
+                       when {{ {sum} < 10 }};"#
+                ),
+            );
+            for (o, allowed) in [
+                (json!({}), false),
+                (json!({"a": {"v": 9}}), false),
+                (json!({"c": {"v": 10}}), true),
+                (json!({"a": {"v": 5}, "b": {"v": 4}, "c": {"v": 1}}), true),
+            ] {
+                let call = ask_server(&store, "eng", ("files", "list"), Some(json!({"o": o})));
+                assert_eq!(call.decision, allowed, "{o} {call:?}");
+            }
+            assert!(ask_server(&store, "eng", ("files", "list"), None).decision);
+            // The rule does not stop a tool without `o`.
+            for tool in ["other", "new"] {
+                let call = ask_server(&store, "eng", ("files", tool), Some(json!({"q": "a"})));
+                assert!(call.decision, "{tool} {call:?}");
+            }
         }
     }
 

@@ -211,6 +211,11 @@ impl DeclaredArguments {
             .collect()
     }
 
+    /// The names of the tools that have an action of their own.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
     /// The name and the arguments of each tool that declares any.
     pub fn declared(&self) -> impl Iterator<Item = (&String, &Fields)> {
         let tools = self.0.iter();
