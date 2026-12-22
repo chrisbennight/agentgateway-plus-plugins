@@ -429,7 +429,9 @@ The [checked MCP listener](../examples/agentgateway/README.md#mcp-listener) uses
   `prefixMode` puts the target name and `_` before every tool name, so two servers can offer a
   tool with the same name; a call goes only to the named server, which sees its own tool name.
   A name without a known prefix is refused (JSON-RPC error -32603) and reaches no server. With one
-  target, names are not prefixed. According to its source, agentgateway splits a name at its
+  target, names are not prefixed, so the example sets `prefixMode: always`: names stay the same
+  when a server is added, and a later page of a list, which can come from one server alone, is
+  read like the first. According to its source, agentgateway splits a name at its
   first `_`, so a target name must not contain `_`.
 - **Sign-in follows the MCP authorization specification** (tested with a standards-only
   authorization server and no `provider` setting). Without a valid token, `mcpAuthentication`

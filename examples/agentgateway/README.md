@@ -155,17 +155,18 @@ Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients r
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
-Upgrade the companion before you use this file: version 1.0.0 refuses `initialize`, so clients of older versions could not connect.
+Upgrade the companion before you use this file: version 1.0.0 refuses `initialize`, so clients of older versions could not connect, and it does not know `namesPrefixed`, so callers would miss tools on a route with one server.
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
 
 All MCP routes keep these settings, which the companion's checks depend on. `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
 - No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
 - The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
 - Each guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, and sets a `requestTimeout`. Together they send `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`.
+- Every MCP backend has `prefixMode: always`, and the processors send `namesPrefixed: 'true'`. See [Tool names](#tool-names).
 - `maxBufferSize` is at least 1 MiB below the companion's `mcp.max_message_bytes`. See [Limits for MCP](../../crates/companion/README.md#limits-for-mcp).
 - `mcpAuthentication.audiences` holds the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`, and any other audience you list in `mcp_audiences` for the issuer. If you set `resourceMetadata.authorizationServers`, name only the issuer.
 - The backend uses `statefulMode: stateless`. Its `failureMode: failOpen` keeps the other servers available when one fails, and is separate from the processor's `failureMode`, which must refuse. Each target has at most one `backendAuth`: a token exchange or a stored key read from a file. Leave it out for a server that needs no credential. That server gets neither the caller's token nor their API key.
@@ -204,6 +205,14 @@ What else to expect:
 - **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the credential that server always gets, before it asks the companion. With token exchange, that credential is issued for the caller. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
 - **A failed server is left out.** The others keep working. See [when a server fails](#when-a-server-fails).
 
+### Tool names
+
+Callers see each tool under its server's name, an underscore and the tool's own name, as in `tickets_read`. This is also true on a route with one server, so names stay the same when you add a second one. Two settings belong together: `prefixMode: always` on each MCP backend makes agentgateway add the prefix, and `namesPrefixed: 'true'` in the processors' `metadata` tells the companion about it.
+
+Without these settings, agentgateway adds the prefix only when a route has two or more servers. The companion then cannot always tell which tool a name means: when one of several servers sends its list in pages, a later page can come from that server alone, and the companion takes `tickets_read` as the server's own name. It then asks about the wrong tool, and callers miss tools that they may use.
+
+**If you already have a route with one server:** its tools are now called `tickets_read` instead of `read`. Policies do not change, because they name the server and the tool's own name. Clients read the new names with their next list, but settings and prompts that contain a tool name need the new one. To keep the old names, leave `prefixMode` out on that route. `namesPrefixed` can stay, because the companion takes a name without the prefix as the server's own. The one exception is a server whose own tool names begin with its name and an underscore, such as a server `tickets` with a tool `tickets_read`. Its route also needs its own copy of `mcpGuardrails`, without `namesPrefixed`.
+
 ### When a server fails
 
 The other servers keep working, and the failed one is back on the first request after it recovers. Nothing needs a restart.
@@ -223,7 +232,7 @@ The other servers keep working, and the failed one is back on the first request 
 - **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead, with a hint that the arguments may be wrong. So does every client when the status is 404, which often comes from a proxy or web framework in place of the server.
 - **When no server answers, connecting fails** with an error, not with a request to sign in. Where [the gateway answers discovery itself](#a-server-that-answers-404), connecting works and the tool list fails with the error.
 - **A server that answers 404 to everything** looks like one that does not know 2026-07-28. That can [stop clients from connecting](#a-server-that-answers-404).
-- **A caller who may not use a failed server** is refused as usual when calling its tools. The exception is a client of an older version that calls a tool there by name: it learns that the server is failing, because agentgateway greets the server before the check. It already sent the server's name, except on a route with one server, where tool names have no prefix and the error tells it the name.
+- **A caller who may not use a failed server** is refused as usual when calling its tools. The exception is a client of an older version that calls a tool there by name: it learns that the server is failing, because agentgateway greets the server before the check. It already sent the server's name, as part of the tool's name.
 - **Nothing gets past the checks.** While the companion, the policy service or the database with the audit log cannot answer, every list and call is refused, whatever the servers do. The setting that leaves out a server is the backend's `failureMode`. The one that refuses is the processor's.
 
 Three limits in `mcp.yaml` decide the waiting times. The routes for API keys take them by reference, so there is one place to change each. Each has a comment on what a higher or lower value costs:
@@ -315,6 +324,7 @@ When you also run servers that support only older versions, add this at the end 
   - policies: *list-limit
     mcp: &current-servers
       statefulMode: stateless
+      prefixMode: always
       failureMode: failOpen
       targets:
       - name: notes
@@ -375,7 +385,7 @@ API keys do not work on this path until you add routes for them too:
 
 They offer keys the same servers. If one of them uses token exchange, give these two routes a list without it.
 
-As with any new server, permit it in the [Cedar policies](../cedar/README.md). Its tools need no declaration. The companion's configuration does not change. These routes use the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
+As with any new server, permit it in the [Cedar policies](../cedar/README.md). Its tools need no declaration. The companion's configuration does not change. These routes use the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. Clients that use only older versions cannot use this address.
 
 `companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, Cedar decisions, each way a server can fail in the table above, a stopped companion, policy service, database and audit log, and the admin history.
 
@@ -412,7 +422,7 @@ The client sends `x-api-key: <key>` to the same MCP address. A key listed only f
 
 - **Permissions.** The key belongs to the `team` in its metadata, and policies for that team apply. A key that also has a `name` is a caller of its own, `key:<team>#<name>`, which a policy can permit by itself, an admin can block, and the audit log records. [mcp.cedar](../cedar/policies/mcp.cedar) shows both. In that ID, a `#` in the team is written `%23` and a `%` is written `%25`. A key without a name is recorded and permitted as its team, `apikey:<team>`, so give each key a name if you want to see in the audit log which one made a call.
 - **Servers.** The route `tools-api-key` has its own list of servers. Any server with a stored credential, or one that needs none, can be on it. Only servers with token exchange cannot, because a key has no user's token to exchange. The example has one of each kind, so its list for keys holds only `tickets`. Mark a server's entry on the first route with `&name` and add `*name` to the list to offer it to keys too.
-- **Tool names.** With one server on a route, agentgateway leaves out the server's prefix. In the example, a key therefore sees `read` where a person sees `tickets_read`. With two or more servers on both routes, the names are the same. Policies are not affected: they always name the server and the tool.
+- **Tool names** are the same for keys and for people. See [Tool names](#tool-names).
 - **A key and a token together.** The key is used and recorded as the caller. The token is not checked and is removed before the request reaches a server.
 
 ## Rules for editing this file

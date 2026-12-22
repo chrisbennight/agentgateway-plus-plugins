@@ -59,6 +59,10 @@ pub const CLAIMS_ENTRY: &str = "claims";
 /// The processor's `metadata` entry carrying the verified token's type header. Left out when the
 /// token has none.
 pub const TOKEN_TYPE_ENTRY: &str = "tokenType";
+/// The processor's `metadata` entry that is `true` when the gateway puts the server's name before
+/// every tool name (`prefixMode: always`). A list cannot show this itself: a later page names only
+/// the servers that have more tools, so it can name one server although the route has several.
+pub const PREFIXED_ENTRY: &str = "namesPrefixed";
 /// The processor's `metadata` entry carrying the verified API key's metadata (`apiKey`), on a
 /// route that accepts keys.
 pub const KEY_ENTRY: &str = "apiKey";
@@ -438,11 +442,12 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .map(str::to_owned)
             })
             .collect();
+        let prefixed = names_prefixed(response.metadata_context.as_ref());
         let names: Vec<Option<(String, String)>> = raw_names
             .iter()
             .map(|name| {
                 name.as_deref()
-                    .and_then(|name| server_and_tool(name, &response.service_names))
+                    .and_then(|name| server_and_tool(name, &response.service_names, prefixed))
             })
             .collect();
         self.note_servers(&response.service_names, &names, now);
@@ -632,12 +637,25 @@ fn tool_call(mut params: Value) -> Option<(String, Map<String, Value>)> {
     Some((tool, arguments))
 }
 
-/// The server and tool a name in a tool list stands for. With one server, names are as the
-/// server gives them. With several, agentgateway puts the server's name and `_` before each
-/// name, and splits a called name at its first `_`. `None` if the name names none of `servers`.
-fn server_and_tool(name: &str, servers: &[String]) -> Option<(String, String)> {
+/// Whether the gateway says that it puts the server's name before every tool name.
+fn names_prefixed(metadata: Option<&Struct>) -> bool {
+    metadata
+        .and_then(|metadata| metadata.fields.get(PREFIXED_ENTRY))
+        .is_some_and(|value| value.kind == Some(Kind::BoolValue(true)))
+}
+
+/// The server and tool a name in a tool list stands for. With several servers, agentgateway puts
+/// the server's name and `_` before each name, and splits a called name at its first `_`. With
+/// one, it does so only if `prefixed`. A name without that beginning is then taken as the
+/// server's own, so that a gateway missing `prefixMode` costs nobody their tools. `None` if the
+/// name names none of `servers`.
+fn server_and_tool(name: &str, servers: &[String], prefixed: bool) -> Option<(String, String)> {
     match servers {
-        [server] => storable_name(name).then(|| (server.clone(), name.to_owned())),
+        [server] => {
+            let split = || name.strip_prefix(server.as_str())?.strip_prefix('_');
+            let tool = prefixed.then(split).flatten().unwrap_or(name);
+            storable_name(tool).then(|| (server.clone(), tool.to_owned()))
+        }
         _ => {
             let (server, tool) = name.split_once('_')?;
             (servers.iter().any(|known| known == server) && storable_name(tool))
@@ -1342,6 +1360,7 @@ mod tests {
     async fn a_tool_list_shows_only_tools_that_could_be_permitted() {
         let world = world(|world| {
             world.could_permit.insert("files/read".to_owned());
+            world.could_permit.insert("files/search".to_owned());
             world.could_permit.insert("docs/search".to_owned());
         });
         let hook = hook(&world);
@@ -1400,7 +1419,7 @@ mod tests {
             ]
         );
 
-        // With one server the names are the server's own.
+        // With one server the names are the server's own, unless the gateway says otherwise.
         let answer = hook
             .check_response(list(&["files"], &["read", "files_read"]))
             .await
@@ -1409,6 +1428,21 @@ mod tests {
             shown(&answer)["tools"],
             json!([{"name": "read", "inputSchema": {"type": "object"}}])
         );
+        // `search` has no prefix although the gateway says so, and is still the server's tool.
+        let mut prefixed = list(&["files"], &["files_read", "files_write", "search"]);
+        let metadata = prefixed.metadata_context.as_mut().expect("metadata");
+        metadata
+            .fields
+            .insert(PREFIXED_ENTRY.to_owned(), proto(&json!(true)));
+        let answer = hook.check_response(prefixed).await.expect("answered");
+        let shown = shown(&answer)["tools"].take();
+        let names: Vec<_> = shown
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|t| &t["name"])
+            .collect();
+        assert_eq!(names, ["files_read", "search"]);
     }
 
     /// Both the policy and the review would keep `files/read` from the caller. The policy is asked
