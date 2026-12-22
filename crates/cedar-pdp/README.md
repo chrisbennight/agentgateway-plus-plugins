@@ -39,7 +39,9 @@ policy id:
 - a schema or policy that does not parse;
 - a policy that fails Cedar's validator in strict mode against the schema. MCP tools and their
   arguments are the exception: they need no declaration (see [MCP tools](#mcp-tools)). A policy for
-  every `resource` may read an attribute that only models have; for tools it then does not apply;
+  every `resource` may read an attribute that only models have; for tools it then does not apply.
+  Behind `context.input has x && ...` a misspelled user attribute may not be found at startup; a
+  `forbid` with one then refuses the calls that carry `x`, and the audit log names the policy;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
   `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
