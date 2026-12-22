@@ -31,7 +31,7 @@ pub mod wire;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::Pool;
 use envoy_types::pb::google::protobuf::Struct;
@@ -69,6 +69,11 @@ const SIGN_IN: &str = "Sign in with an access token.";
 /// The entry of a tool list's `_meta` that names the servers whose tools are missing from it.
 /// It holds only servers with an approved tool that the caller could be permitted to call.
 pub const MISSING_SERVERS: &str = "io.github.chrisbennight.agentgateway-plus/missingServers";
+
+/// The longest that finding out the names for [`MISSING_SERVERS`] may take. The example gives a
+/// tool list 300 ms for all its checks. Past that the caller loses every tool, so the names have
+/// to give up well before.
+const NAMING_LIMIT: Duration = Duration::from_millis(100);
 
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
@@ -391,7 +396,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
 
     /// The servers of `missing` that the caller may be told about: those with an approved tool
     /// that the policy could permit. This is a help to the caller and not a check, so when it
-    /// cannot be found out, the list is answered without the names.
+    /// cannot be found out within [`NAMING_LIMIT`], the list is answered without the names.
     async fn may_be_named(&self, caller: &Caller, missing: &[String]) -> Vec<String> {
         if missing.is_empty() {
             return Vec::new();
@@ -412,7 +417,10 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             named.dedup();
             Ok::<_, Error>(named)
         };
-        named.await.unwrap_or_else(|error| {
+        let named = tokio::time::timeout(NAMING_LIMIT, named)
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {NAMING_LIMIT:?}").into()));
+        named.unwrap_or_else(|error| {
             tracing::warn!(
                 error = %crate::db::describe_any(&error),
                 "could not find out which missing MCP servers the caller may be told about"
@@ -484,7 +492,8 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             ));
         }
         let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
-        // Both at once, so that naming missing servers does not make the list slower.
+        // Both at once, so that naming missing servers can hold up the list by no more than
+        // `NAMING_LIMIT`.
         let (listing, told) = tokio::join!(
             self.policy.list_tools(&caller, &asked),
             self.may_be_named(&caller, &missing)
@@ -819,6 +828,8 @@ mod tests {
         observed: Mutex<usize>,
         /// The approved tools, or none if they cannot be read.
         known: Option<Vec<(String, String)>>,
+        /// Reading the approved tools never finishes.
+        known_hangs: bool,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -845,6 +856,9 @@ mod tests {
         }
 
         async fn known(&self, servers: &[String]) -> Result<Vec<(String, String)>, Error> {
+            if self.0.known_hangs {
+                std::future::pending::<()>().await;
+            }
             let known = self.0.known.clone().ok_or("the database is down")?;
             Ok(known
                 .into_iter()
@@ -1462,6 +1476,23 @@ mod tests {
         let answer = hook(&world)
             .check_response(list(&["files", "down"], &["files_read"]))
             .await
+            .expect("answered");
+        assert_eq!(shown(&answer)["tools"][0]["name"], "files_read");
+        assert_eq!(shown(&answer)["_meta"], Value::Null);
+    }
+
+    /// A slow lookup costs the caller the names, and not the list.
+    #[tokio::test]
+    async fn a_list_does_not_wait_for_a_lookup_of_missing_servers_that_hangs() {
+        let world = world(|world| {
+            world.could_permit.insert("files/read".to_owned());
+            world.known_hangs = true;
+        });
+        let hook = hook(&world);
+        let answer = hook.check_response(list(&["files", "down"], &["files_read"]));
+        let answer = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("the list does not wait for the names")
             .expect("answered");
         assert_eq!(shown(&answer)["tools"][0]["name"], "files_read");
         assert_eq!(shown(&answer)["_meta"], Value::Null);
