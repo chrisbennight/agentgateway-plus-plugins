@@ -2106,13 +2106,12 @@ async fn tool_review(State(state): State<AdminState>, path: ReviewId) -> Respons
     }
 }
 
-/// The optional body of a decision about one review: the state the admin saw it in, `pending`
-/// when left out.
+/// The optional body of a decision about one review: the version the admin saw, which reversing a
+/// decision needs.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Seen {
-    #[serde(default)]
-    state: store::ReviewState,
+    version: Option<i64>,
 }
 
 async fn approve_tool(
@@ -2149,7 +2148,7 @@ async fn decide_tool(
     let settings = &state.tool_reviews;
     change(state, actor, async |transaction| {
         Ok(Answer::ok(
-            store::decide_tool(transaction, settings, actor, id, approve, seen.state).await?,
+            store::decide_tool(transaction, settings, actor, id, approve, seen.version).await?,
         ))
     })
     .await
@@ -2196,9 +2195,9 @@ async fn review_modes(State(state): State<AdminState>) -> Response {
 struct ChangeReviewMode {
     server: Option<String>,
     mode: ChosenMode,
-    /// What the admin saw, to refuse a change made on an old view. Required, but optional here so
-    /// that the answer to a request without it can say where to read it.
-    seen: Option<store::SeenMode>,
+    /// The modes the admin saw, to refuse a change made on an old view. Required, but optional
+    /// here so that the answer to a request without it can say where to read it.
+    version: Option<String>,
 }
 
 /// A review mode, or `inherit` for none of its own.
@@ -2223,19 +2222,19 @@ async fn change_review_mode(
         ChosenMode::Require => Some(ReviewMode::Require),
         ChosenMode::Inherit => None,
     };
-    let Some(seen) = asked.seen else {
+    let Some(version) = asked.version else {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid",
-            "the field `seen` is missing: read GET /tool-review-modes (show_tool_review_modes) \
-             first, and send the mode and source it shows",
+            "the field `version` is missing: read GET /tool-review-modes \
+             (show_tool_review_modes) first, and send the version it shows",
         );
     };
     let settings = &state.tool_reviews;
     let server = asked.server.as_deref();
     change(&state, &actor, async |transaction| {
         Ok(Answer::ok(
-            store::set_review_mode(transaction, settings, &actor, server, mode, &seen).await?,
+            store::set_review_mode(transaction, settings, &actor, server, mode, &version).await?,
         ))
     })
     .await

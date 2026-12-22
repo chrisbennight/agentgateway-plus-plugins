@@ -474,7 +474,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         ("reject_tool_review", json!({"id": id}), "rejected"),
         (
             "approve_tool_review",
-            json!({"id": id, "body": {"state": "rejected"}}),
+            json!({"id": id, "body": {"version": 2}}),
             "approved",
         ),
     ] {
@@ -508,7 +508,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     let message = refused(
         &mut first,
         "change_tool_review_mode",
-        json!({"body": {"mode": "off", "seen": {"mode": "record", "source": "default"}}}),
+        json!({"body": {"mode": "off", "version": "any"}}),
         "forbidden",
     )
     .await;
@@ -528,7 +528,8 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     )
     .await;
     assert!(message.contains("show_tool_review_modes"), "{message}");
-    change["body"]["seen"] = json!({"mode": "record", "source": "deployment"});
+    let (_, modes) = outcome(&second.call_tool("show_tool_review_modes", json!({})).await);
+    change["body"]["version"] = modes["version"].clone();
     let (is_error, mode) = outcome(&second.call_tool("change_tool_review_mode", change).await);
     assert!(!is_error, "{mode}");
     let (_, modes) = outcome(&first.call_tool("show_tool_review_modes", json!({})).await);

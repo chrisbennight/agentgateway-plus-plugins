@@ -199,7 +199,7 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     stack.sql("UPDATE mcp_review_modes SET mode='require' WHERE server='payments'");
     page.click("//dialog//option[@value='record']").await;
     page.click("//dialog//button[@type='submit']").await;
-    page.dialog("has changed since you saw it").await;
+    page.dialog("have changed since you saw them").await;
     page.click("//dialog//button[text()='Cancel']").await;
     page.screen(
         "change-history",

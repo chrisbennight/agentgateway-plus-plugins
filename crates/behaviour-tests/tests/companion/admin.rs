@@ -1272,18 +1272,12 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         (
             "PATCH",
             "/tool-review-modes",
-            Some(json!({"mode": "strict", "seen": {"mode": "record", "source": "default"}})),
+            Some(json!({"mode": "strict", "version": "any"})),
         ),
         (
             "PATCH",
             "/tool-review-modes",
-            Some(json!({"server": "", "mode": "off",
-                        "seen": {"mode": "record", "source": "deployment"}})),
-        ),
-        (
-            "PATCH",
-            "/tool-review-modes",
-            Some(json!({"mode": "off", "seen": {"mode": "record"}})),
+            Some(json!({"server": "", "mode": "off", "version": "any"})),
         ),
     ] {
         let response = admin
@@ -1291,8 +1285,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
             .await;
         assert_eq!(response["error"]["type"], "invalid");
     }
-    // A change that does not name the mode it replaces is refused, also one that only removes a
-    // choice, and the answer says where to read that mode.
+    // A change that does not name the modes it was decided on is refused, also one that only
+    // removes a choice, and the answer says where to read them.
     for mode in ["off", "inherit"] {
         let response = admin
             .api(
@@ -1437,10 +1431,22 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
             StatusCode::CONFLICT,
         )
         .await;
-    assert_eq!(conflict["error"]["current"]["state"], "approved");
-    assert_eq!(cli(&["reject", "--approved", &again])["state"], "rejected");
+    let current = &conflict["error"]["current"];
+    assert_eq!(current["state"], "approved");
+    let version = current["version"].to_string();
+    let rejected_at = cli(&["reject", "--version", &version, &again])["version"].to_string();
     assert_eq!(withheld().await, Some(Withheld::Rejected));
-    assert_eq!(cli(&["approve", "--rejected", &again])["state"], "approved");
+    let approved = cli(&["approve", "--version", &rejected_at, &again]);
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(withheld().await, None);
+    // Someone rejects it again. The first rejection was seen, this one was not.
+    let version = approved["version"].to_string();
+    cli(&["reject", "--version", &version, &again]);
+    let stale = run(&["approve", "--version", &rejected_at, &again]);
+    assert!(!stale.status.success(), "the newer rejection stays");
+    assert_eq!(withheld().await, Some(Withheld::Rejected));
+    let newest = cli(&["compare", &again])["version"].to_string();
+    cli(&["approve", "--version", &newest, &again]);
     assert_eq!(withheld().await, None);
 
     // Where approval is required: other text stands back for the approved one, another schema
@@ -1475,24 +1481,23 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         [waiting.clone(), waiting.clone()],
         "a list that repeats a name is judged by the definition nobody approved"
     );
-    // A change made on an old view of the mode is refused, and says what applies now.
-    for (server, mode, source) in [
-        (Value::Null, "record", "admin"),
-        (Value::Null, "require", "default"),
-        (json!("docs"), "require", "admin"),
-    ] {
-        let seen = json!({"mode": mode, "source": source});
-        let conflict = admin
-            .api(
-                &token,
-                "PATCH",
-                "/tool-review-modes",
-                Some(json!({"server": server, "mode": "off", "seen": seen})),
-                StatusCode::CONFLICT,
-            )
-            .await;
-        assert_eq!(conflict["error"]["current"]["mode"], "require");
-    }
+    // A change made on an old view of the modes is refused, also when the mode it would replace is
+    // the same again: what `inherit` leads to has changed meanwhile.
+    set_mode(Some("docs"), "require");
+    let shown = cli(&["modes"])["version"].clone();
+    set_mode(Some("docs"), "inherit");
+    set_mode(None, "off");
+    set_mode(Some("docs"), "require");
+    let inherit = async |version: &Value, status| {
+        let body = json!({"server": "docs", "mode": "inherit", "version": version});
+        admin
+            .api(&token, "PATCH", "/tool-review-modes", Some(body), status)
+            .await
+    };
+    let conflict = inherit(&shown, StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"]["current"]["mode"], "require");
+    let shown = cli(&["modes"])["version"].clone();
+    assert_eq!(inherit(&shown, StatusCode::OK).await["mode"], "off");
     assert_eq!(set_mode(None, "inherit")["source"], "default");
     assert_eq!(list("docs", &[&changed]).await, [Reviewed::AsListed]);
 
@@ -1567,7 +1572,7 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         )
         .await;
     let items = changes["items"].as_array().unwrap();
-    assert_eq!(items.len(), 10);
+    assert_eq!(items.len(), 12);
     assert!(
         items
             .iter()
@@ -1586,15 +1591,15 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     );
     assert_eq!(items[0]["action"], "mcp_tool.reject");
     assert_eq!(
-        items[9]["after"]["fingerprint"],
+        items[11]["after"]["fingerprint"],
         pending["items"][0]["fingerprint"]
     );
     // An approval that ends a rejection carried over to a later definition says so.
-    assert_eq!(items[7]["target_id"], again);
-    assert_eq!(items[7]["before"]["state"], "pending");
-    assert_eq!(items[7]["before"]["rejected_before"], true);
-    assert_eq!(items[7]["after"]["rejected_before"], false);
-    assert_eq!(items[9]["before"]["rejected_before"], false);
+    assert_eq!(items[9]["target_id"], again);
+    assert_eq!(items[9]["before"]["state"], "pending");
+    assert_eq!(items[9]["before"]["rejected_before"], true);
+    assert_eq!(items[9]["after"]["rejected_before"], false);
+    assert_eq!(items[11]["before"]["rejected_before"], false);
     assert!(!changes.to_string().contains("description"));
     let changes = admin
         .api(
@@ -1606,12 +1611,12 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         )
         .await;
     let items = changes["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6);
-    assert_eq!(items[5]["target_id"], "deployment");
+    assert_eq!(items.len(), 11);
+    assert_eq!(items[10]["target_id"], "deployment");
     assert_eq!(items[0]["target_id"], "server:docs");
-    assert_eq!(items[5]["before"]["mode"], "record");
-    assert_eq!(items[5]["after"]["mode"], "require");
-    assert_eq!(items[5]["admin"], admin.admin_id("ada"));
+    assert_eq!(items[10]["before"]["mode"], "record");
+    assert_eq!(items[10]["after"]["mode"], "require");
+    assert_eq!(items[10]["admin"], admin.admin_id("ada"));
     // An operator can be told of every change to a definition.
     let exported = metrics.encode().expect("metrics");
     for (change, count) in [("new", 4), ("behaviour", 4)] {
@@ -1864,7 +1869,7 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
     let answer = review(&mut [listed("Edited", "object"), listed("Search", "object")]).await;
     let approved = Reviewed::AsApproved(listed("Search", "object"));
     // Callers see the approved definition once, not a copy for every repeat.
-    assert_eq!(answer, vec![approved, waits]);
+    assert_eq!(answer, vec![approved, Reviewed::Repeated]);
     // The same list on a route that gives the tool another name is no new review.
     let review_id = async || -> i64 {
         let client = database.pool.get().await.expect("connection");
@@ -1954,6 +1959,46 @@ async fn a_set_that_changes_while_it_is_approved_is_not_approved() {
         .map(|item| &item["tool"])
         .collect();
     assert_eq!(tools, ["later", "shown"], "nothing was approved");
+}
+
+/// By default too, a list that repeats a name shows callers only the definition that is there to
+/// review, so a server cannot hide a change behind an entry that stays the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_see_no_repeated_entry_that_review_does_not_show() {
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+
+    let database = Database::migrated().await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: Default::default(),
+        metrics: Default::default(),
+    };
+    for (first, expected) in [
+        ("Search", Reviewed::AsListed),
+        ("Something else", Reviewed::Repeated),
+    ] {
+        // Every list is answered in the same way, however often it comes.
+        for _ in 0..2 {
+            let mut values = [
+                json!({"description": first}),
+                json!({"description": "Search"}),
+            ];
+            let definitions: Vec<_> = values
+                .iter_mut()
+                .map(|value| Definition::new("docs", "search", value))
+                .collect();
+            let reviewed = records.review(&definitions).await.expect("answered");
+            assert_eq!(reviewed, [expected.clone(), Reviewed::AsListed]);
+        }
+    }
+    let client = database.pool.get().await.expect("connection");
+    let shown: String = client
+        .query_one("SELECT definition FROM mcp_tool_reviews", &[])
+        .await
+        .expect("one review")
+        .get(0);
+    assert_eq!(shown, r#"{"description":"Search"}"#);
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin

@@ -13,7 +13,7 @@ use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, REGISTERED_CLIENT_ID, TokenIssu
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::recording::RecordedRequest;
 use companion::admin::store::{
-    Actor, Records, ReviewFilter, ReviewState, decide_tool, set_blocked, tool_reviews,
+    Actor, Records, ReviewFilter, decide_tool, set_blocked, tool_reviews,
 };
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::config::ToolReviewSettings;
@@ -273,8 +273,7 @@ impl Slice {
         let actor = Actor::person("https://issuer#ada");
         for review in pending["items"].as_array().expect("reviews") {
             let id = review["id"].as_i64().expect("an id");
-            let seen = ReviewState::Pending;
-            decide_tool(&transaction, &settings, &actor, id, true, seen)
+            decide_tool(&transaction, &settings, &actor, id, true, None)
                 .await
                 .expect("approved");
         }

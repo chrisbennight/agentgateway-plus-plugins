@@ -1920,13 +1920,9 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "state": {
-                    "enum": [
-                      "pending",
-                      "rejected"
-                    ],
-                    "default": "pending",
-                    "description": "The state you saw the review in. If it is another by now, the request is refused with 409."
+                  "version": {
+                    "type": "integer",
+                    "description": "The version you saw the review at. Reversing a decision needs it. If it is another by now, the request is refused with 409."
                   }
                 }
               }
@@ -1963,7 +1959,7 @@
             "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
-        "description": "Decides a pending review. To reverse a rejection, send the state you saw, rejected."
+        "description": "Decides a pending review. To reverse a rejection, send the version you saw."
       }
     },
     "/api/v1/tool-reviews/{id}/reject": {
@@ -2000,13 +1996,9 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "state": {
-                    "enum": [
-                      "pending",
-                      "approved"
-                    ],
-                    "default": "pending",
-                    "description": "The state you saw the review in. If it is another by now, the request is refused with 409."
+                  "version": {
+                    "type": "integer",
+                    "description": "The version you saw the review at. Reversing a decision needs it. If it is another by now, the request is refused with 409."
                   }
                 }
               }
@@ -2043,7 +2035,7 @@
             "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
-        "description": "Decides a pending review. The tool stays unusable, whatever its server changes, until an admin approves it. To withdraw an approval, send the state you saw, approved."
+        "description": "Decides a pending review. The tool stays unusable, whatever its server changes, until an admin approves it. In the mode `off` a rejection is kept but has no effect. To withdraw an approval, send the version you saw."
       }
     },
     "/api/v1/tool-reviews/approve-pending": {
@@ -2149,17 +2141,22 @@
         "parameters": [],
         "responses": {
           "200": {
-            "description": "The deployment's mode, and each server with a mode of its own or recorded tools. The deployment's mode applies to every other server, with the source `deployment`.",
+            "description": "The deployment's mode, which applies to every server not listed, and each server with a mode of its own or recorded tools.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "required": [
+                    "version",
                     "mode",
                     "source",
                     "servers"
                   ],
                   "properties": {
+                    "version": {
+                      "type": "string",
+                      "description": "Names the modes at this moment. change_tool_review_mode needs it."
+                    },
                     "mode": {
                       "$ref": "#/components/schemas/ToolReviewMode"
                     },
@@ -2264,7 +2261,7 @@
                 "additionalProperties": false,
                 "required": [
                   "mode",
-                  "seen"
+                  "version"
                 ],
                 "properties": {
                   "server": {
@@ -2282,27 +2279,9 @@
                       "inherit"
                     ]
                   },
-                  "seen": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "mode",
-                      "source"
-                    ],
-                    "properties": {
-                      "mode": {
-                        "$ref": "#/components/schemas/ToolReviewMode"
-                      },
-                      "source": {
-                        "enum": [
-                          "admin",
-                          "settings",
-                          "default",
-                          "deployment"
-                        ]
-                      }
-                    },
-                    "description": "The mode in force and its source when you decided, as show_tool_review_modes shows them. The change is refused when either is different by now. For a server not listed there, send the deployment's mode and the source `deployment`."
+                  "version": {
+                    "type": "string",
+                    "description": "The version of the modes when you decided, as show_tool_review_modes shows it. The change is refused with 409 if any mode has changed since."
                   }
                 }
               }
@@ -6733,6 +6712,7 @@
           "tool",
           "fingerprint",
           "state",
+          "version",
           "change",
           "rejected_before",
           "withheld"
@@ -6759,6 +6739,10 @@
               "approved",
               "rejected"
             ]
+          },
+          "version": {
+            "type": "integer",
+            "description": "Rises with every decision. Send it to reverse one."
           },
           "definition": {
             "type": "object",

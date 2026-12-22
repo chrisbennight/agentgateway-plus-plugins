@@ -41,6 +41,9 @@ ALTER TABLE mcp_tool_reviews ADD COLUMN content text;
 -- with this set, until an admin approves it.
 ALTER TABLE mcp_tool_reviews ADD COLUMN rejected_before boolean NOT NULL DEFAULT false;
 
+-- Rises with every decision, so that one can be reversed only by an admin who has seen it.
+ALTER TABLE mcp_tool_reviews ADD COLUMN version bigint NOT NULL DEFAULT 1;
+
 -- Until now a changed definition replaced a rejection, and stayed hidden because it was pending.
 -- Pending tools become usable by default, so the last decision about each is restored.
 UPDATE mcp_tool_reviews AS review SET rejected_before = true
@@ -54,15 +57,18 @@ WHERE review.state = 'pending' AND decision.action = 'mcp_tool.reject'
   AND review.server = decision.server AND review.tool = decision.tool;
 
 -- An instance of the earlier release may run beside this one for a while and does not know these
--- columns, so the database keeps two of them right itself. It carries a rejection through later
--- definitions; an approval by either release ends it. And when a definition is recorded without
--- being compared, it forgets the earlier comparison, or that would count again if the definition
--- it was made for came back after another was approved.
+-- columns, so the database keeps three of them right itself. It carries a rejection through later
+-- definitions; an approval by either release ends it. It raises the version with every decision.
+-- And when a definition is recorded without being compared, it forgets the earlier comparison, or
+-- that would count again if the definition it was made for came back after another was approved.
 CREATE FUNCTION mcp_tool_reviews_keep_consistent() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     NEW.rejected_before := NEW.state = 'pending'
         AND (OLD.state = 'rejected' OR (OLD.state = 'pending' AND OLD.rejected_before));
+    IF NEW.state <> OLD.state THEN
+        NEW.version := OLD.version + 1;
+    END IF;
     IF NEW.fingerprint <> OLD.fingerprint AND NEW.compared IS NOT DISTINCT FROM OLD.compared THEN
         NEW.compared := NULL;
     END IF;

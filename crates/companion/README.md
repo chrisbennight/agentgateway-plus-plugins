@@ -609,16 +609,16 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 | `pending [--server NAME]` | Lists definitions waiting for review, and with `--server` the `pending_set` that `approve-all` needs. Pass `--before` with `next_before` for the next page. |
 | `rejected [--server NAME]` | Lists rejected tools. |
 | `compare 42` | Shows the current definition beside the last approved one. Treat both as untrusted text. |
-| `approve 42`, `reject 42` | Decides one definition. Add `--rejected` or `--approved` to reverse an earlier decision. |
+| `approve 42`, `reject 42` | Decides one definition. To reverse an earlier decision, add `--version` with the version shown. |
 | `approve-all NAME PENDING_SET` | Approves everything pending for a server. |
 | `modes` | Shows the modes and how many tools of each server are pending, approved and rejected. |
-| `mode MODE [--server NAME]` | Reads the mode in force and changes it. |
+| `mode MODE [--server NAME]` | Reads the modes and changes one. |
 
 `/changes?target_kind=mcp_tool` and `/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. The `target_id` of a mode is `server:NAME`, or `deployment` for the whole deployment. Approving together records one change for each tool.
 
-**When recording fails.** A definition that cannot be recorded does not cost the caller the list. With `record`, the tool is shown as listed. With `require`, the list leaves out that one tool. The other tools are recorded and listed as usual. The next list tries again, and the log names the tool. Calls are checked against what is recorded, so a tool can still be called on the approval of its earlier definition, also one given meanwhile, until the change is recorded. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
+**When recording fails.** A definition that cannot be recorded does not cost the caller the list. With `record`, the tool is shown as listed. With `require`, the list leaves out that one tool. The other tools are recorded and listed as usual. The next list tries again, and the log names the tool. Until then, calls are checked against the definition recorded before, as they are before any list shows the change. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
 
-**Limits.** Definitions are recorded when a caller lists tools, not on a schedule, so with `require` a tool must be listed once before it can be approved. If a server gives several tools the same name, they share one review, which shows the definition that differs most from the approved one. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
+**Limits.** Definitions are recorded when a caller lists tools, not on a schedule. So with `require` a tool must be listed once before it can be approved, and if a server changes an approved tool, the tool can still be called by name until the next list that is recorded. If a server lists one name several times with different definitions, they share one review, which shows the one that differs most from the approved definition, or the last one if none is approved. Callers see no other, and the log names the server and the tool. Which of them a call reaches is up to the server, and the companion cannot know it. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
 
 **Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. If its server changed the tool after that, the rejection is found in the change history, so reject the tool again if you have deleted that record. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
 
@@ -1200,10 +1200,10 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /decisions?view=decisions` | `read` | Search decisions by `user`, `team`, `model`, `server`, `tool`, `outcome` (allowed or refused), `reason`, `from` (inclusive) and `until` (exclusive), in Unix seconds. Page with `before` and `limit`. Use `view=refusals` for totals by UTC day and reason. Team leads see their teams only. |
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Filter by `server`, or use `state=rejected` for rejected tools. Page with `before` and `limit`. With `server`, `pending_set` identifies everything pending for it. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
-| `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Send `{"state": "rejected"}` or `{"state": "approved"}` to reverse the decision you saw. Returns 409 if the review changed or its state is another. |
+| `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending definition. To reverse a decision, send the `version` you saw: `{"version": 2}`. Returns 409 if the review changed since. |
 | `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
-| `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, how many tools are pending, approved and rejected, and the `pending_set` of each server. |
-| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require", "seen": {"mode": "record", "source": "default"}}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. `seen` is required: the mode in force and its source, as `GET` showed them. Returns 409 if either has changed since. For a server that `GET` does not list, send the deployment's mode and the source `deployment`. |
+| `GET /tool-review-modes` | `read` | The `version` of the modes, the deployment's review mode, each server's, where each comes from, how many tools are pending, approved and rejected, and the `pending_set` of each server. |
+| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require", "version": "..."}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. `version` is required: the one `GET` showed. Returns 409 if any mode has changed since. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |
@@ -1637,7 +1637,7 @@ private network: the service has no authentication of its own on these ports.
 ## Logs
 
 Logs go to standard error. They carry the request id the service handed out, the check point,
-the failing stage, and SQLSTATE codes with a fixed category, but never Postgres's own message
+the failing stage, and SQLSTATE codes with a fixed category and the name of a broken constraint, but never Postgres's own message
 (which can quote the bytes it refused), a token, a claim, an API
 key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
 

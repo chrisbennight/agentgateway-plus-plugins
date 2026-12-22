@@ -413,18 +413,43 @@ pub(crate) async fn record_change(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Result<()> {
+    let (kind, id) = target;
+    record_changes(client, actor, action, kind, &[(id, before, after)]).await
+}
+
+/// Writes one change record for each of `targets`, all of one kind, given as the id and what was
+/// there before and after. It is one statement, so locks the caller holds are not kept for long.
+async fn record_changes(
+    client: &Transaction<'_>,
+    actor: &Actor,
+    action: &str,
+    kind: &str,
+    targets: &[(&str, Option<&Value>, Option<&Value>)],
+) -> Result<()> {
+    let ids: Vec<&str> = targets.iter().map(|(id, _, _)| *id).collect();
+    let before: Vec<_> = targets
+        .iter()
+        .map(|(_, before, _)| before.map(Value::to_string))
+        .collect();
+    let after: Vec<_> = targets
+        .iter()
+        .map(|(_, _, after)| after.map(Value::to_string))
+        .collect();
     client
         .execute(
             "INSERT INTO admin_changes (admin, action, target_kind, target_id, before, after,
                                         actor_kind, interface, idempotency_key, mcp_call)
-             VALUES ($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7, $8, $9, $10)",
+             SELECT $1, $2, $3, id, before::jsonb, after::jsonb, $7, $8, $9, $10
+             FROM unnest($4::text[], $5::text[], $6::text[]) WITH ORDINALITY
+                 AS target(id, before, after, position)
+             ORDER BY position",
             &[
                 &actor.id,
                 &action,
-                &target.0,
-                &target.1,
-                &before.map(Value::to_string),
-                &after.map(Value::to_string),
+                &kind,
+                &ids,
+                &before,
+                &after,
                 &actor.kind.name(),
                 &actor.interface.name(),
                 &actor.key.as_ref().map(|key| key.key.as_str()),
@@ -1352,7 +1377,7 @@ fn review_columns() -> String {
     format!(
         "id, server, tool, fingerprint, state,
          to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-         last_approved IS NULL, {}",
+         last_approved IS NULL, version, {}",
         Standing::COLUMNS
     )
 }
@@ -1364,7 +1389,7 @@ fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
     let server: &str = row.try_get(1)?;
     let state: &str = row.try_get(4)?;
     let mode = modes.of(server);
-    let standing = Standing::from_row(row, 7)?;
+    let standing = Standing::from_row(row, 8)?;
     let change = match standing {
         _ if state != "pending" => None,
         _ if row.try_get(6)? => Some("new"),
@@ -1378,6 +1403,7 @@ fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
         "tool": row.try_get::<_, &str>(2)?,
         "fingerprint": row.try_get::<_, &str>(3)?,
         "state": state,
+        "version": row.try_get::<_, i64>(7)?,
         "first_seen_at": row.try_get::<_, Option<String>>(5)?,
         "change": change,
         "rejected_before": state == "pending" && standing.is_some_and(|s| s.rejected),
@@ -1492,10 +1518,7 @@ async fn pending_ids(transaction: &Transaction<'_>, server: &str) -> Result<Vec<
 /// definition, or one more or fewer, gives another name.
 fn pending_set(ids: &[i64]) -> String {
     let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
-    Sha256::digest(ids.join(",").as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    digest(&ids.join(","))
 }
 
 pub async fn tool_review(pool: &Pool, settings: &ToolReviewSettings, id: i64) -> Result<Value> {
@@ -1512,8 +1535,8 @@ pub async fn tool_review(pool: &Pool, settings: &ToolReviewSettings, id: i64) ->
         .ok_or(StoreError::NotFound("no current tool review has this id"))?;
     let modes = Modes::read(&**client, settings, None).await?;
     let mut review = review_summary(&row, &modes)?;
-    review["definition"] = json_column(&row, 7 + Standing::WIDTH)?;
-    review["last_approved"] = json_column(&row, 8 + Standing::WIDTH)?;
+    review["definition"] = json_column(&row, 8 + Standing::WIDTH)?;
+    review["last_approved"] = json_column(&row, 9 + Standing::WIDTH)?;
     Ok(review)
 }
 
@@ -1548,10 +1571,11 @@ async fn decide(
         )
         .await?;
     let mut decided = Vec::with_capacity(rows.len());
+    let mut changes = Vec::with_capacity(rows.len());
     for row in &rows {
         let after = review_summary(row, &modes)?;
         let id = row.try_get::<_, i64>(0)?.to_string();
-        let rejected_before: bool = row.try_get(7 + Standing::WIDTH)?;
+        let rejected_before: bool = row.try_get(8 + Standing::WIDTH)?;
         let recorded = |state: ReviewState, rejected_before: bool| {
             json!({
                 "id": after["id"],
@@ -1563,49 +1587,59 @@ async fn decide(
                 "first_seen_at": after["first_seen_at"],
             })
         };
-        record_change(
-            transaction,
-            actor,
-            action,
-            ("mcp_tool", &id),
-            Some(&recorded(seen, rejected_before)),
-            Some(&recorded(state, false)),
-        )
-        .await?;
+        changes.push((id, recorded(seen, rejected_before), recorded(state, false)));
         decided.push(after);
     }
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|(id, before, after)| (id.as_str(), Some(before), Some(after)))
+        .collect();
+    record_changes(transaction, actor, action, "mcp_tool", &changes).await?;
     Ok(decided)
 }
 
-/// Approves or rejects one review, if it is still in the state `seen`. A decision already made
-/// can be reversed by naming it, so a mistake does not keep a tool out of use.
+/// Approves or rejects one review: a pending one or, to reverse a decision, the one at the
+/// `version` the admin saw. So a mistake does not keep a tool out of use, and nobody undoes a
+/// decision they have not seen.
 pub async fn decide_tool(
     transaction: &Transaction<'_>,
     settings: &ToolReviewSettings,
     actor: &Actor,
     id: i64,
     approve: bool,
-    seen: ReviewState,
+    version: Option<i64>,
 ) -> Result<Value> {
-    if (seen == ReviewState::Approved && approve) || (seen == ReviewState::Rejected && !approve) {
+    let changed = |current| {
+        StoreError::Conflict(
+            "this review is not pending, or not at the version you saw",
+            current,
+        )
+    };
+    let row = transaction
+        .query_opt(
+            "SELECT state, version FROM mcp_tool_reviews WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .ok_or_else(|| changed(Value::Null))?;
+    let (state, current): (&str, i64) = (row.try_get(0)?, row.try_get(1)?);
+    let state = ReviewState::named(state).ok_or("an unknown review state")?;
+    if version.map_or(state != ReviewState::Pending, |version| version != current) {
+        return Err(changed(json!({"state": state.name(), "version": current})));
+    }
+    if state
+        == (if approve {
+            ReviewState::Approved
+        } else {
+            ReviewState::Rejected
+        })
+    {
         return Err(StoreError::Invalid(
-            "the state you saw is this decision already".into(),
+            "the version you saw has this decision already".into(),
         ));
     }
-    let decided = decide(transaction, settings, actor, &[id], approve, seen).await?;
-    if let Some(review) = decided.into_iter().next() {
-        return Ok(review);
-    }
-    let current = transaction
-        .query_opt("SELECT state FROM mcp_tool_reviews WHERE id = $1", &[&id])
-        .await?;
-    Err(StoreError::Conflict(
-        "this review is no longer in the state you saw",
-        match current {
-            Some(row) => json!({"state": row.try_get::<_, &str>(0)?}),
-            None => Value::Null,
-        },
-    ))
+    let decided = decide(transaction, settings, actor, &[id], approve, state).await?;
+    Ok(decided.into_iter().next().ok_or("the review is locked")?)
 }
 
 /// Approves every pending review of `server` at once, if they are still the ones `shown` names
@@ -1717,7 +1751,11 @@ pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<
         })
         .collect();
     let (mode, source) = modes.deployment();
-    Ok(json!({"mode": mode.name(), "source": source.name(), "servers": servers}))
+    let version = modes_version(&transaction, &modes).await?;
+    Ok(
+        json!({"version": version, "mode": mode.name(), "source": source.name(),
+              "servers": servers}),
+    )
 }
 
 /// The mode that applies to `server`, or to every server without one of its own, and where it
@@ -1740,24 +1778,37 @@ async fn current_mode(
     Ok(json!({"server": server, "mode": mode.name(), "source": source}))
 }
 
-/// A review mode as an admin saw it: the one in force, and where it came from.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeenMode {
-    mode: ReviewMode,
-    source: String,
+/// Names the review modes as they are. Any change of one gives another name, also a change back,
+/// and so do other modes in the settings file.
+async fn modes_version(transaction: &Transaction<'_>, modes: &Modes) -> Result<String> {
+    let last: Option<i64> = transaction
+        .query_one(
+            "SELECT max(id) FROM admin_changes WHERE target_kind = 'mcp_review_mode'",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    Ok(digest(&format!("{last:?} {modes:?}")))
+}
+
+fn digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Sets the review mode of `server`, or of every server without one of its own. With no `mode`
 /// the admin's choice is removed, and the settings file, or the deployment's mode, applies again.
-/// The change is refused if by now another mode than `seen` applies, or the same from elsewhere.
+/// The change is refused if any mode has changed since the admin saw them at `version`: returning
+/// to the deployment's mode has another effect once that has changed.
 pub async fn set_review_mode(
     transaction: &Transaction<'_>,
     settings: &ToolReviewSettings,
     actor: &Actor,
     server: Option<&str>,
     mode: Option<ReviewMode>,
-    seen: &SeenMode,
+    version: &str,
 ) -> Result<Value> {
     if server.is_some_and(|name| {
         name.is_empty() || name.len() > crate::mcp::MAX_NAME_BYTES || name.contains('\0')
@@ -1772,9 +1823,10 @@ pub async fn set_review_mode(
         .batch_execute("LOCK TABLE mcp_review_modes IN SHARE ROW EXCLUSIVE MODE")
         .await?;
     let before = current_mode(transaction, settings, server).await?;
-    if before["mode"] != seen.mode.name() || before["source"] != seen.source.as_str() {
+    let modes = Modes::read(transaction, settings, None).await?;
+    if version != modes_version(transaction, &modes).await? {
         return Err(StoreError::Conflict(
-            "the review mode has changed since you saw it",
+            "the review modes have changed since you saw them",
             before,
         ));
     }

@@ -98,6 +98,9 @@ pub enum Reviewed {
     /// Callers see this approved definition while a change to its wording waits for review.
     AsApproved(Value),
     Withheld(Withheld),
+    /// Another entry of the list with the same name stands for the tool. A call names only the
+    /// tool, so callers lose nothing, and they see no definition that review does not show.
+    Repeated,
 }
 
 pub trait Reviews: Send + Sync {
@@ -617,7 +620,17 @@ impl Reviews for Records {
         // The approved definition is handed out once for each name: a repeat of the name would be
         // an exact copy, and a list of many short repeats would take a great deal of memory.
         let mut handed_out = BTreeSet::new();
-        tools
+        let is_recorded = |definition: &Definition<'_>| {
+            recorded
+                .get(&(definition.server, definition.tool))
+                .is_some_and(|recorded| recorded.content.as_ref() == Some(&definition.content))
+        };
+        let listed_as_recorded: BTreeSet<Key<'_>> = tools
+            .iter()
+            .filter(|definition| is_recorded(definition))
+            .map(|definition| (definition.server, definition.tool))
+            .collect();
+        let reviewed = tools
             .iter()
             .map(|definition| {
                 let mode = modes[definition.server];
@@ -630,16 +643,37 @@ impl Reviews for Records {
                 Ok(
                     match recorded.and_then(|recorded| recorded.approved.as_ref()) {
                         Some(_) if mode == ReviewMode::Require && !handed_out.insert(key) => {
-                            Reviewed::Withheld(Withheld::AwaitingReview)
+                            Reviewed::Repeated
                         }
                         Some(approved) if mode == ReviewMode::Require => {
                             Reviewed::AsApproved(serde_json::from_str(approved)?)
+                        }
+                        _ if mode != ReviewMode::Off
+                            && listed_as_recorded.contains(&key)
+                            && !is_recorded(definition) =>
+                        {
+                            Reviewed::Repeated
                         }
                         _ => Reviewed::AsListed,
                     },
                 )
             })
-            .collect()
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut repeated = tools
+            .iter()
+            .zip(&reviewed)
+            .filter(|(_, reviewed)| matches!(reviewed, Reviewed::Repeated))
+            .map(|(definition, _)| definition);
+        if let Some(first) = repeated.next() {
+            tracing::warn!(
+                server = first.server,
+                tool = first.tool,
+                more = repeated.count(),
+                "an MCP server lists a tool more than once with different definitions; callers \
+                 see only the one that review shows"
+            );
+        }
+        Ok(reviewed)
     }
 
     async fn withheld(&self, server: &str, tool: &str) -> Result<Option<Withheld>, Error> {

@@ -19,11 +19,11 @@ def main():
     commands.add_parser(
         "compare", help="Compare the current tool definition with the last approved version"
     ).add_argument("id", type=int)
-    for command, reverses in [("approve", "rejected"), ("reject", "approved")]:
+    for command in ("approve", "reject"):
         decision = commands.add_parser(command, help=f"{command.capitalize()} a pending tool definition")
         decision.add_argument("id", type=int)
-        decision.add_argument(f"--{reverses}", action="store_const", const=reverses, default="pending",
-                              dest="state", help=f"Reverse the decision about a tool that is {reverses}")
+        decision.add_argument("--version", type=int,
+                              help="Reverse an earlier decision, shown with this version")
     everything = commands.add_parser("approve-all", help="Approve every pending definition of one server")
     everything.add_argument("server")
     everything.add_argument("pending_set", help="The pending_set that `pending --server` printed")
@@ -60,7 +60,7 @@ def main():
         if args.command in ("approve", "reject"):
             method = "POST"
             path += "/" + args.command
-            body = {"state": args.state}
+            body = {} if args.version is None else {"version": args.version}
     if sys.stdin.isatty():
         parser.error("Pipe the admin API token to standard input.")
     token = sys.stdin.readline().strip()
@@ -84,15 +84,9 @@ def main():
     try:
         answer = request(method, body)
         if args.command == "mode":
-            # The API refuses a change unless it names the mode it replaces. A server that is not
-            # listed has the mode of the deployment.
-            seen = {"mode": answer["mode"], "source": answer["source"]}
-            if args.server is not None:
-                seen["source"] = "deployment"
-                for server in answer["servers"]:
-                    if server["server"] == args.server:
-                        seen = {"mode": server["mode"], "source": server["source"]}
-            answer = request("PATCH", {"server": args.server, "mode": args.mode, "seen": seen})
+            # The API refuses a change unless it names the modes it was decided on.
+            answer = request("PATCH", {"server": args.server, "mode": args.mode,
+                                       "version": answer["version"]})
         print(json.dumps(answer, indent=2, ensure_ascii=True))
     finally:
         connection.close()

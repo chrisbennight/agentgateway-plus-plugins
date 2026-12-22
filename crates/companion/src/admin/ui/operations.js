@@ -153,9 +153,7 @@
       'Change mode',async form=>{
         const name = server===undefined ? form.get('server').trim() : server;
         if (name==='') throw new Error('Name one server.');
-        const seen = server!==undefined ? current :
-          modes.servers.find(s=>s.server===name)||{mode:modes.mode,source:'deployment'};
-        await api('/tool-review-modes',{method:'PATCH',body:{server:name,mode:form.get('mode'),seen:{mode:seen.mode,source:seen.source}}});
+        await api('/tool-review-modes',{method:'PATCH',body:{server:name,mode:form.get('mode'),version:modes.version}});
         return 'Review mode changed.';
       });
   }
@@ -243,7 +241,7 @@
             (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it, unless the review mode of its server is “off”.</p>':''),
             control.textContent,async ()=>{
               try {
-                await api(path+'/'+control.dataset.decision,{method:'POST',body:{state:r.state}});
+                await api(path+'/'+control.dataset.decision,{method:'POST',body:{version:r.version}});
               } catch (error) {
                 if (error.status !== 409) throw error;
                 // The id changes with the definition. Show the replacement, which may need no
