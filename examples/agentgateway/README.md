@@ -295,7 +295,8 @@ Each keeps a request from getting around the companion service's checks:
   shorter limit refuses permitted requests with 403 whenever the database is slow for a moment. A
   longer one makes people wait longer for the refusal when the companion hangs: here 2 seconds at the
   gateway check. If only a server check hangs, its 2 seconds come after the time already spent on the
-  gateway check and on model servers that failed before it.
+  gateway check and on model servers that failed before it. For live voice, the companion does both
+  checks in one call, so they share 2 seconds.
 - `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
   `optional` mode and reads a header of its own.
 - `frontendPolicies.http.maxBufferSize` stays written out, so the gateway check sees each body it

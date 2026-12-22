@@ -387,6 +387,43 @@ async fn a_stopped_server_does_not_stop_the_others_or_the_checks() {
     assert_eq!(slice.tickets.requests_for("tools/list").len(), lists);
 }
 
+/// The database is slow for longer than the gateway waits for a check. The gateway refuses the
+/// call, and the check still records its decision once the database answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_the_gateway_gave_up_on_is_still_recorded() {
+    let slice = Slice::start(Transport::Dual).await;
+    let token = slice.token("alice", "research");
+    let mut holder = slice.database.pool.get().await.expect("connection");
+    let lock = holder.transaction().await.expect("transaction");
+    // The check creates the caller's record first, so it waits here.
+    lock.batch_execute("LOCK TABLE users IN SHARE MODE")
+        .await
+        .expect("lock");
+    let mut alice = client(&slice, Some(&token), STATELESS_VERSION);
+    let answer = alice.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(answer.error()["message"], "guardrail check failed");
+    assert!(slice.audit().await.is_empty(), "the check is still waiting");
+    lock.rollback().await.expect("released");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let records = loop {
+        let records = slice.audit().await;
+        if !records.is_empty() {
+            break records;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused call has no audit record"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(user_name(&records[0]), "alice");
+    assert_eq!(records[0].tool.as_deref(), Some("read"));
+    assert!(!records[0].allowed);
+    assert!(slice.tickets.tool_calls().is_empty());
+}
+
 /// What a tool sends while it runs reaches the caller while it runs. The gateway must not hold a
 /// call's answer back, for example to read its body in an expression.
 #[tokio::test(flavor = "multi_thread")]

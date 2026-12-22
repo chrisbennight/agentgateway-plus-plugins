@@ -209,9 +209,10 @@ for administration and migrations. The example with `pool_size = 16` needs 34 pe
 or 40 with live voice enabled.
 
 When all of a pool's connections are in use, a request waits up to 1 second for one, and is then
-refused with 503. A check can wait more than once: for the caller's record, the budgets and the
-audit record. If that takes longer in all than the gateway allows a check, the gateway refuses
-the request itself, with 403.
+refused with 503. A check can wait more than once: the gateway check for the caller's record and
+the audit record, a server check for the budgets and the audit record. Live voice runs both
+checks in one call from the gateway, so all four waits count there. If the waits take longer in
+all than the gateway allows, the gateway refuses the request itself, with 403.
 
 ## Stopping
 

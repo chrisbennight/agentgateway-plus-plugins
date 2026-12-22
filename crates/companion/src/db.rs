@@ -11,9 +11,9 @@ use crate::Error;
 /// How long a check may wait for a free connection before it fails (and is refused). When the
 /// database is slow for a moment, connections come free later, so this outlasts that. It is
 /// shorter than the 2 seconds the example gateway gives a check, so after one such wait the caller
-/// still gets the service's 503. A check takes connections one after another, for the caller's
-/// record, the budgets and the audit record, so several long waits can add up to more than the
-/// gateway allows; it then refuses the request itself, with a 403.
+/// still gets the service's 503. A check takes connections one after another: first for the caller's
+/// record or the budgets, then for the audit record. Several long waits can therefore add up to
+/// more than the gateway allows; it then refuses the request itself, with a 403.
 const WAIT_FOR_CONNECTION: Duration = Duration::from_secs(1);
 
 /// How long opening a new connection may take.

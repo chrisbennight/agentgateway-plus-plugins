@@ -205,6 +205,19 @@ impl<T> NamedService for ExtMcpService<T> {
     const NAME: &'static str = SERVICE_NAME;
 }
 
+/// Runs a check to its end, even when the gateway stops waiting for the answer. Otherwise the
+/// check would be dropped halfway, and the request that the gateway then refuses would leave no
+/// audit record. Such a record says what the check decided, which can be that the request is
+/// allowed; the gateway has refused it all the same.
+async fn finish<A: Send + 'static>(
+    check: impl Future<Output = Result<A, Status>> + Send + 'static,
+) -> Result<Response<A>, Status> {
+    tokio::spawn(check)
+        .await
+        .map_err(|_| Status::internal("the check stopped before it was finished"))?
+        .map(Response::new)
+}
+
 struct CheckRequestMethod<T>(Arc<T>);
 
 impl<T: ExtMcp> UnaryService<McpRequest> for CheckRequestMethod<T> {
@@ -213,12 +226,9 @@ impl<T: ExtMcp> UnaryService<McpRequest> for CheckRequestMethod<T> {
 
     fn call(&mut self, request: Request<McpRequest>) -> Self::Future {
         let inner = self.0.clone();
-        Box::pin(async move {
-            inner
-                .check_request(request.into_inner())
-                .await
-                .map(Response::new)
-        })
+        Box::pin(finish(async move {
+            inner.check_request(request.into_inner()).await
+        }))
     }
 }
 
@@ -230,12 +240,9 @@ impl<T: ExtMcp> UnaryService<McpResponse> for CheckResponseMethod<T> {
 
     fn call(&mut self, request: Request<McpResponse>) -> Self::Future {
         let inner = self.0.clone();
-        Box::pin(async move {
-            inner
-                .check_response(request.into_inner())
-                .await
-                .map(Response::new)
-        })
+        Box::pin(finish(async move {
+            inner.check_response(request.into_inner()).await
+        }))
     }
 }
 
