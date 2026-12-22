@@ -142,7 +142,9 @@ routes:
           apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
-          http: {requestTimeout: 300ms}
+          # How long the gateway waits for one check before it refuses the request. A check usually
+          # takes milliseconds, but longer on a busy machine or while the database is slow.
+          http: {requestTimeout: 2s}
   backends: &servers
   - mcp:
       statefulMode: stateless

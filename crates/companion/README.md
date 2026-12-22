@@ -570,7 +570,7 @@ mcpGuardrails:
       apiKey: apiKey
       tokenType: >-
         unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
-    policies: {http: {requestTimeout: 300ms}}
+    policies: {http: {requestTimeout: 2s}}
 ```
 
 The tested configuration is in
@@ -624,7 +624,7 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 
 **Limits.** Definitions are recorded when a caller lists tools, not on a schedule. So with `require` a tool must be listed once before it can be approved, and if a server changes an approved tool, the tool can still be called by name until the next list shows the change. If a server lists one name several times with different definitions, they share one review, which shows the one that differs most from the approved definition, or the last one if none is approved. With `record` and `require`, callers see no other, and the log names the first such tool and counts the rest. Which of them a call reaches is up to the server, and the companion cannot know it. So with `require`, a name whose definitions differ in more than text stays out of the list, and calls to it are refused, until the server lists only one. Approving the definition shown does not change that, because no approval covers both. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
 
-**Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. If its server changed the tool after that, the rejection is found in the change history, so reject the tool again if you have deleted that record. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
+**Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. If its server changed the tool after that, the rejection is found in the change history, so reject the tool again if you have deleted that record. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Until every instance runs the new release, calls that reach an earlier one follow its rules, so an approved tool whose name is listed with two behaviours is held back only after the upgrade is complete. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
 
 ## Budgets
 
