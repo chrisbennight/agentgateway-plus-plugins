@@ -125,7 +125,9 @@
   });
 
   // What review does to a tool under the mode in force. The policy still decides who may use it.
-  const effect = r => r.withheld==='rejected' ? status('critical','Rejected, not usable') :
+  // During an upgrade an instance of an earlier release may answer, which does not say.
+  const effect = r => r.withheld===undefined ? status('pending','Not known until the upgrade is complete') :
+    r.withheld==='rejected' ? status('critical','Rejected, not usable') :
     r.withheld ? status('pending',r.state==='approved' || r.change==='wording' ? 'Changed again, waits for the next tool list' : 'Waits for approval') :
     r.change==='wording' && r.mode==='require' ? status('good','Usable, approved text shown') : status('good','Usable');
   const changes = {new:'Never approved',wording:'Text only',behaviour:'Behaviour'};

@@ -249,7 +249,8 @@ pub struct Standing {
     pub rejected: bool,
     /// Pending, and differing from the approved definition in wording only.
     pub wording_only: bool,
-    /// A list showed a change of behaviour that could not be recorded.
+    /// A list showed another behaviour than the recorded one, which is not recorded: the
+    /// database refused it, or the list holds several definitions of one name.
     pub change_not_recorded: bool,
 }
 
@@ -362,11 +363,30 @@ impl Records {
             .collect()
     }
 
-    /// Records `changed`, each tool with the definitions listed for it, in one transaction, and
-    /// returns where each tool then stands, in the same order. Two lists at once take turns on
-    /// the tools both change.
+    /// Records `changed`, each tool with the definitions listed for it, and returns where each
+    /// tool then stands, in the same order.
     async fn record(
         &self,
+        changed: &[(Key<'_>, Vec<&Definition<'_>>)],
+    ) -> Result<Vec<Recorded>, Error> {
+        let mut client = self.pool.get().await?;
+        let recorded = self.record_on(&mut client, changed).await;
+        // The error may be that of a broken connection, which the pool notices only a moment
+        // later. Until then it would hand the same one out again.
+        if recorded
+            .as_ref()
+            .is_err_and(|error| !concerns_the_data(error))
+        {
+            drop(deadpool_postgres::Object::take(client));
+        }
+        recorded
+    }
+
+    /// Records `changed` in one transaction. Two lists at once take turns on the tools both
+    /// change.
+    async fn record_on(
+        &self,
+        client: &mut deadpool_postgres::Object,
         changed: &[(Key<'_>, Vec<&Definition<'_>>)],
     ) -> Result<Vec<Recorded>, Error> {
         let positions: HashMap<Key<'_>, usize> = changed
@@ -379,7 +399,6 @@ impl Records {
         let tools: Vec<&str> = newest().map(|definition| definition.tool).collect();
         let fingerprints: Vec<&str> = newest().map(|d| d.fingerprint.as_str()).collect();
         let texts: Vec<&str> = newest().map(|d| d.text.as_str()).collect();
-        let mut client = self.pool.get().await?;
         let transaction = client.transaction().await?;
         // Adds the tools never seen, and locks and returns the others as they are. A row this
         // statement added has no `xmax`, the mark of a transaction that locked or replaced it.
@@ -410,10 +429,13 @@ impl Records {
             // A list may repeat a name. The definition to review is then the one furthest from
             // what is approved, and the last of those equally far.
             let mut current = None;
+            let mut listed = Vec::with_capacity(changed[position].1.len());
             for definition in &changed[position].1 {
-                let value = comparable(&definition.text)?;
+                listed.push((*definition, comparable(&definition.text)?));
+            }
+            for (definition, value) in &listed {
                 let is = |same: fn(&Comparable, &Comparable) -> bool| {
-                    last_approved.as_ref().is_some_and(|a| same(a, &value))
+                    last_approved.as_ref().is_some_and(|a| same(a, value))
                 };
                 let distance = (
                     !is(Comparable::same_behaviour),
@@ -428,8 +450,10 @@ impl Records {
             }
             let ((new_behaviour, new_text), definition, value) =
                 current.ok_or("a tool without a definition")?;
+            // The review shows one of them, so an approval says nothing about another behaviour.
+            let change_not_recorded = listed.iter().any(|(_, other)| !other.same_behaviour(value));
             let earlier = comparable(row.try_get(6)?)?;
-            let unchanged = earlier.same_for_review(&value);
+            let unchanged = earlier.same_for_review(value);
             let state = match state {
                 "approved" if unchanged => "approved",
                 "rejected" if unchanged => "rejected",
@@ -442,7 +466,7 @@ impl Records {
                 Some(Change::New)
             } else if unchanged {
                 None
-            } else if earlier.same_behaviour(&value) {
+            } else if earlier.same_behaviour(value) {
                 Some(Change::Wording)
             } else {
                 Some(Change::Behaviour)
@@ -451,12 +475,12 @@ impl Records {
                 to_review.push((definition.server, change));
             }
             let updates = if unchanged { &mut same } else { &mut different };
-            updates.push(definition, state, wording_only);
+            updates.push(definition, state, wording_only, change_not_recorded);
             let standing = Standing {
                 approved: state == "approved",
                 rejected,
                 wording_only: state == "pending" && wording_only,
-                change_not_recorded: false,
+                change_not_recorded,
             };
             found[position] = Some(Recorded {
                 content: Some(definition.content.clone()),
@@ -550,16 +574,24 @@ struct Updates<'a> {
     texts: Vec<&'a str>,
     states: Vec<&'static str>,
     wording_only: Vec<bool>,
+    changes_not_recorded: Vec<bool>,
 }
 
 impl<'a> Updates<'a> {
-    fn push(&mut self, definition: &'a Definition<'_>, state: &'static str, wording_only: bool) {
+    fn push(
+        &mut self,
+        definition: &'a Definition<'_>,
+        state: &'static str,
+        wording_only: bool,
+        change_not_recorded: bool,
+    ) {
         self.servers.push(definition.server);
         self.tools.push(definition.tool);
         self.fingerprints.push(&definition.fingerprint);
         self.texts.push(&definition.text);
         self.states.push(state);
         self.wording_only.push(wording_only);
+        self.changes_not_recorded.push(change_not_recorded);
         self.contents.push(&definition.content);
     }
 
@@ -580,11 +612,11 @@ impl<'a> Updates<'a> {
                      SET {also} fingerprint = new.fingerprint, definition = new.definition,
                          state = new.state, compared = new.fingerprint,
                          wording_only = new.wording_only, content = new.content,
-                         change_not_recorded = false
+                         change_not_recorded = new.change_not_recorded
                      FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-                                 $6::boolean[], $7::text[])
+                                 $6::boolean[], $7::text[], $8::boolean[])
                          AS new(server, tool, fingerprint, definition, state, wording_only,
-                                content)
+                                content, change_not_recorded)
                      WHERE review.server = new.server AND review.tool = new.tool"
                 ),
                 &[
@@ -595,6 +627,7 @@ impl<'a> Updates<'a> {
                     &self.states,
                     &self.wording_only,
                     &self.contents,
+                    &self.changes_not_recorded,
                 ],
             )
             .await?;

@@ -44,8 +44,9 @@ ALTER TABLE mcp_tool_reviews ADD COLUMN rejected_before boolean NOT NULL DEFAULT
 -- Rises with every decision, so that one can be reversed only by an admin who has seen it.
 ALTER TABLE mcp_tool_reviews ADD COLUMN version bigint NOT NULL DEFAULT 1;
 
--- Set when a tool list showed a change of behaviour that could not be recorded. Where approval is
--- required, no earlier approval counts then, until a list is recorded again.
+-- Set when a tool list showed a change of behaviour that is not recorded, because the database
+-- refused it or the list held several definitions of the name. Where approval is required, no
+-- approval counts then, until a recorded list shows one behaviour.
 ALTER TABLE mcp_tool_reviews ADD COLUMN change_not_recorded boolean NOT NULL DEFAULT false;
 
 -- Until now a changed definition replaced a rejection, and stayed hidden because it was pending.

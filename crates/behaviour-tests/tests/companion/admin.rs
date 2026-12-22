@@ -2139,8 +2139,9 @@ async fn a_set_that_changes_while_it_is_approved_is_not_approved() {
 /// review, so a server cannot hide a change behind an entry that stays the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn callers_see_no_repeated_entry_that_review_does_not_show() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
     use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
 
     let database = Database::migrated().await;
     let records = Records {
@@ -2173,6 +2174,40 @@ async fn callers_see_no_repeated_entry_that_review_does_not_show() {
         .expect("one review")
         .get(0);
     assert_eq!(shown, r#"{"description":"Search"}"#);
+
+    // Where approval is required, approving the definition shown releases no call while the server
+    // lists another behaviour under the same name.
+    let records = Records {
+        reviews: ToolReviewSettings {
+            mode: Some(ReviewMode::Require),
+            ..Default::default()
+        },
+        ..records
+    };
+    let waits = Withheld::AwaitingReview;
+    let list = async |schemas: &[i32]| {
+        let mut values: Vec<Value> = schemas
+            .iter()
+            .map(|schema| json!({"inputSchema": {"const": schema}}))
+            .collect();
+        let definitions: Vec<_> = values
+            .iter_mut()
+            .map(|value| Definition::new("docs", "write", value))
+            .collect();
+        let reviewed = records.review(&definitions).await.expect("answered");
+        let called = records.withheld("docs", "write").await.expect("answered");
+        (reviewed, called)
+    };
+    for _ in 0..2 {
+        let held_back = (vec![Reviewed::Withheld(waits); 2], Some(waits));
+        assert_eq!(list(&[1, 2]).await, held_back);
+        database
+            .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
+            .await;
+        let called = records.withheld("docs", "write").await.expect("answered");
+        assert_eq!(called, Some(waits));
+    }
+    assert_eq!(list(&[1]).await, (vec![Reviewed::AsListed], None));
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin
