@@ -434,6 +434,20 @@ impl ToolSchema {
         let example_server = server["enum"][0].as_str().unwrap_or("example-server");
         let example_server = example_server.to_owned();
         let tool = entity_types.entry(MCP_TOOL).or_insert_with(|| json!({}));
+        let needs_attributes = tool["shape"]["attributes"]
+            .as_object()
+            .is_some_and(|attributes| {
+                attributes
+                    .values()
+                    .any(|attribute| attribute["required"] != false)
+            });
+        if tool.get("enum").is_some() || needs_attributes {
+            return Err(format!(
+                "this service uses the entity type {MCP_TOOL} for MCP tools, so the schema's own \
+                 {MCP_TOOL} cannot have a required attribute or a fixed list of names; rename that \
+                 type in the schema and in the policies"
+            ));
+        }
         add(&mut tool["memberOfTypes"], json!(MCP_SERVER))?;
 
         let actions = object(&mut namespace["actions"])?;

@@ -249,6 +249,7 @@ rule at startup if a tool it covers does not declare the argument.
 |---|---|
 | `forbid ... when { context.input.path like "*secret*" }` | not refused by this rule |
 | `forbid ... when { context.input.path like "*secret*" \|\| principal in Team::"suspended" }` | refused for the suspended team only |
+| `forbid ... when { if context.input.path like "*secret*" then true else principal in Team::"suspended" }` | refused for the suspended team only: whatever the path, the rule would stop them |
 | `forbid ... unless { context.input has approved && context.input.approved }` | **always refused, and not listed**: it is never approved |
 | `forbid ... when { (if context.input has size then context.input.size else 0) < 10 }` | always refused, and not listed: its size counts as 0 |
 | `permit ... when { context.input has size }` | not permitted by this rule |
@@ -266,11 +267,10 @@ The service adds the missing `has` tests when it loads the policies. It finds wh
 `&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. These forms are not followed, and a
 warning that names the policy is logged when it loads:
 
-- **An `if` whose test reads an argument, or an `if`, `&&` or `||` inside a comparison**, such as
-  `if context.input.path like "/a/*" then true else principal in Team::"suspended"` or
-  `(a || b) == (c || d)`. The whole of it counts only for tools that declare the argument, so a
-  `forbid` like the first does not stop the suspended team from using the others. Join the parts
-  with `&&` and `||` instead, or write two rules. An `if` that only tests with `has` is followed.
+- **An `if`, `&&` or `||` inside a comparison**, such as `(a || b) == (c || d)`, **or an `if` whose
+  test has an `if` with yet another in its test**, where one of the parts reads an argument. The
+  whole of it counts only for tools that declare the argument, so a `forbid` like that may not stop a
+  caller from using the others. Join the parts with `&&` and `||` instead, or write two rules.
 - **A comparison of `action` with `Action::"call_tool"` or, in a policy that also names `McpTool`, of
   `resource` with a server, written in another way than with `==`, `!=`, `in`, or
   `[...].contains(action)`**, such as `[action].contains(...)` or `containsAny`. It does not cover a
@@ -310,8 +310,8 @@ context with anything else is denied.
 #### Upgrading from a schema that declares every tool
 
 Earlier versions refused a tool the schema did not declare, and a call with an argument it did not
-list. Existing schemas and policies still load and permit what they did, and those refusals are
-gone. Check two things:
+list. Existing schemas and policies still load and permit what they did, with one exception, below,
+and those refusals are gone. Check three things:
 
 - **A policy that names a group of tools does not cover new ones.** The earlier examples permitted
   a server through such a group. Change one line per server, and the tool declarations can go,
@@ -340,9 +340,9 @@ gone. Check two things:
   offers**, including any that were hidden only because nobody had declared them. To keep one
   back, forbid it by name with `resource == McpTool::"<server>/<tool>"`, or keep permitting a group.
 
-The service now uses the entity type `McpTool` and the action `call_tool`. A schema that already has
-an entity type `McpTool` of its own keeps working, unless that type has a required attribute or a
-fixed list of names; rename it then.
+- **The exception: a schema with an entity type `McpTool` of its own no longer loads if that type
+  has a required attribute or a fixed list of names.** The service now uses that name for MCP tools,
+  and the error at startup says to rename the type.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

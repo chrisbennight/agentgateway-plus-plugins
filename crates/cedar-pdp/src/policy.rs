@@ -31,8 +31,9 @@
 //! the same way.
 //!
 //! The parts are found through `&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. An
-//! `if` whose test reads such an argument is one part, and so is any other expression; a warning
-//! names a policy with one of these that may hide a part about something else.
+//! `if` whose test cannot be decided without the argument makes the policy apply only if both
+//! branches do. Any other expression is one part, and so is an `if` with others nested deeply in its
+//! test; a warning names a policy with one of these that may hide a part about something else.
 //!
 //! # Whether a tool could be permitted
 //!
@@ -409,9 +410,10 @@ impl PolicyStore {
                 }
                 if about.taken_whole.contains(id) {
                     warn(
-                        "an `if` whose test reads an argument, or an `if`, `&&` or `||` inside a \
-                         comparison, counts as a whole; for MCP tools that do not declare the \
-                         argument it never makes the policy apply, even if a part of it would",
+                        "an `if`, `&&` or `||` inside a comparison that reads an argument, or an \
+                         `if` with others nested in its test, counts as a whole; for MCP tools that \
+                         do not declare the argument it never makes the policy apply, even if a part \
+                         of it would",
                     );
                 } else if policy.effect() == Effect::Forbid && about.loosened.contains(id) {
                     warn(
@@ -917,7 +919,7 @@ impl Bound {
     }
 }
 
-/// What a part of a condition without `&&`, `||`, `!` or `if` of its own becomes, so that it is true
+/// What a part of a condition whose own `&&`, `||`, `!` or `if` are not followed becomes, so that it is true
 /// at least or at most as often; nothing when it can stay. The last argument has the `has` tests
 /// known to hold wherever the part is evaluated.
 type Limit<'a> = dyn FnMut(&Value, Bound, &[Value]) -> Option<Value> + 'a;
@@ -974,15 +976,8 @@ fn limit(expression: &mut Value, bound: Bound, part: &mut Limit, known: &mut Vec
             }
         }
     }
-    // An `if` whose test is not certain is one part.
-    if let Some(choice) = expression.get_mut("if-then-else")
-        && !limit(&mut choice["if"].clone(), bound, part, known)
-    {
-        let before = known.len();
-        tests_seen(&choice["if"], known);
-        let then = limit(&mut choice["then"], bound, part, known);
-        known.truncate(before);
-        return limit(&mut choice["else"], bound, part, known) | then;
+    if let Some(changed) = limit_choice(expression, bound, part, known) {
+        return changed;
     }
     let limited = part(expression, bound, known);
     let changed = limited.is_some();
@@ -990,6 +985,67 @@ fn limit(expression: &mut Value, bound: Bound, part: &mut Limit, known: &mut Vec
         *expression = limited;
     }
     changed
+}
+
+/// The most `if`s followed one within the test of the other. The test of an `if` is used twice, so
+/// each further one would double the policy; one in a branch is used once and needs no limit.
+const MAX_IFS_IN_TESTS: usize = 2;
+
+/// Changes an `if` as [`limit`] does. Where its test may go either way, the result is true at most
+/// where both branches are, or at least where one of them is; where the test is certain, it is the
+/// branch that applies. Returns nothing, and changes nothing, for any other expression and for an
+/// `if` that is to count as one part.
+fn limit_choice(
+    expression: &mut Value,
+    bound: Bound,
+    part: &mut Limit,
+    known: &mut Vec<Value>,
+) -> Option<bool> {
+    let choice = expression.get_mut("if-then-else")?;
+    let mut possible = choice["if"].clone();
+    let open = limit(&mut possible, Bound::AtLeast, part, known);
+    if open && ifs_in_tests(&choice["if"]) >= MAX_IFS_IN_TESTS {
+        return None;
+    }
+    let mut certain = choice["if"].clone();
+    if open {
+        limit(&mut certain, Bound::AtMost, part, known);
+    }
+    let before = known.len();
+    // Of the changed test: a `has` test in it that needed one of its own does not hold wherever the
+    // branch is evaluated.
+    tests_seen(&possible, known);
+    let then = limit(&mut choice["then"], bound, part, known);
+    known.truncate(before);
+    let otherwise = limit(&mut choice["else"], bound, part, known);
+    if !open {
+        return Some(then | otherwise);
+    }
+    let (then, otherwise) = (choice["then"].take(), choice["else"].take());
+    *expression = match bound {
+        // An `if`, so that Cedar's validator sees that the test guards the branch.
+        Bound::AtMost => json!({"&&": {
+            "left": {"if-then-else": {"if": possible, "then": then, "else": {"Value": true}}},
+            "right": {"||": {"left": certain, "right": otherwise}},
+        }}),
+        Bound::AtLeast => json!({"||": {
+            "left": {"&&": {"left": possible, "right": then}},
+            "right": {"&&": {"left": {"!": {"arg": certain}}, "right": otherwise}},
+        }}),
+    };
+    Some(true)
+}
+
+/// How many `if`s an expression has, each within the test of the one before.
+fn ifs_in_tests(expression: &Value) -> usize {
+    let nested = |choice: &Value| {
+        let branches = ifs_in_tests(&choice["then"]).max(ifs_in_tests(&choice["else"]));
+        branches.max(1 + ifs_in_tests(&choice["if"]))
+    };
+    expression.get("if-then-else").map_or_else(
+        || children(expression).map(ifs_in_tests).max().unwrap_or(0),
+        nested,
+    )
 }
 
 /// Adds the `has` tests that Cedar's validator sees to hold where `expression` is true. It does not
@@ -1121,7 +1177,8 @@ fn whatever_the_values(part: &Value, bound: Bound, _known: &[Value]) -> Option<V
 }
 
 /// For each argument an expression reads or tests for, a test that this can differ between calls of
-/// the tool: that the tool declares it, at any depth, and for a `has` test does not require it. Sets `all_of_them` if the expression looks at the arguments as a whole.
+/// the tool: that the tool declares it, at any depth, and for a `has` test does not require it. Sets
+/// `all_of_them` if the expression looks at the arguments as a whole.
 fn arguments_named(expression: &Value, named: &mut Vec<Value>, all_of_them: &mut bool) {
     for last in [".", "has"] {
         let Some(access) = expression.get(last) else {
@@ -1731,6 +1788,28 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_with_another_use_for_the_name_mcp_tool_is_told_to_rename_it() {
+        let load = |declaration: &str| {
+            let mut schema = schema_file();
+            schema.text.push_str(declaration);
+            PolicyStore::from_sources(schema, fixture_files())
+        };
+        for declaration in [
+            "entity McpTool { owner: String };",
+            r#"entity McpTool enum ["hammer", "saw"];"#,
+        ] {
+            let error = load(declaration).expect_err(declaration);
+            assert!(
+                error.0.contains("schema's own McpTool") && error.0.contains("rename that type"),
+                "{error}"
+            );
+        }
+        for declaration in ["entity McpTool;", "entity McpTool { owner?: String };"] {
+            load(declaration).expect(declaration);
+        }
+    }
+
+    #[test]
     fn a_forbid_that_ignores_the_arguments_hides_the_tool() {
         let store = tool_store(
             r#"
@@ -2246,14 +2325,9 @@ mod tests {
         let schema = only_read_declared();
         for (condition, whole) in [
             (
-                r#"when { if context.input.path like "*s*" then true
-                          else principal.roles.contains("suspended") }"#,
-                true,
-            ),
-            (
-                r#"unless { if principal has team && context.input.path like "*s*"
-                            then principal.team == "sales"
-                            else !principal.roles.contains("suspended") }"#,
+                r#"when { if (if (if context.input.path like "*s*" then true else false)
+                              then true else false)
+                          then true else principal.roles.contains("suspended") }"#,
                 true,
             ),
             (
@@ -2262,6 +2336,17 @@ mod tests {
                 true,
             ),
             // These are followed, so only the plain warning about a forbid is given.
+            (
+                r#"when { if context.input.path like "*s*" then true
+                          else principal.roles.contains("suspended") }"#,
+                false,
+            ),
+            (
+                r#"unless { if principal has team && context.input.path like "*s*"
+                            then principal.team == "sales"
+                            else !principal.roles.contains("suspended") }"#,
+                false,
+            ),
             (
                 r#"when { (context.input.path like "*s*" || principal in Team::"eng") == true }"#,
                 false,
@@ -2363,6 +2448,41 @@ mod tests {
                 true,
                 false,
             ),
+            // An `if` whose test reads the argument counts for what both branches agree on.
+            (
+                forbid(&format!(
+                    "when {{ if {secret} then true else {suspended} }}"
+                )),
+                true,
+                false,
+            ),
+            (
+                forbid(&format!(
+                    "unless {{ if {secret} then false else !({suspended}) }}"
+                )),
+                true,
+                false,
+            ),
+            (
+                permit(&format!(
+                    "when {{ if {secret} then !({suspended}) else true }}"
+                )),
+                true,
+                false,
+            ),
+            (
+                permit(&format!("when {{ if {secret} then false else true }}")),
+                false,
+                false,
+            ),
+            // The test is certain for a caller the part about the argument does not matter for.
+            (
+                permit(&format!(
+                    "when {{ if {suspended} && {secret} then false else true }}"
+                )),
+                true,
+                false,
+            ),
             // A value for when the argument is left out is used.
             (
                 forbid("when { (if context.input has size then context.input.size else 0) < 10 }"),
@@ -2447,6 +2567,21 @@ mod tests {
                 format!(
                     "{permit}; {forbid} when {{ (if context.input has filter
                        then context.input.filter.kind else \"a\") == \"a\" }};"
+                ),
+                true,
+            ),
+            // The test for the field cannot be made without the record, so it guards nothing there.
+            (
+                format!(
+                    "{permit}; {forbid} when {{ if context.input.filter has kind
+                       then context.input.filter.kind == \"a\" else false }};"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{permit} unless {{ if context.input.filter has kind
+                       then context.input.filter.kind == \"a\" else false }};"
                 ),
                 true,
             ),
@@ -2896,7 +3031,18 @@ mod tests {
                 schema_str_to_json_with_resolved_types(&format!("{SCHEMA}{DECLARED}"))
                     .expect("schema");
             let schema = ToolSchema::new(schema).expect("completes");
-            for condition in long_conditions().into_iter().chain(a_thousand_servers()) {
+            // Each `if` in the test of the next.
+            let nested = |argument: &str| {
+                (0..60).fold(argument.to_owned(), |test, step| {
+                    format!(r#"(if {test} then principal in Team::"t{step}" else true)"#)
+                })
+            };
+            let nested = [
+                nested(r#"context.input.path like "/a/*""#),
+                nested("context.input has path"),
+            ];
+            let conditions = long_conditions().into_iter().chain(a_thousand_servers());
+            for condition in conditions.chain(nested) {
                 let text = format!("permit (principal, action, resource) when {{ {condition} }};");
                 let policies: PolicySet = text.parse().expect("parses");
                 let size = |policies: &PolicySet| -> usize {
@@ -2910,7 +3056,7 @@ mod tests {
                 for about in [about_servers, about_tools] {
                     for changed in [about.calls, about.could_permit] {
                         assert!(
-                            size(&changed) < 5 * size(&policies),
+                            size(&changed) < 10 * size(&policies),
                             "{} from {}",
                             size(&changed),
                             size(&policies)
@@ -3016,62 +3162,112 @@ mod tests {
         }
     }
 
-    /// What a random condition is made of: Cedar text, and what it means for a call.
-    type Leaf = (&'static str, fn(Sample) -> bool);
+    /// What a random condition is made of: Cedar text, what it means for a call of `files/read`,
+    /// and what it means for a tool without the arguments, given whether the caller is in `eng`:
+    /// nothing if that depends on an argument.
+    type Leaf = (&'static str, fn(Sample) -> bool, fn(bool) -> Option<bool>);
 
     const ON_ARGUMENTS: [Leaf; 12] = [
-        (r#"principal in Team::"eng""#, |call| call.eng),
-        (r#"context.input.path like "s*""#, |call| call.path == "s"),
-        ("context.input has size", |call| call.size.is_some()),
-        ("context.input has path", |_| true),
-        ("context.input has size && context.input.size > 5", |call| {
-            call.size.is_some_and(|size| size > 5)
-        }),
+        (r#"principal in Team::"eng""#, |call| call.eng, Some),
+        (
+            r#"context.input.path like "s*""#,
+            |call| call.path == "s",
+            |_| None,
+        ),
+        (
+            "context.input has size",
+            |call| call.size.is_some(),
+            |_| Some(false),
+        ),
+        ("context.input has path", |_| true, |_| Some(false)),
+        (
+            "context.input has size && context.input.size > 5",
+            |call| call.size.is_some_and(|size| size > 5),
+            |_| Some(false),
+        ),
         (
             "(if context.input has size then context.input.size else 0) < 3",
             |call| call.size.unwrap_or(0) < 3,
+            |_| Some(true),
         ),
         // Tests for an argument, and reads it outside that test.
         (
             "(if context.input has count then 3 else 0) < context.input.count",
             |call| call.count > 3,
+            |_| None,
         ),
         (
             "(if context.input has size then context.input.count else 2) > 3",
             |call| call.size.is_some() && call.count > 3,
+            |_| None,
         ),
-        (r#"context.input.filter.kind == "a""#, |call| {
-            call.kind == "a"
-        }),
-        ("context.input.filter has kind", |_| true),
-        ("context.input.filter has note", |call| call.note.is_some()),
+        (
+            r#"context.input.filter.kind == "a""#,
+            |call| call.kind == "a",
+            |_| None,
+        ),
+        ("context.input.filter has kind", |_| true, |_| None),
+        (
+            "context.input.filter has note",
+            |call| call.note.is_some(),
+            |_| None,
+        ),
         (
             r#"context.input has filter && context.input.filter has note
                && context.input.filter.note == context.input.filter.kind"#,
             |call| call.note == Some(call.kind),
+            |_| Some(false),
         ),
     ];
 
     const ON_THE_TOOL: [Leaf; 11] = [
-        (r#"action == Action::"call_tool""#, |_| true),
-        (r#"Action::"call_tool" != action"#, |_| false),
+        (r#"action == Action::"call_tool""#, |_| true, |_| Some(true)),
+        (
+            r#"Action::"call_tool" != action"#,
+            |_| false,
+            |_| Some(false),
+        ),
         (
             r#"[Action::"list", Action::"call_tool"].contains(action)"#,
             |_| true,
+            |_| Some(true),
         ),
-        (r#"action == Action::"files/read""#, |_| true),
-        (r#"resource == McpServer::"files""#, |_| true),
-        (r#"resource != McpServer::"files""#, |_| false),
-        (r#"resource in [McpServer::"docs", McpServer::"x"]"#, |_| {
-            false
-        }),
+        (
+            r#"action == Action::"files/read""#,
+            |_| true,
+            |_| Some(false),
+        ),
+        (
+            r#"resource == McpServer::"files""#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (
+            r#"resource != McpServer::"files""#,
+            |_| false,
+            |_| Some(false),
+        ),
+        (
+            r#"resource in [McpServer::"docs", McpServer::"x"]"#,
+            |_| false,
+            |_| Some(false),
+        ),
         (
             r#"[McpServer::"docs", McpServer::"files"].contains(resource)"#,
             |_| true,
+            |_| Some(true),
         ),
-        (r#"resource == McpTool::"files/read""#, |_| true),
-        (r#"resource is McpTool in McpServer::"files""#, |_| true),
-        (r#"resource is McpServer"#, |_| true),
+        (
+            r#"resource == McpTool::"files/read""#,
+            |_| true,
+            |_| Some(false),
+        ),
+        (
+            r#"resource is McpTool in McpServer::"files""#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (r#"resource is McpServer"#, |_| true, |_| Some(true)),
     ];
 
     enum Condition {
@@ -3111,7 +3307,7 @@ mod tests {
 
         fn text(&self) -> String {
             match self {
-                Self::Leaf((text, _)) => format!("({text})"),
+                Self::Leaf((text, ..)) => format!("({text})"),
                 Self::And(a, b) => format!("({} && {})", a.text(), b.text()),
                 Self::Or(a, b) => format!("({} || {})", a.text(), b.text()),
                 Self::Not(a) => format!("(!{})", a.text()),
@@ -3125,7 +3321,7 @@ mod tests {
 
         fn holds(&self, call: Sample) -> bool {
             match self {
-                Self::Leaf((_, holds)) => holds(call),
+                Self::Leaf((_, holds, _)) => holds(call),
                 Self::And(a, b) => a.holds(call) && b.holds(call),
                 Self::Or(a, b) => a.holds(call) || b.holds(call),
                 Self::Not(a) => !a.holds(call),
@@ -3135,6 +3331,63 @@ mod tests {
                     (a.holds(call) == *value) == (*operator == "==")
                 }
                 Self::Same(a, b) => a.holds(call) == b.holds(call),
+            }
+        }
+
+        /// What this means for a tool without the arguments, if it is the same whatever they
+        /// would be.
+        fn without_arguments(&self, eng: bool) -> Option<bool> {
+            match self {
+                Self::Leaf((_, _, without)) => without(eng),
+                Self::And(a, b) => match (a.without_arguments(eng), b.without_arguments(eng)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (a, b) => Some(a? && b?),
+                },
+                Self::Or(a, b) => match (a.without_arguments(eng), b.without_arguments(eng)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (a, b) => Some(a? || b?),
+                },
+                Self::Not(a) => Some(!a.without_arguments(eng)?),
+                Self::If(a, b, c) => {
+                    let (b, c) = (b.without_arguments(eng), c.without_arguments(eng));
+                    match a.without_arguments(eng) {
+                        Some(true) => b,
+                        Some(false) => c,
+                        None => b.filter(|_| b == c),
+                    }
+                }
+                Self::Equals(a, operator, value) => {
+                    Some((a.without_arguments(eng)? == *value) == (*operator == "=="))
+                }
+                Self::Same(a, b) => Some(a.without_arguments(eng)? == b.without_arguments(eng)?),
+            }
+        }
+
+        /// Whether some of this is a form that counts as a whole.
+        fn has_a_whole(&self) -> bool {
+            match self {
+                Self::Leaf(_) => false,
+                Self::And(a, b) | Self::Or(a, b) => a.has_a_whole() || b.has_a_whole(),
+                Self::Not(a) | Self::Equals(a, ..) => a.has_a_whole(),
+                Self::If(a, b, c) => {
+                    a.ifs_in_tests() >= MAX_IFS_IN_TESTS
+                        || [a, b, c].iter().any(|part| part.has_a_whole())
+                }
+                Self::Same(..) => true,
+            }
+        }
+
+        fn ifs_in_tests(&self) -> usize {
+            match self {
+                Self::Leaf((text, ..)) => usize::from(text.contains("(if ")),
+                Self::And(a, b) | Self::Or(a, b) | Self::Same(a, b) => {
+                    a.ifs_in_tests().max(b.ifs_in_tests())
+                }
+                Self::Not(a) | Self::Equals(a, ..) => a.ifs_in_tests(),
+                Self::If(a, b, c) => {
+                    let branches = b.ifs_in_tests().max(c.ifs_in_tests());
+                    branches.max(1 + a.ifs_in_tests())
+                }
             }
         }
     }
@@ -3160,7 +3413,7 @@ mod tests {
                  context: {{ input: {{ query: String, filter: {{ name: String }} }} }} }};"#
         );
         let mut numbers = Numbers(0x5eed_5eed_5eed_5eed);
-        let (mut loaded, mut permitted, mut refused) = (0, 0, 0);
+        let (mut loaded, mut permitted, mut refused, mut predicted) = (0, 0, 0, 0);
         for round in 0..100 {
             let about_tool = round % 2 == 0;
             let permits_all = numbers.below(2) == 0;
@@ -3239,6 +3492,21 @@ mod tests {
                 let call = ask(&after, "search", Some(query.clone()));
                 let shown = ask(&after, "search", None);
                 assert_eq!(call, shown, "{team} the list and the call\n{text}");
+                // A rule applies if it would whatever the arguments that are absent might be.
+                if !rules
+                    .iter()
+                    .any(|(_, _, condition)| condition.has_a_whole())
+                {
+                    let applies = |wanted: bool| {
+                        rules.iter().any(|(permit, when, condition)| {
+                            *permit == wanted
+                                && condition.without_arguments(team == "eng") == Some(*when)
+                        })
+                    };
+                    let expected = (permits_all || applies(true)) && !applies(false);
+                    assert_eq!(call, expected, "{team} without the arguments\n{text}");
+                    predicted += 1;
+                }
                 for arguments in [None, Some(query.clone())] {
                     let undeclared = ask(&before, "search", arguments);
                     assert_eq!(call, undeclared, "{team} declared or not\n{text}");
@@ -3262,8 +3530,8 @@ mod tests {
             }
         }
         assert!(
-            loaded > 80 && permitted > 20 && refused > 20,
-            "{loaded} {permitted} {refused}"
+            loaded > 80 && permitted > 20 && refused > 20 && predicted > 80,
+            "{loaded} {permitted} {refused} {predicted}"
         );
     }
 
