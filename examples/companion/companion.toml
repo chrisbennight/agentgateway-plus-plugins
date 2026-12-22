@@ -87,18 +87,23 @@ timeout_ms = 150
 
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
-# For MCP (examples/agentgateway/mcp.yaml), uncomment these three lines:
-# mcp_resource = "https://mcp.example.test/mcp"
-# [[sign_in.issuers]]
-# issuer = "https://identity.example.test"
-# If that issuer's tokens name something other than the MCP URL, such as a client ID, list it here
-# and in `audiences` of mcp.yaml:
+# The address of the MCP demo (examples/mcp/README.md), which tokens for tools name.
+mcp_resource = "http://127.0.0.1:3100/mcp"
+# Accept API keys for MCP as well. Off unless this line is present. A key works only when the MCP
+# gateway lists it too.
+mcp_api_keys = true
+
+# The issuer of tokens for tools: the demo realm that programs on your computer can reach. For
+# your own setup (examples/agentgateway/mcp.yaml), use your identity provider's issuer.
+[[sign_in.issuers]]
+issuer = "http://127.0.0.1:8080/realms/agw-plus-tools"
+# If the issuer's tokens name something other than the MCP address, such as a client ID, list it
+# here and in `audiences` of the MCP gateway's configuration:
 # mcp_audiences = ["the-client-id"]
 # If its ID tokens look like its access tokens, name a claim that only access tokens have:
 # mcp_required_claims = { scope = "tools" }
-# To accept API keys for MCP, add this line under mcp_resource, and the keys to mcp.yaml:
-# mcp_api_keys = true
 
+# The issuer of tokens for models.
 [[sign_in.issuers]]
 issuer = "http://keycloak:8080/realms/agw-plus"
 # Keycloak requires the exchanging client ID in the incoming audience.

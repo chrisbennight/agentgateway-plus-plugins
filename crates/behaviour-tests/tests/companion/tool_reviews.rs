@@ -9,7 +9,6 @@ use companion::admin::store::{
     tool_reviews,
 };
 use companion::config::{ReviewMode, ToolReviewSettings};
-use companion::mcp::REFUSED;
 use serde_json::{Value, json};
 
 use crate::mcp::Slice;
@@ -42,7 +41,7 @@ async fn reviews(slice: &Slice, server: &str, state: ReviewState) -> Value {
     .expect("reviews")
 }
 
-async fn set_mode(slice: &Slice, server: Option<&str>, mode: ReviewMode) {
+pub(crate) async fn set_mode(slice: &Slice, server: Option<&str>, mode: ReviewMode) {
     let settings = ToolReviewSettings::default();
     let modes = review_modes(&slice.database.pool, &settings)
         .await
@@ -58,7 +57,7 @@ async fn set_mode(slice: &Slice, server: Option<&str>, mode: ReviewMode) {
     ));
 }
 
-async fn decide(slice: &Slice, server: &str, approve: bool) {
+pub(crate) async fn decide(slice: &Slice, server: &str, approve: bool) {
     let id = reviews(slice, server, ReviewState::Pending).await["items"][0]["id"]
         .as_i64()
         .expect("a pending review");
@@ -112,7 +111,7 @@ async fn a_new_or_changed_tool_works_at_once_by_default_and_a_rejected_one_does_
         let refused = async |dave: &mut McpClient<'_>| {
             let calls = slice.docs.tool_calls().len();
             let answer = dave.call_tool("docs_search", query.clone()).await;
-            assert_eq!(answer.content_text(), REFUSED);
+            assert_eq!(answer.refusal_code(), "rejected_in_review");
             assert_eq!(slice.docs.tool_calls().len(), calls);
             assert!(listed(&dave.list_tools().await, "docs_search").is_none());
         };
@@ -127,7 +126,7 @@ async fn a_new_or_changed_tool_works_at_once_by_default_and_a_rejected_one_does_
         );
         // Review never permits anything: the policy still refuses the tool it does not name.
         let deleted = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
-        assert_eq!(deleted.content_text(), REFUSED);
+        assert_eq!(deleted.refusal_code(), "unknown_tool");
 
         let release = search("Changed", json!({"type": ["string", "null"]}));
         slice.docs.set_tools(vec![release.clone()]);
@@ -166,9 +165,12 @@ async fn required_approval_stops_changed_behaviour_but_not_edited_text() {
         json!({"type": "string", "description": "What to find"}),
     );
     slice.docs.set_tools(vec![first]);
+    // Listing the tools is what brings a tool to review, so that is what a caller is told to do.
     let before = dave.call_tool("docs_search", query.clone()).await;
-    assert_eq!(before.content_text(), REFUSED);
+    assert_eq!(before.refusal_code(), "unknown_tool");
     assert!(dave.list_tools().await.tool_names().is_empty());
+    let waiting = dave.call_tool("docs_search", query.clone()).await;
+    assert_eq!(waiting.refusal_code(), "awaiting_review");
     assert!(slice.docs.tool_calls().is_empty());
     for server in ["docs", "tickets"] {
         let shown = reviews(&slice, server, ReviewState::Pending).await;
@@ -213,7 +215,7 @@ async fn required_approval_stops_changed_behaviour_but_not_edited_text() {
     );
     let calls = slice.docs.tool_calls().len();
     let blocked = dave.call_tool("docs_search", query.clone()).await;
-    assert_eq!(blocked.content_text(), REFUSED);
+    assert_eq!(blocked.refusal_code(), "awaiting_review");
     assert_eq!(slice.docs.tool_calls().len(), calls);
     set_mode(&slice, Some("docs"), ReviewMode::Record).await;
     let call = dave.call_tool("docs_search", query).await;

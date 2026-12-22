@@ -1028,6 +1028,16 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
              ]) AS reason",
         )
         .await;
+    // Older versions recorded each tool that a list left out. The caller was refused nothing.
+    admin
+        .database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, user_id, team_id,
+                                    tool, action, allowed, status, reason)
+             VALUES (now(), NULL, 'mcp_list', 'docs', 'https://issuer#dave', 'green', 'search',
+                     'tools/list', false, 200, 'the policy does not allow the tool')",
+        )
+        .await;
     for (query, member, count) in [
         ("view=refusals&team=green", "refusals", 1),
         ("team=green&reason=policy", "items", 2),
@@ -1300,6 +1310,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     };
     for (method, path, body) in [
         ("GET", "/tool-reviews/invalid", None),
+        ("GET", "/tool-access?server=docs&tool=search", None),
+        ("GET", "/tool-access?user=dave&server=docs", None),
         ("GET", "/tool-reviews?state=lost", None),
         ("POST", "/tool-reviews/9223372036854775808/approve", None),
         ("POST", "/tool-reviews/invalid/reject", None),
@@ -1721,6 +1733,10 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
         ];
         let mut answer = vec![expected; 4];
         answer[0] = Reviewed::AsListed;
+        if mode == ReviewMode::Require {
+            // Nothing is recorded about it for an admin to approve.
+            answer[2] = Reviewed::Withheld(Withheld::NotRecorded);
+        }
         assert_eq!(list(&later).await, answer, "{mode:?}");
         let called = records.withheld(server, "same").await.expect("asked");
         assert_eq!(called, None, "{mode:?}");
@@ -1730,6 +1746,7 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
             .await;
         if mode == ReviewMode::Require {
             let old = json!({"description": "old", "inputSchema": {"const": "first"}});
+            answer[2] = Reviewed::Withheld(waits);
             answer[3] = Reviewed::AsApproved(old);
         }
         assert_eq!(list(&later).await, answer, "{mode:?}");

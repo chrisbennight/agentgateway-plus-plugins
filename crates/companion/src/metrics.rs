@@ -271,6 +271,11 @@ impl Default for Metrics {
     fn default() -> Self {
         let mut registry = Registry::with_prefix("companion");
         let checks = Family::<CheckLabels, Counter>::default();
+        // From 0, so that an alert on its increase sees the first failure.
+        let _ = checks.get_or_create(&CheckLabels {
+            point: Point::Mcp,
+            outcome: CheckOutcome::Failed,
+        });
         registry.register(
             "checks",
             "Checks answered, by check point and outcome",

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Starts a fresh Compose stack with the example settings (.env.example), runs both client
-# examples against it, and removes that stack with all its containers, networks, and volumes,
-# whatever happens. If anything fails, it prints every service's recent log first. CI runs this.
+# Starts a fresh Compose stack with the example settings (.env.example) and the MCP demo, runs both
+# client examples and the MCP demo's client against it, and removes that stack with all its
+# containers, networks, and volumes, whatever happens. If anything fails, it prints every service's
+# recent log first. CI runs this. It needs Python 3.10 or later.
 #
 #   examples/clients/run-against-compose.sh
 #
@@ -19,21 +20,23 @@ project="agw-plus-client-examples-${suffix}"
 # Settings that would change which stack Compose starts, or with what, are taken from
 # .env.example and compose.yaml only.
 unset POSTGRES_PASSWORD KEYCLOAK_ADMIN_PASSWORD TOKEN_EXCHANGE_CLIENT_SECRET DASHBOARD_CLIENT_SECRET \
-  AGW_PLUS_GATEWAY_CONFIG COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES \
+  AGW_PLUS_GATEWAY_CONFIG AGW_PLUS_MCP_GATEWAY_CONFIG COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES \
   COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
 
 compose() {
   # Port 0: Docker picks free ports; the environment wins over the environment file.
-  AGW_PLUS_GATEWAY_PORT=0 AGW_PLUS_KEYCLOAK_PORT=0 AGW_PLUS_ADMIN_PORT=0 \
+  AGW_PLUS_GATEWAY_PORT=0 AGW_PLUS_KEYCLOAK_PORT=0 AGW_PLUS_ADMIN_PORT=0 AGW_PLUS_MCP_PORT=0 \
     docker compose --project-directory "$root" --project-name "$project" \
-    --file "${root}/compose.yaml" --env-file "${root}/.env.example" "$@"
+    --file "${root}/compose.yaml" --env-file "${root}/.env.example" --profile mcp "$@"
 }
 
 # Set just before the stack is started, so the cleanup removes only a project this run made.
 started=""
+scratch="$(mktemp -d)"
 
 cleanup() {
   local status=$?
+  rm -rf "$scratch"
   if [[ -n "$started" ]]; then
     if [[ "$status" -ne 0 ]]; then
       echo "the client examples failed (exit status ${status}); the services' logs follow" >&2
@@ -67,4 +70,30 @@ echo "== curl examples"
 "${root}/examples/clients/curl-examples.sh"
 echo "== Python examples"
 python3 -I "${root}/examples/clients/python-examples.py"
-echo "== both client examples passed"
+
+echo "== MCP demo"
+AGW_PLUS_MCP_PORT="$(published_port agentgateway-mcp 3000)"
+python3 -m venv "${scratch}/venv"
+"${scratch}/venv/bin/pip" install --quiet --disable-pip-version-check \
+  "$(grep --only-matching --max-count=1 'mcp==[0-9.]*' "${root}/examples/mcp/connect.py")"
+# The last call asks the public Terraform registry. Neither its answer nor a failure to get one
+# decides the result, so the exit status is only reported.
+"${scratch}/venv/bin/python" "${root}/examples/mcp/connect.py" --key agw-plus-demo-tools-key \
+  --url "http://127.0.0.1:${AGW_PLUS_MCP_PORT}/mcp" > "${scratch}/mcp.txt" \
+  || echo "the MCP demo's client ended with an error" >&2
+cat "${scratch}/mcp.txt"
+
+# Fails unless the client's output has this text in the answer of this tool.
+answer_has() {
+  awk -v tool="$1: " '/^demo-/ { shown = index($0, tool) == 1 } shown' "${scratch}/mcp.txt" \
+    | grep --fixed-strings "$2" > /dev/null \
+    || { echo "the answer of $1 does not have: $2" >&2; return 1; }
+}
+# The client says so when a server's tool is missing from the list.
+if grep "not in your list" "${scratch}/mcp.txt" >&2; then exit 1; fi
+answer_has demo-memory_read_graph "likes tea"
+answer_has demo-mongodb_find "resulted in 3 documents"
+for item in desk chair shelf; do
+  answer_has demo-mongodb_find "\"item\":\"${item}\""
+done
+echo "== the client examples and the MCP demo passed"

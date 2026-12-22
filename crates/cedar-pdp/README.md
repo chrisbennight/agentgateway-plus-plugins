@@ -135,6 +135,8 @@ Every decision's `context` has:
 | `policies_truncated` | `true` when more policies decided than `policies` lists; absent otherwise. |
 | `skipped_policies` | For a tool call, the ids of `forbid` policies about a whole server that had no say because an argument has another type than they expect; absent when there are none. At most 32. |
 | `message` | A short explanation, for `unmappable_request` and `evaluation_error`. It never repeats values from the request, so a decision stays small whatever the request contains. |
+| `tool_visible` | `true` when a tool call is refused although the caller is shown the tool. Absent from any other refusal of a call: the caller must not learn whether such a tool exists. |
+| `argument` | For a refused tool call, the one argument that a policy naming the tool could not use, as the policy names it: `{"name": "filter.kind", "expected": "a string"}`, or `{"name": "filter.kind", "missing": true}`. Absent when the call was refused for another reason too, or when several policies want different things. |
 
 ### Batches
 

@@ -52,7 +52,10 @@
     ['from','From (UTC)',null,'datetime-local'],['until','Until (UTC)',null,'datetime-local']
   ];
   const result = d => d.allowed ? status('good','Allowed') : status('critical','Refused');
-  const target = d => text([d.server,d.tool].filter(Boolean).join(' / ') || d.model);
+  const sum = (counts,name) => counts.reduce((total,c)=>total+c[name],0);
+  const target = d => d.tool_counts ?
+    `${count(sum(d.tool_counts,'shown'))} of ${count(sum(d.tool_counts,'offered'))} tools shown` :
+    text([d.server,d.tool].filter(Boolean).join(' / ') || d.model);
   const detail = d => `<details><summary>${text(d.reason)}</summary>${data(d)}</details>`;
 
   async function trail(id,query) {
@@ -97,6 +100,27 @@
     }
   });
 
+  register({path:'tool-access',title:'Tool access',icon:'search',group:'Operations',roles,
+    async render({query}) {
+      const asked = ['server','tool'].every(name=>query.get(name)) && ['user','team'].some(name=>query.get(name));
+      let answer = '<p>Name a person or an API key (key:team#name), or a team for its keys without a name, and one tool. Leave the server’s name out of the tool’s name.</p>';
+      if (asked) {
+        const r = await api('/tool-access?'+query);
+        const c = r.caller;
+        answer = `<section class="panel"><p>${r.visible ? status('good','Not hidden') : status('critical','Hidden')} ${text(r.explanation)}</p></section>` +
+          table('What each check says',['Check','Answer'],[
+            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, as in the latest MCP request at ${time(c.seen_at)}`],
+            ['Blocked',text(r.blocked||'No')],
+            ['Policy',(r.policy.allowed?'Allows it':'Does not allow it')+' · '+text(r.policy.reason)+' · Version '+text(r.policy.version)],
+            ['Tool review',text(r.review||'Does not hide it')]
+          ]);
+      }
+      const html = pageHeader('Tool access','Why a caller sees or does not see a tool.') +
+        filters('tool-access',query,[['user','User ID'],['team','Team (API keys)'],['server','Server'],['tool','Tool']]) + answer;
+      return {html,bind(root){bindSearch(root,'tool-access');}};
+    }
+  });
+
   function targetLink(change) {
     const id = encodeURIComponent(change.target_id);
     const paths = {
@@ -130,7 +154,7 @@
     r.withheld==='rejected' ? status('critical','Rejected, not usable') :
     r.withheld ? status('pending','Waits for approval') :
     r.change==='wording' && r.mode==='require' ? status('good','Usable, approved text shown') : status('good','Usable');
-  const changes = {new:'Never approved',wording:'Text only',behaviour:'Behaviour'};
+  const changes = {new:'Never approved',wording:'Behaviour unchanged',behaviour:'Behaviour'};
   const modeNotes = {
     off:'Definitions are not recorded.',
     record:'New and changed definitions are recorded and stay usable unless rejected.',

@@ -397,7 +397,7 @@ warning. The limit is `timeout_ms`, or one of the two [limits for MCP](#limits-f
 | What happens | Result |
 |---|---|
 | Either copy stops, crashes or restarts | Tool lists, tool calls and model requests keep working. |
-| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls with a JSON-RPC error. |
+| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls as [`temporarily_unavailable`](#why-an-mcp-request-was-refused). |
 | A copy accepts connections but does not answer | Questions sent to it are refused after the time limit; the other copy is not asked. |
 | A policy has a mistake | Both copies read the same files, so both apply it. |
 | The machine or its Docker service stops | Both copies stop with it. |
@@ -444,9 +444,10 @@ id, one record per model it asked about, or one record saying why the list was r
 | `decision_id` | A random id (a UUID) for this record alone, to name it outside the database. |
 | `recorded_at` | When the decision was made. |
 | `request_id` | The request id; empty only for a check that carried no id the gateway check handed out. |
-| `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (whether one tool was shown in a tool list). |
-| `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call or a tool in a tool list. |
-| `tool` | The MCP tool called or listed, as its server names it. |
+| `point` | `gateway`, `server` (a server attempt), `list` (a model list), `mcp` (a request the MCP hook decided), or `mcp_list` (a tool list, see `tool_counts`). |
+| `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call. |
+| `tool` | The MCP tool called, as its server names it. |
+| `tool_counts` | For an MCP tool list, a JSON array with one object for each server the list came from: how many tools it offered (`offered`), and how many of them were shown (`shown`), hidden because the policy does not allow them (`hidden_by_policy`), waiting for approval in review (`awaiting_review`) or rejected in review (`rejected`). A tool hidden by policy is counted there, whatever its review says. An object without a server counts tools whose name fits no server. |
 | `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
@@ -569,9 +570,9 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `server/discover`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked, and the hook refuses any that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. The companion does not see `server/discover` on paths where [the gateway answers it itself](../../examples/agentgateway/README.md#a-server-that-answers-404). With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
-- **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. Hidden, unknown, and refused tools all return `This request is not allowed.` If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
-- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. The reason of a refused call names a policy that could not be decided, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603.
+- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. The companion does not see `server/discover` on paths where [the gateway answers it itself](../../examples/agentgateway/README.md#a-server-that-answers-404). Tool names start with the server's name and an underscore, as in `tickets_read`. The metadata entry `namesPrefixed` tells the companion so. Without it, the companion takes the names in a list from one server as that server's own (see [Tool names](../../examples/agentgateway/README.md#tool-names)). The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
+- **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. A refused caller is told [why and what to do next](#why-an-mcp-request-was-refused). If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per tool list, omitting arguments and results. The record of a list counts the tools of each server and does not name them. To find out why a caller does not see a certain tool, ask [`GET /tool-access`](#the-admin-interface) or open **Tool access** in the dashboard. Earlier releases wrote one `mcp_list` record per listed tool; these stay as they are. The reason of a refused call names a policy that could not be decided and an argument that is missing or has another type, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the policy service, the database or the audit log fails, the companion refuses the request as `temporarily_unavailable`. If the companion itself cannot be reached or takes longer than the processor's `requestTimeout`, the default `failClosed` setting refuses it with JSON-RPC error -32603, `guardrail check failed`.
 
 One processor checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
 
@@ -587,6 +588,7 @@ mcpGuardrails:
       apiKey: apiKey
       tokenType: >-
         unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
+      namesPrefixed: 'true'  # with `prefixMode: always` on the MCP backends
     policies: {http: {requestTimeout: 2s}}
   - kind: remote
     host: companion:9000
@@ -601,6 +603,39 @@ mcpGuardrails:
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
 
+### Why an MCP request was refused
+
+The caller is usually a model, which cannot read the audit log. So a refusal starts with a code, says what to do next, and ends with a request ID:
+
+```text
+invalid_argument: Argument "id" must be a string. Correct it and call the tool again. Request ID: 0123456789abcdef0123456789abcdef
+```
+
+A program can rely on the codes. These are all of them, with their texts:
+
+| Code | Text | When |
+|---|---|---|
+| `unknown_tool` | You have no tool with this name. List the tools again and use a name from that list. | The policy does not show the caller this tool, whether or not it exists. Or the server requires approval and the tool has been in no list yet: listing the tools brings it to review if it exists. |
+| `invalid_argument` | Argument "id" must be a string. Correct it and call the tool again. | A policy that names the tool cannot compare the argument, because it has another type. |
+| `invalid_argument` | Argument "id" is missing. Add it and call the tool again. | A `permit` that names the tool needs the argument. |
+| `not_permitted` | Policy does not permit this call. Do not repeat it unchanged. If you need it, ask an administrator. | The caller is shown the tool, and the policy refuses this call of it. |
+| `awaiting_review` | This tool is not approved yet. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
+| `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
+| `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
+| `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway accepted the credential and the companion does not, for example because of the token's type. |
+| `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer. |
+| `list_too_large` | The tool list is over a limit of the gateway. Do not retry; ask an administrator. | The list has more tools than [`mcp.max_tools_per_list`](#limits-for-mcp). |
+| `invalid_request` | Says what is wrong with the request. | For example, the arguments are not a JSON object, or the request has a session ID. The example gateway answers these itself, so clients rarely see this code. |
+| `not_supported` | This gateway serves tools only. Do not retry. | A method that no policy can permit. As above, clients rarely see this code. |
+
+An argument is named only when it is the one reason: no other policy refuses the call, and the policies that cannot use an argument all want the same of the same one. A missing argument is named only if a single `permit` misses it. Otherwise the caller reads `not_permitted`, as it does when a value is wrong: with `context.input.id == 7`, the text `"7"` is another value and no error.
+
+**How it arrives.** A refused `tools/call` is a tool result with `isError: true`, which client libraries hand to the program for the model to read. Any other refused method gets a JSON-RPC error whose `data` also holds `code` and `requestId`: -32603 for `temporarily_unavailable`, and -32001 for the rest. A missing or invalid token gets HTTP 401 from the gateway itself, so that clients start sign-in.
+
+**Finding a refusal.** Look up the request ID on the dashboard, in the [admin interface](#the-admin-interface) or through the [MCP interface](#agents-and-the-mcp-interface). The record can say more than the caller learned, such as which policy could not be decided, or that the caller is not shown the tool. If the audit log could not be written, there is no record and the text has no request ID.
+
+**What a caller cannot learn.** The text never holds the value of an argument, a policy, or anything about another caller. A tool the policy hides and a tool that does not exist get the same answer, and review is mentioned only to callers whom the policy permits the call. One difference remains where a policy permits a whole server except some tools. Any other name goes to the server, which answers for itself, unless the server requires approval. So `unknown_tool` there means that a policy refuses the name. It does not say whether the tool exists. The gateway does not refuse names it has not seen in a list, because that would lock permitted callers out of new tools.
+
 ### Limits for MCP
 
 The defaults allow many servers with thousands of tools behind one address, and calls and results of several megabytes. Over a limit, the caller gets an error. A server whose own list is over `maxBufferSize` is left out of the list like a server that is down, and the others stay. No list is ever cut short.
@@ -610,12 +645,12 @@ The defaults allow many servers with thousands of tools behind one address, and 
 | `frontendPolicies.http.maxBufferSize` of agentgateway | 16 MiB in [mcp.yaml](../../examples/agentgateway/mcp.yaml) | One request, one tool result, or the list of one server | The gateway holds each such message in memory. |
 | `mcp.max_message_bytes` | 17 MiB | One call, or one list of all servers together, as the gateway sends it here | At least 1 MiB more than `maxBufferSize`, for the metadata sent with it. Raise it further if the lists of all servers together are larger. |
 | `--max-request-bytes` of the [policy service](../cedar-pdp/README.md) | 17 MiB | The question about one call, with its arguments | As `mcp.max_message_bytes` |
-| `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list | |
+| `mcp.max_tools_per_list` | 10,000 | The tools of all servers in one list. Over it, callers are told `list_too_large`. | |
 | `policy.tool_call_timeout_ms` | 1.5 s | The policy's answer about one call, including a second attempt if a copy of the service stops | Below `requestTimeout` of the processor for `tools/call` |
 | `policy.tool_list_timeout_ms` | 5 s | All answers about one list together, asked in batches of 1,000 tools, including second attempts | Below `requestTimeout` of the processor for `tools/list` |
 | `requestTimeout` of each `mcpGuardrails` processor | 2 s for calls, 10 s for lists | The whole check: sending the message to the companion, the policy, the review and the audit record. The tool's own work is not included. | |
 
-When the companion refuses for a limit, its log names the setting.
+When the companion refuses for a limit, its log names the setting, its value and, for a number or a size, what was measured. The policy service does the same in its own log for `--max-request-bytes`.
 
 ### Review MCP tool definitions
 
@@ -1168,6 +1203,9 @@ During a roll both versions read the same settings file, so it must be one both 
 exception is `mode = "require"` for [tool reviews](#review-mcp-tool-definitions): to keep strict
 review, add it before the roll that brings review modes, or pending tools become usable.
 
+Upgrade from 1.1 or earlier while nobody is reading admin reports. Otherwise MCP requests, and under
+heavy load model requests too, can be refused until the report ends, after 10 seconds at most.
+
 The first move from a single `companion` service to two instances changes agentgateway's
 configuration too: run `docker compose up --detach --wait --remove-orphans`, then
 `docker compose up --detach --wait --no-deps --force-recreate agentgateway`.
@@ -1249,6 +1287,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
 | `GET /decisions?request_id=` | `read` | All audit decisions for one request with retained charges and price versions. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /decisions?view=decisions` | `read` | Search decisions by `user`, `team`, `model`, `server`, `tool`, `outcome` (allowed or refused), `reason`, `from` (inclusive) and `until` (exclusive), in Unix seconds. Page with `before` and `limit`. Use `view=refusals` for totals by UTC day and reason. Team leads see their teams only. |
+| `GET /tool-access?user=&server=&tool=` | `read` | Why a caller does or does not see one MCP tool: whether they are blocked, what the policy says, and whether review withholds the tool. It asks the same questions as a tool list, with the team and roles of the caller's latest MCP request, and records nothing. A change at the identity provider therefore shows here only after the caller's next MCP request. Name a key with a name as `user` (`key:support#ticket-bot`), and use `team` for a team's keys without one. Not for team leads. |
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Filter by `server`, or use `state=rejected` for rejected tools. Page with `before` and `limit`. With `server`, `pending_set` identifies everything pending for it. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending definition. To reverse a decision, send the `version` you saw: `{"version": 2}`. Returns 409 if the review changed since. |
@@ -1294,7 +1333,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
-A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision per tool under the same ID. A hidden tool counts as a refusal for that tool, while the list still succeeds if the service returns 200. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
+A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision for the whole list, allowed when the list was answered. Filtering decisions by `server` also finds the lists that came from that server. Filtering by `tool` finds calls, because a list does not name its tools; releases up to 1.1 also recorded each listed tool, as `mcp_list`. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
 
 **Changes are safe to repeat.** Every change accepts an `Idempotency-Key` header: any text the
 client chooses (1 to 255 printable ASCII characters without spaces), the same for every attempt
@@ -1388,6 +1427,7 @@ from this address. Sign out ends the session at both instances.
   tokens. An identity provider that omits those claims cannot show the same policy view.
 - Audit log searches decisions, counts refusals by day and opens a request's checks in
   order. Times are UTC. Team leads see only their own teams.
+- Tool access tells administrators and viewers why a caller sees or does not see one MCP tool.
 - Administrators and viewers can inspect the change history, tool definitions, access and
   health. Administrators can approve or reject a tool definition, approve everything pending for
   a server, reverse a decision, change the review mode, add or remove a role
@@ -1630,9 +1670,9 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP a gRPC error). |
+| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`), or a tool list is over `mcp.max_tools_per_list`. |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
-| `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
+| `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable, and tool lists over `mcp.max_tools_per_list`. |
 | `companion_mcp_tool_changes_total` | `server`, `change` (`new`, `wording`, `behaviour`) | New and changed MCP tool definitions recorded for review. |
 | `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |
 | `companion_audit_insert_statements_total` | | Insert statements for audit batches, including those that split a refused batch. |

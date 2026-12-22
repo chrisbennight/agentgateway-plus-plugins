@@ -7,7 +7,8 @@
 //! notifications with 202, lists its tools, and answers each tool call with a text naming the
 //! server and the tool, so a test can tell which server ran it. Answers are plain JSON
 //! (`application/json`), which the transport allows in place of an event stream, except that a
-//! call asking for progress gets a stream (see [`McpServer::finish_call`]). It records
+//! call asking for progress gets a stream (see [`McpServer::finish_call`]), and lists and calls
+//! do after [`McpServer::answer_in_events`]. It records
 //! every request, including session deletions, so a test can check which headers, credentials,
 //! and session ids reached it.
 
@@ -85,6 +86,11 @@ pub enum Failure {
 struct ServerState {
     name: String,
     tools: Arc<Mutex<Vec<Value>>>,
+    page_size: Arc<Mutex<usize>>,
+    /// Added to the text of every tool result.
+    padding: Arc<Mutex<String>>,
+    /// Whether lists and calls are answered with an event stream.
+    events: Arc<Mutex<bool>>,
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
@@ -149,6 +155,9 @@ impl McpServer {
                     })
                     .collect(),
             )),
+            page_size: Arc::new(Mutex::new(usize::MAX)),
+            padding: Arc::default(),
+            events: Arc::default(),
             requests: Recorder::default(),
             sessions: Arc::default(),
             transport,
@@ -193,6 +202,34 @@ impl McpServer {
             .tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = tools;
+    }
+
+    /// Adds `padding` to the text of every later tool result.
+    pub fn pad_results(&self, padding: String) {
+        *self
+            .state
+            .padding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = padding;
+    }
+
+    /// Answers later lists and calls with an event stream of one message, or with plain JSON
+    /// again.
+    pub fn answer_in_events(&self, events: bool) {
+        *self
+            .state
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = events;
+    }
+
+    /// Lists at most `size` tools at a time from now on.
+    pub fn set_page_size(&self, size: usize) {
+        *self
+            .state
+            .page_size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = size;
     }
 
     /// Lets one call that asked for progress finish. Until then the server has sent one progress
@@ -425,6 +462,7 @@ async fn serve(
         // Notifications get no answer.
         return StatusCode::ACCEPTED.into_response();
     }
+    let events = *state.events.lock().unwrap_or_else(PoisonError::into_inner);
     match rpc_method {
         "initialize" => {
             let version = match state.transport {
@@ -457,14 +495,27 @@ async fn serve(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            if transport == Transport::Stateless {
-                rpc_result(
-                    id,
-                    json!({"resultType":"complete", "tools": tools, "ttlMs":0, "cacheScope":"private"}),
-                )
-            } else {
-                rpc_result(id, json!({"tools": tools}))
+            let page = *state
+                .page_size
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // The cursor is the position of the first tool of the page.
+            let start = message["params"]["cursor"]
+                .as_str()
+                .and_then(|cursor| cursor.parse().ok())
+                .unwrap_or(0)
+                .min(tools.len());
+            let end = start.saturating_add(page).min(tools.len());
+            let mut result = json!({"tools": tools[start..end]});
+            if end < tools.len() {
+                result["nextCursor"] = json!(end.to_string());
             }
+            if transport == Transport::Stateless {
+                result["resultType"] = json!("complete");
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
+            whole_result(events, id, result)
         }
         "tools/call" => {
             let tool = message["params"]["name"].as_str().unwrap_or_default();
@@ -475,14 +526,15 @@ async fn serve(
                 .iter()
                 .any(|known| known["name"] == tool)
             {
-                let text = result_text(&state.name, tool);
+                let mut text = result_text(&state.name, tool);
+                text.push_str(&state.padding.lock().unwrap_or_else(PoisonError::into_inner));
                 let mut result = json!({"content": [{"type": "text", "text": text}]});
                 if transport == Transport::Stateless {
                     result["resultType"] = json!("complete");
                 }
                 let token = message["params"]["_meta"]["progressToken"].clone();
                 if token.is_null() {
-                    rpc_result(id, result)
+                    whole_result(events, id, result)
                 } else {
                     streamed_result(&token, &id, &result, state.finish)
                 }
@@ -496,6 +548,19 @@ async fn serve(
 
 fn rpc_result(id: Value, result: Value) -> Response {
     axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+/// The result as plain JSON or, with `events`, as the only message of an event stream.
+fn whole_result(events: bool, id: Value, result: Value) -> Response {
+    if !events {
+        return rpc_result(id, result);
+    }
+    let message = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    (
+        [("content-type", "text/event-stream")],
+        format!("event: message\ndata: {message}\n\n"),
+    )
+        .into_response()
 }
 
 /// A progress notification at once, and the result when `finish` is notified.

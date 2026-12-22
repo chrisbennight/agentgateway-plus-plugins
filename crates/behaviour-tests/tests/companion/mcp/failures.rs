@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use behaviour_tests::mcp_server::{EXPLANATION, Failure};
+use behaviour_tests::wait::poll_until;
 
 use super::generations::{
     OLDER_VERSIONS, client, connect, docs_without_a_credential, routes_from_readme,
@@ -19,6 +20,34 @@ const ALL_TOOLS: [&str; 3] = ["docs_search", "tickets_close", "tickets_read"];
 const TICKETS_TOOLS: [&str; 2] = ["tickets_close", "tickets_read"];
 /// How long the official clients wait for an answer to a list.
 const CLIENTS_WAIT: Duration = Duration::from_secs(30);
+
+/// How many calls of the docs server's `search` were allowed or refused in the audit log, and how
+/// many reached that server.
+async fn searches(slice: &Slice) -> (usize, usize) {
+    let records = slice.audit().await;
+    let recorded = records.iter().filter(|record| {
+        record.action.as_deref() == Some("tools/call") && record.tool.as_deref() == Some("search")
+    });
+    (recorded.count(), slice.docs.tool_calls().len())
+}
+
+/// The gateway's own log lines about the calls that found the docs server stopped, once there are
+/// `count` of them.
+async fn logged_failed_calls(slice: &Slice, count: usize) -> Vec<String> {
+    let find = async || {
+        let log = slice.gateway.logs_now().await;
+        let calls = log.lines().filter(|line| {
+            line.contains("route=default/tool-calls ") && line.contains("Connection refused")
+        });
+        calls.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let enough = poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(200),
+        async || Some(find().await).filter(|lines| lines.len() >= count),
+    );
+    enough.await.expect("the gateway logs every failed call")
+}
 
 /// A slice whose tools have been listed once, as a client does first. Nobody has reviewed them.
 async fn listed_slice() -> Slice {
@@ -45,7 +74,7 @@ fn patient_client<'a>(slice: &'a Slice, token: &str, version: &'static str) -> M
     }
 }
 
-async fn gateway_metrics(slice: &Slice) -> String {
+pub async fn gateway_metrics(slice: &Slice) -> String {
     reqwest::get(slice.gateway.stats_url("/metrics"))
         .await
         .expect("metrics")
@@ -104,7 +133,7 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
     // server is left in the list.
     let calls = slice.tickets.tool_calls().len();
     let refused = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED, "{case} {version}");
+    assert_eq!(refused.refusal_code(), "unknown_tool", "{case} {version}");
     assert_eq!(slice.tickets.tool_calls().len(), calls, "{case} {version}");
     assert_eq!(
         read(&mut dave).await.tool_text(),
@@ -117,14 +146,15 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
 /// left in some lists. Otherwise a rule that forbids `delete` would not match `tickets_delete`.
 /// `records` are those written while docs failed.
 fn assert_tools_named_correctly(records: &[AuditRow]) {
-    for tool in ["read", "close", "delete"] {
-        assert!(
-            records.iter().any(|record| record.point == "mcp_list"
-                && record.server.as_deref() == Some("tickets")
-                && record.tool.as_deref() == Some(tool)
-                && record.allowed == (tool != "delete")),
-            "{tool}"
-        );
+    let tickets = counts("tickets", [3, 2, 1]);
+    let lists: Vec<_> = records
+        .iter()
+        .filter(|record| record.point == "mcp_list")
+        .collect();
+    assert!(!lists.is_empty());
+    for list in lists {
+        let servers = list.tool_counts.as_array().expect("counts");
+        assert!(servers.contains(&tickets), "{list:?}");
     }
     for tool in records.iter().filter_map(|record| record.tool.as_deref()) {
         assert!(
@@ -168,6 +198,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         ("exchange refused", None),
         ("exchange failing", None),
     ];
+    let mut calls = Vec::new();
     for (case, failure) in cases {
         let recorded = slice.audit().await.len();
         slice.docs.fail(failure);
@@ -186,7 +217,10 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         for version in VERSIONS {
             assert_tickets_usable(&slice, &token, version, case).await;
             let mut dave = client(&slice, Some(&token), version);
+            let before = searches(&slice).await;
             let failed = search(&mut dave).await;
+            let after = searches(&slice).await;
+            calls.push((case, version, after.0 - before.0, after.1 - before.1));
             assert_names("docs", &failed, version, case);
             assert_eq!(
                 failed.content_text().contains("refused the credential"),
@@ -196,6 +230,22 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
             );
         }
         assert_tools_named_correctly(&slice.audit().await[recorded..]);
+        if case == "stopped" {
+            // The gateway's log has both calls with their user. It names the server and the tool
+            // only for the current client; for the older one it has just the failed greeting.
+            let logged = logged_failed_calls(&slice, VERSIONS.len()).await;
+            let [current, older] = logged.as_slice() else {
+                panic!("{logged:#?}");
+            };
+            let user = "jwt.sub=dave-stopped";
+            for part in [user, "mcp.target=docs", "gen_ai.tool.name=search"] {
+                assert!(current.contains(part), "{part}: {current}");
+            }
+            for part in [user, "mcp.method.name=initialize"] {
+                assert!(older.contains(part), "{part}: {older}");
+            }
+            assert!(!older.contains("docs"), "{older}");
+        }
         // The next request finds the server again. Nothing is restarted but the server itself.
         slice.docs.fail(None);
         slice.issuer.accept_exchanges();
@@ -211,6 +261,16 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
                 slice.docs.result_text("search")
             );
         }
+    }
+    // For a client of an older version, the gateway greets the server before it asks the companion.
+    // When the greeting fails, the call is neither decided nor recorded, and it never gets to the
+    // server. Only the server that breaks off answers the greeting. Every call that gets to a
+    // server is recorded.
+    for (case, version, recorded, reached) in &calls {
+        let greeted = *version == STATELESS_VERSION || *case == "broken off";
+        let expected = usize::from(greeted);
+        assert_eq!(*recorded, expected, "{case} {version}: {calls:#?}");
+        assert!(reached <= recorded, "{case} {version}: {calls:#?}");
     }
 }
 
@@ -396,6 +456,128 @@ async fn a_server_that_goes_silent_fails_lists_but_not_calls_to_others() {
     }
 }
 
+/// `config` with the README's gateway and routes of its own for the docs server.
+pub(super) fn with_routes_of_its_own(config: &str) -> String {
+    let readme = include_str!("../../../../../examples/agentgateway/README.md");
+    let block = |start: &str| {
+        let (_, rest) = readme.split_once(start).expect("the README's block");
+        let (block, _) = rest.split_once("```").expect("the end of the block");
+        format!("{start}{block}")
+    };
+    // The docs server is the only one of the example without TLS.
+    let (_, address) = config
+        .split_once("mcp: {host: http://")
+        .expect("the docs server");
+    let (address, _) = address.split_once('}').expect("its address");
+    let address = format!("http://{address}");
+    let routes = block("- name: docs-calls\n").replace("http://docs:8080/mcp", &address);
+    let gateway = block("  servers:\n    port: 3001\n");
+    let (gateways, rest) = config.split_once("routes:\n").expect("routes");
+    let rest = rest.replace(&address, "http://127.0.0.1:3001/docs");
+    format!("{gateways}{gateway}routes:\n{rest}{routes}")
+}
+
+/// With routes of its own, a server that goes silent or lists a tool that breaks the protocol
+/// costs callers only its own tools, and administrators see which server it is. While it works,
+/// nothing differs for callers, the audit log or the server: tools keep their names, each request
+/// is checked and recorded once, the server gets the caller's exchanged token, also when it needs
+/// a session, and progress arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_troublesome_server_with_routes_of_its_own_costs_only_its_own_tools() {
+    // Clients of 2026-07-28 do not see a server that knows only older versions, on any route.
+    for (docs, versions) in [
+        (Transport::Dual, &VERSIONS[..]),
+        (Transport::Legacy, &VERSIONS[1..]),
+    ] {
+        let slice = Slice::start_with(docs, Transport::Dual, with_routes_of_its_own).await;
+        let token = slice.token("dave", "support");
+        // Callers reach the server only through the checks, never at the address of its own routes.
+        let direct = reqwest::Client::new()
+            .post(slice.gateway.url("/docs"))
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(direct.status(), StatusCode::NOT_FOUND);
+        assert!(slice.docs.requests().is_empty());
+        for &version in versions {
+            let mut dave = patient_client(&slice, &token, version);
+            connect(&mut dave, version).await.result();
+            for events in [false, true] {
+                slice.docs.answer_in_events(events);
+                let recorded = slice.audit().await.len();
+                assert_eq!(dave.list_tools().await.tool_names(), ALL_TOOLS, "{version}");
+                let found = search(&mut dave).await;
+                assert_eq!(found.tool_text(), slice.docs.result_text("search"));
+                let records = slice.audit().await.split_off(recorded);
+                let lists: Vec<_> = records.iter().filter(|r| r.point == "mcp_list").collect();
+                assert_eq!(lists.len(), 1, "{version}: {records:?}");
+                let servers = lists[0].tool_counts.as_array().expect("counts");
+                assert!(servers.contains(&counts("docs", [1, 1, 0])), "{servers:?}");
+                let calls: Vec<_> = records.iter().filter(|r| r.tool.is_some()).collect();
+                assert_eq!(calls.len(), 1, "{version}: {records:?}");
+                assert_eq!(calls[0].server.as_deref(), Some("docs"));
+                assert_eq!(calls[0].tool.as_deref(), Some("search"));
+            }
+            for request in slice.docs.requests() {
+                let received = request.header("authorization").expect("a token");
+                let received = received.trim_start_matches("Bearer ");
+                assert_eq!(subject_of(received).as_deref(), Some("dave"), "{version}");
+                assert_ne!(received, token, "the caller's own token");
+            }
+            generations::assert_progress_arrives(&slice.docs, &mut dave, "docs_search", version)
+                .await;
+
+            let search_tool = json!({"name": "search", "inputSchema": {"type": "object"}});
+            slice
+                .docs
+                .set_tools(vec![search_tool.clone(), json!({"name": "broken"})]);
+            for events in [true, false] {
+                slice.docs.answer_in_events(events);
+                let missing = async || {
+                    let labels = ["server=\"docs\"", "outcome=\"missing\""];
+                    metric(&slice, "companion_mcp_server_lists_total", &labels).await
+                };
+                let before = missing().await;
+                let list = dave.list_tools().await;
+                assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version} {events}");
+                assert!(missing().await > before, "{version} {events}");
+            }
+            let found = search(&mut dave).await;
+            assert_eq!(found.tool_text(), slice.docs.result_text("search"));
+            slice.docs.set_tools(vec![search_tool]);
+
+            let handshake = if version == STATELESS_VERSION {
+                "server/discover"
+            } else {
+                "initialize"
+            };
+            for method in ["tools/list", handshake] {
+                slice.docs.fail(Some(Failure::GoesSilentIn(method)));
+                let mut dave = patient_client(&slice, &token, version);
+                connect(&mut dave, version).await.result();
+                if method == "tools/list" {
+                    let list = dave.list_tools().await;
+                    assert_eq!(list.tool_names(), TICKETS_TOOLS, "{method} {version}");
+                }
+                let text = read(&mut dave).await;
+                assert_eq!(text.tool_text(), slice.tickets.result_text("read"));
+                slice.docs.fail(None);
+            }
+
+            slice
+                .docs
+                .fail(Some(Failure::Refuses(StatusCode::UNAUTHORIZED)));
+            let refused = search(&mut patient_client(&slice, &token, version)).await;
+            assert_names("docs", &refused, version, "401");
+            slice.docs.fail(None);
+            let list = dave.list_tools().await;
+            assert_eq!(list.tool_names(), ALL_TOOLS, "{version}");
+        }
+    }
+}
+
 /// When no server answers, the client is told so, never to sign in: only the gateway's own
 /// refusal of the caller's token may do that.
 #[tokio::test(flavor = "multi_thread")]
@@ -494,7 +676,7 @@ async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
         assert!(!list.body.contains("tickets"), "{}", list.body);
     }
     let refused = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "unknown_tool");
     // agentgateway greets the server before it asks about an older client's call, so the answer
     // is about the greeting. It holds only the server name the caller sent.
     let greeted = read(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
@@ -582,24 +764,78 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
         for version in VERSIONS {
             let mut dave = client(&slice, Some(&token), version);
             let list = dave.list_tools().await;
-            assert_eq!(
-                list.error()["message"],
-                "guardrail check failed",
-                "{broken} {version}"
-            );
             let call = read(&mut dave).await;
-            assert_eq!(
-                call.error()["message"],
-                "guardrail check failed",
-                "{broken} {version}"
-            );
+            let listing = list.error()["message"].as_str().expect("a message");
+            assert_eq!(list.error()["code"], -32603, "{broken} {version}");
+            if broken == "companion" {
+                for answer in [&list, &call] {
+                    let message = &answer.error()["message"];
+                    assert_eq!(message, "guardrail check failed", "{version}");
+                }
+                continue;
+            }
+            // The companion says that a retry may work, and gives a request id where there is a
+            // record to find with it.
+            assert_eq!(call.result()["isError"], true, "{broken} {version}");
+            for text in [listing, &call.content_text()] {
+                let unavailable = text.starts_with("temporarily_unavailable: ");
+                assert!(unavailable, "{broken} {version}: {text}");
+                let recorded = text.contains("Request ID: ");
+                assert_eq!(recorded, broken == "policy service", "{text}");
+            }
         }
         assert_eq!(reached().0, before.0, "{broken}");
         if broken == "companion" {
             // The other checks record or decide a list once the servers have answered.
             assert_eq!(reached().1, before.1);
         }
+        // The alerts go by these outcomes. Only the policy service is asked after the servers. The
+        // other failures stop an older client's list at the gateway's own `initialize`, which
+        // agentgateway counts instead of the list, so the companion's own count has to show them.
+        let expected = if broken == "policy service" {
+            ("protocol_error", 2.0)
+        } else {
+            ("gateway_error", 1.0)
+        };
+        assert_eq!(failed_lists(&slice).await, [expected], "{broken}");
+        if broken != "companion" {
+            let failed = ["point=\"mcp\"", "outcome=\"failed\""];
+            let failed = metric(&slice, "companion_checks_total", &failed).await;
+            assert!(failed >= 4.0, "{broken}: {failed}");
+        }
     }
+    // A list for a caller who may not use the gateway counts like one that could not be checked.
+    let slice = listed_slice().await;
+    let token = slice.token("dave", "support");
+    let dave = format!("{}#dave", slice.issuer.issuer());
+    slice.set_blocked(Records::Users, &dave, true).await;
+    let list = client(&slice, Some(&token), STATELESS_VERSION)
+        .list_tools()
+        .await;
+    assert_eq!(list.error()["data"]["code"], "caller_blocked");
+    assert_eq!(failed_lists(&slice).await, [("gateway_error", 1.0)]);
+}
+
+/// How many tool lists agentgateway counts as failed, by the outcomes that the alerts go by.
+async fn failed_lists(slice: &Slice) -> Vec<(&'static str, f64)> {
+    let metrics = gateway_metrics(slice).await;
+    let count = |outcome: &str| -> f64 {
+        metrics
+            .lines()
+            .filter(|line| {
+                line.starts_with("agentgateway_mcp_requests_total{")
+                    && line.contains("method=\"tools/list\"")
+                    && line.contains(&format!("outcome=\"{outcome}\""))
+            })
+            .filter_map(|line| line.rsplit(' ').next())
+            .map(|value| value.parse::<f64>().expect("a number"))
+            .sum()
+    };
+    ["gateway_error", "protocol_error"]
+        .map(|outcome| (outcome, count(outcome)))
+        .into_iter()
+        .filter(|(_, count)| *count > 0.0)
+        .collect()
 }
 
 /// A tool may run longer than agentgateway's own limit of 10 seconds, although it sends nothing
@@ -700,7 +936,8 @@ async fn callers_with_a_key_are_told_about_a_failed_server_too() {
         bot
     };
     with_key(&key, STATELESS_VERSION).list_tools().await;
-    let read = async |mut bot: McpClient<'_>| bot.call_tool("read", json!({"id": "T-1"})).await;
+    let read =
+        async |mut bot: McpClient<'_>| bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     slice
         .tickets
         .fail(Some(Failure::Refuses(StatusCode::UNAUTHORIZED)));

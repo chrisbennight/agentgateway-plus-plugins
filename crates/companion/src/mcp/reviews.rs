@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 
+use deadpool_postgres::Pool;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{GenericClient, Row};
@@ -76,6 +77,9 @@ fn hexadecimal(bytes: &[u8]) -> String {
 /// Why review keeps a tool from callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withheld {
+    /// There is no record to approve, usually because it has been in no tool list: perhaps no such
+    /// tool exists. The next list records it if it does.
+    NotRecorded,
     AwaitingReview,
     Rejected,
 }
@@ -84,7 +88,7 @@ impl Withheld {
     /// As the audit log records it.
     pub fn reason(self) -> &'static str {
         match self {
-            Self::AwaitingReview => "awaiting review",
+            Self::NotRecorded | Self::AwaitingReview => "awaiting review",
             Self::Rejected => "rejected in review",
         }
     }
@@ -290,9 +294,11 @@ impl Standing {
             ReviewMode::Off => None,
             _ if standing.is_some_and(|standing| standing.rejected) => Some(Withheld::Rejected),
             ReviewMode::Record => None,
-            ReviewMode::Require => standing
-                .is_none_or(|standing| !standing.approved && !standing.wording_only)
-                .then_some(Withheld::AwaitingReview),
+            ReviewMode::Require => match standing {
+                None => Some(Withheld::NotRecorded),
+                Some(standing) if standing.approved || standing.wording_only => None,
+                Some(_) => Some(Withheld::AwaitingReview),
+            },
         }
     }
 }
@@ -629,27 +635,37 @@ impl Reviews for Records {
     }
 
     async fn withheld(&self, server: &str, tool: &str) -> Result<Option<Withheld>, Error> {
-        let client = self.pool.get().await?;
-        let modes = Modes::read(&**client, &self.reviews, Some(&[server])).await?;
-        let mode = modes.of(server);
-        if mode == ReviewMode::Off {
-            return Ok(None);
-        }
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT {} FROM mcp_tool_reviews WHERE server = $1 AND tool = $2",
-                    Standing::COLUMNS
-                ),
-                &[&server, &tool],
-            )
-            .await?;
-        let standing = match &row {
-            Some(row) => Standing::from_row(row, 0)?,
-            None => None,
-        };
-        Ok(Standing::withheld(standing, mode))
+        withheld(&self.pool, &self.reviews, server, tool).await
     }
+}
+
+/// Why review keeps `tool` from callers now, if it does (see [`Reviews::withheld`]).
+pub async fn withheld(
+    pool: &Pool,
+    settings: &ToolReviewSettings,
+    server: &str,
+    tool: &str,
+) -> Result<Option<Withheld>, Error> {
+    let client = pool.get().await?;
+    let modes = Modes::read(&**client, settings, Some(&[server])).await?;
+    let mode = modes.of(server);
+    if mode == ReviewMode::Off {
+        return Ok(None);
+    }
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {} FROM mcp_tool_reviews WHERE server = $1 AND tool = $2",
+                Standing::COLUMNS
+            ),
+            &[&server, &tool],
+        )
+        .await?;
+    let standing = match &row {
+        Some(row) => Standing::from_row(row, 0)?,
+        None => None,
+    };
+    Ok(Standing::withheld(standing, mode))
 }
 
 #[cfg(test)]
@@ -724,7 +740,7 @@ mod tests {
         };
         let (waiting, refused) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
         for (standing, record, require) in [
-            (None, None, waiting),
+            (None, None, Some(Withheld::NotRecorded)),
             (standing(false, false, false), None, waiting),
             (standing(false, false, true), None, None),
             (standing(true, false, false), None, None),

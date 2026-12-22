@@ -12,6 +12,10 @@ continue at the same address. To use other ports, set `AGW_PLUS_GATEWAY_PORT`,
 `AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export them before
 running the client examples.
 
+With `--profile mcp`, the stack also runs [three MCP servers for agents](../examples/mcp/README.md)
+at `http://127.0.0.1:3100/mcp`. Set `AGW_PLUS_MCP_PORT` for another port. Its guide names the
+settings to change with it.
+
 Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
 back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
@@ -75,7 +79,7 @@ A failed server is left out of tool lists, and people see only that its tools ar
 - **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
 - **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
 
-The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail:
+The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail, and the third when nobody got a list although the servers answered. The fourth alerts when the companion could not check tool calls or lists:
 
 ```yaml
 groups:
@@ -90,22 +94,40 @@ groups:
       summary: "The tools of the MCP server {{ $labels.server }} are missing from tool lists"
   - alert: McpToolListsFail
     expr: |-
-      sum(increase(agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}[10m])) > 0
+      sum by (route) (increase(agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}[10m])) > 0
       or
-      sum(
+      sum by (route) (
         agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}
         unless
         agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"} offset 10m
       ) > 0
     annotations:
-      summary: "MCP tool lists fail for every server"
+      summary: "MCP tool lists fail on the route {{ $labels.route }}"
+  - alert: McpToolListsUnreadable
+    expr: |-
+      sum by (route) (increase(agentgateway_mcp_requests_total{method="tools/list",outcome="protocol_error"}[10m])) > 0
+      unless
+      sum by (route) (increase(agentgateway_mcp_requests_total{method="tools/list",outcome="success"}[10m])) > 0
+    annotations:
+      summary: "Nobody got a tool list from the route {{ $labels.route }} in the last ten minutes"
+  - alert: McpChecksFail
+    expr: |-
+      sum(increase(companion_checks_total{point="mcp",outcome="failed"}[10m])) > 0
+    annotations:
+      summary: "The companion could not check MCP requests, so it refused them"
 ```
 
 Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all.
 
 The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If lists failed at some time and Prometheus later missed ten minutes of samples, this half can fire for up to ten minutes after the gap although lists work.
 
-`McpToolListsFail` means that no server answered, or that one server started its answer and then went silent, which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent). A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
+`McpToolListsFail` has three causes:
+
+- **The companion refused the list before the servers were asked, or did not answer.** If the database or the audit log fails, `McpChecksFail` fires too, and `McpToolListsFail` names every route on which somebody listed tools. If only `McpToolListsFail` does and the companion is up, look in the audit log: the caller may be blocked, or their token not valid for MCP, which concerns only them.
+- **No server of the route answered.**
+- **One server started its answer and then went silent,** which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent).
+
+A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
 
 1. List the tools with any client. The list waits 20 seconds before it fails.
 2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example):
@@ -120,7 +142,11 @@ The second half of `McpToolListsFail` is for the first failed list after agentga
 
 3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route, and `tools-api-key` has a list of its own. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
 
-Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent). It is then left out like any other failed server, and the first alert names it.
+Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble). It is then left out like any other failed server, and the first alert names it. `McpToolListsFail` and `McpToolListsUnreadable` can then name its own route, such as `default/docs-lists`: only that server fails, and everyone else has their tools.
+
+`McpToolListsUnreadable` usually means that one server lists a [tool that breaks the protocol](../examples/agentgateway/README.md#when-a-server-fails), which fails the list for everyone. agentgateway's log then says ``upstream returned a result incompatible with `tools/list` ``, without the server's name. Without that line, the companion refused every list after the servers had answered, and `McpChecksFail` fires too. `McpToolListsFail` does not see any of this, because agentgateway counts it as a protocol error. The alert starts about ten minutes after the last list that worked. Until the server is fixed, [routes of its own](../examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble) give everyone else their tools back, and `McpServerMissing` then names it.
+
+`McpChecksFail` usually means that the policy service, the database or the audit log did not answer, or that a list is over [`mcp.max_tools_per_list`](../crates/companion/README.md#limits-for-mcp). The companion's log gives the reason in a line with `an MCP check step failed`, `could not write the audit record of an MCP check` or `an MCP tool list could not be filtered`. It is the only rule that also sees this for clients of 2025-11-25 and older when the database or the audit log fails: agentgateway then fails in its own `initialize`, before it counts a list.
 
 ## Applying gateway changes
 
@@ -203,7 +229,8 @@ To change model access, edit the [Cedar policies or schema](../examples/cedar/RE
 `docker compose kill --signal SIGHUP cedar-pdp`, which reaches both copies of the policy service.
 If validation fails, the service keeps the previous policies. Each copy logs whether it took the
 new ones: `docker compose logs --tail 2 cedar-pdp` shows both, and after a successful change both
-name the same `policy_version`.
+name the same `policy_version`. The copies reload separately, so for a moment one can still decide
+with the old rules while the other uses the new ones.
 
 ## Restarting the policy service
 

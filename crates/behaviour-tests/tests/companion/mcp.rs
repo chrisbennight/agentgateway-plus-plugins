@@ -5,8 +5,11 @@
 
 mod failures;
 mod generations;
+mod lists;
 mod official_libraries;
+mod refusals;
 mod tls;
+mod tool_names;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
@@ -18,7 +21,7 @@ use companion::admin::store::{
 };
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::config::ToolReviewSettings;
-use companion::mcp::{REFUSED, SKIPPED};
+use companion::mcp::SKIPPED;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -307,7 +310,7 @@ impl Slice {
         client
             .query(
                 "SELECT point, user_id, server_label, tool, allowed, reason, action,
-                        policy_version
+                        policy_version, tool_counts::text
                  FROM audit_log WHERE point IN ('mcp', 'mcp_list') ORDER BY id",
                 &[],
             )
@@ -323,6 +326,9 @@ impl Slice {
                 reason: row.get(5),
                 action: row.get(6),
                 policy_version: row.get(7),
+                tool_counts: row.get::<_, Option<String>>(8).map_or(Value::Null, |text| {
+                    serde_json::from_str(&text).expect("JSON")
+                }),
             })
             .collect()
     }
@@ -339,6 +345,14 @@ struct AuditRow {
     reason: String,
     action: Option<String>,
     policy_version: Option<String>,
+    tool_counts: Value,
+}
+
+/// The recorded counts of one server's tools in a list: offered, shown, hidden by policy. The
+/// others, awaiting review and rejected, are zero.
+fn counts(server: &str, [offered, shown, hidden]: [usize; 3]) -> Value {
+    json!({"server": server, "offered": offered, "shown": shown, "hidden_by_policy": hidden,
+           "awaiting_review": 0, "rejected": 0})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,27 +513,30 @@ async fn api_keys_use_tools_under_their_own_identity() {
     slice.list_and_approve(&mut bot).await;
 
     // The team's policy. The docs server needs a user's token, so keys are not offered it.
-    // With one server for keys, its tools have no prefix.
-    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
-    let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+    // Its tools have the server's name in front, although keys have only this server.
+    assert_eq!(
+        bot.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-    let refused = bot.call_tool("close", json!({"id": "SEC-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    let refused = bot.call_tool("tickets_close", json!({"id": "SEC-1"})).await;
+    assert_eq!(refused.refusal_code(), "not_permitted");
 
     // The policy that names one key permits that key, and not another of its team.
     let mut digest = slice.with_key(&named_key, None);
-    assert_eq!(digest.list_tools().await.tool_names(), ["read"]);
-    let read = digest.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(digest.list_tools().await.tool_names(), ["tickets_read"]);
+    let read = digest.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     let mut other = slice.with_key(&other_key, None);
     assert!(other.list_tools().await.tool_names().is_empty());
-    let refused = other.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    let refused = other.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(refused.refusal_code(), "unknown_tool");
 
     // A key beside a person's token: the key is the caller, and the token goes nowhere.
     let token = slice.token("dave", "ml-platform");
     let mut both = slice.with_key(&team_key, Some(&token));
-    let read = both.call_tool("read", json!({"id": "T-2"})).await;
+    let read = both.call_tool("tickets_read", json!({"id": "T-2"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
 
     // The server got its stored key every time, and neither credential of the caller.
@@ -571,20 +588,20 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let calls = slice.tickets.tool_calls().len();
     let id = "key:support#ticket-bot";
     slice.set_blocked(Records::Users, id, true).await;
-    let blocked = bot.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(blocked.result()["isError"], true);
+    let blocked = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(blocked.refusal_code(), "caller_blocked");
     assert_eq!(slice.tickets.tool_calls().len(), calls);
     digest
-        .call_tool("read", json!({"id": "T-1"}))
+        .call_tool("tickets_read", json!({"id": "T-1"}))
         .await
         .tool_text();
     slice.set_blocked(Records::Users, id, false).await;
-    bot.call_tool("read", json!({"id": "T-1"}))
+    bot.call_tool("tickets_read", json!({"id": "T-1"}))
         .await
         .tool_text();
     slice.set_blocked(Records::Teams, "reports", true).await;
-    let blocked = digest.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(blocked.result()["isError"], true);
+    let blocked = digest.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(blocked.refusal_code(), "caller_blocked");
 
     // A key that is not listed is refused, and a client without a credential still gets the
     // standard answer that starts sign-in.
@@ -600,7 +617,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     );
     let support = slice.token("dave", "support");
     let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
-    // Tools reviewed on the route for keys are the same tools here, under longer names.
+    // Tools reviewed on the route for keys are the same tools here, under the same names.
     assert_eq!(
         dave.list_tools().await.tool_names(),
         ["tickets_close", "tickets_read"]
@@ -610,7 +627,10 @@ async fn api_keys_use_tools_under_their_own_identity() {
         dave.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
-    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+    assert_eq!(
+        bot.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
     let logs = slice.gateway.logs_now().await;
     assert!(
         [&team_key, &named_key, &other_key]
@@ -940,8 +960,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .await;
     assert_eq!(search.tool_text(), slice.docs.result_text("search"));
 
-    // A refused call, a call to a hidden tool, and a call whose argument the policy for that tool
-    // cannot compare all get the same answer, and none reaches the server.
+    // No refused call reaches the server.
     let before = slice.tickets.tool_calls().len();
     let refused = [
         dave.call_tool("tickets_close", json!({"id": "SEC-1", "reason": "done"}))
@@ -951,11 +970,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             .await,
         alice.call_tool("tickets_read", json!({"id": "T-1"})).await,
     ];
-    for answer in &refused {
-        assert_eq!(answer.result()["isError"], true, "{answer:?}");
-        assert_eq!(answer.content_text(), REFUSED);
-        assert_eq!(answer.result(), refused[0].result());
-    }
+    assert_eq!(
+        refused.each_ref().map(|answer| answer.refusal_code()),
+        [
+            "not_permitted",
+            "unknown_tool",
+            "invalid_argument",
+            "unknown_tool"
+        ]
+    );
     assert_eq!(slice.tickets.tool_calls().len(), before);
 
     // A different caller can use the same tool on the next request.
@@ -1168,7 +1191,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
                 && row.allowed
                 && row.user.as_deref() == Some(&dave_user))
     );
-    let mut listed: Vec<(&str, Option<&str>, bool)> = records
+    let lists: Vec<&AuditRow> = records
         .iter()
         .filter(|row| {
             row.point == "mcp_list"
@@ -1177,24 +1200,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
                     .as_deref()
                     .is_some_and(|user| user.ends_with("#alice"))
         })
-        .map(|row| {
-            (
-                row.server.as_deref().unwrap_or(""),
-                row.tool.as_deref(),
-                row.allowed,
-            )
-        })
         .collect();
-    // The gateway may merge the servers' lists in either order.
-    listed.sort();
+    let [list] = lists.as_slice() else {
+        panic!("one record for one list: {lists:?}");
+    };
+    assert!(list.allowed && list.policy_version.is_some());
+    assert_eq!((&list.server, &list.tool), (&None, &None));
     assert_eq!(
-        listed,
-        [
-            ("docs", Some("search"), true),
-            ("tickets", Some("close"), false),
-            ("tickets", Some("delete"), false),
-            ("tickets", Some("read"), false),
-        ]
+        list.tool_counts,
+        json!([counts("docs", [1, 1, 0]), counts("tickets", [3, 0, 3])])
     );
     assert!(
         records
@@ -1352,7 +1366,7 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     );
     assert_eq!(alice.list_tools().await.tool_names(), docs_tools);
     let hidden = alice.call_tool("tickets_export", json!({})).await;
-    assert_eq!(hidden.content_text(), REFUSED);
+    assert_eq!(hidden.refusal_code(), "unknown_tool");
     assert!(slice.tickets.tool_calls().is_empty());
 
     // Every call arrives as it was made.
@@ -1406,7 +1420,7 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     let count = slice.docs.tool_calls().len();
     let secret = json!({"filter": {"path": "/secret/a"}, "limit": 1});
     let refused = alice.call_tool("docs_query", secret).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "not_permitted");
     assert_eq!(slice.docs.tool_calls().len(), count);
     let answer = alice
         .call_tool("docs_query", json!({"filter": {"path": ["/a"]}}))
@@ -1429,33 +1443,25 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     assert_eq!(last, ["the policy does not allow the call", &skipped]);
 }
 
-/// The example passes on a list of thousands of tools and several megabytes, and a call of several
-/// megabytes.
+/// The example passes on a call of several megabytes, or with very many values, unchanged, and a
+/// result of several megabytes too.
 #[tokio::test(flavor = "multi_thread")]
-async fn large_lists_and_calls_pass_with_the_shipped_limits() {
-    const TOOLS: usize = 3_000;
+async fn large_calls_pass_with_the_shipped_limits() {
     let slice = Slice::start(Transport::Stateless).await;
     let token = slice.token("alice", "ml-platform");
     let mut alice = McpClient::stateless(&slice.gateway, Some(&token));
-    let description = "d".repeat(2_000);
-    slice.docs.set_tools(
-        (0..TOOLS)
-            .map(|n| {
-                json!({"name": format!("tool{n}"), "description": description,
-                       "inputSchema": {"type": "object"}})
-            })
-            .collect(),
-    );
-    assert_eq!(alice.list_tools().await.tool_names().len(), TOOLS);
-
     let numbers: Vec<usize> = (0..500_000).collect();
     for arguments in [
         json!({"attachment": "x".repeat(15 << 20)}),
         json!({"numbers": numbers}),
     ] {
-        let answer = alice.call_tool("docs_tool7", arguments.clone()).await;
-        assert_eq!(answer.tool_text(), slice.docs.result_text("tool7"));
+        let answer = alice.call_tool("docs_search", arguments.clone()).await;
+        assert_eq!(answer.tool_text(), slice.docs.result_text("search"));
         let (_, received) = slice.docs.tool_calls().pop().expect("a call");
         assert!(received == arguments, "the call arrived changed");
     }
+    slice.docs.pad_results("x".repeat(8 << 20));
+    let answer = alice.call_tool("docs_search", json!({})).await;
+    let expected = slice.docs.result_text("search") + &"x".repeat(8 << 20);
+    assert!(answer.tool_text() == expected, "the result arrived changed");
 }
