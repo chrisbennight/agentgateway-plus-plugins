@@ -32,9 +32,28 @@
         "(?<depName>https://\\S+) (?<currentValue>\\S+) (?<currentDigest>[a-f0-9]{40})"
       ],
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "The official MCP client library that the MCP demo's client and guide name.",
+      "managerFilePatterns": ["/^examples/mcp/(connect\\.py|README\\.md)$/"],
+      "matchStrings": ["\\b(?<depName>mcp)==(?<currentValue>[0-9.]+)"],
+      "datasourceTemplate": "pypi"
     }
   ],
   "packageRules": [
+    {
+      "description": "The official MCP client library: the demo's client, its guide, and the tests of both use one version.",
+      "matchDatasources": ["pypi"],
+      "matchPackageNames": ["mcp", "mcp-types"],
+      "groupName": "official MCP client library"
+    },
+    {
+      "description": "The tests keep one client of the older generation, which many agents still use.",
+      "matchFileNames": ["crates/behaviour-tests/mcp-demo/requirements-1.txt"],
+      "matchPackageNames": ["mcp"],
+      "allowedVersions": "<2"
+    },
     {
       "description": "The MCP conformance suite in deploy/mcp-conformance.ref. A new commit on its branch has no release date Renovate can read, so it would wait forever for the seven-day age; it is proposed at once, never merged automatically, and merged by a person once CI's conformance job has run the new suite.",
       "matchDatasources": ["git-refs"],

@@ -33,3 +33,4 @@ __pycache__/
 /prototype/tools/node_modules/
 /crates/behaviour-tests/dashboard/node_modules/
 /crates/behaviour-tests/mcp-clients/node_modules/
+/crates/behaviour-tests/mcp-demo/.venv-*/

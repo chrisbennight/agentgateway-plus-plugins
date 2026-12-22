@@ -304,6 +304,7 @@ jobs:
       - run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
       # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
       # in key-rotation.yml instead.
+      - run: crates/behaviour-tests/mcp-demo/install.sh
       - run: >-
           cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
           --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
