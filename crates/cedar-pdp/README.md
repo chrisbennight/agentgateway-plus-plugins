@@ -304,9 +304,8 @@ declares: a `permit` applies whenever it could for some arguments, and a `forbid
 for all of them. An argument the tool does not declare is absent here too, and the parts about the
 caller go on counting. A changed policy that then fails to evaluate (because a part that was
 replaced decided first) is skipped rather than denying the question. So a tool is shown if some
-arguments could be permitted, and also when the conditions on the arguments can never all hold, such
-as when a rule only permits a call without an argument the tool requires. A context with anything
-else is denied.
+arguments could be permitted, and also when the conditions on their values can never all hold. A
+context with anything else is denied.
 
 #### Upgrading from a schema that declares every tool
 
@@ -340,6 +339,10 @@ gone. Check two things:
 - **A policy that already permitted a whole server, or everything, now permits every tool it
   offers**, including any that were hidden only because nobody had declared them. To keep one
   back, forbid it by name with `resource == McpTool::"<server>/<tool>"`, or keep permitting a group.
+
+The service now uses the entity type `McpTool` and the action `call_tool`. A schema that already has
+an entity type `McpTool` of its own keeps working, unless that type has a required attribute or a
+fixed list of names; rename it then.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

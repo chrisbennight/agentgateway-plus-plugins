@@ -37,8 +37,9 @@
 //! # Whether a tool could be permitted
 //!
 //! A caller is shown a tool with declared arguments only if some of them could be permitted. That
-//! question is asked with every argument the tool declares and no values, and decided with a second
-//! policy set, in which each part that names one of those arguments is replaced:
+//! question is asked with every argument the tool declares, which of them are required, and no
+//! values. It is decided with a second policy set, in which each part that names one of those
+//! arguments is replaced:
 //!
 //! - in a `permit`, so that the policy applies whenever it could apply for some arguments;
 //! - in a `forbid`, so that the policy applies only when it applies for every argument, because
@@ -65,7 +66,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::authzen::{Decision, Evaluation};
-use crate::clash::{self, Clash};
+use crate::clash::{self, Undecided};
 use crate::mapping::{self, ACTIONS, ToolQuestionKind, ToolSchema};
 
 /// The file extension of policy files read from a policy directory.
@@ -323,13 +324,15 @@ impl PolicyStore {
         let place = |id: &PolicyId| file_of(id).map_or("", |file| file.path.as_str());
         let explained = |about: &[&ToolPolicies]| -> (Vec<String>, Vec<String>) {
             let (mut clashes, mut others) = (Vec::new(), Vec::new());
-            for (id, why) in undecided(&schema, about) {
+            for (id, (why, error)) in undecided(&schema, about) {
                 let place = place(&id);
                 match why {
                     Undecided::Clash(clash) => {
                         clashes.push(format!("{place}: policy {id}: {clash}"));
                     }
-                    Undecided::Other(error) => others.push(format!(
+                    // Cedar accepts such a policy as written if no declared action is about it. The
+                    // schema may be older than the vocabulary for tools, so it still loads.
+                    Undecided::Other => others.push(format!(
                         "{place}: policy {id}: it does not fit the MCP tools it is about, so calls \
                          of them may be refused: {error}"
                     )),
@@ -622,18 +625,13 @@ fn failing(result: &ValidationResult) -> HashSet<PolicyId> {
         .collect()
 }
 
-/// Why a policy cannot be decided for some MCP tool.
-enum Undecided {
-    /// It reads an argument that the tool declares with a type it cannot use.
-    Clash(Clash),
-    /// Any other mistake. Cedar accepts such a policy as written if no declared action is about it.
-    /// The schema may be older than the vocabulary for tools, so it only leads to a warning.
-    Other(String),
-}
-
 /// The policies that cannot be decided for some MCP tool, in the order of their ids. They read an
-/// argument only where the call has it, so one that a tool lacks is no reason.
-fn undecided(schema: &ToolSchema, about: &[&ToolPolicies]) -> BTreeMap<PolicyId, Undecided> {
+/// argument only where the call has it, so one that a tool lacks is no reason. Each comes with
+/// Cedar's error.
+fn undecided(
+    schema: &ToolSchema,
+    about: &[&ToolPolicies],
+) -> BTreeMap<PolicyId, (Undecided, String)> {
     let mut found = BTreeMap::new();
     for about in about {
         for error in validate(&schema.asked, &about.calls).validation_errors() {
@@ -641,12 +639,13 @@ fn undecided(schema: &ToolSchema, about: &[&ToolPolicies]) -> BTreeMap<PolicyId,
             if found.contains_key(id) {
                 continue;
             }
-            let clash = about
+            let why = about
                 .calls
                 .policy(id)
                 .and_then(|policy| clash::find(schema, policy));
-            let why = clash.map_or_else(|| Undecided::Other(error.to_string()), Undecided::Clash);
-            found.insert(id.clone(), why);
+            if let Some(why) = why {
+                found.insert(id.clone(), (why, error.to_string()));
+            }
         }
     }
     found
@@ -1098,9 +1097,14 @@ fn path_tests(expression: &Value, last: &str) -> Vec<Value> {
     Vec::new()
 }
 
-/// A part that depends on the arguments is certain only for a tool that declares none of those it
-/// names. The question's context has every argument the tool declares.
+/// A part that depends on the arguments is certain only for a tool for which none of those it names
+/// can differ between calls. The question's context has every argument the tool declares.
 fn whatever_the_values(part: &Value, bound: Bound, _known: &[Value]) -> Option<Value> {
+    if bound == Bound::AtMost
+        && let Some(always) = test_of_every_call(part)
+    {
+        return Some(always);
+    }
     let (mut named, mut all_of_them) = (Vec::new(), false);
     arguments_named(part, &mut named, &mut all_of_them);
     let any = named
@@ -1116,8 +1120,8 @@ fn whatever_the_values(part: &Value, bound: Bound, _known: &[Value]) -> Option<V
     }
 }
 
-/// For each argument an expression reads or tests for, a test that the tool declares it, at any
-/// depth. Sets `all_of_them` if the expression looks at the arguments as a whole.
+/// For each argument an expression reads or tests for, a test that this can differ between calls of
+/// the tool: that the tool declares it, at any depth, and for a `has` test does not require it. Sets `all_of_them` if the expression looks at the arguments as a whole.
 fn arguments_named(expression: &Value, named: &mut Vec<Value>, all_of_them: &mut bool) {
     for last in [".", "has"] {
         let Some(access) = expression.get(last) else {
@@ -1129,9 +1133,13 @@ fn arguments_named(expression: &Value, named: &mut Vec<Value>, all_of_them: &mut
         }
         let tests = path_tests(expression, last);
         if any_part(access, &|part| *part == context) && !tests.is_empty() {
-            if let Some(test) = all(tests)
-                && !named.contains(&test)
-            {
+            let Some(mut test) = all(tests) else {
+                return;
+            };
+            if let Some(always) = test_of_every_call(expression) {
+                test = json!({"&&": {"left": test, "right": {"!": {"arg": always}}}});
+            }
+            if !named.contains(&test) {
                 named.push(test);
             }
             return;
@@ -1148,6 +1156,35 @@ fn all(expressions: Vec<Value>) -> Option<Value> {
     expressions
         .into_iter()
         .reduce(|left, right| json!({"&&": {"left": left, "right": right}}))
+}
+
+/// For a `has` test on the arguments, the test that holds if it does for every call of the tool: the
+/// same one on the required arguments.
+fn test_of_every_call(test: &Value) -> Option<Value> {
+    test.get("has")?;
+    let context = json!({"Var": "context"});
+    let input = json!({"left": context, "attr": mapping::INPUT});
+    let mut always = all(path_tests(test, "has"))?;
+    if !any_part(&always, &|part| *part == input) {
+        return None;
+    }
+    let required = json!({"left": context, "attr": mapping::REQUIRED_INPUT});
+    replace(&mut always, &input, &required);
+    Some(always)
+}
+
+fn replace(expression: &mut Value, old: &Value, new: &Value) {
+    if expression == old {
+        *expression = new.clone();
+        return;
+    }
+    match expression {
+        Value::Array(items) => items.iter_mut().for_each(|item| replace(item, old, new)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| replace(field, old, new)),
+        _ => {}
+    }
 }
 
 fn any_part(expression: &Value, is: &dyn Fn(&Value) -> bool) -> bool {
@@ -2420,14 +2457,53 @@ mod tests {
                 assert_eq!(find.decision, expected, "{policies}\n{find:?}");
             }
         }
-        // When tools are listed, any argument might be left out, even a required one. So this tool
-        // is shown although no call of it is permitted.
-        let store = store(&format!(
-            "{permit}; {forbid} unless {{ context.input.filter has kind }};"
-        ));
-        assert!(ask_server(&store, "eng", ("files", "find"), None).decision);
-        let call = Some(json!({"filter": {"name": "a"}}));
-        assert!(!ask_server(&store, "eng", ("files", "find"), call).decision);
+    }
+
+    /// A call that leaves out a required argument is refused, so a tool is not shown because of a
+    /// rule that only permits such calls.
+    #[test]
+    fn a_tool_is_shown_only_if_a_call_with_its_required_arguments_could_be_permitted() {
+        let permit = r#"permit (principal, action, resource == McpServer::"files")"#;
+        let forbid = r#"forbid (principal, action, resource == McpServer::"files")"#;
+        for (policies, required, optional) in [
+            (
+                format!("{permit}; {forbid} unless {{ context.input.filter has kind }};"),
+                false,
+                true,
+            ),
+            (
+                format!("{permit} unless {{ context.input has filter }};"),
+                false,
+                true,
+            ),
+            (
+                format!("{permit}; {forbid} when {{ context.input has filter }};"),
+                false,
+                true,
+            ),
+            (
+                format!("{permit} when {{ context.input has filter }};"),
+                true,
+                true,
+            ),
+        ] {
+            for (field, expected) in [("filter", required), ("filter?", optional)] {
+                let store = store_with(
+                    &format!(
+                        r#"entity McpServer; entity McpTool in [McpServer];
+                           action "files/find" appliesTo {{ principal: User, resource: McpTool,
+                             context: {{ input: {{ {field}: {{ name: String }} }} }} }};"#
+                    ),
+                    &policies,
+                );
+                let shown = ask_server(&store, "eng", ("files", "find"), None).decision;
+                assert_eq!(shown, expected, "{field} {policies}");
+                let some_call = [json!({}), json!({"filter": {"name": "a"}})]
+                    .into_iter()
+                    .any(|call| ask_server(&store, "eng", ("files", "find"), Some(call)).decision);
+                assert_eq!(shown, some_call, "{field} {policies}");
+            }
+        }
     }
 
     #[test]
@@ -2541,6 +2617,62 @@ mod tests {
                 }
                 assert!(!error.contains("policy all"), "{error}");
             }
+        }
+    }
+
+    /// The tools of one server do not matter to a rule on another.
+    #[test]
+    fn a_rule_on_one_server_does_not_clash_with_the_tools_of_another() {
+        let schema = two_types_of_path("McpTool").replace("files/seek", "disks/seek");
+        let secret = r#"context.input.path like "*secret*""#;
+        for (scope, condition) in [
+            (r#"resource == McpServer::"files""#, secret.to_owned()),
+            (
+                "resource is McpServer",
+                format!(r#"resource == McpServer::"files" && {secret}"#),
+            ),
+            (
+                "resource is McpServer",
+                format!(
+                    r#"[McpServer::"files", McpServer::"docs"].contains(resource) && {secret}"#
+                ),
+            ),
+            (
+                "resource is McpServer",
+                format!(r#"!(resource != McpServer::"files" || !({secret}))"#),
+            ),
+            (
+                r#"resource == McpServer::"files""#,
+                format!(r#"resource != McpTool::"files/x" && {secret}"#),
+            ),
+        ] {
+            let rule = format!("forbid (principal, action, {scope}) when {{ {condition} }};");
+            let store = store_with(
+                &schema,
+                &format!("permit (principal, action, resource is McpServer); {rule}"),
+            );
+            assert!(!warned(&store, "tools.cedar#2", DOES_NOT_FIT), "{rule}");
+            for (tool, path, expected) in [
+                (("files", "read"), json!("/secret"), false),
+                (("files", "read"), json!("/a"), true),
+                (("disks", "seek"), json!(3), true),
+            ] {
+                let decision = ask_server(&store, "eng", tool, Some(json!({"path": path})));
+                assert_eq!(decision.decision, expected, "{tool:?} {rule} {decision:?}");
+            }
+        }
+        // A rule on both servers clashes, and the message has a tool of each.
+        let error = try_store(
+            &schema,
+            &format!("forbid (principal, action, resource is McpServer) when {{ {secret} }};"),
+        )
+        .expect_err("both")
+        .0;
+        for part in [
+            "\"files/read\" declares as String",
+            "\"disks/seek\" as Long",
+        ] {
+            assert!(error.contains(part), "{error}");
         }
     }
 
@@ -3022,7 +3154,10 @@ mod tests {
                  principal: User, resource: McpTool, context: {{ input: {{ query: String }} }} }};
                action "files/find" in [Action::"call_tool"] appliesTo {{
                  principal: User, resource: McpTool,
-                 context: {{ input: {{ query: String, filter?: {{ name: String }} }} }} }};"#
+                 context: {{ input: {{ query: String, filter?: {{ name: String }} }} }} }};
+               action "files/pick" in [Action::"call_tool"] appliesTo {{
+                 principal: User, resource: McpTool,
+                 context: {{ input: {{ query: String, filter: {{ name: String }} }} }} }};"#
         );
         let mut numbers = Numbers(0x5eed_5eed_5eed_5eed);
         let (mut loaded, mut permitted, mut refused) = (0, 0, 0);
@@ -3116,6 +3251,13 @@ mod tests {
                     .any(|arguments| ask(&after, "find", Some(arguments)));
                 let shown = ask(&after, "find", None);
                 assert!(!some_call || shown, "{team} find hidden\n{text}");
+                // Where the record is required, nothing is left open.
+                let filtered = json!({"query": "a", "filter": {"name": "a"}});
+                assert_eq!(
+                    ask(&after, "pick", Some(filtered)),
+                    ask(&after, "pick", None),
+                    "{team} pick\n{text}"
+                );
                 if call { permitted += 1 } else { refused += 1 }
             }
         }

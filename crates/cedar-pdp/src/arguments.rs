@@ -168,7 +168,12 @@ impl DeclaredArguments {
     /// Every argument the tool action `name` declares, for telling what a call can have. Only the
     /// names in it mean anything.
     pub fn everything(&self, name: &str) -> Option<Value> {
-        self.fields(name).map(every_field)
+        self.fields(name).map(|fields| names(fields, false))
+    }
+
+    /// The arguments among [`Self::everything`] that every call of the tool has.
+    pub fn required(&self, name: &str) -> Option<Value> {
+        self.fields(name).map(|fields| names(fields, true))
     }
 
     /// The arguments of the tools that declare any.
@@ -259,12 +264,14 @@ fn read_record(fields: &Fields, values: &Map<String, Value>, path: &str) -> Resu
     Ok(Value::Object(kept))
 }
 
-fn every_field(fields: &Fields) -> Value {
+/// The names of the fields, or of the required ones, at any depth.
+fn names(fields: &Fields, only_required: bool) -> Value {
     fields
         .iter()
+        .filter(|(_, field)| field.required || !only_required)
         .map(|(name, field)| {
             let inner = match &field.kind {
-                Type::Record(fields) => every_field(fields),
+                Type::Record(fields) => names(fields, only_required),
                 _ => Value::Bool(true),
             };
             (name.clone(), inner)

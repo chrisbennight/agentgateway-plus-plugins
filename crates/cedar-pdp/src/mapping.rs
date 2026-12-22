@@ -69,6 +69,9 @@ pub const MCP_SERVER_RESOURCE_TYPE: &str = "mcp_server";
 pub const TOOL_SEPARATOR: char = '/';
 /// The AuthZEN context member holding a tool call's arguments.
 pub const INPUT: &str = "input";
+/// The member of the context of [`ToolQuestionKind::CouldPermit`] with the arguments every call of
+/// the tool has. No policy names it.
+pub const REQUIRED_INPUT: &str = "required input";
 /// The action names the companion service sends. Every one must be declared in the schema.
 pub const ACTIONS: [&str; 11] = [
     "chat",
@@ -362,7 +365,10 @@ fn tool_query(
     // Only the arguments of a call have the declared types. The other contexts are made here, and no
     // schema declares them.
     let schema = (kind == ToolQuestionKind::Call).then_some(&tools.schema);
-    let context = json!({ INPUT: arguments });
+    let mut context = json!({ INPUT: arguments });
+    if kind == ToolQuestionKind::CouldPermit {
+        context[REQUIRED_INPUT] = json!(tools.arguments.required(&name));
+    }
     let context = Context::from_json_value(context, schema.map(|schema| (schema, &action)))
         .map_err(|error| {
             schema_mismatch(
