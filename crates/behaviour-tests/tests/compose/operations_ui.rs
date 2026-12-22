@@ -183,6 +183,24 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
         .await;
     page.heading("Compare definitions").await;
     page.contains("Usable, approved text shown").await;
+    // An approval that releases nothing, because the server lists two behaviours, says so.
+    stack.sql(
+        r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition,change_not_recorded)
+           VALUES ('tickets','twice','print','{}',true)"#,
+    );
+    page.screen(
+        "tool-listed-twice",
+        "reviews?server=tickets",
+        "Tool reviews",
+    )
+    .await;
+    page.click("//tr[td[text()='twice']]//a[text()='Compare']")
+        .await;
+    page.heading("Compare definitions").await;
+    page.click("//main//button[text()='Approve']").await;
+    page.save("Approved, but the tool stays held back. This page says why.")
+        .await;
+    page.contains("no approval releases the tool yet").await;
     page.screen("modes-again", "reviews", "Tool reviews").await;
     // A server has a mode of its own before it has listed any tool.
     page.click("//main//button[text()='Set a server’s mode']")

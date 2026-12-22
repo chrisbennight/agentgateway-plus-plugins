@@ -505,20 +505,21 @@ impl Records {
 
     /// Marks the tools among `changed`, which could not be recorded, that differ from what is
     /// recorded in more than wording: no approval of that, earlier or later, fits them. Adds to
-    /// `reworded` where the others stand now and what is approved of them, also when the marks
+    /// `reworded` what is recorded of the others now and what is approved, also when the marks
     /// cannot be written. The mark holds none of what the database may have refused, and every
     /// instance sees it.
     async fn mark_not_recorded<'a>(
         &self,
         changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
-        reworded: &mut HashMap<Key<'a>, (Standing, Option<String>)>,
+        reworded: &mut HashMap<Key<'a>, Recorded>,
     ) -> Result<(), Error> {
         let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
         let client = self.pool.get().await?;
         let rows = client
             .query(
                 &format!(
-                    "SELECT asked.position, id, definition, last_approved, {}
+                    "SELECT asked.position, id, definition, last_approved,
+                         CASE WHEN compared = fingerprint THEN content END, {}
                      FROM unnest($1::text[], $2::text[])
                          WITH ORDINALITY AS asked(server, tool, position)
                      JOIN mcp_tool_reviews USING (server, tool)",
@@ -540,9 +541,14 @@ impl Records {
                     comparable(&definition.text).is_ok_and(|value| recorded.same_behaviour(&value))
                 })
             });
-            match Standing::from_row(row, 4) {
+            match Standing::from_row(row, 5) {
                 Ok(Some(standing)) if same_behaviour => {
-                    reworded.insert(*key, (standing, row.try_get(3)?));
+                    let now = Recorded {
+                        content: row.try_get(4)?,
+                        standing,
+                        approved: row.try_get(3)?,
+                    };
+                    reworded.insert(*key, now);
                 }
                 _ => ids.push(row.try_get::<_, i64>(1)?),
             }
@@ -767,10 +773,7 @@ impl Reviews for Records {
             for (key, _) in failed {
                 if let Some(recorded) = recorded.get_mut(key) {
                     match reworded.remove(key) {
-                        Some((standing, approved)) => {
-                            recorded.standing = standing;
-                            recorded.approved = approved;
-                        }
+                        Some(now) => *recorded = now,
                         None => recorded.standing.change_not_recorded = true,
                     }
                 }

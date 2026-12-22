@@ -192,19 +192,29 @@
         const rejected = new URLSearchParams({state:'rejected',...(query.get('server')?{server:query.get('server')}:{})});
         // Read first: what is pending then is what "Approve all pending" may cover, so nothing newer
         // than the definitions below.
-        const modes = await api('/tool-review-modes');
-        const [page,refused] = await Promise.all([api('/tool-reviews?'+query),state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected):null]);
+        // During an upgrade an instance of an earlier release may answer. It knows neither modes nor
+        // rejected tools, but it has the pending definitions.
+        let upgrading = false;
+        const olderAnswered = error => {
+          if (error.status !== 404 && error.status !== 400) throw error;
+          upgrading = true;
+          return null;
+        };
+        const modes = await api('/tool-review-modes').catch(olderAnswered);
+        const [page,refused] = await Promise.all([api('/tool-reviews?'+query),
+          state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected).catch(olderAnswered):null]);
         const actions = admin(me) ? ['Actions'] : [];
         const titles = {pending:'Pending definitions',approved:'Approved definitions',rejected:'Rejected tools'};
-        const html = pageHeader('Tool reviews',esc(modeNotes[modes.mode]),admin(me)?button('Set a server’s mode','mode','new'):'') +
-          table('Review modes',['Server','Mode','Pending','Waiting for approval','Rejected',...actions],[
+        const html = pageHeader('Tool reviews',modes?esc(modeNotes[modes.mode]):'',modes&&admin(me)?button('Set a server’s mode','mode','new'):'') +
+          (upgrading ? '<p>An instance of an earlier release answered. Load this page again when the upgrade is complete to see everything.</p>' : '') +
+          (modes ? table('Review modes',['Server','Mode','Pending','Waiting for approval','Rejected',...actions],[
             ['All servers without their own mode',text(modes.mode)+' ('+sources[modes.source]+')','—','—','—',
               ...(admin(me)?[button('Change mode','mode','-1')]:[])],
             ...modes.servers.map((s,i)=>[text(s.server),text(s.mode)+' ('+sources[s.source]+')',
               link('reviews?'+new URLSearchParams({server:s.server}),count(s.pending)),s.mode==='require'?count(s.needs_approval):'—',
               link('reviews?'+new URLSearchParams({server:s.server,state:'rejected'}),count(s.rejected)),
               ...(admin(me)?['<div class="row-actions">'+button('Change mode','mode',i)+(s.pending?button('Approve all pending','bulk',i):'')+'</div>']:[])])
-          ]) +
+          ]) : '') +
           filters('reviews',query,[['server','Server'],['state','State',['pending','approved','rejected']]]) +
           table(titles[state]||'Definitions',reviewColumns,reviewRows(page.items),
             state==='pending'?'No pending definitions.':'No definitions.') + next('reviews',query,page) +
@@ -246,7 +256,8 @@
             (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it, unless the review mode of its server is “off”.</p>':''),
             control.textContent,async ()=>{
               try {
-                await api(path+'/'+control.dataset.decision,{method:'POST',body:{version:r.version}});
+                const decided = await api(path+'/'+control.dataset.decision,{method:'POST',body:{version:r.version}});
+                if (unrecorded(decided)) return 'Approved, but the tool stays held back. This page says why.';
               } catch (error) {
                 if (error.status !== 409) throw error;
                 // The id changes with the definition. Show the replacement, which may need no
