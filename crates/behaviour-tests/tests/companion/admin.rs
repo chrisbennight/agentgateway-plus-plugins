@@ -1721,6 +1721,10 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
         ];
         let mut answer = vec![expected; 4];
         answer[0] = Reviewed::AsListed;
+        if mode == ReviewMode::Require {
+            // Nothing is recorded about it for an admin to approve.
+            answer[2] = Reviewed::Withheld(Withheld::NotRecorded);
+        }
         assert_eq!(list(&later).await, answer, "{mode:?}");
         let called = records.withheld(server, "same").await.expect("asked");
         assert_eq!(called, None, "{mode:?}");
@@ -1730,6 +1734,7 @@ async fn a_failure_to_record_costs_callers_no_other_tool() {
             .await;
         if mode == ReviewMode::Require {
             let old = json!({"description": "old", "inputSchema": {"const": "first"}});
+            answer[2] = Reviewed::Withheld(waits);
             answer[3] = Reviewed::AsApproved(old);
         }
         assert_eq!(list(&later).await, answer, "{mode:?}");

@@ -1410,7 +1410,7 @@ fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
         "change": change,
         "rejected_before": state == "pending" && standing.is_some_and(|s| s.rejected),
         "withheld": match Standing::withheld(standing, mode) {
-            Some(Withheld::NeverListed | Withheld::AwaitingReview) => json!("awaiting_review"),
+            Some(Withheld::NotRecorded | Withheld::AwaitingReview) => json!("awaiting_review"),
             Some(Withheld::Rejected) => json!("rejected"),
             None => Value::Null,
         },

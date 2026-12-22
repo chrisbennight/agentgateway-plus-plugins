@@ -47,7 +47,7 @@ pub enum Cause {
 impl From<Withheld> for Cause {
     fn from(withheld: Withheld) -> Self {
         match withheld {
-            Withheld::NeverListed => Self::UnknownTool,
+            Withheld::NotRecorded => Self::UnknownTool,
             Withheld::AwaitingReview => Self::AwaitingReview,
             Withheld::Rejected => Self::RejectedInReview,
         }

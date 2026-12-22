@@ -50,7 +50,9 @@ use tonic::Status;
 use crate::Error;
 use crate::check::identity::{Caller, SignInRule};
 use crate::check::input::{Token, struct_to_json};
-use crate::check::pipeline::{AuditRecord, AuditStage, Identified, PolicyDecision, Verdict};
+use crate::check::pipeline::{
+    AuditRecord, AuditStage, Identified, PolicyDecision, Verdict, WrongArgument,
+};
 use crate::check::policy::{ConfiguredPolicy, Listing};
 use crate::metrics::{CheckOutcome, McpListOutcome, Metrics, Point, Stage};
 use refusal::Cause;
@@ -339,7 +341,14 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             // What decides the caller's answer, so that the record tells which one it was.
             let told = match &decision.wrong_argument {
                 _ if !decision.tool_visible => "; the caller is not shown the tool".to_owned(),
-                Some(argument) => format!("; it could not use argument {:?}", argument.name),
+                Some(WrongArgument { name, expected }) => {
+                    let expected = expected.as_deref();
+                    let wrong = expected.map(|expected| format!("must be {expected}"));
+                    format!(
+                        "; argument {name:?} {}",
+                        wrong.as_deref().unwrap_or("is missing")
+                    )
+                }
                 None => String::new(),
             };
             record.reason = format!("the policy does not allow the call{why}{told}{skipped}");
@@ -790,7 +799,7 @@ mod tests {
 
     use super::reviews::Withheld;
     use super::*;
-    use crate::check::pipeline::{Refusal, WrongArgument};
+    use crate::check::pipeline::Refusal;
     use crate::config::SignIn;
 
     const ALICE: &str = "https://issuer.example#alice";
@@ -1152,8 +1161,8 @@ mod tests {
         );
         assert_eq!(
             records[2].reason,
-            "the policy does not allow the call: policy a cannot be decided; it could not use \
-             argument \"id\""
+            "the policy does not allow the call: policy a cannot be decided; argument \"id\" must \
+             be a string"
         );
         assert_eq!(
             records[0].reason,
