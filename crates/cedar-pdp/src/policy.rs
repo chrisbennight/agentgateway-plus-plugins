@@ -50,7 +50,7 @@
 //! decides what a caller is shown; every call is decided with its own arguments. Every other tool is
 //! listed exactly when a call of it is permitted.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -341,6 +341,16 @@ impl PolicyStore {
             // Cedar's own report of two types for one argument does not say which tools have them.
             if let Ok((about_servers, about_tools)) = tool_policies(&schema, &policies) {
                 problems.extend(explained(&[&about_servers, &about_tools]).0);
+                // In the order of the ids, each once.
+                for id in fails_as_written.iter().collect::<BTreeSet<_>>() {
+                    let calls = [&about_servers.calls, &about_tools.calls];
+                    let calls = calls.into_iter().find_map(|calls| calls.policy(id));
+                    if let (Some(policy), Some(calls)) = (policies.policy(id), calls)
+                        && let Some(advice) = clash::advice(&schema, &as_written, policy, calls)
+                    {
+                        problems.push(format!("{}: policy {id}: {advice}", place(id)));
+                    }
+                }
             }
             return Err(LoadError(problems.join("\n")));
         }
@@ -2581,6 +2591,44 @@ mod tests {
                 r#"forbid (principal, action, resource == McpServer::"files") when {{ {secret} }};"#
             ),
         );
+    }
+
+    /// Cedar checks `resource in` against each tool of the server.
+    #[test]
+    fn a_rule_with_in_that_reads_an_argument_some_tools_lack_says_how_to_write_it() {
+        let schema = only_read_declared().replace("resource: McpServer", "resource: McpTool")
+            + VOCABULARY
+            + r#"action "files/search" appliesTo {
+                 principal: User, resource: McpTool, context: { input: { query: String } } };"#;
+        let rule = |scope: &str, argument: &str| {
+            format!(
+                r#"@id("p") forbid (principal, action, resource {scope})
+                   when {{ context.input.{argument} like "*secret*" }};"#
+            )
+        };
+        const ADVICE: &str = "not every tool this covers declares the argument";
+        for scope in [
+            r#"in McpServer::"files""#,
+            r#"is McpTool in McpServer::"files""#,
+        ] {
+            let error = try_store(&schema, &rule(scope, "path")).expect_err(scope).0;
+            for part in [
+                "policies/tools.cedar: policy p: not every tool",
+                r#"write `resource == McpServer::"files"` instead"#,
+                "or limit the rule to the tools that declare it",
+            ] {
+                assert!(error.contains(part), "{part}\n{error}");
+            }
+            assert_eq!(error.matches(ADVICE).count(), 1, "{error}");
+            // It is no help for a misspelled argument.
+            let misspelled = try_store(&schema, &rule(scope, "pth")).expect_err(scope).0;
+            assert!(!misspelled.contains(ADVICE), "{misspelled}");
+        }
+        // Following it works.
+        store_with(&schema, &rule(r#"== McpServer::"files""#, "path"));
+        let limited = rule(r#"in McpServer::"files""#, "path")
+            .replace("action,", r#"action == Action::"files/read","#);
+        store_with(&schema, &limited);
     }
 
     #[test]
