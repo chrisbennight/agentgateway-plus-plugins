@@ -89,12 +89,21 @@ groups:
     annotations:
       summary: "The tools of the MCP server {{ $labels.server }} are missing from tool lists"
   - alert: McpToolListsFail
-    expr: sum(increase(agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}[10m])) > 0
+    expr: |-
+      sum(increase(agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}[10m])) > 0
+      or
+      sum(
+        agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}
+        unless
+        agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"} offset 10m
+      ) > 0
     annotations:
       summary: "MCP tool lists fail for every server"
 ```
 
 Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all.
+
+The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that.
 
 `McpToolListsFail` means that no server answered, or that one server started its answer and then went silent, which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent). When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
 
