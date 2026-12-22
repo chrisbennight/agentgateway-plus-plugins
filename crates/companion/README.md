@@ -1630,6 +1630,8 @@ than a few of the source's intervals. To hear about MCP tools that changed while
 that first appears with a value is not an increase to Prometheus, so also watch for a new series:
 `companion_mcp_tool_changes_total{change!="new"} unless companion_mcp_tool_changes_total offset 1h`.
 A server that returns to the approved definition is not counted, because that needs no review.
+A change is counted once the database confirms that it is stored. If the connection breaks before
+that answer, the change may appear for review without being counted.
 
 ## Container image
 

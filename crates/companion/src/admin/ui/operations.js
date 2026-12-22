@@ -265,7 +265,10 @@
                 for (const state of ['pending','approved','rejected']) {
                   let before;
                   do {
-                    const page = await api('/tool-reviews?'+new URLSearchParams({state,server:r.server,limit:500,...(before?{before}:{})}));
+                    // An instance of an earlier release refuses these filters. What to say is then
+                    // still that the review changed.
+                    const page = await api('/tool-reviews?'+new URLSearchParams({state,server:r.server,limit:500,...(before?{before}:{})}))
+                      .catch(failure => { throw failure.status===400 ? error : failure; });
                     const current = page.items.find(item=>item.tool===r.tool);
                     if (current) {
                       location.hash = '#/reviews/'+current.id;

@@ -47,7 +47,9 @@ def main():
     method = "GET"
     body = None
     if args.command in ("pending", "rejected"):
-        query = {"state": args.command, "server": args.server, "before": args.before}
+        # Pending is the default, and an earlier release refuses to be asked for a state.
+        state = None if args.command == "pending" else args.command
+        query = {"state": state, "server": args.server, "before": args.before}
         path += "?" + urlencode({name: value for name, value in query.items() if value is not None})
     elif args.command == "approve-all":
         method = "POST"

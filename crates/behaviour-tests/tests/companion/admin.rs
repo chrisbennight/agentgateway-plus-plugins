@@ -1887,14 +1887,22 @@ async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored()
         // The review shows the changed one of the two, although the other is listed last.
         (
             "twice",
-            vec![changed, approved.clone()],
+            vec![changed.clone(), approved.clone()],
+            vec![Reviewed::AsListed, Reviewed::Repeated],
+            (vec![held_back.clone(); 2], Some(waits)),
+        ),
+        // Nothing was recorded when the list was read, and another list stored the other one.
+        (
+            "first",
+            vec![approved.clone(), changed],
             vec![Reviewed::AsListed, Reviewed::Repeated],
             (vec![held_back; 2], Some(waits)),
         ),
     ];
     let modes = [ReviewMode::Record, ReviewMode::Require];
 
-    // What the companion itself stores for each change, taken back again.
+    // What the companion itself stores for each change, taken back again. It is listed the other way
+    // round here, which matters only to a tool that was never approved.
     for mode in modes {
         for (tool, _, _, _) in &cases {
             list(mode, tool, std::slice::from_ref(&approved)).await;
@@ -1903,12 +1911,14 @@ async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored()
     database
         .execute(
             "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition;
+             DELETE FROM mcp_tool_reviews WHERE tool = 'first';
              CREATE TABLE earlier AS SELECT * FROM mcp_tool_reviews",
         )
         .await;
     for mode in modes {
         for (tool, listed, _, _) in &cases {
-            list(mode, tool, listed).await;
+            let reversed: Vec<Value> = listed.iter().rev().cloned().collect();
+            list(mode, tool, &reversed).await;
         }
     }
     let copy = |source: &str| {
@@ -1926,6 +1936,7 @@ async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored()
         .execute(&format!(
             "CREATE TABLE stored AS SELECT * FROM mcp_tool_reviews;
              {};
+             DELETE FROM mcp_tool_reviews WHERE tool = 'first';
              CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
                  RAISE EXCEPTION 'the answer is lost' USING ERRCODE = 'connection_failure';
@@ -1943,9 +1954,12 @@ async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored()
             let change = client.transaction().await.expect("transaction");
             change
                 .batch_execute(&format!(
-                    "{} AND review.server = '{}' AND review.tool = '{tool}'",
+                    "{} AND review.server = '{server}' AND review.tool = '{tool}';
+                     INSERT INTO mcp_tool_reviews OVERRIDING SYSTEM VALUE
+                     SELECT * FROM stored WHERE server = '{server}' AND tool = '{tool}'
+                     ON CONFLICT DO NOTHING",
                     copy("stored"),
-                    mode.name()
+                    server = mode.name()
                 ))
                 .await
                 .expect("the change is stored");
@@ -2420,11 +2434,16 @@ async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
     let page = admin.api(&token, "GET", path, None, StatusCode::OK).await;
     assert_eq!(page["items"].as_array().map(Vec::len), Some(names.len()));
     let exported = metrics.encode().expect("encodes");
-    let added = exported
-        .lines()
-        .find(|line| line.contains("server=\"docs\"") && line.contains("change=\"new\""))
-        .and_then(|line| line.rsplit(' ').next());
-    assert_eq!(added, Some("200"), "{exported}");
+    let counted = |change: &str| {
+        exported
+            .lines()
+            .find(|line| line.contains("server=\"docs\"") && line.contains(change))
+            .and_then(|line| line.rsplit(' ').next())
+    };
+    assert_eq!(counted("change=\"new\""), Some("200"), "{exported}");
+    // Each of the 40 lists brought a text of its own for every tool, and all were recorded.
+    let reworded = counted("change=\"wording\"");
+    assert_eq!(reworded, Some("7800"), "{exported}");
 }
 
 /// Export and import hold to one limit, so every export can be imported again: with more

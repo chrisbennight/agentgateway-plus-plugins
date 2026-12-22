@@ -774,12 +774,11 @@ impl Reviews for Records {
             }
             for (key, _) in failed {
                 if let Some(recorded) = recorded.get_mut(key) {
-                    match now.remove(key) {
-                        Some(now) => *recorded = now,
-                        None => recorded.standing.change_not_recorded = true,
-                    }
+                    recorded.standing.change_not_recorded = true;
                 }
             }
+            // This includes tools that another list recorded first in the meantime.
+            recorded.extend(now);
         }
         // The approved definition is handed out once for each name: a repeat of the name would be
         // an exact copy, and a list of many short repeats would take a great deal of memory.
