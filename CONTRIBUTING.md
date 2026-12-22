@@ -21,7 +21,8 @@ You need:
 
 ## Run the checks
 
-These are the same checks CI runs on every pull request:
+These are the same checks CI runs on every pull request. For a branch without one, start the CI
+workflow by hand from the Actions tab:
 
 ```sh
 cargo fmt --all --check
@@ -47,9 +48,9 @@ See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for wha
 The end-to-end tests build and start the whole Docker Compose stack in
 [`compose.yaml`](compose.yaml), sign in at Keycloak as the demo users, send real requests through
 agentgateway, and check what the callers receive, what reaches the model servers, and what the
-companion service writes to the audit log and the spend ledger. CI runs them on every push and
-pull request. Install the pinned browser accessibility checker with npm and run the tests
-from the repository root.
+companion service writes to the audit log and the spend ledger. CI runs them on every pull
+request. Install the pinned browser accessibility checker with npm and run the tests from the
+repository root.
 
 ```sh
 npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts

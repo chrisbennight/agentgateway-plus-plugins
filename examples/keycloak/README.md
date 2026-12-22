@@ -15,7 +15,11 @@ For other providers, see [Identity provider requirements](../../docs/design.md#i
 ## Files
 
 - [`agw-plus-realm.json`](agw-plus-realm.json): the realm `agw-plus`, imported at startup.
-- [`Dockerfile`](Dockerfile): Keycloak pinned by digest, with the realm and a health check.
+- [`agw-plus-tools-realm.json`](agw-plus-tools-realm.json): the realm `agw-plus-tools`, for signing
+  in to the [MCP demo](../mcp/README.md). Its address is `http://127.0.0.1:8080`, so that programs
+  on your computer can sign in without a change to the hosts file. The rest of this page is about
+  the realm `agw-plus`.
+- [`Dockerfile`](Dockerfile): Keycloak pinned by digest, with both realms and a health check.
 
 ## Run it
 

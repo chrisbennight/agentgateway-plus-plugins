@@ -5,6 +5,7 @@
 #   cp .env.example .env
 #   docker compose up --wait
 #
+# (`docker compose --profile mcp up --wait` adds MCP servers for agents, see examples/mcp/README.md)
 # and stop it, removing every container, network, and volume, with `docker compose down -v`.
 # The README's "Quick start" section shows how to sign in and send requests.
 #
@@ -22,6 +23,10 @@
 #   agentgateway          only after all of the above: it exits if it cannot fetch Keycloak's
 #                         signing keys, and refuses every request while no companion instance
 #                         can answer
+# With `docker compose --profile mcp up --wait`, also (examples/mcp/README.md):
+#   mongodb, mongodb-mcp, memory-mcp, terraform-mcp
+#                         three public MCP servers, one with a small database
+#   agentgateway-mcp      a second agentgateway, which serves their tools on 127.0.0.1:3100
 #
 # Networks: only agentgateway (3000 for models, 9200 for the companion admin interface)
 # and Keycloak (8080 for demo sign-in) are published, and only on 127.0.0.1.
@@ -190,6 +195,9 @@ services:
       # An administrator for the demo's admin console (http://127.0.0.1:8080/admin).
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?copy .env.example to .env}
+      # The realm for the MCP demo has these ports in its addresses.
+      AGW_PLUS_KEYCLOAK_PORT: ${AGW_PLUS_KEYCLOAK_PORT:-8080}
+      AGW_PLUS_MCP_PORT: ${AGW_PLUS_MCP_PORT:-3100}
     ports:
       - 127.0.0.1:${AGW_PLUS_KEYCLOAK_PORT:-8080}:8080
     networks: [edge, gateway-private]
@@ -276,6 +284,8 @@ services:
         condition: service_completed_successfully
       keycloak:
         condition: service_healthy
+        # A new Keycloak container has new signing keys, which the gateway reads when it starts.
+        restart: true
       companion-1:
         condition: service_healthy
       companion-2:
@@ -291,6 +301,114 @@ services:
       kserve-model-fallback:
         condition: service_healthy
 
+  # The MCP demo, started only with `docker compose --profile mcp up --wait`: a second
+  # agentgateway for tools and three public MCP servers. examples/mcp/README.md is the guide.
+  agentgateway-mcp:
+    profiles: [mcp]
+    # Must equal deploy/agentgateway.image (see the top of this file).
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
+    command: ["--file", "/etc/agentgateway/config.yaml"]
+    environment:
+      # The published ports are part of the addresses that clients check at sign-in.
+      AGW_PLUS_MCP_PORT: ${AGW_PLUS_MCP_PORT:-3100}
+      AGW_PLUS_KEYCLOAK_PORT: ${AGW_PLUS_KEYCLOAK_PORT:-8080}
+    volumes:
+      - ${AGW_PLUS_MCP_GATEWAY_CONFIG:-./examples/mcp/gateway.yaml}:/etc/agentgateway/config.yaml:ro
+      - probe:/probe:ro
+    # Only on this computer: the demo API key is public.
+    ports:
+      - 127.0.0.1:${AGW_PLUS_MCP_PORT:-3100}:3000
+    networks: [edge, gateway-private, tools-private]
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:15021/healthz/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+        # A new Keycloak container has new signing keys, which the gateway reads when it starts.
+        restart: true
+      companion-1:
+        condition: service_healthy
+      companion-2:
+        condition: service_healthy
+      # Not the MCP servers: the gateway starts and serves the others when one of them cannot.
+
+  # A small database with demo orders, for the MongoDB MCP server only.
+  mongodb:
+    profiles: [mcp]
+    image: docker.io/library/mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    volumes:
+      - ./examples/mcp/mongodb:/docker-entrypoint-initdb.d:ro
+    networks: [tools-database]
+    healthcheck:
+      # The first start loads the data with a temporary server that listens only on 127.0.0.1, so
+      # the check asks at the container's own name.
+      test: ["CMD-SHELL", "mongosh --quiet --host \"$$(hostname)\" --eval 'db.getSiblingDB(\"shop\").orders.countDocuments() > 0' | grep -qx true"]
+      start_period: 60s
+      start_interval: 2s
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  mongodb-mcp:
+    profiles: [mcp]
+    image: docker.io/mongodb/mongodb-mcp-server:3.6.0@sha256:43718cc4a6037d90f5b65215113fd47647ee72722096ab799c6bd4284ea9bd10
+    command: ["--transport", "http", "--httpHost", "0.0.0.0", "--httpPort", "3000"]
+    environment:
+      MDB_MCP_CONNECTION_STRING: mongodb://mongodb:27017
+      # The server sends usage data to MongoDB unless this is off.
+      MDB_MCP_TELEMETRY: disabled
+      # Agents can only read the demo database. Left out are the tools that write, connect to another
+      # database, or need the internet, a MongoDB account or Docker.
+      MDB_MCP_READ_ONLY: "true"
+      MDB_MCP_DISABLED_TOOLS: connect,assistant,atlas,atlas-local
+      # Accept connections from other containers. Only the gateway and the demo servers share a
+      # network with it.
+      MDB_MCP_DANGEROUS_HOST_BINDING: "true"
+      MDB_MCP_LOGGERS: stderr,mcp
+    networks: [tools-private, tools-database]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3000, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+  memory-mcp:
+    profiles: [mcp]
+    image: agw-plus-memory-server:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: examples/mcp/memory-server/Dockerfile
+    networks: [tools-private]
+    # The image's own health check.
+
+  terraform-mcp:
+    profiles: [mcp]
+    image: docker.io/hashicorp/terraform-mcp-server:1.4.1@sha256:11dd418bba6003dd5777e9d0979b68de59929a155b355f338f407947e00e9d80
+    command: ["streamable-http", "--transport-host", "0.0.0.0", "--transport-port", "8080", "--toolsets", "registry"]
+    environment:
+      MCP_SESSION_MODE: stateless
+    volumes:
+      - probe:/probe:ro
+    # Its tools look things up in the public Terraform registry, so it needs the internet.
+    networks: [tools-private, tools-edge]
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "nc", "-z", "127.0.0.1", "8080"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+
 secrets:
   # The client secret agentgateway uses for token exchange at Keycloak, from the environment
   # file, mounted as the file the agentgateway example reads.
@@ -305,6 +423,14 @@ networks:
     internal: true
   companion-private:
     internal: true
+  # The MCP gateway and the MCP servers only.
+  tools-private:
+    internal: true
+  # The demo database and its MCP server only.
+  tools-database:
+    internal: true
+  # Outbound requests of the Terraform MCP server.
+  tools-edge: {}
   # Outbound requests to configured providers, with no published companion ports.
   admin-edge: {}
 

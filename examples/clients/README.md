@@ -124,7 +124,7 @@ interface and its API are described in
 
 [`run-against-compose.sh`](run-against-compose.sh) starts a fresh stack from `.env.example` as a
 Compose project of its own (`agw-plus-client-examples-` and a random suffix) on free ports, runs
-both scripts, prints every service's log if anything fails, and always removes that project with
+both scripts and, with the API key, the client of the [MCP demo](../mcp/README.md), prints every service's log if anything fails, and always removes that project with
 its volumes. It never touches another project, such as a stack you started with
 `docker compose up` (the project `agw-plus`), so it can run beside one. The `client-examples` job in
 [CI](../../.github/workflows/ci.yml) runs it, after checking the agentgateway image's signature and that every agentgateway service

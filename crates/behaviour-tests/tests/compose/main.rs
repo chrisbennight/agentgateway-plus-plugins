@@ -34,6 +34,7 @@ mod mcp;
 #[allow(dead_code)]
 #[path = "../behaviour/mcp_client.rs"]
 mod mcp_client;
+mod mcp_demo;
 mod operations_ui;
 #[allow(dead_code)]
 #[path = "../companion/policy.rs"]
@@ -656,10 +657,12 @@ fn assert_compose_runs_the_pinned_agentgateway_image() {
     let compose =
         std::fs::read_to_string(root.join("compose.yaml")).expect("compose.yaml in the root");
     let documents = YamlLoader::load_from_str(&compose).expect("compose.yaml is YAML");
-    let image = documents[0]["services"]["agentgateway"]["image"]
-        .as_str()
-        .expect("the agentgateway service names its image");
-    assert_eq!(image, pinned.trim());
+    for service in ["agentgateway", "agentgateway-mcp"] {
+        let image = documents[0]["services"][service]["image"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the service {service} names its image"));
+        assert_eq!(image, pinned.trim(), "{service}");
+    }
 }
 
 /// The whole stack from a clean state, with the example environment file as the only setting:

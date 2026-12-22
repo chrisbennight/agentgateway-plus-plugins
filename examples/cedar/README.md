@@ -22,6 +22,8 @@ previous one kept.
 | | `mcp-tickets-read-ticket-digest` | One API key, `ticket-digest` of the team `reports`, may read tickets. |
 | | `mcp-tickets-keep-security-open` | Nobody may close a ticket whose id starts with `SEC-`; support still sees the close tool. |
 | | `mcp-tickets-close-with-reason` | Closing a ticket needs the argument `reason`. |
+| [`policies/mcp-demo.cedar`](policies/mcp-demo.cedar) | `mcp-demo-memory-everyone`, `mcp-demo-terraform-everyone` | In the [MCP demo](../mcp/README.md), everyone may use every tool of the servers `demo-memory` and `demo-terraform`. |
+| | `mcp-demo-mongodb-support` | Only the `support` team may use the tools of the server `demo-mongodb`. |
 
 Anything no policy permits is denied.
 

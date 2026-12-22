@@ -3,7 +3,7 @@ name: Weekly Keycloak key rotation test
 # Rotates the signing key at Keycloak in the Compose stack and checks that the running gateway
 # accepts the new key and refuses the retired one, without a restart. agentgateway fetches
 # Keycloak's key set again only every 15 minutes (Keycloak sends no lifetime with it), so the test
-# takes up to about half an hour after the stack is up. That is too long for every push, so it
+# takes up to about half an hour after the stack is up. That is too long for every pull request, so it
 # runs here, each week and on request, instead of in the end-to-end job of ci.yml.
 on:
   schedule:

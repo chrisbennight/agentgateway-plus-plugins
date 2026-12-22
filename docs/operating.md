@@ -12,6 +12,10 @@ continue at the same address. To use other ports, set `AGW_PLUS_GATEWAY_PORT`,
 `AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export them before
 running the client examples.
 
+With `--profile mcp`, the stack also runs [three MCP servers for agents](../examples/mcp/README.md)
+at `http://127.0.0.1:3100/mcp`. Set `AGW_PLUS_MCP_PORT` for another port. Its guide names the
+settings to change with it.
+
 Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
 back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
