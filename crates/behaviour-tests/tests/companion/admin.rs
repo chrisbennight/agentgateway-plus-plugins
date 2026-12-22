@@ -1363,6 +1363,18 @@ async fn an_admin_decides_only_the_tool_version_they_reviewed() {
     let pending = cli(&["pending"]);
     records.observe(&conflicting).await.unwrap();
     assert_eq!(cli(&["pending"]), pending);
+    // The same list on a route where the gateway names the tool differently, before and after.
+    let mut renamed = [different.clone(), old.clone()];
+    for tool in &mut renamed {
+        tool["name"] = json!("search");
+    }
+    let [renamed_different, renamed_old] = &mut renamed;
+    let on_other_route = [
+        Definition::new("docs", "search", renamed_different),
+        Definition::new("docs", "search", renamed_old),
+    ];
+    records.observe(&on_other_route).await.unwrap();
+    assert_eq!(cli(&["pending"]), pending);
     let conflicting_id = pending["items"][0]["id"].to_string();
     let comparison = cli(&["compare", &conflicting_id]);
     assert_eq!(comparison["definition"], different);

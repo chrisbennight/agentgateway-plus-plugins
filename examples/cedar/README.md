@@ -18,6 +18,7 @@ previous one kept.
 | [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |
 | | `mcp-tickets-support` | Only the `support` team may use the tools of the MCP server `tickets`. |
+| | `mcp-tickets-read-ticket-digest` | One API key, `ticket-digest` of the team `reports`, may read tickets. |
 | | `mcp-tickets-keep-security-open` | Nobody may close a ticket whose id starts with `SEC-`; support still sees the close tool. |
 
 Anything no policy permits is denied.

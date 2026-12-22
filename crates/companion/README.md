@@ -61,6 +61,7 @@ timeout_ms = 150              # optional; 1 to 250, inside agentgateway's shorte
 [sign_in]
 model_resource = "https://models.example"  # required with admin or MCP
 # mcp_resource = "https://mcp.example.test/mcp"
+# mcp_api_keys = true         # optional: accept API keys for MCP; off by default
 
 [sign_in.claims]              # Optional top-level names shared across issuers
 user = "sub"                  # the caller is issuer#<this claim>
@@ -78,6 +79,9 @@ role = "admin"                # "admin" may make changes, "viewer" may only read
 issuer = "https://legacy.example"
 token_types = ["JWT"]
 accept_untyped = false
+# audiences = ["client-id"]     # optional: more audiences for models, beside model_resource
+# mcp_audiences = ["client-id"] # optional: more audiences for MCP, beside mcp_resource; may repeat one of the above
+# mcp_required_claims = { scope = "tools" }   # optional: what a token must also hold for MCP; a scope is matched as a word
 
 [budgets]                     # optional; see "Budgets" below
 time_zone = "UTC"             # optional: the IANA time zone periods start in; the same on every instance
@@ -302,7 +306,8 @@ At each gateway check of a signed-in caller, one statement, using the connection
 already use:
 
 - creates the user, team, and organization records that do not exist yet (an API key has a team
-  and maybe an organization, but no user). Each insert skips an id that already exists (`ON
+  and maybe an organization, but no user, except that a named key gets a user record of its own
+  when first used for MCP, so an admin can block that key). Each insert skips an id that already exists (`ON
   CONFLICT DO NOTHING`), and an insert that collides with one not yet committed waits for it and
   then skips, so many first requests at the same time create each record exactly once;
 - copies each default budget of the record's kind from `default_budgets` into `budgets` for each
@@ -353,7 +358,7 @@ role = "admin"                # or "viewer"
 
 | AuthZEN | Sent |
 |---|---|
-| subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. Properties `team` and `organization` when known, and `roles` (possibly empty). |
+| subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. On an MCP request, a key whose metadata has a `name` has the id `key:<team>#<name>`, so policies can also allow one key. Properties `team` and `organization` when known, and `roles` (possibly empty). |
 | action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
@@ -533,7 +538,7 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 
 The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `server/discover`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked, and the hook refuses any that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
-- **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as the sole incoming audience across all upstreams. The companion also requires `sign_in.model_resource` to distinguish model tokens and refuses a token that names more than one of these APIs. The processor forwards verified claims and the token type on every request. Blocked callers and teams are refused.
+- **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
 - **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
 - **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
@@ -552,6 +557,7 @@ mcpGuardrails:
       tools/list: full
     metadata:
       claims: jwt
+      apiKey: apiKey
       tokenType: >-
         unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
     policies: {http: {requestTimeout: 300ms}}
@@ -1097,7 +1103,7 @@ requests to both companion instances. The companion verifies sessions and tokens
 **Signing in.**
 
 The admin API requires `Authorization: Bearer <token>` (or a browser session, see [Browser
-sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases and exclude model and MCP audiences. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A **finance viewer** reads spending and prices of everyone. A **team lead** reads the spending, budgets, requests and refusals of its teams only. A **developer** reads only their own usage. A person may hold several roles and holds the permissions of each. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
+sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases, and must not include the model URL, its aliases or the MCP URL. An audience you list for both the admin API and MCP works for both. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A **finance viewer** reads spending and prices of everyone. A **team lead** reads the spending, budgets, requests and refusals of its teams only. A **developer** reads only their own usage. A person may hold several roles and holds the permissions of each. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
   OpenAPI document (`x-permission`). The viewer role holds only the read permissions (`read`,

@@ -43,7 +43,7 @@ const TOKEN_TYPE_EXPRESSION: &str =
     r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
 /// An `extAuthz` policy calling the companion service as the example configuration does.
-fn check_policy(host: &str, context: Value, model: &str) -> Value {
+pub(crate) fn check_policy(host: &str, context: Value, model: &str) -> Value {
     json!({
         "host": host,
         "failureMode": "deny",
