@@ -264,6 +264,10 @@ fn read_record(fields: &Fields, values: &Map<String, Value>, path: &str) -> Resu
     Ok(Value::Object(kept))
 }
 
+/// The one name in place of the attributes of an entity argument, among [`names`]. The tool
+/// declares the entity's type, but which attributes the entity has depends on the call.
+pub const OF_AN_ENTITY: &str = "attributes of an entity";
+
 /// The names of the fields, or of the required ones, at any depth.
 fn names(fields: &Fields, only_required: bool) -> Value {
     fields
@@ -272,6 +276,7 @@ fn names(fields: &Fields, only_required: bool) -> Value {
         .map(|(name, field)| {
             let inner = match &field.kind {
                 Type::Record(fields) => names(fields, only_required),
+                Type::Entity { .. } => json!({OF_AN_ENTITY: true}),
                 _ => Value::Bool(true),
             };
             (name.clone(), inner)

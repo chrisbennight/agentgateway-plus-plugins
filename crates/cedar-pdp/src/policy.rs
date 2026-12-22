@@ -66,6 +66,7 @@ use miette::Diagnostic;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::arguments::OF_AN_ENTITY;
 use crate::authzen::{Decision, Evaluation};
 use crate::clash::{self, Undecided};
 use crate::mapping::{self, ACTIONS, ToolQuestionKind, ToolSchema};
@@ -1190,9 +1191,18 @@ fn arguments_named(expression: &Value, named: &mut Vec<Value>, all_of_them: &mut
         }
         let tests = path_tests(expression, last);
         if any_part(access, &|part| *part == context) && !tests.is_empty() {
-            let Some(mut test) = all(tests) else {
+            let mut steps = tests.into_iter().rev();
+            let Some(last_step) = steps.next() else {
                 return;
             };
+            let (mut within, mut test) = (last_step["has"]["left"].clone(), last_step);
+            for step in steps {
+                // What an entity has depends on the call, so the steps after one count as there.
+                let of_an_entity = json!({"has": {"left": within, "attr": OF_AN_ENTITY}});
+                within = step["has"]["left"].clone();
+                let rest = json!({"||": {"left": of_an_entity, "right": test}});
+                test = json!({"&&": {"left": step, "right": rest}});
+            }
             if let Some(always) = test_of_every_call(expression) {
                 test = json!({"&&": {"left": test, "right": {"!": {"arg": always}}}});
             }
@@ -2641,6 +2651,66 @@ mod tests {
         }
     }
 
+    /// Which attributes an entity in the arguments has is known only for a call.
+    #[test]
+    fn a_tool_is_shown_for_a_rule_on_an_attribute_of_an_entity_argument() {
+        let schema = r#"entity McpServer; action "files/share" appliesTo { principal: User, resource: McpServer,
+            context: { input: { owner: User } } };"#;
+        for (rule, with_team, without) in [
+            (
+                r#"permit (principal, action, resource == McpServer::"files")
+                   when { context.input.owner has team };"#,
+                true,
+                false,
+            ),
+            (
+                r#"permit (principal, action, resource == McpServer::"files");
+                   forbid (principal, action, resource == McpServer::"files")
+                   unless { context.input.owner has team };"#,
+                true,
+                false,
+            ),
+            (
+                r#"permit (principal, action, resource == McpServer::"files");
+                   forbid (principal, action, resource == McpServer::"files")
+                   when { context.input.owner has team };"#,
+                false,
+                true,
+            ),
+        ] {
+            let store = store_with(schema, rule);
+            let shown = ask_server(&store, "eng", ("files", "share"), None);
+            assert!(shown.decision, "{rule} {shown:?}");
+            for (owner, expected) in [("issuer|someone", with_team), ("issuer|other", without)] {
+                let arguments = Some(json!({"owner": {"type": "User", "id": owner}}));
+                let call = ask_server(&store, "eng", ("files", "share"), arguments);
+                assert_eq!(call.decision, expected, "{owner} {rule} {call:?}");
+            }
+        }
+    }
+
+    /// A choice between two rules by an argument that may be left out is one of the two.
+    #[test]
+    fn a_tool_is_not_shown_if_neither_branch_of_an_if_could_permit_it() {
+        let store = store_with(
+            r#"entity McpServer; action "files/list" appliesTo { principal: User, resource: McpServer,
+                 context: { input: { size?: Long } } };"#,
+            r#"permit (principal, action, resource == McpServer::"files")
+               when { if context.input has size then principal in Team::"eng"
+                      else principal in Team::"ops" };"#,
+        );
+        for (team, with_size, without) in [
+            ("eng", true, false),
+            ("ops", false, true),
+            ("sales", false, false),
+        ] {
+            let ask = |arguments| ask_server(&store, team, ("files", "list"), arguments).decision;
+            assert_eq!(ask(Some(json!({"size": 1}))), with_size, "{team}");
+            assert_eq!(ask(Some(json!({}))), without, "{team}");
+            assert_eq!(ask(None), with_size || without, "{team}");
+        }
+    }
+
     #[test]
     fn a_rule_with_a_default_for_an_omitted_argument_is_kept() {
         let store = store_with(
@@ -2825,6 +2895,14 @@ mod tests {
             format!(
                 r#"forbid (principal, action, resource == McpServer::"files")
                    when {{ action == Action::"files/read" && {secret} }};"#
+            ),
+            format!(
+                r#"forbid (principal, action, resource == McpServer::"files")
+                   when {{ resource != McpTool::"files/seek" && {secret} }};"#
+            ),
+            format!(
+                r#"forbid (principal, action, resource == McpServer::"files")
+                   when {{ resource == McpTool::"files/read" && {secret} }};"#
             ),
         ] {
             let store = store_with(
