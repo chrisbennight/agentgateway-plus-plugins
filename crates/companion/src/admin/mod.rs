@@ -720,6 +720,8 @@ const MAX_BODY_BYTES: usize = store::MAX_FILE_BYTES;
 /// What the admin routes need.
 #[derive(Clone)]
 pub struct AdminState {
+    /// Whether the MCP endpoint accepts only agents.
+    pub mcp_agents_only: bool,
     /// Connections of the admin interface's own, so it never takes those the checks need.
     pub pool: Pool,
     pub verifier: Arc<Verifier>,

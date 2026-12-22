@@ -338,6 +338,13 @@ pub async fn serve(State(state): State<McpState>, request: Request<Body>) -> Res
             return response;
         }
     };
+    if state.admin.mcp_agents_only && !admin.is_agent() {
+        return super::error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "The MCP interface requires the agent role.",
+        );
+    }
     // Tool calls are recorded in a table the migrations add.
     if !state.admin.readiness.is_migrated() {
         return super::starting();

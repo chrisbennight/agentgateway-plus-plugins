@@ -193,6 +193,10 @@ pub async fn start_with_indexes(
     let admin_task = match admin_listener {
         Some(listener) => {
             let state = crate::admin::AdminState {
+                mcp_agents_only: config
+                    .admin
+                    .as_ref()
+                    .is_some_and(|admin| admin.mcp_agents_only),
                 pool: crate::admin::pool(config.database_connection()?)?,
                 verifier: Arc::new(crate::admin::auth::Verifier::new(
                     &config,

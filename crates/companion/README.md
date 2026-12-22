@@ -1415,6 +1415,11 @@ Agents are programs, such as AI agents, that administer the gateway through an M
 companion serves at `/mcp` on the admin port ([`src/admin/mcp.rs`](src/admin/mcp.rs)), with the
 permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/agents.rs)).
 
+By default, people can also use their admin access tokens at `/mcp`. Set
+`mcp_agents_only = true` under `[admin]` to accept only tokens mapped to the `agent` role
+at this endpoint. People then receive HTTP 403 at `/mcp` and keep their existing dashboard
+and HTTP API access. The setting grants no permissions.
+
 **Registering an agent.**
 
 1. At the identity provider, register the agent as a confidential client with the OAuth client

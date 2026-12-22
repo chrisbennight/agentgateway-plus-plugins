@@ -77,7 +77,14 @@ async fn refused(client: &mut McpClient<'_>, tool: &str, arguments: Value, kind:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_get_only_the_tools_their_permission_sets_allow() {
-    let pair = Pair::start().await;
+    let pair = Pair::configure_first(|config| {
+        config
+            .admin
+            .as_mut()
+            .expect("admin settings")
+            .mcp_agents_only = true;
+    })
+    .await;
     let admin = pair.token("ada", &["gateway-admin"]);
     let agent = agent_token(&pair, "agent-7", "budget-bot");
 
@@ -521,7 +528,11 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
         "the agent added no mapping: {mappings}"
     );
 
-    // A person's token reaches every tool through the MCP interface too, recorded as a person's.
+    // The admin used the first instance's HTTP API above, but only agents can use its MCP endpoint.
+    let mut restricted = client(&pair, 0, Some(&admin));
+    assert_eq!(restricted.list_tools().await.status, StatusCode::FORBIDDEN);
+
+    // By default a person's token reaches every tool, recorded as a person's.
     let mut person = client(&pair, 1, Some(&admin));
     assert_eq!(
         tool_names(&person.list_tools().await).len(),
