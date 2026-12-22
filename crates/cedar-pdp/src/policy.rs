@@ -2977,6 +2977,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_on_an_argument_that_names_the_tool_as_the_resource_says_how_to_write_it() {
+        let schema = two_types_of_path("McpTool");
+        let rule = |scope: &str, condition: &str| {
+            format!("forbid (principal, {scope}) when {{ {condition} }};")
+        };
+        let hint = r#"write `action == Action::"files/read"` instead"#;
+        let by_resource = r#"action, resource == McpTool::"files/read""#;
+        let secret = r#"context.input.path like "*secret*""#;
+        let error = try_store(&schema, &rule(by_resource, secret)).expect_err("every tool");
+        assert!(error.0.contains(hint), "{error}");
+        store_with(
+            &schema,
+            &rule(r#"action == Action::"files/read", resource"#, secret),
+        );
+        // No advice that would not help: a wrong argument, a wrong type, and a tool nobody declared.
+        for (scope, condition) in [
+            (by_resource, r#"context.input.pth like "*secret*""#),
+            (by_resource, "context.input.path > 3"),
+            (r#"action, resource == McpTool::"files/new""#, secret),
+        ] {
+            let error = try_store(&schema, &rule(scope, condition)).expect_err(condition);
+            assert!(!error.0.contains("write `action"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_policy_that_reads_an_argument_as_a_type_no_tool_declares_is_refused() {
         let error = try_store(
             &two_types_of_path("McpTool")

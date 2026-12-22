@@ -237,7 +237,8 @@ fn decided(expression: &Value, tools: &str) -> Option<bool> {
 }
 
 /// What to write instead of `policy`, which fails as written, if it is a rule on a server with
-/// `resource in` and the reason is that a tool it covers does not declare an argument it reads.
+/// `resource in` and the reason is that a tool it covers does not declare an argument it reads, or a
+/// rule on a tool that only has to name its action.
 /// `calls` is the same policy as it is asked about calls, and `as_written` the schema without the
 /// vocabulary for tools.
 pub fn advice(
@@ -248,6 +249,18 @@ pub fn advice(
 ) -> Option<String> {
     let mut json = policy.to_json().ok()?;
     let scope = &json["resource"];
+    if scope["op"] == "==" && scope["entity"]["type"] == MCP_TOOL && json["action"]["op"] == "All" {
+        // Without an action, Cedar checks the rule against every tool.
+        let action = json!({"type": "Action", "id": scope["entity"]["id"]});
+        let instead = format!("write `action == Action::{}` instead", action["id"]);
+        json["action"] = json!({"op": "==", "entity": action});
+        json["resource"] = json!({"op": "All"});
+        let named = Policy::from_json(None, json).ok()?;
+        return fits(as_written.clone(), &named).then_some(format!(
+            "{instead} of naming the tool as the resource, because the rule reads an argument that \
+             only the action declares"
+        ));
+    }
     let server = match scope["op"].as_str() {
         Some("in") => &scope["entity"],
         Some("is") => &scope["in"]["entity"],
