@@ -91,7 +91,7 @@ const API_KEY_WITH_EMPTY_TEAM: &str = "agw-plus-model-groups-key-with-empty-team
 /// The body the gateway check refuses a request without a verified identity with.
 const SIGN_IN_BODY: &str = "sign in with an access token or an API key";
 
-/// The check timeout this deployment uses.
+/// The check timeout these tests set.
 const CHECK_TIMEOUT: &str = "300ms";
 
 const MODEL_A: &str = "model-a";
@@ -1494,7 +1494,7 @@ async fn a_refused_server_check_keeps_the_request_from_that_server() {
 }
 
 /// The gateway check is the identity gate, so when the service behind it is slow or unreachable
-/// the request must be refused (403) with the deployment's 300 ms timeout and the default failure
+/// the request must be refused (403) with this test's 300 ms timeout and the default failure
 /// mode, whether or not the caller signed in, and nothing after it runs: no server check, no
 /// server, no companion route.
 #[tokio::test(flavor = "multi_thread")]

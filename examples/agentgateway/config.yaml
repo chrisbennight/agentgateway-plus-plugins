@@ -237,9 +237,12 @@ gateways:
         # slower than the timeout. This is agentgateway's default, written out because sign-in
         # depends on it: never set a failure mode that allows requests.
         failureMode: deny
+        # The check waits for the audit log's write to the database, so the time allowed must
+        # outlast a brief slowdown there: a caller refused for lack of time gets the same 403 as
+        # one refused by a policy.
         policies: &check-timeout
           http:
-            requestTimeout: 600ms
+            requestTimeout: 2s
         protocol: &gateway-protocol
           grpc:
             context: {check: gateway}
@@ -382,7 +385,7 @@ routes:
               failureMode: deny
               policies: &server-timeout
                 http:
-                  requestTimeout: 300ms
+                  requestTimeout: 2s
               protocol:
                 grpc:
                   context: {server: general-primary}

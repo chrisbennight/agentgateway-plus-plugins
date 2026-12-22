@@ -153,7 +153,7 @@ fn check_policy_with_entry(host: &str, context: Value, entry: &str) -> Value {
                 KEY_ENTRY: "{'apiKey': apiKey}",
             },
         }},
-        "policies": {"http": {"requestTimeout": "300ms"}},
+        "policies": {"http": {"requestTimeout": "2s"}},
     })
 }
 

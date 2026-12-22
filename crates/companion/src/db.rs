@@ -9,7 +9,7 @@ use tokio_postgres::error::SqlState;
 use crate::Error;
 
 /// How long a check may wait for a free connection before it fails (and is refused). The
-/// gateway refuses a check after 600 ms anyway; failing sooner frees the task.
+/// gateway refuses a check after 2 seconds anyway; failing sooner frees the task.
 const WAIT_FOR_CONNECTION: Duration = Duration::from_millis(250);
 
 /// How long opening a new connection may take.
