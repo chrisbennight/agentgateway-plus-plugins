@@ -241,8 +241,17 @@ impl Browser {
     }
 
     pub(crate) async fn screen(&self, name: &str, route: &str, heading: &str) {
-        self.script("location.hash='/'+arguments[0]", json!([route]))
-            .await;
+        // Setting the address starts loading only once the page hears of it. Until then the page
+        // shown before is still there, perhaps with the same heading.
+        self.post(
+            "/execute/async",
+            json!({"script":
+                "const [route,done]=arguments; const before=location.hash; location.hash='/'+route; \
+                 if (location.hash===before) done(); \
+                 else addEventListener('hashchange',()=>done(),{once:true});",
+                "args":[route]}),
+        )
+        .await;
         self.heading(heading).await;
         self.capture(name).await;
     }

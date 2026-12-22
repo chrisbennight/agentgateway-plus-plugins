@@ -161,6 +161,8 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//button[text()='Cancel']").await;
     page.click(button).await;
     page.notice(changed).await;
+    // The notice appears while the page is still loading again, without its buttons.
+    page.heading("Tool reviews").await;
     page.click(button).await;
     page.dialog("tickets: 3 tools").await;
     page.save("3 definitions approved.").await;
