@@ -171,6 +171,8 @@ routes:
           claims: jwt
           apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
+          # Tells the companion about `prefixMode: always` below. Set both or neither.
+          namesPrefixed: 'true'
         policies:
           # How long the gateway waits for the check of one call before it refuses the call. It covers
           # sending the arguments to the companion, the policy's answer and the audit record, not the
@@ -199,6 +201,9 @@ routes:
       http: {requestTimeout: 8s}
     mcp: &servers
       statefulMode: stateless
+      # Puts the server's name before every tool name, as in `tickets_read`, also when there is one
+      # server. So no tool is renamed when you add a second one.
+      prefixMode: always
       # When a server fails, leave out its tools and keep serving the others. This allows
       # nothing past the access check, which has its own `failureMode` above.
       failureMode: failOpen
@@ -304,11 +309,11 @@ routes:
   - policies: *list-limit
     mcp: &key-servers
       statefulMode: stateless
+      prefixMode: always
       failureMode: failOpen
       # The servers that keys can use: mark an entry above with `&name` and list it here as
       # `*name`. Any server with a stored credential, or none, can be here. Only servers with token
       # exchange, such as docs, cannot: that needs a user's token.
-      # With one server in the list, its tools have no prefix: `read`, not `tickets_read`.
       targets:
       - *tickets
 - name: tool-calls-api-key

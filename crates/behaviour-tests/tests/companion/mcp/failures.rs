@@ -708,7 +708,8 @@ async fn callers_with_a_key_are_told_about_a_failed_server_too() {
         bot
     };
     with_key(&key, STATELESS_VERSION).list_tools().await;
-    let read = async |mut bot: McpClient<'_>| bot.call_tool("read", json!({"id": "T-1"})).await;
+    let read =
+        async |mut bot: McpClient<'_>| bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     slice
         .tickets
         .fail(Some(Failure::Refuses(StatusCode::UNAUTHORIZED)));

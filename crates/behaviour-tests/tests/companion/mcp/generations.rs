@@ -315,14 +315,17 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     };
     let mut dave = at_second(&token);
     let mut main = client(&slice, Some(&token), OLDER_VERSIONS[0]);
-    assert_eq!(dave.list_tools().await.tool_names(), ["close", "read"]);
-    assert_eq!(main.list_tools().await.tool_names(), ["search"]);
-    let read = dave.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    assert_eq!(main.list_tools().await.tool_names(), ["docs_search"]);
+    let read = dave.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     // Alice may not use this server, here as on the main address.
     let mut alice = at_second(&slice.token("alice", "ml-platform"));
     assert!(alice.list_tools().await.tool_names().is_empty());
-    let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
+    let refused = alice.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(refused.refusal_code(), "unknown_tool");
     assert_eq!(slice.tickets.tool_calls().len(), 1);
     // An API key works here too, and a wrong one is refused by the gateway.
@@ -332,8 +335,11 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
         bot
     };
     let mut bot = with_key(&key);
-    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
-    let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(
+        bot.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     let wrong = with_key(&random_hex()).list_tools().await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
@@ -342,7 +348,7 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
         .tickets
         .fail(Some(Failure::Refuses(StatusCode::INTERNAL_SERVER_ERROR)));
     for caller in [&mut dave, &mut bot] {
-        let failed = caller.call_tool("read", json!({"id": "T-1"})).await;
+        let failed = caller.call_tool("tickets_read", json!({"id": "T-1"})).await;
         assert_names("tickets", &failed, STATELESS_VERSION, "second path");
     }
 }
@@ -448,11 +454,14 @@ async fn api_keys_work_for_clients_of_both_generations() {
         };
         let mut bot = with_key(&key, None);
         connect(&mut bot, version).await.result();
-        assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+        assert_eq!(
+            bot.list_tools().await.tool_names(),
+            ["tickets_close", "tickets_read"]
+        );
         for mut bot in [bot, with_key(&key, Some(&token))] {
-            let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+            let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
             assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-            assert_progress_arrives(&slice, &mut bot, "read", version).await;
+            assert_progress_arrives(&slice, &mut bot, "tickets_read", version).await;
         }
         let records = slice.audit().await;
         let last = records.last().expect("a record of the call");
@@ -463,7 +472,7 @@ async fn api_keys_work_for_clients_of_both_generations() {
         let mut wrong = with_key(&random_hex(), Some(&token));
         for answer in [
             wrong.list_tools().await,
-            wrong.call_tool("read", json!({"id": "T-1"})).await,
+            wrong.call_tool("tickets_read", json!({"id": "T-1"})).await,
         ] {
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
         }

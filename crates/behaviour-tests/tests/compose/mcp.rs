@@ -254,10 +254,10 @@ async fn human_and_service_grants_reach_the_same_tool() {
     let gateway = checked_gateway(provider.issuer(), &jwks, &check, &server).await;
     for token in &tokens {
         let mut client = McpClient::stateless(&gateway, Some(token));
-        assert_eq!(client.list_tools().await.tool_names(), ["read"]);
+        assert_eq!(client.list_tools().await.tool_names(), ["tickets_read"]);
         assert_eq!(
             client
-                .call_tool("read", json!({"id":"T-1"}))
+                .call_tool("tickets_read", json!({"id":"T-1"}))
                 .await
                 .tool_text(),
             tickets.result_text("read")
@@ -306,8 +306,12 @@ async fn use_tools(gateway: &Gateway, token: &str, expected: &str, running: &Ato
     let mut rounds = 0;
     while running.load(Ordering::Relaxed) {
         let list = client.list_tools().await;
-        assert_eq!(list.tool_names(), ["read"], "round {rounds}: {list:?}");
-        let call = client.call_tool("read", json!({"id": "T-1"})).await;
+        assert_eq!(
+            list.tool_names(),
+            ["tickets_read"],
+            "round {rounds}: {list:?}"
+        );
+        let call = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
         assert_eq!(call.tool_text(), expected, "round {rounds}: {call:?}");
         rounds += 1;
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -400,7 +404,7 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
     let mut client = McpClient::stateless(&gateway, Some(&token));
     let list = client.list_tools().await;
     assert!(list.error()["message"].is_string(), "{list:?}");
-    let call = client.call_tool("read", json!({"id": "T-1"})).await;
+    let call = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert!(call.error()["message"].is_string(), "{call:?}");
     assert_eq!(
         tickets.tool_calls().len(),
