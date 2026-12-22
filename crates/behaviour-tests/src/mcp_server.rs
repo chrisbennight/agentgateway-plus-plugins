@@ -1,23 +1,28 @@
 //! A fake MCP server that speaks the Streamable HTTP transport.
 //!
 //! It serves a list of tools at [`MCP_PATH`]. The stateless server uses `server/discover`.
-//! The legacy server requires a session ID from `initialize`. The default historical fixture
+//! The legacy server requires a session ID from `initialize`. The dual server speaks whichever of
+//! the two a request uses, as servers built with the current official libraries do. The default historical fixture
 //! answers `initialize` with a new session ID but does not require it. The server accepts
 //! notifications with 202, lists its tools, and answers each tool call with a text naming the
 //! server and the tool, so a test can tell which server ran it. Answers are plain JSON
-//! (`application/json`), which the transport allows in place of an event stream. It records
+//! (`application/json`), which the transport allows in place of an event stream, except that a
+//! call asking for progress gets a stream (see [`McpServer::finish_call`]). It records
 //! every request, including session deletions, so a test can check which headers, credentials,
 //! and session ids reached it.
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::recording::{RecordedRequest, Recorder};
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
@@ -36,6 +41,8 @@ pub enum Transport {
     Stateless,
     /// Refuses discovery and requires an initialized session for subsequent requests.
     Legacy,
+    /// Stateless for a request that names [`STATELESS_VERSION`], legacy for any other.
+    Dual,
 }
 
 #[derive(Clone)]
@@ -45,6 +52,7 @@ struct ServerState {
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
+    finish: Arc<Notify>,
 }
 
 /// A running fake MCP server. It stops when dropped.
@@ -53,6 +61,7 @@ pub struct McpServer {
     name: String,
     tools: Arc<Mutex<Vec<Value>>>,
     requests: Recorder<RecordedRequest>,
+    finish: Arc<Notify>,
     _task: AbortOnDrop,
 }
 
@@ -81,7 +90,9 @@ impl McpServer {
             requests: Recorder::default(),
             sessions: Arc::default(),
             transport,
+            finish: Arc::default(),
         };
+        let finish = state.finish.clone();
         let requests = state.requests.clone();
         let tools = state.tools.clone();
         let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
@@ -95,12 +106,19 @@ impl McpServer {
             name: name.to_owned(),
             tools,
             requests,
+            finish,
             _task: AbortOnDrop(task),
         })
     }
 
     pub fn set_tools(&self, tools: Vec<Value>) {
         *self.tools.lock().unwrap_or_else(PoisonError::into_inner) = tools;
+    }
+
+    /// Lets one call that asked for progress finish. Until then the server has sent one progress
+    /// notification and keeps the stream open.
+    pub fn finish_call(&self) {
+        self.finish.notify_one();
     }
 
     /// The server's name, which appears in every tool result.
@@ -188,14 +206,19 @@ async fn serve(
         // A response to a request the server never sent.
         return StatusCode::ACCEPTED.into_response();
     };
-    match state.transport {
-        Transport::Historical => {}
+    let names_stateless = headers
+        .get("mcp-protocol-version")
+        .is_some_and(|version| version == STATELESS_VERSION);
+    let transport = match state.transport {
+        Transport::Dual if names_stateless => Transport::Stateless,
+        Transport::Dual => Transport::Legacy,
+        other => other,
+    };
+    match transport {
+        Transport::Historical | Transport::Dual => {}
         Transport::Stateless => {
             if headers.contains_key(SESSION_HEADER)
-                || headers
-                    .get("mcp-protocol-version")
-                    .and_then(|h| h.to_str().ok())
-                    != Some(STATELESS_VERSION)
+                || !names_stateless
                 || message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
                     != STATELESS_VERSION
                 || rpc_method == "initialize"
@@ -264,7 +287,7 @@ async fn serve(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            if state.transport == Transport::Stateless {
+            if transport == Transport::Stateless {
                 rpc_result(
                     id,
                     json!({"resultType":"complete", "tools": tools, "ttlMs":0, "cacheScope":"private"}),
@@ -284,10 +307,15 @@ async fn serve(
             {
                 let text = result_text(&state.name, tool);
                 let mut result = json!({"content": [{"type": "text", "text": text}]});
-                if state.transport == Transport::Stateless {
+                if transport == Transport::Stateless {
                     result["resultType"] = json!("complete");
                 }
-                rpc_result(id, result)
+                let token = message["params"]["_meta"]["progressToken"].clone();
+                if token.is_null() {
+                    rpc_result(id, result)
+                } else {
+                    streamed_result(&token, &id, &result, state.finish)
+                }
             } else {
                 rpc_error(id, -32602, &format!("unknown tool {tool}"))
             }
@@ -298,6 +326,26 @@ async fn serve(
 
 fn rpc_result(id: Value, result: Value) -> Response {
     axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+/// A progress notification at once, and the result when `finish` is notified.
+fn streamed_result(token: &Value, id: &Value, result: &Value, finish: Arc<Notify>) -> Response {
+    let event = |message: Value| Ok::<_, Infallible>(format!("data: {message}\n\n"));
+    let progress = event(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"progressToken": token, "progress": 1},
+    }));
+    let result = event(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    let stream = stream::iter([progress]).chain(stream::once(async move {
+        finish.notified().await;
+        result
+    }));
+    (
+        [("content-type", "text/event-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Response {

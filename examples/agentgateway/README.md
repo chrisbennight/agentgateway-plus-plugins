@@ -157,16 +157,95 @@ For MCP sign-in, fetch public signing keys over HTTPS without credentials in the
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, the two routes with their exact paths, the [stateless transport rule](mcp-transport.cel), and the companion as the only remote processor. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, the routes with their exact paths, the [transport rule](mcp-transport.cel), and the companion as the only remote processor. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
 
-The MCP routes keep these settings, which the companion's checks depend on:
+All MCP routes keep these settings, which the companion's checks depend on. `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
-- No `mcpAuthorization`, and no route policies other than sign-in (`mcpAuthentication`, or a strict `apiKey` on the route for keys), the transport rule, `mcpGuardrails`, and, on the route for keys, the removal of the `authorization` header, so a token sent beside a key never reaches a server.
-- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, sends `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
+- No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
+- The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
+- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, sends `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
 - `mcpAuthentication.audiences` holds the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`, and any other audience you list in `mcp_audiences` for the issuer. If you set `resourceMetadata.authorizationServers`, name only the issuer.
-- The backend uses `statefulMode: stateless`, and each target has exactly one `backendAuth`: a token exchange or a stored key read from a file.
+- The backend uses `statefulMode: stateless`. Its `failureMode: failOpen` keeps the other servers available when one fails, and is separate from the processor's `failureMode`, which must refuse. Each target has exactly one `backendAuth`: a token exchange or a stored key read from a file.
+- No expression on `tool-calls` or `tool-calls-api-key` reads `response.body`. agentgateway would hold each answer until the tool finished, and callers would lose its progress messages.
 
-Clients must use protocol `2026-07-28` without sessions. The example advertises that version in the protected resource metadata. Omit `config.session.key` or set it to `disabled` on the dedicated listener. The pinned gateway does not initialize older upstream servers that require sessions on this route. Use Streamable HTTP servers that accept stateless discovery and calls. The `cedar_decides_every_mcp_tool_call_through_the_companion` integration test runs the example against a local test issuer and two local servers. It verifies exchange and stored-key delivery, Cedar decisions, refusal when the companion stops, and matching admin history.
+Omit `config.session.key` or set it to `disabled` on the dedicated listener.
+
+### Which clients and servers work
+
+Point clients at the one address, `/mcp`. A client chooses the protocol version by itself, so nobody needs to set one.
+
+| Your MCP servers | Client that uses 2026-07-28 and can fall back | Client that uses 2025-11-25, 2025-06-18 or 2025-03-26 |
+| --- | --- | --- |
+| All support 2026-07-28 and an older version | Works, on 2026-07-28 | Works |
+| All support only older versions | Works, after falling back to 2025-11-25 | Works |
+| Some support both, some only older versions | Works, after falling back to 2025-11-25 | Works |
+| All support only 2026-07-28 | Works, on 2026-07-28 | Does not work: they have no version in common |
+| Some support both, some only 2026-07-28 | Works, on 2026-07-28 | Sees only the servers with older versions |
+| Some support only 2026-07-28, some only older versions | Sees only the servers with older versions | Sees only the servers with older versions |
+
+A server that treats an empty `_meta` object as a sign of 2026-07-28, as the protocol's own reference server does, refuses older clients, because agentgateway adds one to every request. Servers built with the official Python and TypeScript libraries do not.
+
+Where a client sees only some servers, nothing tells it that others are missing. To serve everyone, give [the servers that support only 2026-07-28 a path of their own](#servers-that-support-only-2026-07-28). agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28".
+
+Servers built with the current official Python and TypeScript libraries support both. Servers that hand out session IDs work: agentgateway opens a session with the server for each request and never passes the ID to the client. A server that keeps something in a session between requests, such as a login or an open document, does not keep it here. The older HTTP+SSE transport is not supported.
+
+What else to expect:
+
+- **One request at a time.** A JSON array of requests, which 2025-03-26 allowed and later versions removed, is refused with 400.
+- **No sessions.** The gateway hands out no session ID. A request that carries one gets 404, which tells the client to start again. `GET` and `DELETE` on `/mcp` get 405.
+- **Tools only.** Lists of prompts and resources are empty. Any other method gets the JSON-RPC error -32601, "Method not found", and reaches no server.
+- **Notifications are accepted and not passed on,** so cancelling a call stops the client from waiting but does not stop the tool.
+- **Questions from a tool.** A tool can ask the person for more input during a call on 2026-07-28 only. On older versions the server is told that the client cannot answer, and the call ends with the server's error.
+- **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the credential that server always gets, before it asks the companion. With token exchange, that credential is issued for the caller. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
+- **A server that is down is left out.** Its tools are missing from the list and the others keep working. If the companion cannot answer, lists and calls are refused.
+
+### Servers that support only 2026-07-28
+
+When you also run servers that support only older versions, add this at the end of `mcp.yaml`, with your own server under `targets`. Clients reach these servers at `https://mcp.example.test/mcp/current`.
+
+```yaml
+- name: current-tools
+  matches:
+  - path: {exact: /mcp/current}
+  - path: {exact: /.well-known/oauth-protected-resource/mcp/current}
+  policies:
+    mcpAuthentication: *sign-in
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+  backends: &current-servers
+  - mcp:
+      statefulMode: stateless
+      failureMode: failOpen
+      targets:
+      - name: notes
+        mcp: {host: https://notes.example.test/mcp}
+        policies:
+          backendTLS: {root: /etc/agentgateway/notes.crt}
+          backendAuth: {key: {file: /etc/agentgateway/notes.key}}
+```
+
+API keys do not work on this path until you add a route for them too:
+
+```yaml
+- name: current-tools-api-key
+  matches:
+  - path: {exact: /mcp/current}
+    headers: [{name: x-api-key, value: {regex: ".*"}}]
+  policies:
+    apiKey: *keys
+    requestHeaderModifier: *no-token
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+  backends: *current-servers
+```
+
+It offers keys the same servers. If one of them uses token exchange, give this route a list without it.
+
+As with any new server, declare its tools in the [Cedar schema and policies](../cedar/README.md). The companion's configuration does not change. The route uses the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
+
+`companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, Cedar decisions, a stopped server, a stopped companion and the admin history.
 
 ### Credentials for MCP
 

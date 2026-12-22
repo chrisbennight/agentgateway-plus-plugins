@@ -88,56 +88,62 @@ fn search(description: &str, query: Value) -> Value {
 
 /// With the shipped settings a policy is enough: a tool works before anyone has listed or reviewed
 /// it, and goes on working when the server's next release changes its text and its schema. Every
-/// definition is there to review, and a rejection stops the tool until an admin approves it.
+/// definition is there to review, and a rejection stops the tool until an admin approves it. All of
+/// this holds for clients of the current and of an older protocol version.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_or_changed_tool_works_at_once_by_default_and_a_rejected_one_does_not() {
-    let slice = Slice::start(Transport::Stateless).await;
-    let token = slice.token("dave", "support");
-    let mut dave = McpClient::stateless(&slice.gateway, Some(&token));
-    let query = json!({"query": "x"});
-    let works = async |dave: &mut McpClient<'_>| {
-        let answer = dave.call_tool("docs_search", query.clone()).await;
-        assert_eq!(answer.tool_text(), slice.docs.result_text("search"));
-    };
-    let refused = async |dave: &mut McpClient<'_>| {
-        let calls = slice.docs.tool_calls().len();
-        let answer = dave.call_tool("docs_search", query.clone()).await;
-        assert_eq!(answer.content_text(), REFUSED);
-        assert_eq!(slice.docs.tool_calls().len(), calls);
-        assert!(listed(&dave.list_tools().await, "docs_search").is_none());
-    };
-    works(&mut dave).await;
-    assert_eq!(
-        dave.list_tools().await.tool_names(),
-        ["docs_search", "tickets_close", "tickets_read"]
-    );
-    assert_eq!(
-        reviews(&slice, "docs", ReviewState::Pending).await["items"][0]["tool"],
-        "search"
-    );
-    // Review never permits anything: the policy still refuses the tool it does not name.
-    let deleted = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
-    assert_eq!(deleted.content_text(), REFUSED);
+    for older in [None, Some("2025-11-25")] {
+        let slice = Slice::start(Transport::Dual).await;
+        let token = slice.token("dave", "support");
+        let mut dave = match older {
+            None => McpClient::stateless(&slice.gateway, Some(&token)),
+            Some(version) => McpClient::older(&slice.gateway, Some(&token), version),
+        };
+        let query = json!({"query": "x"});
+        let works = async |dave: &mut McpClient<'_>| {
+            let answer = dave.call_tool("docs_search", query.clone()).await;
+            assert_eq!(answer.tool_text(), slice.docs.result_text("search"));
+        };
+        let refused = async |dave: &mut McpClient<'_>| {
+            let calls = slice.docs.tool_calls().len();
+            let answer = dave.call_tool("docs_search", query.clone()).await;
+            assert_eq!(answer.content_text(), REFUSED);
+            assert_eq!(slice.docs.tool_calls().len(), calls);
+            assert!(listed(&dave.list_tools().await, "docs_search").is_none());
+        };
+        works(&mut dave).await;
+        assert_eq!(
+            dave.list_tools().await.tool_names(),
+            ["docs_search", "tickets_close", "tickets_read"]
+        );
+        assert_eq!(
+            reviews(&slice, "docs", ReviewState::Pending).await["items"][0]["tool"],
+            "search"
+        );
+        // Review never permits anything: the policy still refuses the tool it does not name.
+        let deleted = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
+        assert_eq!(deleted.content_text(), REFUSED);
 
-    let release = search("Changed", json!({"type": ["string", "null"]}));
-    slice.docs.set_tools(vec![release.clone()]);
-    let seen = listed(&dave.list_tools().await, "docs_search").expect("listed");
-    assert_eq!(seen["description"], "Changed");
-    works(&mut dave).await;
+        let release = search("Changed", json!({"type": ["string", "null"]}));
+        slice.docs.set_tools(vec![release.clone()]);
+        let seen = listed(&dave.list_tools().await, "docs_search").expect("listed");
+        assert_eq!(seen["description"], "Changed");
+        works(&mut dave).await;
 
-    decide(&slice, "docs", false).await;
-    refused(&mut dave).await;
-    slice
-        .docs
-        .set_tools(vec![search("Changed again", json!({"type": "string"}))]);
-    refused(&mut dave).await;
-    set_mode(&slice, Some("docs"), ReviewMode::Off).await;
-    works(&mut dave).await;
-    set_mode(&slice, Some("docs"), ReviewMode::Record).await;
-    refused(&mut dave).await;
-    decide(&slice, "docs", true).await;
-    works(&mut dave).await;
-    assert!(listed(&dave.list_tools().await, "docs_search").is_some());
+        decide(&slice, "docs", false).await;
+        refused(&mut dave).await;
+        slice
+            .docs
+            .set_tools(vec![search("Changed again", json!({"type": "string"}))]);
+        refused(&mut dave).await;
+        set_mode(&slice, Some("docs"), ReviewMode::Off).await;
+        works(&mut dave).await;
+        set_mode(&slice, Some("docs"), ReviewMode::Record).await;
+        refused(&mut dave).await;
+        decide(&slice, "docs", true).await;
+        works(&mut dave).await;
+        assert!(listed(&dave.list_tools().await, "docs_search").is_some());
+    }
 }
 
 /// Where approval is required, one action approves a server's tools. After that a release that
