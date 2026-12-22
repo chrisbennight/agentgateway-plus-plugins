@@ -1198,7 +1198,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /spending/requests` | `read_spending` | The charged requests behind a figure (use `missing=route,user` for a group with neither route nor user), newest first, within the detail window, each with its priced items and unpriced usage; the same filters with `from` and `to`, paged with `before` and `limit`. |
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
-| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
+| `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests (for a refused tool call, only that it was not allowed; administrators see why in the audit log), and spending this period against their personal, team and organization budgets. |
 | `GET /my/models` | `read_own_usage` | The signed-in person's policy-filtered model list and current prices. |
 | `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |

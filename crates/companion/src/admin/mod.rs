@@ -1806,7 +1806,7 @@ async fn requests(
     let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    answer_requests(&state, &caller, teams.as_deref(), before, limit).await
+    answer_requests(&state, &caller, teams.as_deref(), before, limit, false).await
 }
 
 async fn answer_requests(
@@ -1815,15 +1815,31 @@ async fn answer_requests(
     teams: Option<&[String]>,
     before: i64,
     limit: i64,
+    own: bool,
 ) -> Response {
     match store::requests_of_caller(&state.pool, caller, teams, before, limit).await {
-        Ok(items) => {
+        Ok(mut items) => {
+            if own {
+                items.iter_mut().for_each(without_why_a_tool_was_refused);
+            }
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))
                 .flatten();
             ok(json!({"items": items, "next_before": next}))
         }
         Err(error) => failed(error),
+    }
+}
+
+/// Leaves the caller with what they were told when a tool call was refused. The recorded reason can
+/// say that a tool they may not use exists, and which arguments it takes.
+fn without_why_a_tool_was_refused(request: &mut Value) {
+    let last = &mut request["last_decision"];
+    if last["point"] == crate::mcp::MCP_POINT
+        && last["allowed"] == false
+        && last["tool"].is_string()
+    {
+        last["reason"] = json!(crate::mcp::REFUSED);
     }
 }
 
@@ -1837,7 +1853,7 @@ async fn my_requests(
     let parameters = answer!(query(raw, &["before", "limit"]));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    answer_requests(&state, &Caller::User(admin.id), None, before, limit).await
+    answer_requests(&state, &Caller::User(admin.id), None, before, limit, true).await
 }
 
 async fn my_models(
@@ -2167,6 +2183,26 @@ mod tests {
 
     /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
     /// the service grants, so schema-checking clients can grant every one.
+    #[test]
+    fn callers_do_not_see_why_a_tool_call_was_refused() {
+        let seen = |point: &str, allowed: bool, tool: Value| {
+            let reason = "the policy does not allow the call: argument \"id\" is missing";
+            let mut request = json!({"last_decision": {
+                "point": point, "allowed": allowed, "tool": tool, "reason": reason,
+            }});
+            without_why_a_tool_was_refused(&mut request);
+            request["last_decision"]["reason"] != reason
+        };
+        assert!(seen("mcp", false, json!("close")));
+        assert!(!seen("mcp", true, json!("close")));
+        assert!(!seen("mcp", false, Value::Null));
+        assert!(!seen("gateway", false, Value::Null));
+        // A request without a decision stays as it is.
+        let mut request = json!({"last_decision": null});
+        without_why_a_tool_was_refused(&mut request);
+        assert_eq!(request, json!({"last_decision": null}));
+    }
+
     #[test]
     fn the_openapi_document_offers_every_agent_permission_set() {
         let document: Value = serde_json::from_str(OPENAPI).expect("the document is JSON");
