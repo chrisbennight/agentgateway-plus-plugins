@@ -181,8 +181,26 @@
       <p>Nothing is approved if any of them changes first.</p>`,
       'Approve all',async ()=>{
         const answer = await api('/tool-reviews/approve-pending',{method:'POST',body:{server,pending_set:shown}});
-        return count(answer.approved)+' definitions approved.';
+        const approved = count(answer.approved)+' definitions approved.';
+        // They are approved either way, so failing to look is no reason to report an error.
+        const held = await stillHeld(server,tools).catch(() => 0);
+        if (!held) return approved;
+        location.hash = '#/reviews?'+new URLSearchParams({server,state:'approved'});
+        return approved+' The approval does not release '+count(held)+' of them. Compare them here to see why.';
       });
+  }
+  // How many of `tools`, newest first as they were listed, stay held back although approved.
+  async function stillHeld(server,tools) {
+    const ids = new Set(tools.map(r=>r.id));
+    const oldest = tools[tools.length-1].id;
+    let held = 0;
+    let before = tools[0].id+1;
+    do {
+      const page = await api('/tool-reviews?'+new URLSearchParams({server,state:'approved',limit:500,before}));
+      held += page.items.filter(r=>ids.has(r.id)&&unrecorded(r)).length;
+      before = page.next_before;
+    } while (before>oldest);
+    return held;
   }
 
   register({path:'reviews',title:'Tool reviews',icon:'wrench',group:'Operations',roles,

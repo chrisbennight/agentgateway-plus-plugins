@@ -201,6 +201,23 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.save("Approved, but the tool stays held back. This page says why.")
         .await;
     page.contains("no approval releases the tool yet").await;
+    // Approving everything says it too, and leads to the tools concerned.
+    stack.sql(
+        r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition,change_not_recorded)
+           VALUES ('tickets','repeated','print','{}',true)"#,
+    );
+    page.screen("some-stay-held-back", "reviews", "Tool reviews")
+        .await;
+    page.click(button).await;
+    page.dialog("tickets: 2 tools").await;
+    page.save(
+        "2 definitions approved. The approval does not release 1 of them. Compare them here to see \
+         why.",
+    )
+    .await;
+    page.contains("Approved definitions").await;
+    page.contains("Held back, another behaviour was listed")
+        .await;
     page.screen("modes-again", "reviews", "Tool reviews").await;
     // A server has a mode of its own before it has listed any tool.
     page.click("//main//button[text()='Set a server’s mode']")

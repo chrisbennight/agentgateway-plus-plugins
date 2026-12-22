@@ -604,7 +604,7 @@ A mode chosen in the dashboard, the admin API or the MCP interface comes before 
 
 **Rejecting.** A rejection belongs to the tool, not to one version of it. The tool stays unusable when its server changes the definition, until an admin approves it. The dashboard and `rejected` list these tools, and either decision can be reversed. If a server returns to the last approved definition, no new approval is needed unless the tool was rejected since.
 
-**Approving together.** One action approves everything pending for a server. It names the set of pending definitions that was shown and is refused with 409 if any was added, changed or decided since.
+**Approving together.** One action approves everything pending for a server. It names the set of pending definitions that was shown and is refused with 409 if any was added, changed or decided since. An approval does not release a tool that its server lists with two behaviours, as described under Limits below. The dashboard says so after the approval, and the list of approved tools shows it as `withheld`.
 
 Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), the [MCP interface](#agents-and-the-mcp-interface) or the [review command](../../examples/clients/mcp-review.py), which needs Python 3. Pass it the admin service's origin with `--url`: HTTPS for remote access, or plain HTTP on loopback. Pipe an admin API access token to standard input for each command.
 
