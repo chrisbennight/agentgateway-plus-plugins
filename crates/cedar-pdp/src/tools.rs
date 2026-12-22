@@ -12,7 +12,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cedar_policy::{
-    Context, EvaluationError, Policy, PolicySet, RestrictedExpression, Schema, ValidationError,
+    Context, EvalResult, EvaluationError, Policy, PolicySet, RestrictedExpression, Schema,
+    ValidationError,
 };
 use miette::Diagnostic;
 use serde_json::{Map, Number, Value, json};
@@ -297,14 +298,13 @@ impl WrongArgument {
     }
 }
 
-/// The argument that made a policy fail with `error`, a wrong type or a missing attribute. `None`
-/// if the part of the policy that Cedar points at reads more than one argument, or if what it wants
-/// cannot be said simply: then nobody should be told to correct anything.
-pub fn wrong_argument(error: &EvaluationError) -> Option<WrongArgument> {
+/// The argument in `context` that made a policy fail with `error`, a wrong type or a missing
+/// attribute. `None` if the part of the policy that Cedar points at reads more than one argument, or
+/// if what it wants cannot be said simply: then nobody should be told to correct anything.
+pub fn wrong_argument(error: &EvaluationError, context: Option<&Context>) -> Option<WrongArgument> {
     let expected = match error {
         EvaluationError::RecordAttrDoesNotExist(_) => None,
-        // Cedar gives the types only as text. An attribute read of something that is no record
-        // names several types and is left out, because the argument is then the one before it.
+        // Cedar gives the types only as text.
         _ => Some(
             match error
                 .to_string()
@@ -317,6 +317,7 @@ pub fn wrong_argument(error: &EvaluationError) -> Option<WrongArgument> {
                 "bool" => "true or false",
                 "set" => "a list",
                 "record" => "an object",
+                types if types.starts_with("one of [record, ") => "an object",
                 _ => return None,
             },
         ),
@@ -329,23 +330,44 @@ pub fn wrong_argument(error: &EvaluationError) -> Option<WrongArgument> {
     let policy = Policy::parse(None, policy).ok()?.to_json().ok()?;
     let mut paths = BTreeSet::new();
     argument_paths(&policy["conditions"], &mut paths);
-    let name = paths.pop_first()?;
-    (paths.is_empty() && !name.is_empty()).then_some(WrongArgument { name, expected })
+    let mut path = paths.pop_first()?;
+    if !paths.is_empty() {
+        return None;
+    }
+    if expected == Some("an object") {
+        // For a field of something that is no object, Cedar points at the field.
+        path.truncate(objects_until(context, &path)?);
+    }
+    // A name with a dot of its own would read as a field of another argument.
+    let clear = !path.is_empty() && path.iter().all(|name| !name.contains('.'));
+    clear.then(|| WrongArgument {
+        name: path.join("."),
+        expected,
+    })
+}
+
+/// How many names of `path` lead to the first argument that is no object, itself included.
+fn objects_until(context: Option<&Context>, path: &[String]) -> Option<usize> {
+    let mut value = context?.get(INPUT)?;
+    for (above, name) in path.iter().enumerate() {
+        let EvalResult::Record(fields) = value else {
+            return Some(above);
+        };
+        value = fields.get(name)?.clone();
+    }
+    (!matches!(value, EvalResult::Record(_))).then_some(path.len())
 }
 
 /// Adds the names of the arguments that `expression`, in Cedar's JSON format, reads, with the
-/// records they are in. The empty name stands for what cannot be named, such as a use of the
-/// arguments as a whole.
-fn argument_paths(expression: &Value, paths: &mut BTreeSet<String>) {
+/// records they are in. A use of the arguments as a whole counts as no name.
+fn argument_paths(expression: &Value, paths: &mut BTreeSet<Vec<String>>) {
     if let Some(path) = argument_path(expression) {
-        // A name with a dot of its own would read as a field of another argument.
-        let clear = path.iter().all(|name| !name.contains('.'));
-        paths.insert(if clear { path.join(".") } else { String::new() });
+        paths.insert(path.into_iter().map(str::to_owned).collect());
         return;
     }
     match expression {
         Value::Object(_) if expression["Var"] == "context" => {
-            paths.insert(String::new());
+            paths.insert(Vec::new());
         }
         Value::Object(fields) => fields.values().for_each(|part| argument_paths(part, paths)),
         Value::Array(items) => items.iter().for_each(|part| argument_paths(part, paths)),

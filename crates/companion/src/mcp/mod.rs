@@ -357,7 +357,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .map_err(failed(Stage::Policy))?;
         if let Some(withheld) = withheld {
             record.reason = format!("the tool is {}", withheld.reason());
-            return Ok(Decided::Refuse(Cause::Withheld(withheld)));
+            return Ok(Decided::Refuse(withheld.into()));
         }
         record.reason = format!("allowed{skipped}");
         Ok(Decided::Pass)

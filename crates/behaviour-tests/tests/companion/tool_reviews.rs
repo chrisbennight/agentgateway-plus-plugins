@@ -165,9 +165,12 @@ async fn required_approval_stops_changed_behaviour_but_not_edited_text() {
         json!({"type": "string", "description": "What to find"}),
     );
     slice.docs.set_tools(vec![first]);
+    // Listing the tools is what brings a tool to review, so that is what a caller is told to do.
     let before = dave.call_tool("docs_search", query.clone()).await;
-    assert_eq!(before.refusal_code(), "awaiting_review");
+    assert_eq!(before.refusal_code(), "unknown_tool");
     assert!(dave.list_tools().await.tool_names().is_empty());
+    let waiting = dave.call_tool("docs_search", query.clone()).await;
+    assert_eq!(waiting.refusal_code(), "awaiting_review");
     assert!(slice.docs.tool_calls().is_empty());
     for server in ["docs", "tickets"] {
         let shown = reviews(&slice, server, ReviewState::Pending).await;

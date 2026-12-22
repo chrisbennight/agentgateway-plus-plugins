@@ -81,12 +81,12 @@ async fn a_refused_caller_is_told_why_and_what_to_do_next() {
         let hidden = alice.call_tool("tickets_read", read.clone()).await;
         assert_refused(&slice, &hidden, "unknown_tool", &["List the tools again"]).await;
         set_mode(&slice, None, ReviewMode::Require).await;
+        dave.list_tools().await;
         let waiting = dave.call_tool("tickets_read", read.clone()).await;
         let says = ["An administrator has to approve it"];
         assert_refused(&slice, &waiting, "awaiting_review", &says).await;
         let still_hidden = alice.call_tool("tickets_read", read).await;
         assert_eq!(still_hidden.refusal().0, hidden.refusal().0);
-        dave.list_tools().await;
         decide(&slice, "docs", false).await;
         let rejected = dave.call_tool("docs_search", json!({})).await;
         let says = ["rejected this tool"];
@@ -147,6 +147,11 @@ async fn a_hidden_tool_and_one_that_does_not_exist_get_the_same_answer() {
     texts.push(dave.call_tool("tickets_delete", delete).await.refusal().0);
     assert!(texts[0].starts_with("unknown_tool: "), "{}", texts[0]);
     assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+    // Where the server requires approval, that holds for every other name too.
+    set_mode(&slice, None, ReviewMode::Require).await;
+    let made_up = dave.call_tool("tickets_made_up", json!({})).await;
+    assert_eq!(made_up.refusal().0, texts[0]);
+    set_mode(&slice, None, ReviewMode::Record).await;
     assert!(slice.tickets.tool_calls().is_empty());
 
     // Two cases differ, as the guide says. On a server the caller may use, any other name goes to

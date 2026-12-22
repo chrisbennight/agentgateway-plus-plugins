@@ -25,8 +25,10 @@ pub enum Cause {
     InvalidArgument(WrongArgument),
     /// The policy refuses this call of a tool the caller can see.
     NotPermitted,
-    /// Review keeps the tool from callers whom the policy would let use it.
-    Withheld(Withheld),
+    /// The tool waits for review, which callers learn whom the policy would let use it.
+    AwaitingReview,
+    /// Review rejected the tool; again only for callers whom the policy would let use it.
+    RejectedInReview,
     /// The caller can use no such tool: it does not exist, or the policy hides it. Which of the
     /// two is not said, so this cause holds nothing that could differ between them.
     UnknownTool,
@@ -42,14 +44,24 @@ pub enum Cause {
     NotSupported,
 }
 
+impl From<Withheld> for Cause {
+    fn from(withheld: Withheld) -> Self {
+        match withheld {
+            Withheld::NeverListed => Self::UnknownTool,
+            Withheld::AwaitingReview => Self::AwaitingReview,
+            Withheld::Rejected => Self::RejectedInReview,
+        }
+    }
+}
+
 impl Cause {
     /// The code at the start of the text. Programs depend on it, so an existing one never changes.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidArgument(_) => "invalid_argument",
             Self::NotPermitted => "not_permitted",
-            Self::Withheld(Withheld::AwaitingReview) => "awaiting_review",
-            Self::Withheld(Withheld::Rejected) => "rejected_in_review",
+            Self::AwaitingReview => "awaiting_review",
+            Self::RejectedInReview => "rejected_in_review",
             Self::UnknownTool => "unknown_tool",
             Self::CallerBlocked => "caller_blocked",
             Self::CredentialNotValid => "credential_not_valid",
@@ -84,11 +96,11 @@ impl Cause {
                 "Policy does not permit this call. Do not repeat it unchanged. If you need it, ask \
                  an administrator."
             }
-            Self::Withheld(Withheld::AwaitingReview) => {
+            Self::AwaitingReview => {
                 "This tool is not approved yet, or it does not exist. An administrator has to \
                  approve it before you can use it. Do not retry until then."
             }
-            Self::Withheld(Withheld::Rejected) => {
+            Self::RejectedInReview => {
                 "An administrator rejected this tool. Do not retry; use another tool or ask an \
                  administrator."
             }
@@ -173,12 +185,12 @@ mod tests {
             ),
             (Cause::NotPermitted, "not_permitted", "Do not repeat it"),
             (
-                Cause::Withheld(Withheld::AwaitingReview),
+                Cause::AwaitingReview,
                 "awaiting_review",
                 "administrator has to approve",
             ),
             (
-                Cause::Withheld(Withheld::Rejected),
+                Cause::RejectedInReview,
                 "rejected_in_review",
                 "use another tool",
             ),
@@ -237,8 +249,8 @@ mod tests {
             argument(Some("a string")),
             argument(None),
             Cause::NotPermitted,
-            Cause::Withheld(Withheld::AwaitingReview),
-            Cause::Withheld(Withheld::Rejected),
+            Cause::AwaitingReview,
+            Cause::RejectedInReview,
             Cause::UnknownTool,
             Cause::CallerBlocked,
             Cause::CredentialNotValid,

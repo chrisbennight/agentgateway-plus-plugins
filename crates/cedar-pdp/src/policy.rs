@@ -426,6 +426,7 @@ impl PolicyStore {
         // What the failed forbids, and the permits that name the tool, could not use.
         let mut wrong = Vec::new();
         let mut unmet = Vec::new();
+        let context = request.context();
         for cedar_policy::AuthorizationError::PolicyEvaluationError(error) in diagnostics.errors() {
             let id = error.policy_id();
             let policy = policies.policy(id);
@@ -439,7 +440,7 @@ impl PolicyStore {
                         EvaluationError::TypeError(_) | EvaluationError::RecordAttrDoesNotExist(_)
                     )
                 {
-                    unmet.push(tools::wrong_argument(error.inner()));
+                    unmet.push(tools::wrong_argument(error.inner(), context));
                 }
                 continue;
             }
@@ -456,7 +457,7 @@ impl PolicyStore {
                 // A type error names only types. The text of other errors can repeat a value.
                 EvaluationError::TypeError(types) => {
                     failed.insert(id.to_string(), types.to_string());
-                    wrong.push(tools::wrong_argument(error.inner()));
+                    wrong.push(tools::wrong_argument(error.inner(), context));
                 }
                 _ => {
                     wrong.push(None);
@@ -1555,11 +1556,26 @@ mod tests {
             ),
             // The value is wrong, not its type.
             ("context.input.id == 7", json!({"id": "7"}), Value::Null),
-            // The record is what is wrong, and Cedar does not say that it wants one.
+            // The object is what is wrong, at whichever level.
             (
                 r#"context.input.filter.kind like "a*""#,
                 json!({"filter": "a"}),
-                Value::Null,
+                wrong("filter", "an object"),
+            ),
+            (
+                r#"context.input.a.b.c like "a*""#,
+                json!({"a": {"b": ["c"]}}),
+                wrong("a.b", "an object"),
+            ),
+            (
+                r#"context.input.a.b.c like "a*""#,
+                json!({"a": 1}),
+                wrong("a", "an object"),
+            ),
+            (
+                "context.input.a.b has c",
+                json!({"a": {"b": 1}}),
+                wrong("a.b", "an object"),
             ),
             // Nothing the caller sends without a declaration is an address.
             (
@@ -1603,11 +1619,6 @@ mod tests {
             (
                 "PERMIT { context.input.id.contains(context.input.name) };",
                 &json!({"id": "x", "name": "x"}),
-            ),
-            // Cedar does not say which of several names is no object.
-            (
-                r#"PERMIT { context.input.filter.kind like "a*" };"#,
-                &json!({"filter": "x"}),
             ),
             // The name would read as the field `kind` of the argument `filter`.
             (
