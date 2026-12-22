@@ -480,13 +480,14 @@ impl Records {
     }
 
     /// Marks the tools among `changed`, which could not be recorded, that differ from what is
-    /// recorded in more than wording: no approval of that, earlier or later, fits them. Returns
-    /// the approved definitions of the others. The mark holds none of what the database may have
-    /// refused, and every instance sees it.
+    /// recorded in more than wording: no approval of that, earlier or later, fits them. Adds the
+    /// approved definitions of the others to `reworded`, also when the marks cannot be written.
+    /// The mark holds none of what the database may have refused, and every instance sees it.
     async fn mark_not_recorded<'a>(
         client: &impl GenericClient,
-        changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
-    ) -> Result<HashMap<Key<'a>, String>, Error> {
+        changed: &[(Key<'a>, Vec<&Definition<'_>>)],
+        reworded: &mut HashMap<Key<'a>, String>,
+    ) -> Result<(), Error> {
         let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
         let rows = client
             .query(
@@ -497,7 +498,7 @@ impl Records {
                 &[&servers, &tools],
             )
             .await?;
-        let (mut ids, mut reworded) = (Vec::new(), HashMap::new());
+        let mut ids = Vec::new();
         for row in &rows {
             let position = usize::try_from(row.try_get::<_, i64>(0)?)?;
             let (key, listed) = position
@@ -516,6 +517,9 @@ impl Records {
                 ids.push(row.try_get::<_, i64>(1)?);
             }
         }
+        if ids.is_empty() {
+            return Ok(());
+        }
         // The id changes with the definition, so one recorded meanwhile gets no mark. Rows are
         // locked in the order every change of several locks them.
         client
@@ -526,7 +530,7 @@ impl Records {
                 &[&ids],
             )
             .await?;
-        Ok(reworded)
+        Ok(())
     }
 }
 
@@ -626,6 +630,9 @@ impl Reviews for Records {
                     .push(definition);
             }
         }
+        if listed.is_empty() {
+            return Ok(vec![Reviewed::AsListed; tools.len()]);
+        }
         let keys: Vec<Key<'_>> = listed.keys().copied().collect();
         let requiring: Vec<&str> = servers
             .iter()
@@ -699,28 +706,22 @@ impl Reviews for Records {
                         "could not record MCP tool definitions for review; the next tool list \
                          tries again"
                     );
-                    let part: Vec<_> = part
-                        .iter()
-                        .filter(|((server, _), _)| modes[server] == ReviewMode::Require)
-                        .collect();
-                    if part.is_empty() {
-                        continue;
+                    // Also where no approval is required now, as that may change before the next
+                    // list.
+                    let mut reworded = HashMap::new();
+                    if let Err(error) =
+                        Self::mark_not_recorded(&**client, part, &mut reworded).await
+                    {
+                        tracing::warn!(
+                            error = %crate::db::describe_any(&error),
+                            tools = part.len(),
+                            server = part[0].0.0,
+                            tool = part[0].0.1,
+                            "could not mark MCP tools whose changes are not recorded; where \
+                             approval is required, those approved before can be called until the \
+                             next tool list"
+                        );
                     }
-                    let mut reworded = match Self::mark_not_recorded(&**client, &part).await {
-                        Ok(reworded) => reworded,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %crate::db::describe_any(&error),
-                                tools = part.len(),
-                                server = part[0].0.0,
-                                tool = part[0].0.1,
-                                "could not stop calls to MCP tools whose changes are not \
-                                 recorded; tools approved before can be called until the next \
-                                 tool list"
-                            );
-                            HashMap::new()
-                        }
-                    };
                     for (key, _) in part {
                         if let Some(recorded) = recorded.get_mut(key) {
                             recorded.approved = reworded.remove(key);

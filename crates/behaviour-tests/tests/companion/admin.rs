@@ -1697,6 +1697,17 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
         database.execute(approve).await;
         let called = records.withheld(server, "tool0").await.expect("answered");
         assert_eq!(called, stopped);
+        // It holds as well where approval is required only from now on.
+        let requiring = Records {
+            pool: database.pool.clone(),
+            reviews: ToolReviewSettings {
+                mode: Some(ReviewMode::Require),
+                ..Default::default()
+            },
+            metrics: Default::default(),
+        };
+        let called = requiring.withheld(server, "tool0").await.expect("answered");
+        assert_eq!(called, Some(Withheld::AwaitingReview), "{mode:?}");
         // The next list that is recorded settles it.
         let reads = || json!({"description": "Reads"});
         assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
@@ -1749,20 +1760,25 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
 /// the caller is answered quickly.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_that_refuses_every_change_is_not_asked_tool_by_tool() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
     use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
 
     let database = Database::migrated().await;
     // A sequence keeps counting when a transaction fails.
     database
         .execute(
-            "CREATE SEQUENCE attempts;
+            "INSERT INTO mcp_tool_reviews
+                 (server, tool, fingerprint, definition, state, last_approved)
+             VALUES ('strict', 'edited', 'a', '{\"description\":\"Reads\"}', 'approved',
+                     '{\"description\":\"Reads\"}');
+             CREATE SEQUENCE attempts;
              CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
                  PERFORM nextval('attempts');
                  RAISE EXCEPTION 'read-only' USING ERRCODE = 'read_only_sql_transaction';
              END $$;
-             CREATE TRIGGER refuse BEFORE INSERT ON mcp_tool_reviews
+             CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON mcp_tool_reviews
                  FOR EACH STATEMENT EXECUTE FUNCTION refuse();",
         )
         .await;
@@ -1787,6 +1803,29 @@ async fn a_database_that_refuses_every_change_is_not_asked_tool_by_tool() {
         .expect("attempts")
         .get(0);
     assert_eq!(attempts, 1);
+    // Where approval is required, callers keep a tool of which only the text changed.
+    let records = Records {
+        reviews: ToolReviewSettings {
+            mode: Some(ReviewMode::Require),
+            ..Default::default()
+        },
+        ..records
+    };
+    for (changed, expected) in [
+        (
+            json!({"description": "Reads more"}),
+            Reviewed::AsApproved(json!({"description": "Reads"})),
+        ),
+        (
+            json!({"description": "Reads", "inputSchema": {"const": 1}}),
+            Reviewed::Withheld(Withheld::AwaitingReview),
+        ),
+    ] {
+        let mut changed = changed;
+        let definition = [Definition::new("strict", "edited", &mut changed)];
+        let reviewed = records.review(&definition).await.expect("answered");
+        assert_eq!(reviewed, [expected]);
+    }
 }
 
 /// One tool may have another name on another route, with or without its server's name in front.
