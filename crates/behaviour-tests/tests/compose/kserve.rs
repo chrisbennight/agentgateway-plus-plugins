@@ -507,21 +507,7 @@ async fn kserve_models_are_checked_fail_over_and_are_charged_per_call() {
             "{ML_PLATFORM_NOT_ON_FALLBACK}{SUPPORT_NOT_ON_PRIMARY}"
         )),
     );
-    stack.compose_ok(&["kill", "--signal", "SIGHUP", "cedar-pdp"]);
-    let mut reply = infer(&gateway, Some(&carol), &json_inference()).await;
-    for _ in 0..40 {
-        if reply.status != StatusCode::OK {
-            break;
-        }
-        carol_calls += 1;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        reply = infer(&gateway, Some(&carol), &json_inference()).await;
-    }
-    assert_eq!(
-        reply.status,
-        StatusCode::FORBIDDEN,
-        "the new policies are in use"
-    );
+    crate::reload_policies(&stack, "reloaded the Cedar schema and policies").await;
     let fallback_before = inference_requests(&stack, "kserve-model-fallback");
     let cutoff = last_audit_id(&stack);
     for _ in 0..5 {

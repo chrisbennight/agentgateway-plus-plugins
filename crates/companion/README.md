@@ -385,7 +385,7 @@ logs a warning.
 | What happens | Result |
 |---|---|
 | Either copy stops, crashes or restarts | Tool lists, tool calls and model requests keep working. |
-| Both copies are down | Every request that needs a decision is refused with 503. |
+| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls with a JSON-RPC error. |
 | A copy accepts connections but does not answer | Questions sent to it are refused after `timeout_ms`; the other copy is not asked. |
 | A policy has a mistake | Both copies read the same files, so both apply it. |
 | The machine or its Docker service stops | Both copies stop with it. |

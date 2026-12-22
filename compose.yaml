@@ -92,8 +92,8 @@ services:
   # crates/cedar-pdp/README.md). The signal reaches both copies.
   #
   # Two copies run, because every request is refused while no copy can answer. The name `cedar-pdp`
-  # stands for the running ones, and the companion service asks the other copy when one does not
-  # answer. Both read the same files, so this is no protection against a mistake in a policy.
+  # stands for the running ones, and the companion service asks the other copy when one has
+  # stopped. Both read the same files, so this is no protection against a mistake in a policy.
   cedar-pdp:
     deploy:
       replicas: 2
