@@ -460,3 +460,17 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
+      # A lockfile written on a computer that uses a package mirror names that mirror, which others
+      # may not reach. Prints the package, not the address. To correct a lockfile, delete it and run
+      # npm install --package-lock-only --ignore-scripts --registry=https://registry.npmjs.org/
+      - name: Every npm lockfile downloads from the public registry
+        if: always()
+        run: |
+          git ls-files -z '*package-lock.json' > "$RUNNER_TEMP/lockfiles"
+          test -s "$RUNNER_TEMP/lockfiles"
+          xargs -0 jq --raw-output '
+            .packages | to_entries[] | select(.value.resolved // empty | startswith("https://registry.npmjs.org/") | not)
+            | input_filename + ": " + .key + " is not downloaded from https://registry.npmjs.org/"
+            ' < "$RUNNER_TEMP/lockfiles" > "$RUNNER_TEMP/other-registries"
+          cat "$RUNNER_TEMP/other-registries"
+          test ! -s "$RUNNER_TEMP/other-registries"
