@@ -279,14 +279,16 @@ pub struct AdminIssuer {
     pub allow_insecure_http_for_demo: bool,
 }
 
+/// What to change when a list of audiences is empty or holds an empty one.
+const EMPTY_AUDIENCE: &str = "an audience list needs a value: list at least one identifier and \
+                              leave none empty, or remove the setting";
+
 fn audience_list<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     let values = Vec::<String>::deserialize(deserializer)?;
     if values.is_empty() || values.iter().any(|value| value.trim().is_empty()) {
-        return Err(serde::de::Error::custom(
-            "expected nonempty audience identifiers",
-        ));
+        return Err(serde::de::Error::custom(EMPTY_AUDIENCE));
     }
     Ok(values)
 }
@@ -479,6 +481,10 @@ pub struct SignIn {
     pub model_resource: Option<String>,
     /// The public MCP URL, shared by every tool and server behind the gateway.
     pub mcp_resource: Option<String>,
+    /// Accept API keys for MCP as well as access tokens. Off unless set, so a key that works for
+    /// models does not reach tools by itself.
+    #[serde(default)]
+    pub mcp_api_keys: bool,
     /// Issuer-specific token types and additional model audience identifiers.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
@@ -630,6 +636,15 @@ pub struct Issuer {
     /// Extra identifiers for the model API.
     #[serde(default, deserialize_with = "audience_list")]
     pub audiences: Vec<String>,
+    /// Extra identifiers for MCP, beside the MCP URL. The same identifier can also be listed for
+    /// the model API, for a provider that issues one audience for everything a client does.
+    #[serde(default, deserialize_with = "audience_list")]
+    pub mcp_audiences: Vec<String>,
+    /// Claims a token of this issuer must hold to be used for MCP, each with the value it must
+    /// hold. For an issuer whose ID tokens have the audience and type of its access tokens: an ID
+    /// token lacks the access token's scope. Empty by default, which checks nothing more.
+    #[serde(default)]
+    pub mcp_required_claims: BTreeMap<String, String>,
     /// The token types (`typ` header) accepted from this issuer.
     #[serde(default = "default_token_types")]
     pub token_types: Vec<String>,
@@ -790,11 +805,9 @@ impl Config {
         }
         if let Some(mcp) = &config.sign_in.mcp_resource {
             check_resource(mcp)?;
-            let model = config
-                .sign_in
-                .model_resource
-                .as_ref()
-                .ok_or("MCP requires sign_in.model_resource")?;
+            let model = config.sign_in.model_resource.as_ref().ok_or(
+                "sign_in.mcp_resource needs sign_in.model_resource: set it to the public model URL",
+            )?;
             if mcp == model
                 || config
                     .sign_in
@@ -809,7 +822,43 @@ impl Config {
                             .any(|issuer| issuer.audiences.contains(mcp))
                 })
             {
-                return Err("the MCP URL cannot be a model or admin audience".into());
+                return Err(
+                    "sign_in.mcp_resource is also a model or admin audience: give MCP a URL of \
+                     its own. To accept a model or admin audience for MCP as well, list it in the \
+                     issuer's mcp_audiences"
+                        .into(),
+                );
+            }
+            if config.sign_in.mcp_api_keys && matches!(config.policy, Policy::AllowSignedIn {}) {
+                return Err(
+                    "sign_in.mcp_api_keys needs the Cedar policy, which alone decides who may use \
+                     a tool: set policy.kind to \"cedar\" and policy.url to the Cedar service, or \
+                     remove the setting"
+                        .into(),
+                );
+            }
+        } else {
+            let unused = |setting: &str| {
+                format!(
+                    "{setting} needs sign_in.mcp_resource: set it to the public MCP URL, or \
+                     remove the setting"
+                )
+            };
+            if config.sign_in.mcp_api_keys {
+                return Err(unused("sign_in.mcp_api_keys").into());
+            }
+            for (index, issuer) in config.sign_in.issuers.iter().enumerate() {
+                for (name, set) in [
+                    ("mcp_audiences", !issuer.mcp_audiences.is_empty()),
+                    (
+                        "mcp_required_claims",
+                        !issuer.mcp_required_claims.is_empty(),
+                    ),
+                ] {
+                    if set {
+                        return Err(unused(&format!("sign_in.issuers[{index}].{name}")).into());
+                    }
+                }
             }
         }
         if let Some(admin) = &mut config.admin {
@@ -908,6 +957,17 @@ impl Config {
             if !crate::check::identity::is_http_url(&issuer.issuer) {
                 return Err(format!(
                     "sign_in.issuers[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
+                )
+                .into());
+            }
+            if issuer
+                .mcp_required_claims
+                .iter()
+                .any(|(name, value)| name.is_empty() || value.is_empty())
+            {
+                return Err(format!(
+                    "sign_in.issuers[{index}].mcp_required_claims: give each claim a name and the \
+                     value it must hold, such as {{ scope = \"tools\" }}"
                 )
                 .into());
             }
@@ -1090,8 +1150,11 @@ impl Config {
 /// secret pasted by mistake.
 fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
     let message = error.message();
-    // The message is only classified, never shown.
-    let category = if message.starts_with("unknown field") {
+    // The parser's message is only classified, never shown.
+    let category = if message == EMPTY_AUDIENCE {
+        // A fixed text of this file, which quotes nothing.
+        EMPTY_AUDIENCE
+    } else if message.starts_with("unknown field") {
         "unknown setting"
     } else if message.starts_with("missing field") {
         "missing setting"
@@ -1237,6 +1300,121 @@ mod tests {
         }
     }
 
+    /// The settings of a gateway whose issuer lists `mcp_audiences`.
+    fn mcp_settings(sign_in: &str, issuer: &str) -> String {
+        format!(
+            r#"{MINIMAL}
+            [sign_in]
+            model_resource = "https://models"
+            {sign_in}
+            [[sign_in.issuers]]
+            issuer = "https://issuer"
+            audiences = ["shared-id"]
+            {issuer}
+            [admin]
+            resource = "https://admin"
+            [[admin.issuers]]
+            issuer = "https://issuer"
+            jwks_url = "https://issuer/keys"
+            audiences = ["admin-id"]
+        "#
+        )
+    }
+
+    const MCP_URL: &str = r#"mcp_resource = "https://gateway/mcp""#;
+
+    #[test]
+    fn one_audience_can_serve_models_and_mcp_where_it_is_listed_for_both() {
+        use crate::check::identity::{Api, SignInRule};
+        let accepted = |issuer: &str, token_issuer: &str, aud: serde_json::Value| {
+            let config = Config::parse(&mcp_settings(MCP_URL, issuer)).expect("settings");
+            let rule = SignInRule::from_config(&config);
+            [Api::Model, Api::Admin, Api::Mcp]
+                .map(|api| rule.valid_audience(token_issuer, Some(&aud), api))
+        };
+        let id = || serde_json::json!("shared-id");
+        // Listed for models only: models only.
+        assert_eq!(accepted("", "https://issuer", id()), [true, false, false]);
+        let both = r#"mcp_audiences = ["shared-id", "tools-id"]"#;
+        assert_eq!(accepted(both, "https://issuer", id()), [true, false, true]);
+        assert_eq!(
+            accepted(both, "https://issuer", serde_json::json!("tools-id")),
+            [false, false, true]
+        );
+        // The list belongs to one issuer.
+        assert_eq!(accepted(both, "https://other", id()), [false, false, false]);
+        // The admin audience counts for MCP only when the operator lists it there.
+        let admin = || serde_json::json!("admin-id");
+        assert_eq!(
+            accepted(both, "https://issuer", admin()),
+            [false, true, false]
+        );
+        assert_eq!(
+            accepted(r#"mcp_audiences = ["admin-id"]"#, "https://issuer", admin()),
+            [false, true, true]
+        );
+    }
+
+    #[test]
+    fn a_mistake_in_the_mcp_sign_in_settings_says_what_to_change() {
+        let error = |text: &str| Config::parse(text).expect_err("a mistake").to_string();
+        for (sign_in, issuer, expected) in [
+            (
+                "mcp_api_keys = true",
+                "",
+                "sign_in.mcp_api_keys needs sign_in.mcp_resource: set it to the public MCP URL",
+            ),
+            (
+                "",
+                r#"mcp_audiences = ["shared-id"]"#,
+                "sign_in.issuers[0].mcp_audiences needs sign_in.mcp_resource",
+            ),
+            (
+                "",
+                r#"mcp_required_claims = { scope = "tools" }"#,
+                "sign_in.issuers[0].mcp_required_claims needs sign_in.mcp_resource",
+            ),
+            (
+                MCP_URL,
+                r#"mcp_required_claims = { scope = "" }"#,
+                "give each claim a name and the value it must hold",
+            ),
+            (
+                MCP_URL,
+                r#"mcp_audiences = [""]"#,
+                "list at least one identifier and leave none empty, or remove the setting",
+            ),
+            (
+                r#"mcp_resource = "https://models""#,
+                "",
+                "give MCP a URL of its own",
+            ),
+        ] {
+            let error = error(&mcp_settings(sign_in, issuer));
+            assert!(error.contains(expected), "{error}");
+        }
+        let without_model = mcp_settings(MCP_URL, "").replace("model_resource", "# ");
+        let error = error(&without_model);
+        assert!(error.contains("set it to the public model URL"), "{error}");
+        // Keys need a policy that can decide tool use.
+        let both = mcp_settings(
+            &format!("{MCP_URL}\nmcp_api_keys = true"),
+            r#"mcp_required_claims = { scope = "tools" }"#,
+        );
+        let error = Config::parse(&both).expect_err("a mistake").to_string();
+        assert!(error.contains("set policy.kind to \"cedar\""), "{error}");
+        // Both settings together, with the MCP URL and the Cedar policy, start.
+        let config = Config::parse(&both.replace(
+            "kind = \"allow-signed-in\"",
+            "kind = \"cedar\"\nurl = \"http://cedar-pdp:8180\"",
+        ))
+        .expect("settings");
+        assert!(config.sign_in.mcp_api_keys);
+        // Keys are off unless turned on.
+        let config = Config::parse(&mcp_settings(MCP_URL, "")).expect("settings");
+        assert!(!config.sign_in.mcp_api_keys);
+    }
+
     #[test]
     fn each_api_accepts_its_url_and_only_its_own_issuer_aliases() {
         use crate::check::identity::Api;
@@ -1258,36 +1436,49 @@ mod tests {
         );
         let config = Config::parse(&text).expect("separate audiences");
         let rule = crate::check::identity::SignInRule::from_config(&config);
-        for (aud, allowed) in [
-            (serde_json::json!("https://models"), Some(Api::Model)),
-            (serde_json::json!("https://admin"), Some(Api::Admin)),
-            (serde_json::json!("https://gateway/mcp"), Some(Api::Mcp)),
+        let cases: [(serde_json::Value, &[Api]); 15] = [
+            (serde_json::json!("https://models"), &[Api::Model]),
+            (serde_json::json!("https://admin"), &[Api::Admin]),
+            (serde_json::json!("https://gateway/mcp"), &[Api::Mcp]),
             (
                 serde_json::json!(["https://gateway/mcp", "account"]),
-                Some(Api::Mcp),
+                &[Api::Mcp],
             ),
-            (serde_json::json!(["model-id", "account"]), Some(Api::Model)),
-            (serde_json::json!("admin-id"), Some(Api::Admin)),
-            (serde_json::json!(["admin-id", "model-id"]), None),
-            (serde_json::json!(["https://admin", "https://models"]), None),
+            (serde_json::json!(["model-id", "account"]), &[Api::Model]),
+            (serde_json::json!("admin-id"), &[Api::Admin]),
+            (serde_json::json!(["admin-id", "model-id"]), &[]),
+            (serde_json::json!(["https://admin", "https://models"]), &[]),
+            // A token that names MCP is for MCP, whatever else it names, and still works for
+            // models. The admin API stays separate from both.
             (
                 serde_json::json!(["https://models", "https://gateway/mcp"]),
-                None,
+                &[Api::Model, Api::Mcp],
+            ),
+            (
+                serde_json::json!(["model-id", "https://gateway/mcp"]),
+                &[Api::Model, Api::Mcp],
             ),
             (
                 serde_json::json!(["https://admin", "https://gateway/mcp"]),
-                None,
+                &[Api::Mcp],
             ),
-            (serde_json::json!(["admin-id", "https://gateway/mcp"]), None),
-            (serde_json::json!(["model-id", "https://gateway/mcp"]), None),
-            (serde_json::json!(["model-id", 1]), None),
-            (serde_json::json!(null), None),
-        ] {
+            (
+                serde_json::json!(["admin-id", "https://gateway/mcp"]),
+                &[Api::Mcp],
+            ),
+            (
+                serde_json::json!(["admin-id", "model-id", "https://gateway/mcp"]),
+                &[Api::Mcp],
+            ),
+            (serde_json::json!(["model-id", 1]), &[]),
+            (serde_json::json!(null), &[]),
+        ];
+        for (aud, allowed) in cases {
             for api in [Api::Model, Api::Admin, Api::Mcp] {
                 assert_eq!(
                     rule.valid_audience("https://issuer", Some(&aud), api),
-                    Some(api) == allowed,
-                    "{aud}"
+                    allowed.contains(&api),
+                    "{aud} for {api:?}"
                 );
             }
         }

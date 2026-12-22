@@ -55,7 +55,7 @@ server|general-chat|429|budget 2 is used up|
   and organizations may use which models, checked before routing and again before each server
   attempt, including fallbacks.
 - **MCP tool governance.** Tool calls get Cedar decisions and the audit log like model calls,
-  with sign-in by an access token issued for the MCP listener. New and changed
+  with sign-in by an access token or, when turned on, an API key. New and changed
   tool definitions are recorded for review and stay usable; a deployment or a single server can
   [require approval first](crates/companion/README.md#review-mcp-tool-definitions). Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.

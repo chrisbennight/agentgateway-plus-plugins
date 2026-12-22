@@ -80,9 +80,17 @@ timeout_ms = 150
 
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
+# For MCP (examples/agentgateway/mcp.yaml), uncomment these three lines:
 # mcp_resource = "https://mcp.example.test/mcp"
 # [[sign_in.issuers]]
 # issuer = "https://identity.example.test"
+# If that issuer's tokens name something other than the MCP URL, such as a client ID, list it here
+# and in `audiences` of mcp.yaml:
+# mcp_audiences = ["the-client-id"]
+# If its ID tokens look like its access tokens, name a claim that only access tokens have:
+# mcp_required_claims = { scope = "tools" }
+# To accept API keys for MCP, add this line under mcp_resource, and the keys to mcp.yaml:
+# mcp_api_keys = true
 
 [[sign_in.issuers]]
 issuer = "http://keycloak:8080/realms/agw-plus"

@@ -1735,6 +1735,61 @@ async fn lists_that_name_a_tool_differently_write_nothing() {
     assert_eq!(versions.len(), 1, "{versions:?}");
 }
 
+/// Where approval is required, approving a tool under the name one route gives it is enough for
+/// the other routes, also when a release without review modes recorded the approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_holds_under_every_name_of_the_tool() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+
+    let database = Database::migrated().await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: ToolReviewSettings {
+            mode: Some(ReviewMode::Require),
+            ..Default::default()
+        },
+        metrics: Default::default(),
+    };
+    let names = ["search", "docs_search"];
+    for (server, [approved, other]) in [("docs", names), ("wiki", [names[1], names[0]])] {
+        let mut value = json!({"name": approved, "description": "Search"});
+        Definition::new(server, "search", &mut value);
+        let client = database.pool.get().await.expect("connection");
+        client
+            .execute(
+                "INSERT INTO mcp_tool_reviews
+                     (server, tool, fingerprint, definition, last_approved, state)
+                 VALUES ($1, 'search', encode(sha256(convert_to($2, 'UTF8')), 'hex'), $2, $2,
+                         'approved')",
+                &[&server, &value.to_string()],
+            )
+            .await
+            .expect("an approval by an earlier release");
+        for name in [other, approved, other] {
+            assert_eq!(
+                records.withheld(server, "search").await.expect("asked"),
+                None
+            );
+            value["name"] = json!(name);
+            let listed = [Definition::new(server, "search", &mut value)];
+            let reviewed = records.review(&listed).await.expect("answered");
+            assert_eq!(reviewed, [Reviewed::AsListed], "{name}");
+        }
+    }
+    let client = database.pool.get().await.expect("connection");
+    let approved: i64 = client
+        .query_one(
+            "SELECT count(*) FROM mcp_tool_reviews WHERE state = 'approved'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(approved, 2);
+}
+
 /// A list may give several tools one name. A change of behaviour in any of them is what review
 /// shows and, where approval is required, waits for.
 #[tokio::test(flavor = "multi_thread")]
@@ -1777,6 +1832,22 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
     let approved = Reviewed::AsApproved(listed("Search", "object"));
     // Callers see the approved definition once, not a copy for every repeat.
     assert_eq!(answer, vec![approved, waits]);
+    // The same list on a route that gives the tool another name is no new review.
+    let review_id = async || -> i64 {
+        let client = database.pool.get().await.expect("connection");
+        client
+            .query_one("SELECT id FROM mcp_tool_reviews", &[])
+            .await
+            .expect("one review")
+            .get(0)
+    };
+    let id = review_id().await;
+    let mut renamed = [listed("Edited", "object"), listed("Search", "object")];
+    for value in &mut renamed {
+        value["name"] = json!("docs_search");
+    }
+    review(&mut renamed).await;
+    assert_eq!(review_id().await, id);
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin

@@ -242,10 +242,8 @@ async fn human_and_service_grants_reach_the_same_tool() {
     // discovery and the gateway checks the signature on each call.
     let example = include_str!("../../../../examples/agentgateway/mcp.yaml");
     let (before, targets) = example.split_once("      - name: docs").expect("docs");
-    let (_, tickets_config) = targets
-        .split_once("      - name: tickets")
-        .expect("tickets");
-    let config = format!("{before}      - name: tickets{tickets_config}")
+    let (_, tickets_config) = targets.split_once("      - &tickets").expect("tickets");
+    let config = format!("{before}      - &tickets{tickets_config}")
         .replace(
             "url: https://identity.example.test/jwks",
             "file: /etc/agentgateway/jwks.json",
