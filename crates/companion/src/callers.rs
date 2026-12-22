@@ -107,6 +107,24 @@ impl Standing {
     }
 }
 
+/// Reads whether a caller is blocked, and creates nothing. A user or team without a record is not
+/// blocked.
+pub async fn standing(pool: &Pool, caller: &Caller) -> Result<Standing, Error> {
+    let client = pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT coalesce((SELECT blocked FROM users WHERE id = $1::text), false),
+                    coalesce((SELECT blocked FROM teams WHERE id = $2::text), false)",
+            &[&caller.user, &caller.team],
+        )
+        .await?;
+    Ok(Standing {
+        user_blocked: row.try_get(0)?,
+        team_blocked: row.try_get(1)?,
+        created: 0,
+    })
+}
+
 /// Creates the caller's records that do not exist yet and reads whether they are blocked, in one
 /// statement (see the module documentation).
 pub async fn record_caller(pool: &Pool, caller: &Caller) -> Result<Standing, Error> {

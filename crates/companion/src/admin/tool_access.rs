@@ -73,7 +73,7 @@ pub async fn explain(
         (identity, last.try_get::<_, String>(5)?, listed)
     };
 
-    let blocked = crate::callers::record_caller(pool, &identity)
+    let blocked = crate::callers::standing(pool, &identity)
         .await?
         .refusal()
         .map(|refusal| refusal.reason);
