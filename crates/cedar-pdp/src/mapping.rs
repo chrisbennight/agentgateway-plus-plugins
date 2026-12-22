@@ -111,9 +111,6 @@ pub struct ToolQuestion {
     /// The request whose resource is the tool.
     pub request: Request,
     pub kind: ToolQuestionKind,
-    /// The request's context, in JSON. When the arguments are unknown, one with every argument the
-    /// tool declares, whatever their values.
-    pub context: Value,
     /// The call has arguments the schema does not declare, which no policy saw.
     pub unexamined_arguments: bool,
 }
@@ -342,47 +339,37 @@ fn tool_query(
     let entities = Entities::from_entities(entities, Some(&tools.schema))
         .map_err(|error| schema_mismatch("entities do not match the schema", &error))?;
 
-    let mut context_json = json!({});
-    let (action, context, kind, unexamined_arguments) = if !tools.arguments.declares(&name) {
-        let unexamined = input.is_some_and(|input| !input.is_empty());
-        let kind = ToolQuestionKind::General;
-        let action = uid(ACTION, &tools.call_tool);
-        (action, Context::empty(), kind, unexamined)
-    } else if let Some(input) = input {
-        let unexamined = tools.arguments.leaves_out(&name, input);
-        let declared = tools
-            .arguments
-            .read(&name, input)
-            .map_err(|message| MappingError {
+    let own = tools.arguments.declares(&name);
+    let action = uid(ACTION, if own { &name } else { &tools.call_tool });
+    let unexamined_arguments = input.is_some_and(|input| tools.arguments.leaves_out(&name, input));
+    let (kind, arguments) = match (input, tools.arguments.everything(&name)) {
+        // The arguments are unknown: the policies this question is decided with read only which
+        // ones there could be.
+        (None, Some(every)) => (ToolQuestionKind::CouldPermit, every),
+        (Some(input), Some(_)) => {
+            let declared = tools.arguments.read(&name, input);
+            let declared = declared.map_err(|message| MappingError {
                 message,
                 schema_detail: None,
                 invalid_argument: true,
-                unexamined_arguments: unexamined,
+                unexamined_arguments,
             })?;
-        context_json = declared.map_or(json!({}), |input| json!({ INPUT: input }));
-        let action = uid(ACTION, &name);
-        let context =
-            Context::from_json_value(context_json.clone(), Some((&tools.schema, &action)))
-                .map_err(|error| {
-                    schema_mismatch(
-                        "the arguments do not match the tool's input in the schema",
-                        &error,
-                    )
-                })?;
-        (action, context, ToolQuestionKind::Call, unexamined)
-    } else {
-        // The arguments are unknown, so there is no context to check against the schema; the
-        // policies this question is decided with never read the context.
-        let kind = ToolQuestionKind::CouldPermit;
-        context_json = tools.arguments.everything(&name);
-        (uid(ACTION, &name), Context::empty(), kind, false)
+            (ToolQuestionKind::Call, json!(declared))
+        }
+        // An argument the tool does not declare counts as absent.
+        (_, None) => (ToolQuestionKind::General, json!({})),
     };
-    let schema = match kind {
-        ToolQuestionKind::General => Some(&tools.general),
-        ToolQuestionKind::Call => Some(&tools.schema),
-        // An unknown context matches no declaration.
-        ToolQuestionKind::CouldPermit => None,
-    };
+    // Only the arguments of a call have the declared types. The other contexts are made here, and no
+    // schema declares them.
+    let schema = (kind == ToolQuestionKind::Call).then_some(&tools.schema);
+    let context = json!({ INPUT: arguments });
+    let context = Context::from_json_value(context, schema.map(|schema| (schema, &action)))
+        .map_err(|error| {
+            schema_mismatch(
+                "the arguments do not match the tool's input in the schema",
+                &error,
+            )
+        })?;
     let ask = |resource: EntityUid| {
         Request::new(
             user_uid.clone(),
@@ -399,7 +386,6 @@ fn tool_query(
         tool: Some(ToolQuestion {
             request: ask(tool_uid)?,
             kind,
-            context: context_json,
             unexamined_arguments,
         }),
     })
@@ -418,6 +404,9 @@ pub struct ToolSchema {
     /// The same schema with `call_tool` applying to a whole server too. A policy valid here can be
     /// asked about any tool; one that is not reads something only some questions have.
     pub general: Schema,
+    /// The same as `schema`, with the context every question has: a tool that declares no arguments
+    /// has an empty `input`. A policy fails here if it cannot read an argument some tool declares.
+    pub asked: Schema,
     pub arguments: DeclaredArguments,
     /// The name of the action of calling any tool: [`CALL_TOOL`], unless the schema uses that name
     /// for something else.
@@ -524,6 +513,14 @@ impl ToolSchema {
             &mut general[""]["actions"][&call_tool]["appliesTo"]["resourceTypes"],
             json!(MCP_SERVER),
         )?;
+        let mut asked = schema.clone();
+        for name in tools.iter().chain([&call_tool]) {
+            if arguments.everything(name).is_none() {
+                let empty = json!({"type": "Record", "attributes": {}});
+                asked[""]["actions"][name]["appliesTo"]["context"] =
+                    json!({"type": "Record", "attributes": {INPUT: empty}});
+            }
+        }
         let parse = |schema: Value| {
             Schema::from_json_value(schema).map_err(|error| {
                 format!(
@@ -535,6 +532,7 @@ impl ToolSchema {
         Ok(Self {
             schema: parse(schema)?,
             general: parse(general)?,
+            asked: parse(asked)?,
             arguments,
             call_tool,
             example_server,

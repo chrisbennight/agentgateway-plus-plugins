@@ -236,13 +236,47 @@ when { context.input.id like "SEC-*" };
   whether or not it names the group `call_tool`.
 - A whole number may be sent as `5` or `5.0`. For a number with a fraction declare `decimal`,
   which holds four decimal places; IP addresses, dates, and durations are sent as text.
-- A rule on a whole server that reads an argument, such as
-  `forbid (principal, action, resource == McpServer::"files") when { context.input.path like "*secret*" }`,
-  counts for a tool that does not declare the argument only as far as it does not depend on it:
-  that example does nothing for such a tool, while a part about the caller that is enough by
-  itself, such as one joined with `||`, still applies. This is followed through `&&`, `||`, `!`,
-  and `if`; inside another expression, such as `(a || b) == true`, the whole of it is taken to
-  depend on the argument. The service logs a warning naming such a `forbid` when it loads.
+
+#### A rule on a whole server that reads an argument
+
+An argument that a tool does not declare counts as absent, for lists and calls alike, whether or not
+the tool itself is declared. So a rule on a whole server is applied as written to every tool of it:
+
+| Rule on the server `files` | A tool that does not declare the argument |
+|---|---|
+| `forbid ... when { context.input.path like "*secret*" }` | not refused by this rule |
+| `forbid ... when { context.input.path like "*secret*" \|\| principal in Team::"suspended" }` | refused for the suspended team only |
+| `forbid ... unless { context.input has approved && context.input.approved }` | **always refused, and not listed**: it is never approved |
+| `forbid ... when { (if context.input has size then context.input.size else 0) < 10 }` | always refused, and not listed: its size counts as 0 |
+| `permit ... when { context.input has size }` | not permitted by this rule |
+| `permit ... unless { context.input.path like "*secret*" }` | not permitted by this rule: a permit never applies because of an argument that is not there |
+
+A rule that requires an argument, like the third, is best limited to the tools that have it. Name
+them, or put their actions in a group:
+
+```cedar
+forbid (principal, action in [Action::"files/write", Action::"files/delete"], resource)
+unless { context.input has approved && context.input.approved };
+```
+
+The service adds the missing `has` tests when it loads the policies. It finds what to test through
+`&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. These forms are not followed, and a
+warning that names the policy is logged when it loads:
+
+- **An `if` whose test reads an argument, or an `if`, `&&` or `||` inside a comparison**, such as
+  `if context.input.path like "/a/*" then true else principal in Team::"suspended"` or
+  `(a || b) == (c || d)`. The whole of it counts only for tools that declare the argument, so a
+  `forbid` like the first does not stop the suspended team from using the others. Join the parts
+  with `&&` and `||` instead, or write two rules. An `if` that only tests with `has` is followed.
+- **A comparison of `action` with `Action::"call_tool"` or, in a policy that also names `McpTool`, of
+  `resource` with a server, written in another way than with `==`, `!=`, `in`, or
+  `[...].contains(action)`**, such as `[action].contains(...)` or `containsAny`. It does not cover a
+  tool with an action of its own, or a server's tools.
+
+A warning also names each `forbid` that reads an argument some tool may lack, and each policy that
+reads an argument some tool declares with another type. **Calls of that tool are refused** with reason
+`evaluation_error` when the policy needs the argument; declare the argument with the same type, or
+limit the rule to the other tools.
 
 Actions can still be grouped (`action "tickets/close" in [Action::"writes"]`) and a group named in
 a policy (`action in Action::"writes"`). A group covers only the tools declared in it.
@@ -251,14 +285,15 @@ a policy (`action in Action::"writes"`). A group covers only the tools declared 
 
 A question with no `input` (no `context`, or an empty one) asks whether the tool could be
 permitted for some arguments, which is what a client needs to show a caller only the tools they
-may use. For a tool without an action of its own the answer is that of a call. For one with
-declared arguments it is decided with the policies changed so that nothing depends on them: each
-part of a condition that reads `context` is replaced by true or false, so that a `permit` applies
-whenever it could for some arguments and a `forbid` only when it would for all of them. The parts
-about the caller go on counting. A changed policy that then fails to evaluate (because a part that
-was replaced decided first) is skipped rather than denying the question. So a tool is
-shown if some arguments could be permitted, and also when the conditions on the arguments can
-never all hold. A context with anything else is denied.
+may use. For a tool without declared arguments the answer is that of a call. For one with them it is
+decided with the policies changed so that no part depends on the value of an argument the tool
+declares: a `permit` applies whenever it could for some arguments, and a `forbid` only when it would
+for all of them. An argument the tool does not declare is absent here too, and the parts about the
+caller go on counting. A changed policy that then fails to evaluate (because a part that was
+replaced decided first) is skipped rather than denying the question. So a tool is shown if some
+arguments could be permitted, and also when the conditions on the arguments can never all hold, such
+as when a rule only permits a call without an argument the tool requires. A context with anything
+else is denied.
 
 #### Upgrading from a schema that declares every tool
 
