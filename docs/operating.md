@@ -79,7 +79,7 @@ A failed server is left out of tool lists, and people see only that its tools ar
 - **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
 - **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
 
-The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail:
+The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail, and the third when agentgateway cannot read a server's list:
 
 ```yaml
 groups:
@@ -103,6 +103,13 @@ groups:
       ) > 0
     annotations:
       summary: "MCP tool lists fail for every server"
+  - alert: McpToolListsUnreadable
+    expr: |-
+      sum by (route) (increase(agentgateway_mcp_requests_total{method="tools/list",outcome="protocol_error"}[10m])) > 0
+      unless
+      sum by (route) (increase(agentgateway_mcp_requests_total{method="tools/list",outcome="success"}[10m])) > 0
+    annotations:
+      summary: "Nobody got a tool list from the route {{ $labels.route }} in the last ten minutes"
 ```
 
 Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all.
@@ -125,6 +132,8 @@ The second half of `McpToolListsFail` is for the first failed list after agentga
 3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route, and `tools-api-key` has a list of its own. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
 
 Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent). It is then left out like any other failed server, and the first alert names it.
+
+`McpToolListsUnreadable` usually means that one server lists a [tool that breaks the protocol](../examples/agentgateway/README.md#when-a-server-fails), which fails the list for everyone. agentgateway's log then says ``upstream returned a result incompatible with `tools/list` ``, without the server's name. `McpToolListsFail` does not see this, because agentgateway counts it as a protocol error. The alert starts about ten minutes after the last list that worked. It can also mean that every list in that time was refused, for example because only a blocked person asked. The log line tells the two apart.
 
 ## Applying gateway changes
 

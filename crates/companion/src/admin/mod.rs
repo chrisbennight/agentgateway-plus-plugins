@@ -84,6 +84,7 @@ pub mod proposals;
 pub mod registry;
 pub mod sources;
 pub mod spending;
+pub mod tool_access;
 
 /// One API operation: its name (the OpenAPI document's `operationId`), its method, its path below
 /// [`API`] in OpenAPI's form, the permission it needs, and its handler.
@@ -286,6 +287,14 @@ pub const OPERATIONS: &[Operation] = &[
         permission: Permission::Read,
         team_scoped: true,
         handler: |method| on(method, decisions),
+    },
+    Operation {
+        name: "explain_tool_access",
+        method: "GET",
+        path: "/tool-access",
+        permission: Permission::Read,
+        team_scoped: false,
+        handler: |method| on(method, tool_access),
     },
     Operation {
         name: "list_tool_reviews",
@@ -762,6 +771,8 @@ pub struct AdminState {
     pub models: Arc<std::sync::OnceLock<crate::models::ModelList>>,
     /// The review modes of MCP tool definitions in the settings file.
     pub tool_reviews: crate::config::ToolReviewSettings,
+    /// The policy service the checks ask.
+    pub policy: crate::check::policy::ConfiguredPolicy,
 }
 
 /// The pool the admin interface uses: a few connections of its own, with a time limit on every
@@ -1213,6 +1224,17 @@ fn failed(failure: StoreError) -> Response {
         StoreError::Refused(kind, message) => error(StatusCode::FORBIDDEN, kind, message),
         StoreError::TooLarge(message) => {
             error(StatusCode::UNPROCESSABLE_ENTITY, "too_large", &message)
+        }
+        StoreError::Policy(cause) => {
+            tracing::warn!(
+                error = %crate::db::describe_any(&cause),
+                "admin interface: the policy service did not answer"
+            );
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "The policy service did not answer. Try again.",
+            )
         }
         StoreError::Database(cause) => {
             let described = match cause.downcast_ref::<tokio_postgres::Error>() {
@@ -1874,7 +1896,7 @@ fn without_hidden_tools(request: &mut Value) {
     // One of the decisions about the list, each on one tool. Which one says nothing of the list.
     if last["point"] == crate::mcp::MCP_LIST_POINT && last["status"] == 200 {
         last["allowed"] = json!(true);
-        last["reason"] = json!("tools listed");
+        last["reason"] = json!(crate::mcp::LISTED);
         for about_the_tool in ["server", "tool", "policy_version"] {
             last[about_the_tool] = Value::Null;
         }
@@ -2083,6 +2105,23 @@ async fn decisions(
     let teams = answer!(caller_teams(&scope, &caller));
     match store::decisions_of_caller(&state.pool, &caller, teams.as_deref(), before, limit).await {
         Ok(items) => ok(json!({"items": items})),
+        Err(error) => failed(error),
+    }
+}
+
+async fn tool_access(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+    let parameters = answer!(query(raw, &["user", "team", "server", "tool"]));
+    let caller = answer!(caller_of(&parameters));
+    let (Some(server), Some(tool)) = (parameters.get("server"), parameters.get("tool")) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "name the server, and the tool without the server's name before it",
+        );
+    };
+    let (pool, settings) = (&state.pool, &state.tool_reviews);
+    match tool_access::explain(pool, &state.policy, settings, &caller, server, tool).await {
+        Ok(answer) => ok(answer),
         Err(error) => failed(error),
     }
 }
@@ -2377,6 +2416,13 @@ mod tests {
         assert_eq!(hidden, seen("read", true, "shown in the tool list"));
         assert_eq!(hidden["tool"], Value::Null);
         assert_eq!(hidden["server"], Value::Null);
+        // One record for a whole list looks the same, whatever the list left out.
+        let mut request = json!({"last_decision": {
+            "point": "mcp_list", "allowed": true, "status": 200, "reason": crate::mcp::LISTED,
+            "server": null, "tool": null, "action": "tools/list", "policy_version": "v1",
+        }});
+        without_hidden_tools(&mut request);
+        assert_eq!(hidden, request["last_decision"]);
         // A list that failed names no tool.
         let mut request = json!({"last_decision": {
             "point": "mcp_list", "allowed": false, "status": 503, "tool": null,
