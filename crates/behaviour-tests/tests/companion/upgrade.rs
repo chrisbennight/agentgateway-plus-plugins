@@ -7,7 +7,7 @@ use crate::support::Database;
 
 /// A writer that keeps what the service logs, for a test to read.
 #[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -20,6 +20,16 @@ impl std::io::Write for Captured {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl Captured {
+    pub(crate) fn text(&self) -> String {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
@@ -50,13 +60,7 @@ async fn the_previous_releases_sections_are_ignored_with_a_warning() {
     .expect("starts with the old sections");
     drop(guard);
     crate::support::wait_until_ready(&started).await;
-    let logged = String::from_utf8_lossy(
-        &captured
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
-    .into_owned();
+    let logged = captured.text();
     for section in ["[prices]", "[realtime]"] {
         assert!(
             logged.contains(&format!("the {section} settings section is ignored"))

@@ -1733,6 +1733,84 @@
         "description": "Use view=decisions to page individual decisions newest first, or view=refusals for counts by UTC day and reason across the selected range. Both accept user, team, model, server, tool, outcome, reason and time filters. From and until are Unix seconds, start inclusive and end exclusive. Use request_id alone for a trail with retained charges. The original user or team lookup without filters pages whole requests."
       }
     },
+    "/api/v1/tool-access": {
+      "get": {
+        "summary": "Explain why a caller sees or does not see one tool",
+        "operationId": "explain_tool_access",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "A person, as issuer#subject. Name either a user or a team."
+          },
+          {
+            "name": "team",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "A team, for the callers that use its API keys without a name. Name another key as user, such as key:support#ticket-bot."
+          },
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The server's name in the gateway's configuration."
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The tool's name as its server gives it, without the server's name before it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What blocking, the policy and tool review say of this caller and tool now. The policy is asked again; nothing is recorded or changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAccess"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/tool-reviews": {
       "get": {
         "summary": "List tool reviews, newest first",
@@ -6769,7 +6847,7 @@
               "behaviour",
               null
             ],
-            "description": "How a pending definition differs from the last approved one: there is none (`new`), only descriptive text changed (`wording`), or what the tool accepts, returns or promises changed (`behaviour`)."
+            "description": "How a pending definition differs from the last approved one: there is none (`new`), at most descriptive text changed (`wording`; the same text again when a rejected tool returns to its approved definition), or what the tool accepts, returns or promises changed (`behaviour`)."
           },
           "rejected_before": {
             "type": "boolean",
@@ -6792,6 +6870,129 @@
           "require"
         ]
       },
+      "ToolCounts": {
+        "type": "object",
+        "description": "How many tools one server offered in a tool list, and what became of them.",
+        "properties": {
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for tools whose name names no server of the list. Nobody can call those."
+          },
+          "offered": {
+            "type": "integer"
+          },
+          "shown": {
+            "type": "integer"
+          },
+          "hidden_by_policy": {
+            "type": "integer",
+            "description": "Tools that the policy does not let this caller use, whatever the arguments."
+          },
+          "awaiting_review": {
+            "type": "integer",
+            "description": "Tools the policy allows that wait for approval in review."
+          },
+          "rejected": {
+            "type": "integer",
+            "description": "Tools the policy allows that an admin rejected in review."
+          }
+        }
+      },
+      "ToolAccess": {
+        "type": "object",
+        "properties": {
+          "visible": {
+            "type": "boolean",
+            "description": "Whether a tool list shows the caller this tool now, if the server offers it."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "What hides the tool, in one or two sentences."
+          },
+          "caller": {
+            "type": "object",
+            "description": "Who the answer is about: the team, organization and roles of the caller's latest recorded MCP request, made at seen_at.",
+            "properties": {
+              "caller_kind": {
+                "enum": [
+                  "token",
+                  "api_key"
+                ]
+              },
+              "user": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "team": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "organization": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "seen_at": {
+                "type": "string"
+              }
+            }
+          },
+          "blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the caller is blocked; null when it is not."
+          },
+          "policy": {
+            "type": "object",
+            "description": "Whether the policy could permit the caller to call the tool with some arguments.",
+            "properties": {
+              "allowed": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "review": {
+            "enum": [
+              "awaiting review",
+              "rejected in review",
+              null
+            ],
+            "description": "Why review withholds the tool; null when it does not."
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "Whether a definition of the tool is recorded. If not, the names may be wrong, or the server's review mode is off."
+          }
+        }
+      },
       "Decision": {
         "type": "object",
         "description": "One audit log record.",
@@ -6801,7 +7002,7 @@
           "recorded_at": {},
           "request_id": {},
           "point": {
-            "description": "The check that made the decision. `mcp` evaluates a request, and `mcp_list` records whether a tool stayed in a filtered list or why filtering failed.",
+            "description": "The check that made the decision. `mcp` evaluates a request, and `mcp_list` records one tool list, with its tool_counts, or why it was refused. Records of earlier releases name one tool of the list instead and say whether it was shown.",
             "enum": [
               "gateway",
               "server",
@@ -6817,6 +7018,16 @@
               "null"
             ],
             "description": "The MCP tool name when recorded. Tool arguments and results are left out."
+          },
+          "tool_counts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "For a tool list, what became of the tools of each server it came from. Use explain_tool_access to ask about one tool.",
+            "items": {
+              "$ref": "#/components/schemas/ToolCounts"
+            }
           },
           "caller_kind": {},
           "user": {},

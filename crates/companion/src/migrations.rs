@@ -196,6 +196,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "mcp_review_modes",
         sql: include_str!("migrations/0035_mcp_review_modes.sql"),
     },
+    Migration {
+        version: 36,
+        name: "mcp_tool_list_counts",
+        sql: include_str!("migrations/0036_mcp_tool_list_counts.sql"),
+    },
 ];
 
 /// An index built after startup without blocking writes (see the module documentation).

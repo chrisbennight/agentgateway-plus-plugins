@@ -5,6 +5,7 @@
 
 mod failures;
 mod generations;
+mod lists;
 mod official_libraries;
 mod tls;
 mod tool_names;
@@ -308,7 +309,7 @@ impl Slice {
         client
             .query(
                 "SELECT point, user_id, server_label, tool, allowed, reason, action,
-                        policy_version
+                        policy_version, tool_counts::text
                  FROM audit_log WHERE point IN ('mcp', 'mcp_list') ORDER BY id",
                 &[],
             )
@@ -324,6 +325,9 @@ impl Slice {
                 reason: row.get(5),
                 action: row.get(6),
                 policy_version: row.get(7),
+                tool_counts: row.get::<_, Option<String>>(8).map_or(Value::Null, |text| {
+                    serde_json::from_str(&text).expect("JSON")
+                }),
             })
             .collect()
     }
@@ -340,6 +344,14 @@ struct AuditRow {
     reason: String,
     action: Option<String>,
     policy_version: Option<String>,
+    tool_counts: Value,
+}
+
+/// The recorded counts of one server's tools in a list: offered, shown, hidden by policy. The
+/// others, awaiting review and rejected, are zero.
+fn counts(server: &str, [offered, shown, hidden]: [usize; 3]) -> Value {
+    json!({"server": server, "offered": offered, "shown": shown, "hidden_by_policy": hidden,
+           "awaiting_review": 0, "rejected": 0})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1175,7 +1187,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
                 && row.allowed
                 && row.user.as_deref() == Some(&dave_user))
     );
-    let mut listed: Vec<(&str, Option<&str>, bool)> = records
+    let lists: Vec<&AuditRow> = records
         .iter()
         .filter(|row| {
             row.point == "mcp_list"
@@ -1184,24 +1196,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
                     .as_deref()
                     .is_some_and(|user| user.ends_with("#alice"))
         })
-        .map(|row| {
-            (
-                row.server.as_deref().unwrap_or(""),
-                row.tool.as_deref(),
-                row.allowed,
-            )
-        })
         .collect();
-    // The gateway may merge the servers' lists in either order.
-    listed.sort();
+    let [list] = lists.as_slice() else {
+        panic!("one record for one list: {lists:?}");
+    };
+    assert!(list.allowed && list.policy_version.is_some());
+    assert_eq!((&list.server, &list.tool), (&None, &None));
     assert_eq!(
-        listed,
-        [
-            ("docs", Some("search"), true),
-            ("tickets", Some("close"), false),
-            ("tickets", Some("delete"), false),
-            ("tickets", Some("read"), false),
-        ]
+        list.tool_counts,
+        json!([counts("docs", [1, 1, 0]), counts("tickets", [3, 0, 3])])
     );
     assert!(
         records
@@ -1436,31 +1439,81 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     assert_eq!(last, ["the policy does not allow the call", &skipped]);
 }
 
-/// The example passes on a list of thousands of tools and several megabytes, and a call of several
-/// megabytes.
+/// Prints a figure also when the test passes, and shows it with the CI run.
+fn report(text: &str) {
+    use std::io::Write;
+    let mut output = std::io::stdout();
+    let _ = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        // GitHub reads this only at the start of a line, and the test's name may be before it.
+        writeln!(output, "\n::notice title=Large MCP tool lists::{text}")
+    } else {
+        writeln!(output, "{text}")
+    };
+}
+
+/// The example passes on a list of thousands of tools and several megabytes, complete and
+/// filtered, and a call of several megabytes. When one server hangs, a common older client has 6
+/// seconds left for the check of the list, so each list must take less.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_lists_and_calls_pass_with_the_shipped_limits() {
-    const TOOLS: usize = 3_000;
-    let slice = Slice::start(Transport::Stateless).await;
-    let token = slice.token("alice", "ml-platform");
-    let mut alice = McpClient::stateless(&slice.gateway, Some(&token));
+    const TOOLS: usize = 1_500;
+    let slice = Slice::start(Transport::Dual).await;
+    let token = slice.token("dave", "support");
     let description = "d".repeat(2_000);
-    slice.docs.set_tools(
-        (0..TOOLS)
-            .map(|n| {
-                json!({"name": format!("tool{n}"), "description": description,
-                       "inputSchema": {"type": "object"}})
-            })
-            .collect(),
-    );
-    assert_eq!(alice.list_tools().await.tool_names().len(), TOOLS);
+    let mut tools: Vec<Value> = (0..TOOLS)
+        .map(|n| {
+            json!({"name": format!("tool{n}"), "description": description,
+                   "inputSchema": {"type": "object"}})
+        })
+        .collect();
+    slice.docs.set_tools(tools.clone());
+    // One more, which nobody may use.
+    tools.push(json!({"name": "delete", "inputSchema": {"type": "object"}}));
+    slice.tickets.set_tools(tools);
+    let mut expected: Vec<String> = ["docs", "tickets"]
+        .iter()
+        .flat_map(|server| (0..TOOLS).map(move |n| format!("{server}_tool{n}")))
+        .collect();
+    expected.sort();
+    for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
+        let mut dave = generations::client(&slice, Some(&token), version);
+        // The first list of all records every definition for review.
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let list = dave.list_tools().await;
+            let took = started.elapsed();
+            assert!(
+                list.tool_names() == expected,
+                "{version}: a tool is missing"
+            );
+            report(&format!(
+                "{} tools, {:.1} MB, for a client of {version}: {} ms",
+                expected.len(),
+                list.body.len() as f64 / 1e6,
+                took.as_millis()
+            ));
+            assert!(took < std::time::Duration::from_secs(6), "{took:?}");
+        }
+    }
+    let records = slice.audit().await;
+    let lists: Vec<_> = records
+        .iter()
+        .filter(|record| record.point == "mcp_list")
+        .map(|record| &record.tool_counts)
+        .collect();
+    let one = json!([
+        counts("docs", [TOOLS, TOOLS, 0]),
+        counts("tickets", [TOOLS + 1, TOOLS, 1])
+    ]);
+    assert_eq!(lists, [&one; 6]);
+    let mut dave = McpClient::stateless(&slice.gateway, Some(&token));
 
     let numbers: Vec<usize> = (0..500_000).collect();
     for arguments in [
         json!({"attachment": "x".repeat(15 << 20)}),
         json!({"numbers": numbers}),
     ] {
-        let answer = alice.call_tool("docs_tool7", arguments.clone()).await;
+        let answer = dave.call_tool("docs_tool7", arguments.clone()).await;
         assert_eq!(answer.tool_text(), slice.docs.result_text("tool7"));
         let (_, received) = slice.docs.tool_calls().pop().expect("a call");
         assert!(received == arguments, "the call arrived changed");

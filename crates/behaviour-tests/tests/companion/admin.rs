@@ -1300,6 +1300,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     };
     for (method, path, body) in [
         ("GET", "/tool-reviews/invalid", None),
+        ("GET", "/tool-access?server=docs&tool=search", None),
+        ("GET", "/tool-access?user=dave&server=docs", None),
         ("GET", "/tool-reviews?state=lost", None),
         ("POST", "/tool-reviews/9223372036854775808/approve", None),
         ("POST", "/tool-reviews/invalid/reject", None),

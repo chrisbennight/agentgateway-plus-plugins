@@ -399,7 +399,12 @@ impl CedarAuthzen {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if body.len() + chunk.len() > limit {
-                return Err("the policy service's answer is too large".into());
+                return Err(format!(
+                    "the policy service's answer is over the limit of {limit} bytes: at least {} \
+                     bytes",
+                    body.len() + chunk.len()
+                )
+                .into());
             }
             body.extend_from_slice(&chunk);
         }

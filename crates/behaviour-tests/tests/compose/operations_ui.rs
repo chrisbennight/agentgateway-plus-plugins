@@ -201,6 +201,29 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//button[@type='submit']").await;
     page.dialog("have changed since you saw them").await;
     page.click("//dialog//button[text()='Cancel']").await;
+    // A person asked for the list and sees fewer tools than the server has.
+    stack.sql(
+        r#"INSERT INTO audit_log (recorded_at,request_id,point,caller_kind,user_id,team_id,roles,
+             allowed,status,reason,tool_counts)
+           VALUES (now(),'0000000000000000000000000000abcd','mcp_list','token','https://issuer.example#sam',
+             'support','["agent"]',true,200,'tools listed',
+             '[{"server":"tickets","offered":3,"shown":2,"hidden_by_policy":1,"awaiting_review":0,"rejected":0}]')"#,
+    );
+    page.screen("tool-list-audit", "audit?server=tickets", "Audit log")
+        .await;
+    page.contains("2 of 3 tools shown").await;
+    page.screen("tool-access-form", "tool-access", "Tool access")
+        .await;
+    page.type_into("//main//input[@name='user']", "https://issuer.example#sam")
+        .await;
+    page.type_into("//main//input[@name='server']", "tickets")
+        .await;
+    page.type_into("//main//input[@name='tool']", "delete")
+        .await;
+    page.click("//main//button[text()='Search']").await;
+    page.contains("The policy does not allow this caller to use the tool")
+        .await;
+    page.capture("tool-access").await;
     page.screen(
         "change-history",
         &format!("changes?actor_kind=person&admin={}", encoded(erin)),

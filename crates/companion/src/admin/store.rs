@@ -60,6 +60,8 @@ pub enum StoreError {
     /// The caller may not make this change, whatever their permissions: an error type and its
     /// message.
     Refused(&'static str, &'static str),
+    /// The policy service gave no answer.
+    Policy(crate::Error),
     /// The database failed.
     Database(crate::Error),
 }
@@ -1064,7 +1066,7 @@ const DECISION_COLUMNS: &str = "a.id, a.decision_id::text,
     to_char(a.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
     a.request_id, a.point, a.server_label, a.caller_kind, a.user_id, a.team_id, a.org_id,
     a.model, a.model_group, a.action, a.allowed, a.status, a.reason, a.policy_version,
-    a.policy_reason, a.roles::text, a.budget_ids, a.tool";
+    a.policy_reason, a.roles::text, a.budget_ids, a.tool, a.tool_counts::text";
 
 /// A JSON column read as text; null when empty.
 pub(crate) fn json_column(row: &tokio_postgres::Row, index: usize) -> Result<Value> {
@@ -1098,6 +1100,7 @@ fn decision_json(row: &tokio_postgres::Row) -> Result<Value> {
         "roles": json_column(row, 18)?,
         "budget_ids": row.try_get::<_, Option<Vec<i64>>>(19)?,
         "tool": row.try_get::<_, Option<String>>(20)?,
+        "tool_counts": json_column(row, 21)?,
     }))
 }
 
@@ -1146,7 +1149,8 @@ pub async fn search_decisions(
         AND ($2::text IS NULL OR a.user_id=$2)
         AND ($3::text IS NULL OR a.team_id=$3)
         AND ($4::text IS NULL OR a.model=$4)
-        AND ($5::text IS NULL OR a.server_label=$5)
+        AND ($5::text IS NULL OR a.server_label=$5
+            OR a.tool_counts @> jsonb_build_array(jsonb_build_object('server', $5::text)))
         AND ($6::text IS NULL OR a.tool=$6)
         AND ($7::boolean IS NULL OR a.allowed=$7)
         AND ($8::text IS NULL OR a.reason=$8 OR {category}=$8)
@@ -1236,8 +1240,8 @@ pub async fn decisions_of_request(pool: &Pool, request_id: &str) -> Result<Vec<V
     rows.iter().map(decision_json).collect()
 }
 
-/// Page by the first record of each request. A tool list has one record per tool and
-/// no gateway check, so only the first tool counts towards the page size. Only records of the
+/// Page by the first record of each request. An older tool list has one record per tool and no
+/// gateway check, so only its first tool counts towards the page size. Only records of the
 /// teams `$4` count when it is not null.
 fn latest_requests_of(caller: &Caller) -> (String, &str) {
     let (column, id) = match caller {

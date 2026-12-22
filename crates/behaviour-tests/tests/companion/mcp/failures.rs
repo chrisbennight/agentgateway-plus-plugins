@@ -117,14 +117,15 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
 /// left in some lists. Otherwise a rule that forbids `delete` would not match `tickets_delete`.
 /// `records` are those written while docs failed.
 fn assert_tools_named_correctly(records: &[AuditRow]) {
-    for tool in ["read", "close", "delete"] {
-        assert!(
-            records.iter().any(|record| record.point == "mcp_list"
-                && record.server.as_deref() == Some("tickets")
-                && record.tool.as_deref() == Some(tool)
-                && record.allowed == (tool != "delete")),
-            "{tool}"
-        );
+    let tickets = counts("tickets", [3, 2, 1]);
+    let lists: Vec<_> = records
+        .iter()
+        .filter(|record| record.point == "mcp_list")
+        .collect();
+    assert!(!lists.is_empty());
+    for list in lists {
+        let servers = list.tool_counts.as_array().expect("counts");
+        assert!(servers.contains(&tickets), "{list:?}");
     }
     for tool in records.iter().filter_map(|record| record.tool.as_deref()) {
         assert!(
