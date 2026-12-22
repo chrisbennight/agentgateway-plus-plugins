@@ -104,7 +104,7 @@ maintainer.
 
 ## Status
 
-- **v1.0.0**, released December 2026. The two service images are signed, with build provenance
+- **v1.1.0**, released December 2026. The two service images are signed, with build provenance
   and a software bill of materials, and tested against [agentgateway v1.8.1](deploy/agentgateway.image).
 - **Docker Compose on Linux.** The images are built for x86-64 and ARM64. Kubernetes and Helm are out of scope.
 - **Approximate budgets.** Requests still running or waiting for their cost report can take
@@ -126,16 +126,16 @@ example approves pending models imported from settings. It removes any zero-doll
 budget Alice has, including one you set yourself.
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
+git clone --branch v1.1.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 cp .env.example .env
-export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:69dff0416d3728d80b73c1e3c315f78c7a30cca0b6396d49e9167d82f6073fa6
-export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:6f92a6b5ae4edfffa2251c9271bda9855a8449343c1785a35f1c367d25504999
+export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:fc541edb67782284845f36f6d0303a5125139ff8eed3038c11db2c710e09969a
+export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:6251c72662e259b3ed9a8cabeb68026b4615412ade2c41dd728a5146ed3f1d85
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml up --wait
 python3 examples/clients/python-examples.py
 ```
 
-The image digests come from the [v1.0.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.0.0);
+The image digests come from the [v1.1.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.1.0);
 [verify their signatures](RELEASING.md#verify-a-release) first if you like. The first start
 builds the small test images and takes a few minutes.
 
