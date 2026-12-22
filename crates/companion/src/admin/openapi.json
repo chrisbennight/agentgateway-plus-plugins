@@ -6781,7 +6781,7 @@
               "rejected",
               null
             ],
-            "description": "Why review keeps the tool from callers under the mode in force. Null when it does not; the policy still decides who may use the tool."
+            "description": "Why review keeps the tool from callers under the mode in force. Null when it does not; the policy still decides who may use the tool. An approved tool is `awaiting_review` when its server changed it and the change could not be recorded; the next recorded tool list settles it."
           }
         }
       },

@@ -44,6 +44,10 @@ ALTER TABLE mcp_tool_reviews ADD COLUMN rejected_before boolean NOT NULL DEFAULT
 -- Rises with every decision, so that one can be reversed only by an admin who has seen it.
 ALTER TABLE mcp_tool_reviews ADD COLUMN version bigint NOT NULL DEFAULT 1;
 
+-- Set when a tool list showed a change of behaviour that could not be recorded. Where approval is
+-- required, no earlier approval counts then, until a list is recorded again.
+ALTER TABLE mcp_tool_reviews ADD COLUMN change_not_recorded boolean NOT NULL DEFAULT false;
+
 -- Until now a changed definition replaced a rejection, and stayed hidden because it was pending.
 -- Pending tools become usable by default, so the last decision about each is restored.
 UPDATE mcp_tool_reviews AS review SET rejected_before = true
@@ -79,9 +83,11 @@ CREATE TRIGGER mcp_tool_reviews_keep_consistent
     BEFORE UPDATE OF state, fingerprint ON mcp_tool_reviews
     FOR EACH ROW EXECUTE FUNCTION mcp_tool_reviews_keep_consistent();
 
+-- The rows already there have one of the kinds allowed before, so they are not read again: that
+-- would hold up requests for as long as it takes.
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check
     CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team', 'organization', 'mcp_tool',
                            'mcp_review_mode', 'unpriced_model', 'role_mapping', 'model',
                            'model_group', 'provider_route', 'price_version', 'agent',
-                           'price_proposal'));
+                           'price_proposal')) NOT VALID;

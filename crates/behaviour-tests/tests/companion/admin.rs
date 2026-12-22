@@ -1629,8 +1629,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
 }
 
 /// While a definition cannot be recorded, nobody loses a tool they were not refused: the list is
-/// answered, and only a server that requires approval holds the changed tool back. The other
-/// definitions of the list are recorded.
+/// answered, and only a server that requires approval holds the changed tool back, from calls too.
+/// The other definitions of the list are recorded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
     use companion::config::{ReviewMode, ToolReviewSettings};
@@ -1681,14 +1681,47 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             .expect("count")
             .get(0);
         assert_eq!(recorded, 19, "{mode:?}");
-        // Neither does a tool approved before reach callers with a change that nobody could review.
-        database
-            .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
-            .await;
-        let mut changed = json!({"inputSchema": {"const": "unstorable"}});
-        let changed = [Definition::new(server, "tool0", &mut changed)];
-        let reviewed = records.review(&changed).await.expect("answered");
-        assert_eq!(reviewed, [expected], "{mode:?}");
+        // Neither does a tool approved before reach callers with a change that nobody could review,
+        // and an approval of what was recorded earlier does not change that.
+        let approve = "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition";
+        database.execute(approve).await;
+        let list = async |mut value: Value| {
+            let definition = [Definition::new(server, "tool0", &mut value)];
+            let reviewed = records.review(&definition).await.expect("answered");
+            let called = records.withheld(server, "tool0").await.expect("answered");
+            (reviewed[0].clone(), called)
+        };
+        let stopped = (mode == ReviewMode::Require).then_some(Withheld::AwaitingReview);
+        let changed = || json!({"inputSchema": {"const": "unstorable"}});
+        assert_eq!(list(changed()).await, (expected.clone(), stopped));
+        database.execute(approve).await;
+        let called = records.withheld(server, "tool0").await.expect("answered");
+        assert_eq!(called, stopped);
+        // The next list that is recorded settles it.
+        let reads = || json!({"description": "Reads"});
+        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
+        // A change of text alone does not stop calls, but one of behaviour on top of it does.
+        assert_eq!(
+            list(json!({"description": "unstorable"})).await,
+            (expected.clone(), None)
+        );
+        list(json!({"description": "Reads more"})).await;
+        assert_eq!(list(changed()).await, (expected.clone(), stopped));
+        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
+        // Of several definitions of one name, callers see at most one.
+        let mut values = [
+            json!({"description": "unstorable"}),
+            json!({"description": "unstorable too"}),
+        ];
+        let repeats = values
+            .each_mut()
+            .map(|value| Definition::new(server, "new", value));
+        let reviewed = records.review(&repeats).await.expect("answered");
+        let first = match mode {
+            ReviewMode::Require => expected.clone(),
+            _ => Reviewed::Repeated,
+        };
+        assert_eq!(reviewed, [first, expected], "{mode:?}");
     }
 }
 
