@@ -1,7 +1,7 @@
 //! A minimal MCP client for the MCP behaviour tests, speaking the Streamable HTTP transport to
 //! the gateway, and route configurations that put fake MCP servers behind it.
 
-use behaviour_tests::gateway::Gateway;
+use behaviour_tests::gateway::{API_KEY_HEADER, Gateway};
 use behaviour_tests::issuer::TokenIssuer;
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION};
 use reqwest::StatusCode;
@@ -140,6 +140,8 @@ pub struct McpClient<'a> {
     endpoint: String,
     _gateway: std::marker::PhantomData<&'a Gateway>,
     token: Option<String>,
+    /// An API key to send as well, or instead of a token.
+    pub api_key: Option<String>,
     /// The session id the gateway handed out, once initialized.
     pub session: Option<String>,
     next_id: u64,
@@ -163,6 +165,7 @@ impl<'a> McpClient<'a> {
             endpoint,
             _gateway: std::marker::PhantomData,
             token: token.map(str::to_owned),
+            api_key: None,
             session: None,
             next_id: 1,
             stateless: false,
@@ -312,6 +315,9 @@ impl<'a> McpClient<'a> {
     fn with_credentials(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
+        }
+        if let Some(key) = &self.api_key {
+            request = request.header(API_KEY_HEADER, key);
         }
         if let Some(session) = &self.session {
             request = request.header(SESSION_HEADER, session);

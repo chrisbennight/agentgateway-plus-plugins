@@ -137,6 +137,12 @@ fn tool_question(subject: &Value, server: &str, tool: &str, arguments: Option<Va
 async fn example_tool_rules_decide_as_documented() {
     let alice = user("ml-platform", "acme", &["researcher"]);
     let dave = user("support", "globex", &[]);
+    let key = |team: &str, name: &str| {
+        json!({"type": "user", "id": format!("key:{team}#{name}"),
+               "properties": {"team": team, "roles": []}})
+    };
+    let bot = key("support", "bot");
+    let (digest, other) = (key("reports", "ticket-digest"), key("reports", "other"));
     let open_ended = json!({"id": "T-1", "options": {"rows": [1, null, 2.5]}, "limit": null});
 
     let cases = [
@@ -146,6 +152,14 @@ async fn example_tool_rules_decide_as_documented() {
         // Only support may use the tickets server.
         (&dave, "tickets", "read", open_ended.clone(), true),
         (&alice, "tickets", "read", json!({"id": "T-1"}), false),
+        // An API key is in its team, and one key can be permitted by itself, for one tool.
+        (&bot, "tickets", "read", json!({"id": "T-1"}), true),
+        (&digest, "tickets", "read", json!({"id": "T-1"}), true),
+        (&digest, "tickets", "close", json!({"id": "T-1"}), false),
+        (&digest, "tickets", "list", json!({}), false),
+        (&digest, "tickets", "delete", json!({"id": "T-1"}), false),
+        (&digest, "other", "read", json!({"id": "T-1"}), false),
+        (&other, "tickets", "read", json!({"id": "T-1"}), false),
         // Nobody may delete.
         (&dave, "tickets", "delete", json!({"id": "T-1"}), false),
         // Security tickets are never closed, whatever else the call says.
@@ -175,6 +189,9 @@ async fn example_tool_rules_decide_as_documented() {
         // Support is shown the close tool, because some tickets may be closed.
         (&dave, "tickets", "close", true),
         (&dave, "tickets", "delete", false),
+        (&digest, "tickets", "read", true),
+        (&digest, "tickets", "close", false),
+        (&other, "tickets", "read", false),
         (&alice, "tickets", "read", false),
         (&alice, "tickets", "close", false),
     ] {

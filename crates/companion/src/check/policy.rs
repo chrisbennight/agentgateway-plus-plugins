@@ -39,7 +39,8 @@
 //!
 //! # MCP tools
 //!
-//! A tool call is asked about with the same subject, the tool as the action (its name as the
+//! A tool call is asked about with the same subject, except that a named API key is
+//! `key:<team>#<name>`, so a policy can permit one key as well as its team; the tool as the action (its name as the
 //! server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
 //! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in one batch,
 //! whether each tool could be permitted: the same questions without a context (see
@@ -56,7 +57,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Error;
-use crate::check::identity::{Caller, CallerKind};
+use crate::check::identity::{API_KEY_SUBJECT_PREFIX, Caller, CallerKind};
 use crate::check::input::Point;
 use crate::check::pipeline::{PolicyDecision, PolicyStage, Refusal, Target, Verdict};
 use crate::config::{CedarSettings, Policy};
@@ -82,9 +83,6 @@ pub const MCP_SERVER_RESOURCE: &str = "mcp_server";
 /// The most tools one tool list may hold; a larger list is refused. It is the most questions the
 /// policy service answers in one batch.
 pub const MAX_TOOLS: usize = 1000;
-
-/// The prefix of the subject id of a caller with an API key; the team follows.
-pub const API_KEY_SUBJECT_PREFIX: &str = "apikey:";
 
 /// The largest answer read from the policy service. Its answers are a few hundred bytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
@@ -545,8 +543,9 @@ pub fn tool_listing_request(caller: &Caller, tools: &[(String, String)]) -> Resu
 /// The AuthZEN subject for `caller` (see the module documentation).
 fn subject(caller: &Caller) -> Result<Value, Error> {
     let id = match (caller.kind, &caller.user, &caller.team) {
-        (CallerKind::Token, Some(user), _) => user.clone(),
-        (CallerKind::ApiKey, _, Some(team)) => format!("{API_KEY_SUBJECT_PREFIX}{team}"),
+        // A token user, or a named key on an MCP request.
+        (_, Some(user), _) => user.clone(),
+        (CallerKind::ApiKey, None, Some(team)) => format!("{API_KEY_SUBJECT_PREFIX}{team}"),
         // The identity stage never lets such a caller through; refuse rather than guess.
         _ => return Err("the caller has no user or team to ask the policy service about".into()),
     };

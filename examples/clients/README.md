@@ -34,7 +34,7 @@ grant_type=client_credentials
 resource=https://mcp.example.test/mcp
 ```
 
-Include any scopes your issuer requires, and send the resulting access token as a bearer token to the MCP URL. Both clients need the same gateway audience.
+Include any scopes your issuer requires, and send the resulting access token as a bearer token to the MCP URL. Both clients need the same gateway audience. If your issuer cannot issue the MCP URL as an audience, or a program has only an API key, see [Credentials for MCP](../agentgateway/README.md#credentials-for-mcp).
 
 ## Compose demo shortcut
 

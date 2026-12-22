@@ -23,6 +23,15 @@ forbid (
   resource == McpTool::"tickets/delete"
 );
 
+// An API key is in its team, so the policy for the support team also permits the keys of support. This one permits
+// a single key: the one named "ticket-digest" of the reports team may read tickets.
+@id("mcp-tickets-read-ticket-digest")
+permit (
+  principal == User::"key:reports#ticket-digest",
+  action,
+  resource == McpTool::"tickets/read"
+);
+
 // Advanced: a rule on an argument. Security tickets (ids starting "SEC-") are never closed through
 // the gateway, whoever asks. The schema declares the argument `id` of this tool so that the rule
 // can read it. Support still sees the tool in its tool list, because other tickets may be closed.
