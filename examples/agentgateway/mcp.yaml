@@ -235,6 +235,9 @@ routes:
                 'The MCP server "' + metadata.failure.server + (metadata.failure.status in [401, 403]
                 ? '" refused the credential the gateway uses for it (HTTP status ' + string(metadata.failure.status) +
                   '). An administrator needs to check that credential.'
+                : metadata.failure.status in [400, 404, 422]
+                ? '" answered with HTTP status ' + string(metadata.failure.status) +
+                  '. It may have refused the arguments of this call, or it may be failing.'
                 : '" is unavailable or did not answer correctly (HTTP status ' + string(metadata.failure.status) +
                   '). The tool may not have run.') + ' Other servers are not affected.'}]
             }.merge(coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'

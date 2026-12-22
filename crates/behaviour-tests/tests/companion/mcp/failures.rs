@@ -375,6 +375,7 @@ async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
         let older = search(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
         assert_names("docs", &older, OLDER_VERSIONS[0], "explains");
         assert!(older.content_text().contains(status.as_str()));
+        assert!(older.content_text().contains("refused the arguments"));
     }
 }
 

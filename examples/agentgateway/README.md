@@ -213,23 +213,23 @@ The other servers keep working, and the failed one is back on the first request 
 | Cannot be given a token by the identity provider | The same | The same |
 | Closes the connection partway through an answer | The same | Fails at once. If the server had begun an event stream, the error is "upstream stream failed", without the server's name. The [gateway's log](../../docs/operating.md#mcp-servers-that-fail) has it |
 | Accepts requests and never answers | Lists the other servers' tools. Connecting and listing take about 16 seconds, or 32 for clients of older versions | Waits until the client gives up, or 10 minutes |
-| Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds | Waits until the client gives up, or 10 minutes |
+| Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds | Waits until the client gives up |
 
 - **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
 - **Only the answer in progress is lost.** When a server fails partway through one call, or goes silent in it, tool lists and all other calls go on.
 - **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
 - **A shorter list looks like a complete one.** Clients do not show that tools are missing. The list names the missing servers that its caller may use in `_meta`, under `io.github.chrisbennight.agentgateway-plus/missingServers`, for clients and scripts that look for it.
-- **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400, 404 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead.
+- **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400, 404 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead, with a hint that the arguments may be wrong.
 - **When no server answers, connecting fails** with an error, not with a request to sign in.
 - **A server that answers 404 to everything** looks like one that does not know the newest version, so clients that can fall back use an older version until it recovers.
-- **A caller who may not use a failed server** is not told about it. The exception is a client of an older version that calls a tool there by name: it learns that a server with the name it sent is failing, because agentgateway greets the server before the check.
+- **A caller who may not use a failed server** is not told about it. The exception is a client of an older version that calls a tool there by name: it learns that the server is failing, because agentgateway greets the server before the check. It already sent the server's name, except on a route with one server, where tool names have no prefix and the error tells it the name.
 - **Nothing gets past the checks.** While the companion, the policy service or the database with the audit log cannot answer, every list and call is refused, whatever the servers do. The setting that leaves out a server is the backend's `failureMode`. The one that refuses is the processor's.
 
 Three limits in `mcp.yaml` decide the waiting times. The routes for API keys take them by reference, so there is one place to change each. Each has a comment on what a higher or lower value costs:
 
 - `requestTimeout: 8s` on `tools` is how long each server has to begin its answer. When a server never answers, connecting takes that long, and a list takes the same again, or three times as long for clients of older versions. Common clients give up after 30 seconds. Some have shorter limits of their own: `claude mcp list` allows 5 seconds for tools, so it reports a failed fetch while a server hangs, although a session gets the tools. Set 4 seconds if all your servers answer quickly.
 - `responseIdleTimeout: 20s` on `tools` is how long a server that began its answer may be silent.
-- `requestTimeout: 600s` on `tool-calls` is how long a tool may run before it begins its answer. The gateway cannot tell a tool that is still working from one that hangs.
+- `requestTimeout: 600s` on `tool-calls` is how long a tool may run before it begins its answer. After that, only the client's own limit applies. The gateway cannot tell a tool that is still working from one that hangs.
 
 A `requestTimeout` under one target's `policies.http` replaces the first and the third for that server, because the routes share their targets.
 
