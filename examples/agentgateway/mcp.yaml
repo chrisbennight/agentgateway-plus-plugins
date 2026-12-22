@@ -4,7 +4,9 @@ config:
   session: {key: disabled}
 frontendPolicies:
   http:
-    maxBufferSize: 1048576
+    # The largest request, tool result or tool list that the gateway holds in memory, in bytes.
+    # `mcp.max_message_bytes` of the companion must be a little larger.
+    maxBufferSize: 16777216
 gateways:
   default:
     port: 3000
@@ -158,20 +160,31 @@ routes:
              ? toJson(json(response.body).merge({'id': json(request.body).id})) : null)
     mcpGuardrails: &checks
       processors:
+      # Every method that `directResponse` does not answer must be in one of these two entries.
       - kind: remote
         host: companion:9000
         # When the companion cannot answer, refuse the request. This is not the backend's
         # `failureMode` below, which only decides what happens when an MCP server fails.
         failureMode: failClosed
-        methods: {initialize: request, server/discover: request, tools/list: full, tools/call: request}
-        metadata:
+        methods: {tools/call: request}
+        metadata: &metadata
           claims: jwt
           apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
-          # How long the gateway waits for one check before it refuses the request. A check usually
-          # takes milliseconds, but longer on a busy machine or while the database is slow.
+          # How long the gateway waits for the check of one call before it refuses the call. It covers
+          # sending the arguments to the companion, the policy's answer and the audit record, not the
+          # tool's own work. A check usually takes milliseconds; arguments of several megabytes or a
+          # slow disk under the audit log take longer.
           http: {requestTimeout: 2s}
+      # Checking a list of thousands of tools takes longer than checking a call.
+      - kind: remote
+        host: companion:9000
+        failureMode: failClosed
+        methods: {initialize: request, server/discover: request, tools/list: full}
+        metadata: *metadata
+        policies:
+          http: {requestTimeout: 10s}
     # How long a server that has started its answer may be silent. After that the whole list
     # fails, with the other servers' tools. Lower fails sooner, but also fails a list that a
     # healthy server is slow to put together. Clients give up after 30 s.
@@ -179,9 +192,10 @@ routes:
   backends:
   - policies: &list-limit
       # How long each server has to begin its answer to a request before it is left out. A list
-      # takes older clients up to three times this long when a server hangs, and clients give up
-      # after 30 s, so above 9 s one hung server costs them every tool. Lower gives them the
-      # other tools sooner, but leaves out healthy servers that are slow to wake up.
+      # takes older clients up to three times this long when a server hangs, and the checks above
+      # come on top. Clients give up after 30 s, so above 9 s one hung server costs them every tool.
+      # Lower gives them the other tools sooner, but leaves out healthy servers that are slow to
+      # wake up.
       http: {requestTimeout: 8s}
     mcp: &servers
       statefulMode: stateless

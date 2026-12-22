@@ -1136,7 +1136,9 @@ pub async fn search_decisions(
         WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
         WHEN a.reason IN ('the tool is awaiting review','the current tool definition is not approved') THEN 'unreviewed tool'
         WHEN a.reason = 'the tool is rejected in review' THEN 'rejected tool'
-        WHEN a.reason IN ('the policy does not allow the request','the policy does not allow the call') THEN 'policy'
+        WHEN a.reason = 'the policy does not allow the request' THEN 'policy'
+        WHEN a.reason LIKE 'the policy does not allow the call%' THEN 'policy'
+        WHEN a.reason LIKE 'allowed; %' THEN 'allowed'
         ELSE a.reason END";
     let conditions = format!(
         "FROM audit_log a

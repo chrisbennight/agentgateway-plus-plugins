@@ -30,29 +30,27 @@ action chat, responses, speech, realtime, transcribe, generate_image, edit_image
 entity McpServer;
 
 // Each tool is an action named "<server>/<tool>", applying to McpServer, whose context holds the
-// call's arguments as `input` with the types the tool's input schema gives them. A tool not
-// declared here is always refused, and so is a call whose arguments do not match: an argument not
-// listed, a value of another type, or a number with a fraction. Cedar's MCP schema generator
-// (cedar-policy/cedar-for-agents) can write the `input` types from a server's tool list.
+// call's arguments as `input`. Nothing here has to list the tools or their arguments: a policy for a
+// server covers all its tools, and a policy can read any argument. The docs server is an example.
 //
-// An action with no `appliesTo` groups tools, so a policy can name all of a server's tools at
-// once (`action in Action::"tickets"`).
-action "docs", "tickets";
-
-action "docs/search" in [Action::"docs"] appliesTo {
+// Declaring a tool checks spelling: the policy service warns when it starts if a policy names a
+// tool, or reads an argument, that is not declared. It never refuses a call: arguments that are
+// missing, extra or of another type are for the policies and the server to judge. Cedar's MCP
+// schema generator (cedar-policy/cedar-for-agents) can write these from a server's tool list.
+action "tickets/read" appliesTo {
   principal: User,
   resource: McpServer,
-  context: { input: { query: String } },
+  context: { input: { id?: String } },
 };
 
-action "tickets/read" in [Action::"tickets"] appliesTo {
+action "tickets/delete" appliesTo {
   principal: User,
   resource: McpServer,
-  context: { input: { id: String } },
+  context: { input: { id?: String } },
 };
 
-action "tickets/close" in [Action::"tickets"] appliesTo {
+action "tickets/close" appliesTo {
   principal: User,
   resource: McpServer,
-  context: { input: { id: String, reason?: String } },
+  context: { input: { id?: String, reason?: String } },
 };

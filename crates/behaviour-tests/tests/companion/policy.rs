@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cedar_pdp::authzen::Metadata;
 use cedar_pdp::http::{AppState, router};
-use cedar_pdp::policy::PolicyStore;
+use cedar_pdp::policy::{PolicyStore, SourceFile, read_sources};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -23,12 +23,25 @@ pub(crate) struct PolicyService {
 
 impl PolicyService {
     pub(crate) async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// Serves the example policies and `more` beside them.
+    pub(crate) async fn start_with(more: &str) -> Self {
         let examples = repository().join("examples/cedar");
-        let store = PolicyStore::load(
+        let (schema, mut policies) = read_sources(
             &examples.join("schema.cedarschema"),
             &examples.join("policies"),
         )
-        .expect("the example policies load");
+        .expect("the example policies are readable");
+        if !more.is_empty() {
+            policies.push(SourceFile {
+                path: "more.cedar".to_owned(),
+                name: "more.cedar".to_owned(),
+                text: more.to_owned(),
+            });
+        }
+        let store = PolicyStore::from_sources(schema, policies).expect("the policies load");
         let version = store.version().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

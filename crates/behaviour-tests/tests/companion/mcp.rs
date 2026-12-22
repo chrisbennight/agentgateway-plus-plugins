@@ -18,7 +18,7 @@ use companion::admin::store::{
 };
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::config::ToolReviewSettings;
-use companion::mcp::REFUSED;
+use companion::mcp::{REFUSED, SKIPPED};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -66,6 +66,8 @@ struct Setup {
     sign_in: &'static str,
     /// Lines added to the issuer under `[[sign_in.issuers]]`.
     issuer: &'static str,
+    /// Cedar policies added to the example's.
+    policies: &'static str,
     /// Text of `mcp.yaml` and what replaces it. Each must be in the file.
     gateway: Vec<(&'static str, String)>,
 }
@@ -152,7 +154,7 @@ impl Slice {
         edit: impl FnOnce(&str) -> String,
     ) -> Self {
         let database = Database::migrated_with_models(&[("general", "general-chat")]).await;
-        let policy = PolicyService::start().await;
+        let policy = PolicyService::start_with(setup.policies).await;
         let issuer = TokenIssuer::start().await.expect("issuer");
         let sign_in = format!(
             r#"
@@ -912,8 +914,8 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(slice.docs.requests().len(), dave_first);
 
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
-    // tickets server for support, and never the undeclared `delete`. The close tool is shown to
-    // support although some tickets may not be closed.
+    // tickets server for support, and never `delete`, which is forbidden to all. The close tool is
+    // shown to support although some tickets may not be closed.
     let dave_list = dave.list_tools().await;
     assert_eq!(
         dave_list.tool_names(),
@@ -938,14 +940,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .await;
     assert_eq!(search.tool_text(), slice.docs.result_text("search"));
 
-    // A refused call, a call to a hidden tool, and a call with arguments the schema does not
-    // allow all get the same answer, and none reaches the server.
+    // A refused call, a call to a hidden tool, and a call whose argument the policy for that tool
+    // cannot compare all get the same answer, and none reaches the server.
     let before = slice.tickets.tool_calls().len();
     let refused = [
-        dave.call_tool("tickets_close", json!({"id": "SEC-1"}))
+        dave.call_tool("tickets_close", json!({"id": "SEC-1", "reason": "done"}))
             .await,
         dave.call_tool("tickets_delete", json!({"id": "T-1"})).await,
-        dave.call_tool("tickets_read", json!({"id": 7})).await,
+        dave.call_tool("tickets_close", json!({"id": 7, "reason": SECRET_ARGUMENT}))
+            .await,
         alice.call_tool("tickets_read", json!({"id": "T-1"})).await,
     ];
     for answer in &refused {
@@ -1110,10 +1113,29 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             (Some("docs"), Some("search"), true),
             (Some("tickets"), Some("close"), false),
             (Some("tickets"), Some("delete"), false),
-            (Some("tickets"), Some("read"), false),
+            (Some("tickets"), Some("close"), false),
             (Some("tickets"), Some("read"), false),
             (Some("docs"), Some("search"), true),
         ]
+    );
+    // The audit says why a policy could not be decided, without the argument.
+    let reasons: Vec<&str> = records
+        .iter()
+        .filter(|row| {
+            row.action.as_deref() == Some("tools/call") && row.tool.as_deref() == Some("close")
+        })
+        .map(|row| row.reason.as_str())
+        .collect();
+    assert_eq!(
+        reasons[..2],
+        ["allowed", "the policy does not allow the call"]
+    );
+    assert!(
+        reasons[2].starts_with(
+            "the policy does not allow the call: policy mcp-tickets-keep-security-open cannot be \
+             decided: "
+        ),
+        "{reasons:?}"
     );
     // Calls to the stored-key server are recorded under the caller who made them, though the
     // server only ever sees the gateway's key.
@@ -1289,4 +1311,151 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         lists_before,
         "a tool list reached a server without its check"
     );
+}
+
+/// A policy that permits a server is all its tools need. The example schema declares none of the
+/// docs server's tools.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
+    let slice = Slice::configured(
+        Transport::Dual,
+        Setup {
+            policies: r#"@id("no-secrets") forbid (principal, action, resource == McpServer::"docs")
+                when { context.input.filter.path like "*secret*" };"#,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let support = slice.token("dave", "support");
+    let platform = slice.token("alice", "ml-platform");
+    let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
+    let mut alice = McpClient::stateless(&slice.gateway, Some(&platform));
+
+    // Both servers get new tools, with the arguments real servers take.
+    let open_object = json!({"type": "object", "additionalProperties": true});
+    let tool = |name: &str| json!({"name": name, "inputSchema": open_object});
+    slice.docs.set_tools(vec![
+        json!({"name": "run_operation", "inputSchema": {
+            "type": "object",
+            "properties": {"operation": {"type": "string"}, "arguments": open_object},
+            "required": ["operation"],
+        }}),
+        tool("query"),
+    ]);
+    slice.tickets.set_tools(vec![tool("export")]);
+
+    // Whoever the policy permits the server to is shown its tools, and nobody else.
+    let docs_tools = ["docs_query", "docs_run_operation"];
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["docs_query", "docs_run_operation", "tickets_export"]
+    );
+    assert_eq!(alice.list_tools().await.tool_names(), docs_tools);
+    let hidden = alice.call_tool("tickets_export", json!({})).await;
+    assert_eq!(hidden.content_text(), REFUSED);
+    assert!(slice.tickets.tool_calls().is_empty());
+
+    // Every call arrives as it was made.
+    let calls = [
+        (
+            "run_operation",
+            json!({"operation": "get_repository", "arguments": {"owner": "o", "repo": "r"}}),
+        ),
+        (
+            "query",
+            json!({"filter": {"path": "/a", "any": [{"price": 12.75}, {"tags": ["a", null, 3, true]}]}}),
+        ),
+        ("query", json!({"cursor": null, "limit": 10, "weight": 0.1})),
+        ("query", json!({})),
+    ];
+    for (tool, arguments) in &calls {
+        let answer = alice
+            .call_tool(&format!("docs_{tool}"), arguments.clone())
+            .await;
+        assert_eq!(answer.tool_text(), slice.docs.result_text(tool));
+        let (reached, received) = slice.docs.tool_calls().pop().expect("a call");
+        assert_eq!((reached.as_str(), &received), (*tool, arguments));
+    }
+    // Clients may also leave empty arguments out, or send null.
+    for params in [
+        json!({"name": "docs_query"}),
+        json!({"name": "docs_query", "arguments": null}),
+    ] {
+        let answer = alice.request("tools/call", params.clone()).await;
+        assert_eq!(
+            answer.tool_text(),
+            slice.docs.result_text("query"),
+            "{params}"
+        );
+    }
+
+    // The same holds for a client of an older version.
+    let mut older = McpClient::older(&slice.gateway, Some(&platform), "2025-11-25");
+    older.initialize().await.result();
+    assert_eq!(older.list_tools().await.tool_names(), docs_tools);
+    let arguments = json!({"operation": "search", "arguments": {"text": ["a", null, 1.5]}});
+    let answer = older
+        .call_tool("docs_run_operation", arguments.clone())
+        .await;
+    assert_eq!(answer.tool_text(), slice.docs.result_text("run_operation"));
+    let received = slice.docs.tool_calls().pop().expect("a call");
+    assert_eq!(received, ("run_operation".to_owned(), arguments));
+
+    // The policy about one argument of a server's tools refuses a call it is about. An argument of
+    // another type is no reason to refuse, and the audit says that the policy was skipped.
+    let count = slice.docs.tool_calls().len();
+    let secret = json!({"filter": {"path": "/secret/a"}, "limit": 1});
+    let refused = alice.call_tool("docs_query", secret).await;
+    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(slice.docs.tool_calls().len(), count);
+    let answer = alice
+        .call_tool("docs_query", json!({"filter": {"path": ["/a"]}}))
+        .await;
+    assert_eq!(answer.tool_text(), slice.docs.result_text("query"));
+    let records = slice.audit().await;
+    let reasons: Vec<&str> = records
+        .iter()
+        .filter(|row| {
+            row.action.as_deref() == Some("tools/call") && row.server.as_deref() == Some("docs")
+        })
+        .map(|row| row.reason.as_str())
+        .collect();
+    let skipped = format!("allowed; {SKIPPED}no-secrets");
+    let (earlier, last) = reasons.split_at(reasons.len() - 2);
+    assert!(
+        earlier.iter().all(|reason| *reason == "allowed"),
+        "{earlier:?}"
+    );
+    assert_eq!(last, ["the policy does not allow the call", &skipped]);
+}
+
+/// The example passes on a list of thousands of tools and several megabytes, and a call of several
+/// megabytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_lists_and_calls_pass_with_the_shipped_limits() {
+    const TOOLS: usize = 3_000;
+    let slice = Slice::start(Transport::Stateless).await;
+    let token = slice.token("alice", "ml-platform");
+    let mut alice = McpClient::stateless(&slice.gateway, Some(&token));
+    let description = "d".repeat(2_000);
+    slice.docs.set_tools(
+        (0..TOOLS)
+            .map(|n| {
+                json!({"name": format!("tool{n}"), "description": description,
+                       "inputSchema": {"type": "object"}})
+            })
+            .collect(),
+    );
+    assert_eq!(alice.list_tools().await.tool_names().len(), TOOLS);
+
+    let numbers: Vec<usize> = (0..500_000).collect();
+    for arguments in [
+        json!({"attachment": "x".repeat(15 << 20)}),
+        json!({"numbers": numbers}),
+    ] {
+        let answer = alice.call_tool("docs_tool7", arguments.clone()).await;
+        assert_eq!(answer.tool_text(), slice.docs.result_text("tool7"));
+        let (_, received) = slice.docs.tool_calls().pop().expect("a call");
+        assert!(received == arguments, "the call arrived changed");
+    }
 }

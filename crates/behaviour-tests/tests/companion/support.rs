@@ -1,5 +1,6 @@
 //! Helpers shared by the companion service tests.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use behaviour_tests::{gateway::http_client, postgres::Postgres, wait::poll_until};
@@ -8,15 +9,28 @@ use deadpool_postgres::Pool;
 pub async fn wait_until_ready(started: &companion::server::Started) {
     let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());
     let client = http_client();
+    // What the service last said, or why it did not answer.
+    let last = Mutex::new(String::new());
     let ready = poll_until(Duration::from_secs(30), Duration::from_millis(100), || {
         let request = client.get(&readyz);
+        let last = &last;
         async move {
-            let response = request.send().await.ok()?;
-            response.status().is_success().then_some(())
+            let (ready, said) = match request.send().await {
+                Ok(response) => (
+                    response.status().is_success(),
+                    response.text().await.unwrap_or_default(),
+                ),
+                Err(error) => (false, error.to_string()),
+            };
+            *last.lock().expect("not poisoned") = said;
+            ready.then_some(())
         }
     })
     .await;
-    assert!(ready.is_some(), "the companion service never became ready");
+    assert!(
+        ready.is_some(),
+        "the companion service never became ready: {last:?}"
+    );
 }
 
 /// A fresh Postgres reachable from the test process, and a pool connected to it.

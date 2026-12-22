@@ -61,6 +61,8 @@ async fn unreachable_policy() -> ConfiguredPolicy {
         CedarAuthzen::new(&CedarSettings {
             url: format!("http://{address}"),
             timeout_ms: 150,
+            tool_call_timeout_ms: 1_500,
+            tool_list_timeout_ms: 5_000,
         })
         .expect("policy"),
     ))
@@ -309,14 +311,14 @@ fn the_largest_listing_request_fits_the_policy_services_limit() {
     let request =
         serde_json::to_vec(&list_request(&caller, &models).expect("request")).expect("serializes");
     assert!(
-        request.len() <= cedar_pdp::http::MAX_BODY_BYTES,
+        request.len() <= cedar_pdp::http::DEFAULT_MAX_BODY_BYTES,
         "{} bytes, above the policy service's {} byte limit",
         request.len(),
-        cedar_pdp::http::MAX_BODY_BYTES
+        cedar_pdp::http::DEFAULT_MAX_BODY_BYTES
     );
     println!(
         "the largest listing request is {} bytes; the policy service accepts {}",
         request.len(),
-        cedar_pdp::http::MAX_BODY_BYTES
+        cedar_pdp::http::DEFAULT_MAX_BODY_BYTES
     );
 }

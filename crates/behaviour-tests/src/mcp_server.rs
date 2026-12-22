@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -107,7 +107,11 @@ struct Running {
 impl Running {
     fn start(listener: TcpListener, state: ServerState) -> Self {
         let (stop, stopped) = oneshot::channel::<()>();
-        let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
+        let app = Router::new()
+            .route(MCP_PATH, any(serve))
+            // How large a call may be is the gateway's to decide, so the server takes any size.
+            .layer(DefaultBodyLimit::disable())
+            .with_state(state);
         let task = tokio::spawn(async move {
             // A serve error means the gateway cannot reach the server, and the test reports that.
             let _ = axum::serve(listener, app)

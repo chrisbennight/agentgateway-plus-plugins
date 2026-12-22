@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cedar_pdp::authzen::Metadata;
-use cedar_pdp::http::{AppState, router};
+use cedar_pdp::http::{AppState, DEFAULT_MAX_BODY_BYTES, router};
 use cedar_pdp::policy::PolicyStore;
 use clap::Parser;
 use tracing::Level;
@@ -47,6 +47,11 @@ struct Args {
         required_unless_present_any = ["check", "health_check"]
     )]
     pdp_url: Option<String>,
+
+    /// Largest request body accepted, in bytes. A tool call's arguments are part of the question,
+    /// so keep this at or above the gateway's own request limit.
+    #[arg(long, env = "CEDAR_PDP_MAX_REQUEST_BYTES", default_value_t = DEFAULT_MAX_BODY_BYTES)]
+    max_request_bytes: usize,
 
     /// Log level: error, warn, info, debug, or trace.
     #[arg(long, env = "CEDAR_PDP_LOG_LEVEL", default_value = "info")]
@@ -137,7 +142,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = Arc::new(AppState::new(store, metadata));
+    let mut state = AppState::new(store, metadata);
+    state.max_body_bytes = args.max_request_bytes;
+    let state = Arc::new(state);
     // SIGHUP is taken over before the service listens, so from the moment it can report healthy
     // a hang-up reloads the policies; with the default handling it would stop the process.
     #[cfg(unix)]

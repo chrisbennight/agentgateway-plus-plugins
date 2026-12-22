@@ -684,6 +684,22 @@ pub struct CedarSettings {
     /// How long to wait for each answer before refusing the request, in milliseconds.
     #[serde(default = "default_policy_timeout_ms")]
     pub timeout_ms: u64,
+    /// How long to wait for the answer about one MCP tool call, in milliseconds. It is longer than
+    /// `timeout_ms` because the question carries the arguments, which can be megabytes.
+    #[serde(default = "default_tool_call_timeout_ms")]
+    pub tool_call_timeout_ms: u64,
+    /// How long the answers about all the tools of one MCP tool list may take together, in
+    /// milliseconds.
+    #[serde(default = "default_tool_list_timeout_ms")]
+    pub tool_list_timeout_ms: u64,
+}
+
+fn default_tool_call_timeout_ms() -> u64 {
+    1500
+}
+
+fn default_tool_list_timeout_ms() -> u64 {
+    5000
 }
 
 fn default_policy_timeout_ms() -> u64 {
@@ -720,12 +736,28 @@ impl CedarSettings {
     }
 }
 
-/// The MCP servers behind the gateway.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The MCP servers behind the gateway: the limits for tool lists and calls, and how tools are
+/// reviewed.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpSettings {
-    #[serde(default)]
+    /// The most tools one answer to a tool list may hold.
+    pub max_tools_per_list: usize,
+    /// The largest message the MCP hook takes from the gateway, in bytes: a tool list, or a tool
+    /// call with its arguments.
+    pub max_message_bytes: usize,
     pub tool_reviews: ToolReviewSettings,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            max_tools_per_list: 10_000,
+            // The example gateway passes on 16 MiB at most; the rest is room for what it adds.
+            max_message_bytes: 17 * 1024 * 1024,
+            tool_reviews: ToolReviewSettings::default(),
+        }
+    }
 }
 
 /// How strictly tool definitions are reviewed (see [`crate::mcp::reviews`]). An admin can choose
@@ -926,6 +958,17 @@ impl Config {
                 )
                 .into());
             }
+            if cedar.tool_call_timeout_ms == 0 || cedar.tool_list_timeout_ms == 0 {
+                return Err(
+                    "policy.tool_call_timeout_ms and policy.tool_list_timeout_ms must be at least 1"
+                        .into(),
+                );
+            }
+        }
+        if self.mcp.max_tools_per_list == 0 || self.mcp.max_message_bytes == 0 {
+            return Err(
+                "mcp.max_tools_per_list and mcp.max_message_bytes must be at least 1".into(),
+            );
         }
         let claims = &self.sign_in.claims;
         if [
@@ -1683,6 +1726,8 @@ mod tests {
             Policy::Cedar(CedarSettings {
                 url: "http://cedar-pdp:8180".to_owned(),
                 timeout_ms: 150,
+                tool_call_timeout_ms: 1_500,
+                tool_list_timeout_ms: 5_000,
             })
         );
         let config = Config::parse(&cedar("url = \"http://10.0.0.5:8180/\"\ntimeout_ms = 250"))
@@ -1691,6 +1736,8 @@ mod tests {
             config.policy,
             Policy::Cedar(CedarSettings {
                 timeout_ms: 250,
+                tool_call_timeout_ms: 1_500,
+                tool_list_timeout_ms: 5_000,
                 ..
             })
         ));
@@ -1703,6 +1750,8 @@ mod tests {
             "url = \"not a url\"",
             "url = \"http://cedar-pdp:8180\"\ntimeout_ms = 0",
             "url = \"http://cedar-pdp:8180\"\ntimeout_ms = 300",
+            "url = \"http://cedar-pdp:8180\"\ntool_call_timeout_ms = 0",
+            "url = \"http://cedar-pdp:8180\"\ntool_list_timeout_ms = 0",
             "url = \"http://cedar-pdp:8180\"\ntimeuot_ms = 100",
         ] {
             let error = Config::parse(&cedar(broken)).expect_err(broken).to_string();

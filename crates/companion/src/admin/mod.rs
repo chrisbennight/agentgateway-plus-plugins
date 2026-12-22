@@ -1832,7 +1832,7 @@ async fn requests(
     let teams = answer!(caller_teams(&scope, &caller));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    answer_requests(&state, &caller, teams.as_deref(), before, limit).await
+    answer_requests(&state, &caller, teams.as_deref(), before, limit, false).await
 }
 
 async fn answer_requests(
@@ -1841,15 +1841,43 @@ async fn answer_requests(
     teams: Option<&[String]>,
     before: i64,
     limit: i64,
+    own: bool,
 ) -> Response {
     match store::requests_of_caller(&state.pool, caller, teams, before, limit).await {
-        Ok(items) => {
+        Ok(mut items) => {
+            if own {
+                items.iter_mut().for_each(without_hidden_tools);
+            }
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))
                 .flatten();
             ok(json!({"items": items, "next_before": next}))
         }
         Err(error) => failed(error),
+    }
+}
+
+/// Leaves the caller with what they were told: that a tool call was refused, or that tools were
+/// listed. A decision recorded after the policies were asked can say that a tool they may not use
+/// exists, and which arguments it takes. An earlier refusal, for example because the caller is
+/// blocked, is about no tool and stays, and so does a check that failed (503). Which policies were
+/// skipped for a permitted call is for the operator, not for the caller.
+fn without_hidden_tools(request: &mut Value) {
+    let last = &mut request["last_decision"];
+    if last["point"] == crate::mcp::MCP_POINT && !last["policy_version"].is_null() {
+        if last["allowed"] == true {
+            last["reason"] = json!("allowed");
+        } else if last["status"] == 403 {
+            last["reason"] = json!(crate::mcp::REFUSED);
+        }
+    }
+    // One of the decisions about the list, each on one tool. Which one says nothing of the list.
+    if last["point"] == crate::mcp::MCP_LIST_POINT && last["status"] == 200 {
+        last["allowed"] = json!(true);
+        last["reason"] = json!("tools listed");
+        for about_the_tool in ["server", "tool", "policy_version"] {
+            last[about_the_tool] = Value::Null;
+        }
     }
 }
 
@@ -1863,7 +1891,7 @@ async fn my_requests(
     let parameters = answer!(query(raw, &["before", "limit"]));
     let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
     let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    answer_requests(&state, &Caller::User(admin.id), None, before, limit).await
+    answer_requests(&state, &Caller::User(admin.id), None, before, limit, true).await
 }
 
 async fn my_models(
@@ -2308,6 +2336,56 @@ async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callers_do_not_see_what_the_policies_said_of_a_tool_call() {
+        let shown = |point: &str, allowed: bool, status: u16, policy_version: Value| {
+            let reason = "the policy does not allow the call: policy a cannot be decided";
+            let mut request = json!({"last_decision": {
+                "point": point, "allowed": allowed, "status": status, "tool": "close",
+                "reason": reason, "policy_version": policy_version,
+            }});
+            without_hidden_tools(&mut request);
+            let shown = request["last_decision"]["reason"].take();
+            (shown != reason).then_some(shown)
+        };
+        let refused = Some(json!(crate::mcp::REFUSED));
+        assert_eq!(shown("mcp", false, 403, json!("v1")), refused);
+        assert_eq!(shown("mcp", true, 200, json!("v1")), Some(json!("allowed")));
+        assert_eq!(shown("gateway", false, 403, json!("v1")), None);
+        // Refused before any policy was asked, for example because the caller is blocked.
+        assert_eq!(shown("mcp", false, 403, Value::Null), None);
+        // The policy answered, and then the tool's review could not be looked up.
+        assert_eq!(shown("mcp", false, 503, json!("v1")), None);
+        // A request without a decision stays as it is.
+        let mut request = json!({"last_decision": null});
+        without_hidden_tools(&mut request);
+        assert_eq!(request, json!({"last_decision": null}));
+    }
+
+    #[test]
+    fn callers_do_not_see_which_tools_a_list_left_out() {
+        let seen = |tool: &str, allowed: bool, reason: &str| {
+            let mut request = json!({"last_decision": {
+                "point": "mcp_list", "allowed": allowed, "status": 200, "reason": reason,
+                "server": "tickets", "tool": tool, "action": "tools/list", "policy_version": "v1",
+            }});
+            without_hidden_tools(&mut request);
+            request["last_decision"].take()
+        };
+        let hidden = seen("delete", false, "hidden from the tool list");
+        assert_eq!(hidden, seen("read", true, "shown in the tool list"));
+        assert_eq!(hidden["tool"], Value::Null);
+        assert_eq!(hidden["server"], Value::Null);
+        // A list that failed names no tool.
+        let mut request = json!({"last_decision": {
+            "point": "mcp_list", "allowed": false, "status": 503, "tool": null,
+            "reason": "the policy stage failed",
+        }});
+        let failed = request.clone();
+        without_hidden_tools(&mut request);
+        assert_eq!(request, failed);
+    }
 
     /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
     /// the service grants, so schema-checking clients can grant every one.
