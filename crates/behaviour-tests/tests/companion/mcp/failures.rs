@@ -116,8 +116,8 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
 
 /// The policy was asked about each tool by its own name and server, although only one server was
 /// left in some lists. Otherwise a rule that forbids `delete` would not match `tickets_delete`.
-async fn assert_tools_named_correctly(slice: &Slice) {
-    let records = slice.audit().await;
+/// `records` are those written while docs failed.
+fn assert_tools_named_correctly(records: &[AuditRow]) {
     for tool in ["read", "close", "delete"] {
         assert!(
             records.iter().any(|record| record.point == "mcp_list"
@@ -170,6 +170,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         ("exchange failing", None),
     ];
     for (case, failure) in cases {
+        let recorded = slice.audit().await.len();
         slice.docs.fail(failure);
         match case {
             "stopped" => slice.docs.stop().await,
@@ -195,6 +196,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
                 failed.content_text()
             );
         }
+        assert_tools_named_correctly(&slice.audit().await[recorded..]);
         // The next request finds the server again. Nothing is restarted but the server itself.
         slice.docs.fail(None);
         slice.issuer.accept_exchanges();
@@ -211,7 +213,6 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
             );
         }
     }
-    assert_tools_named_correctly(&slice).await;
 }
 
 /// A server that never answers delays connecting and a list by less time than clients wait, even
@@ -634,9 +635,11 @@ async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer(
             .call_tool_with_progress("tickets_read", json!({"id": "T-1"}))
             .await;
 
+        let recorded = slice.audit().await.len();
         slice.docs.fail(Some(Failure::BreaksOff { stream: true }));
         let started = Instant::now();
         assert_tickets_usable(&slice, &token, version, "broken off").await;
+        assert_tools_named_correctly(&slice.audit().await[recorded..]);
         // The answer has begun, so its status is sent and the gateway cannot name the server.
         let failed = search(&mut new_client()).await;
         assert_eq!(failed.error()["message"], "upstream stream failed");
@@ -684,7 +687,6 @@ async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer(
             slice.docs.result_text("search")
         );
     }
-    assert_tools_named_correctly(&slice).await;
 }
 
 /// Callers with an API key get the same errors and time limits as callers with a token. A wrong
