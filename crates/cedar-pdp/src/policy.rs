@@ -19,8 +19,8 @@
 //!
 //! A tool without an action of its own is asked about without arguments. A policy that reads
 //! something such a question does not have (an argument, or an attribute of the resource) counts
-//! only as far as it applies whatever that is: a condition loses the terms that read it, so that
-//! the policy applies at most as often, and a policy with a condition left empty is left out.
+//! only as far as it applies whatever that is: in its conditions, each part that reads it is
+//! replaced so that the policy applies at most as often.
 //!
 //! # Whether a tool could be permitted
 //!
@@ -29,14 +29,11 @@
 //! depends on the arguments (the context):
 //!
 //! - a policy with no condition that reads the context is kept as it is;
-//! - a `permit` loses the parts of its conditions that read the context (the terms of a `when`'s
-//!   top-level `&&`, and of an `unless`'s top-level `||`), so it applies whenever it could
-//!   apply for some arguments;
-//! - a `forbid` loses the terms of its conditions that read the context (the terms of a
-//!   `when`'s top-level `||`, and of an `unless`'s top-level `&&`), so it applies only when it
-//!   applies for every argument; a forbid with a condition that is left empty is left out,
-//!   because some arguments may avoid it;
-//! - a policy that lost terms and then fails to evaluate (a term that was left out decided
+//! - in a `permit`, each part of a condition that reads the context is replaced so that the policy
+//!   applies whenever it could apply for some arguments;
+//! - in a `forbid`, each such part is replaced so that the policy applies only when it applies for
+//!   every argument, because otherwise some arguments may avoid it;
+//! - a policy that was changed and then fails to evaluate (a part that was replaced decided
 //!   first) is skipped, which can only show a tool.
 //!
 //! So the answer is yes whenever some arguments could be permitted (it may also be yes when the
@@ -314,6 +311,15 @@ impl PolicyStore {
             }
         }
 
+        if schema.call_tool != mapping::CALL_TOOL {
+            warnings.push(format!(
+                "{}: the action \"{}\" does not apply to McpTool, so a policy that names it covers \
+                 only its members; the action of calling any MCP tool is \"{}\"",
+                schema_file.path,
+                mapping::CALL_TOOL,
+                schema.call_tool
+            ));
+        }
         let (about_servers, about_tools) = tool_policies(&schema, &policies)?;
         for policy in policies.policies() {
             let id = policy.id();
@@ -368,7 +374,8 @@ impl PolicyStore {
                 } else {
                     "unmappable_request"
                 };
-                return self.decision(false, reason, Vec::new(), Some(error.message));
+                let decision = self.decision(false, reason, Vec::new(), Some(error.message));
+                return noting_unexamined(decision, error.unexamined_arguments);
             }
         };
         let asked: Vec<(&Request, &PolicySet)> = match &query.tool {
@@ -378,8 +385,8 @@ impl PolicyStore {
                 (&tool.request, self.about_tools.asked(tool.kind)),
             ],
         };
-        // When asking whether a tool could be permitted, a policy that lost terms can fail where
-        // the policy as written would not (a term that was left out decided first); skipping it,
+        // When asking whether a tool could be permitted, a policy that was changed can fail where
+        // the policy as written would not (a part that was replaced decided first); skipping it,
         // as Cedar does, can only show a tool, never hide one a caller could call.
         let could_permit = query
             .tool
@@ -418,7 +425,7 @@ impl PolicyStore {
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. That could
         // turn a failing forbid into an allow, so any evaluation error denies the request.
-        let mut decision = if !failed.is_empty() {
+        let decision = if !failed.is_empty() {
             let message = "a policy failed to evaluate".to_owned();
             self.decision(false, "evaluation_error", failed, Some(message))
         } else if !forbids.is_empty() {
@@ -428,12 +435,10 @@ impl PolicyStore {
         } else {
             self.decision(false, "no_permitting_policy", Vec::new(), None)
         };
-        if query.tool.is_some_and(|tool| tool.unexamined_arguments) {
-            decision
-                .context
-                .insert(UNEXAMINED_ARGUMENTS.to_owned(), Value::Bool(true));
-        }
-        decision
+        noting_unexamined(
+            decision,
+            query.tool.is_some_and(|tool| tool.unexamined_arguments),
+        )
     }
 
     fn decision(
@@ -472,6 +477,16 @@ impl PolicyStore {
             context,
         }
     }
+}
+
+/// The decision, saying so if the call had arguments the schema does not declare.
+fn noting_unexamined(mut decision: Decision, unexamined: bool) -> Decision {
+    if unexamined {
+        decision
+            .context
+            .insert(UNEXAMINED_ARGUMENTS.to_owned(), Value::Bool(true));
+    }
+    decision
 }
 
 /// A SHA-256 digest over the schema and the policy files, sorted by name. Each part is written
@@ -520,7 +535,7 @@ struct ToolPolicies {
     calls: PolicySet,
     /// Decide whether some call of a tool with its own action could be permitted.
     could_permit: PolicySet,
-    /// The policies among them that lost terms of their conditions.
+    /// The policies among them whose conditions were changed.
     loosened: HashSet<PolicyId>,
     /// Decide about a tool without an action of its own.
     general: PolicySet,
@@ -548,7 +563,7 @@ fn tool_policies(
     for policy in policies.policies() {
         let mut json = policy_json(policy)?;
         let names_tools = names_tools(&json);
-        let policy = if widen(&mut json, names_tools) {
+        let policy = if widen(&mut json, &schema.call_tool, names_tools) {
             Policy::from_json(Some(policy.id().clone()), json)
                 .map_err(|error| cannot_derive(policy.id(), &error))?
         } else {
@@ -568,15 +583,19 @@ fn tool_policies(
             Ok(policy_json(policy)?["conditions"]
                 .as_array()
                 .is_some_and(|conditions| conditions.iter().any(reads_context))
-                .then_some((policy.effect(), reads_context as fn(&Value) -> bool)))
+                .then_some((
+                    match policy.effect() {
+                        Effect::Permit => Bound::AtLeast,
+                        Effect::Forbid => Bound::AtMost,
+                    },
+                    reads_context as fn(&Value) -> bool,
+                )))
         })?;
         let unfit = failing(&validate(&schema.general, &calls));
-        // To apply at most as often is what `derive` does to a forbid.
         let (general, partial) = derive(&calls, |policy| {
-            Ok(unfit.contains(policy.id()).then_some((
-                Effect::Forbid,
-                reads_what_a_tool_lacks as fn(&Value) -> bool,
-            )))
+            Ok(unfit
+                .contains(policy.id())
+                .then_some((Bound::AtMost, reads_what_a_tool_lacks as fn(&Value) -> bool)))
         })?;
         Ok(ToolPolicies {
             calls,
@@ -607,9 +626,9 @@ fn policy_json(policy: &Policy) -> Result<Value, LoadError> {
     }
 }
 
-/// How a policy's conditions change: as the conditions of a policy with this effect do (see
-/// [`without`]), leaving out the terms for which the function is true.
-type Change = (Effect, fn(&Value) -> bool);
+/// How a policy changes: how often it then applies, whatever the parts for which the function is
+/// true turn out to be.
+type Change = (Bound, fn(&Value) -> bool);
 
 /// The policies with the conditions of some changed, and which ones were. `change` says how to
 /// change a policy, or nothing to keep it exactly as written.
@@ -623,17 +642,16 @@ fn derive(
         let id = policy.id();
         let kept = match change(policy)? {
             None => policy.clone(),
-            Some((effect, left_out)) => {
+            Some((bound, unknown)) => {
                 changed.insert(id.clone());
                 let mut json = policy_json(policy)?;
-                if let Some(conditions) = json["conditions"].as_array_mut() {
-                    let before = conditions.len();
-                    conditions.retain_mut(|condition| without(condition, effect, left_out));
-                    // A policy that must apply at most as often cannot lose a whole condition:
-                    // the condition might not have held.
-                    if effect == Effect::Forbid && conditions.len() != before {
-                        continue;
-                    }
+                for condition in json["conditions"].as_array_mut().into_iter().flatten() {
+                    let bound = if condition["kind"] == "unless" {
+                        bound.opposite()
+                    } else {
+                        bound
+                    };
+                    limit(&mut condition["body"], bound, unknown);
                 }
                 Policy::from_json(Some(id.clone()), json)
                     .map_err(|error| cannot_derive(id, &error))?
@@ -659,12 +677,12 @@ fn names_tools(policy: &Value) -> bool {
     }
 }
 
-/// Reads `action == Action::"call_tool"`, and with `servers` also `resource == McpServer::"x"`,
+/// Reads `action == Action::"call_tool"` (by the name the schema gives it), and with `servers` also `resource == McpServer::"x"`,
 /// as `in`, and with `servers` `resource is McpServer` as `resource is McpTool`, in a policy's scope
 /// and conditions. Returns whether anything changed.
-fn widen(policy: &mut Value, servers: bool) -> bool {
+fn widen(policy: &mut Value, call_tool: &str, servers: bool) -> bool {
     let covers_more = |variable: &str, entity: &Value| match variable {
-        "action" => *entity == json!({"type": mapping::ACTION, "id": mapping::CALL_TOOL}),
+        "action" => *entity == json!({"type": mapping::ACTION, "id": call_tool}),
         "resource" => servers && entity["type"] == mapping::MCP_SERVER,
         _ => false,
     };
@@ -726,6 +744,25 @@ fn widen_expression(expression: &mut Value, covers_more: &dyn Fn(&str, &Value) -
             for value in fields.values_mut() {
                 changed |= widen_expression(value, covers_more);
             }
+            // `[a, b].contains(action)` is the same comparison with each member of the set.
+            if let Some(contains) = fields.get("contains") {
+                let variable = &contains["right"];
+                let covering: Vec<&Value> = contains["left"]["Set"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entity| {
+                        variable["Var"]
+                            .as_str()
+                            .is_some_and(|name| covers_more(name, &entity["Value"]["__entity"]))
+                    })
+                    .collect();
+                if !covering.is_empty() {
+                    let within = json!({"in": {"left": variable, "right": {"Set": covering}}});
+                    *expression = json!({"||": {"left": expression, "right": within}});
+                    return true;
+                }
+            }
             for operator in ["==", "!="] {
                 let Some(operands) = fields.get(operator) else {
                     continue;
@@ -757,51 +794,53 @@ fn widen_expression(expression: &mut Value, covers_more: &dyn Fn(&str, &Value) -
     changed
 }
 
-/// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so that it has no
-/// term for which `left_out` is true: a permit's condition so the permit applies at least as
-/// often, a forbid's so the forbid applies at most as often. A permit's `when` and a forbid's
-/// `unless` keep the other terms of their top-level `&&`; a permit's `unless` and a forbid's
-/// `when` keep those of their top-level `||`. Returns false when nothing is left: a permit then
-/// loses the condition, and a forbid is left out.
-fn without(condition: &mut Value, effect: Effect, left_out: fn(&Value) -> bool) -> bool {
-    let operator = match (effect, condition.get("kind").and_then(Value::as_str)) {
-        (Effect::Permit, Some("when")) | (Effect::Forbid, Some("unless")) => "&&",
-        (Effect::Permit, Some("unless")) | (Effect::Forbid, Some("when")) => "||",
-        _ => return !left_out(condition),
-    };
-    let Some(body) = condition.get_mut("body") else {
-        return !left_out(condition);
-    };
-    let mut parts = Vec::new();
-    split(body.take(), operator, &mut parts);
-    parts.retain(|part| !left_out(part));
-    let mut parts = parts.into_iter();
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    *body = parts.fold(first, |left, right| {
-        let mut joined = Map::new();
-        let mut operands = Map::new();
-        operands.insert("left".to_owned(), left);
-        operands.insert("right".to_owned(), right);
-        joined.insert(operator.to_owned(), Value::Object(operands));
-        Value::Object(joined)
-    });
-    true
+/// How the result of a changed condition compares with the condition as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// True whenever the original could be true.
+    AtLeast,
+    /// True only when the original must be true.
+    AtMost,
 }
 
-/// The operands of `expression` joined by `operator` at its top level, in order.
-fn split(expression: Value, operator: &str, parts: &mut Vec<Value>) {
-    match expression {
-        Value::Object(mut fields) if fields.len() == 1 && fields.contains_key(operator) => {
-            let operands = fields.remove(operator).unwrap_or_default();
-            let left = operands.get("left").cloned().unwrap_or_default();
-            let right = operands.get("right").cloned().unwrap_or_default();
-            split(left, operator, parts);
-            split(right, operator, parts);
+impl Bound {
+    fn opposite(self) -> Self {
+        match self {
+            Self::AtLeast => Self::AtMost,
+            Self::AtMost => Self::AtLeast,
         }
-        other => parts.push(other),
     }
+}
+
+/// Changes a true-or-false expression, in Cedar's JSON policy format, so that it no longer has the
+/// parts for which `unknown` is true, and is true at least or at most as often whatever those parts
+/// would have been. Everything else stays in place, so a check such as `principal has team` still
+/// guards what follows it.
+fn limit(expression: &mut Value, bound: Bound, unknown: fn(&Value) -> bool) {
+    if !unknown(expression) {
+        return;
+    }
+    if let Value::Object(fields) = &mut *expression {
+        for operator in ["&&", "||"] {
+            if let Some(operands) = fields.get_mut(operator) {
+                limit(&mut operands["left"], bound, unknown);
+                limit(&mut operands["right"], bound, unknown);
+                return;
+            }
+        }
+        if let Some(not) = fields.get_mut("!") {
+            limit(&mut not["arg"], bound.opposite(), unknown);
+            return;
+        }
+        if let Some(choice) = fields.get_mut("if-then-else")
+            && !unknown(&choice["if"])
+        {
+            limit(&mut choice["then"], bound, unknown);
+            limit(&mut choice["else"], bound, unknown);
+            return;
+        }
+    }
+    *expression = json!({"Value": bound == Bound::AtLeast});
 }
 
 /// Whether a policy condition, in Cedar's JSON policy format, reads the `context` variable.
@@ -1559,7 +1598,16 @@ mod tests {
             r#"permit (principal, action, resource)
                when { resource == McpServer::"files" || resource == McpTool::"docs/x" };"#,
             r#"permit (principal, action, resource) unless { action != Action::"call_tool" };"#,
+            r#"permit (principal, action, resource)
+               when { [Action::"list", Action::"call_tool"].contains(action) };"#,
+            r#"permit (principal, action, resource)
+               when { resource is McpServer
+                      && [McpServer::"files", McpServer::"x"].contains(resource)
+                      || resource == McpTool::"docs/x" };"#,
             // The same for a forbid.
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource)
+               when { [Action::"call_tool"].contains(action) };"#,
             r#"permit (principal, action, resource);
                forbid (principal, action == Action::"call_tool", resource == McpTool::"files/read");"#,
             r#"permit (principal, action, resource);
@@ -1646,7 +1694,12 @@ mod tests {
             assert!(!decision.decision);
             assert_eq!(reason(&decision), "invalid_argument");
             assert_eq!(decision.context["message"], json!(message));
+            assert!(!decision.context.contains_key(UNEXAMINED_ARGUMENTS));
         }
+        // That others were not examined is said then too.
+        let both = ask(json!({"path": 7, "options": extra}));
+        assert_eq!(reason(&both), "invalid_argument");
+        assert_eq!(both.context[UNEXAMINED_ARGUMENTS], json!(true));
         // A tool whose own action declares no arguments takes any.
         for arguments in awkward_arguments() {
             assert!(ask_server(&store, "eng", ("files", "plain"), Some(arguments)).decision);
@@ -1699,6 +1752,90 @@ mod tests {
         assert!(read("sales", "/tmp/a"));
         assert!(!read("sales", "/a"));
         assert!(!read("eng", "/secret"));
+    }
+
+    #[test]
+    fn a_forbid_that_holds_whatever_the_arguments_are_covers_every_tool() {
+        // Written when every tool of the server declared `path`.
+        let schema = DECLARED
+            .lines()
+            .filter(|line| !line.contains("files/plain"))
+            .collect::<String>();
+        for forbid in [
+            r#"when { principal in Team::"eng" &&
+                      (principal.roles.contains("suspended") || context.input.path like "*s*") }"#,
+            r#"unless { !(principal in Team::"eng") ||
+                        (!principal.roles.contains("suspended") && !(context.input.path like "*s*")) }"#,
+            r#"when { if principal in Team::"eng" then principal.roles.contains("suspended")
+                      else context.input.path like "*s*" }"#,
+        ] {
+            let store = store_with(
+                &schema,
+                &format!(
+                    r#"permit (principal, action, resource == McpServer::"files");
+                       forbid (principal, action, resource == McpServer::"files") {forbid};"#
+                ),
+            );
+            let ask = |tool: &str, roles: Value, arguments: Option<Value>| {
+                let mut body = json!({
+                    "subject": {"type": "user", "id": "issuer|someone",
+                                "properties": {"team": "eng", "roles": roles}},
+                    "action": {"name": tool},
+                    "resource": {"type": "mcp_server", "id": "files"},
+                });
+                if let Some(arguments) = arguments {
+                    body["context"] = json!({"input": arguments});
+                }
+                let request: crate::authzen::EvaluationRequest =
+                    serde_json::from_value(body).expect("request");
+                store.decide(request.view()).decision
+            };
+            for arguments in [None, Some(json!({"path": "/a"}))] {
+                for tool in ["new", "read"] {
+                    assert!(
+                        !ask(tool, json!(["suspended"]), arguments.clone()),
+                        "{tool} {forbid}"
+                    );
+                    assert!(ask(tool, json!([]), arguments.clone()), "{tool} {forbid}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_action_that_already_has_the_name_call_tool_keeps_its_meaning() {
+        let mut schema = tool_schema();
+        schema.text = schema.text.replace(
+            "action \"files/read\", \"files/write\" appliesTo",
+            "action \"call_tool\";\n\
+             action \"files/write\" appliesTo { principal: User, resource: McpServer };\n\
+             action \"files/read\" in [Action::\"call_tool\"] appliesTo",
+        );
+        let store = PolicyStore::from_sources(
+            schema,
+            vec![file(
+                "tools.cedar",
+                r#"permit (principal in Team::"eng", action in Action::"call_tool",
+                           resource == McpServer::"files");
+                   permit (principal in Team::"admin", action, resource in McpServer::"files");"#,
+            )],
+        )
+        .expect("loads");
+        assert!(
+            store
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("\"any_call_tool\"")),
+            "{:?}",
+            store.warnings()
+        );
+        for (tool, member) in [("read", true), ("write", false), ("new", false)] {
+            for arguments in [None, Some(json!({"path": "/a"}))] {
+                let ask = |team| ask_tool(&store, team, tool, arguments.clone()).decision;
+                assert_eq!(ask("eng"), member, "{tool}");
+                assert!(ask("admin"), "{tool}");
+            }
+        }
     }
 
     #[test]

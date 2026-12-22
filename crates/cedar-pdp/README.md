@@ -184,7 +184,10 @@ forbid (principal, action, resource == McpTool::"docs/delete");
 
 The action is `Action::"call_tool"`. The subject is mapped as above. The schema declares this
 vocabulary once for all servers and tools, as below; the service adds what a schema leaves out, so
-a schema written before it existed needs no change.
+a schema written before it existed needs no change. If a schema already uses the name `call_tool`
+for something that does not apply to `McpServer` or `McpTool`, such as a group of its own, that
+action keeps its meaning. The general action is then `any_call_tool`, and the service logs a
+warning saying so.
 
 ```cedarschema
 entity McpServer;
@@ -234,8 +237,8 @@ when { context.input.id like "SEC-*" };
 - A rule on a whole server that reads an argument, such as
   `forbid (principal, action, resource == McpServer::"files") when { context.input.path like "*secret*" }`,
   counts for a tool that does not declare the argument only as far as it does not depend on it:
-  that example does nothing for such a tool, while a part joined with `||` about the caller alone
-  still applies. The service logs a warning naming such a `forbid` when it loads.
+  that example does nothing for such a tool, while a part about the caller that is enough by
+  itself, such as one joined with `||`, still applies. The service logs a warning naming such a `forbid` when it loads.
 
 Actions can still be grouped (`action "tickets/close" in [Action::"writes"]`) and a group named in
 a policy (`action in Action::"writes"`). A group covers only the tools declared in it.
@@ -245,13 +248,11 @@ a policy (`action in Action::"writes"`). A group covers only the tools declared 
 A question with no `input` (no `context`, or an empty one) asks whether the tool could be
 permitted for some arguments, which is what a client needs to show a caller only the tools they
 may use. For a tool without an action of its own the answer is that of a call. For one with
-declared arguments it is decided with the policies changed so that nothing depends on them: a
-`permit` loses the parts of its conditions that read `context` (the terms of a `when`'s top-level
-`&&`, or of an `unless`'s top-level `||`, that read it), and a `forbid` loses the terms that read
-it of a `when`'s top-level `||` or an `unless`'s top-level `&&`, so a forbid on the caller
-alone still applies when written as its own term; a forbid with a condition left empty is left
-out, even if part of that condition was about the caller. A policy whose remaining conditions fail to evaluate (because a
-term that was left out decided first) is skipped rather than denying the question. So a tool is
+declared arguments it is decided with the policies changed so that nothing depends on them: each
+part of a condition that reads `context` is replaced by true or false, so that a `permit` applies
+whenever it could for some arguments and a `forbid` only when it would for all of them. The parts
+about the caller go on counting. A changed policy that then fails to evaluate (because a part that
+was replaced decided first) is skipped rather than denying the question. So a tool is
 shown if some arguments could be permitted, and also when the conditions on the arguments can
 never all hold. A context with anything else is denied.
 
@@ -270,6 +271,18 @@ gone. Check two things:
   permit (principal, action in Action::"docs", resource == McpServer::"docs");
   // After: every tool of the server.
   permit (principal, action, resource in McpServer::"docs");
+  ```
+
+  The same holds for a `forbid`. Beside a policy that permits the whole server, a `forbid` on a
+  group used to be enough, because a tool nobody had declared was refused anyway. Now the permit
+  covers that tool and the group `forbid` does not. To keep callers away from the whole server,
+  name the server:
+
+  ```cedar
+  // Before: only the tools the schema puts in the group "tickets".
+  forbid (principal, action in Action::"tickets", resource);
+  // After: every tool of the server.
+  forbid (principal, action, resource in McpServer::"tickets");
   ```
 
 - **A policy that already permitted a whole server, or everything, now permits every tool it

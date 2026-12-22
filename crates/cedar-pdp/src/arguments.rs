@@ -22,7 +22,11 @@ enum Type {
     Record(BTreeMap<String, Field>),
     /// One of Cedar's extension types, by the name of the function that makes a value of it.
     Extension(&'static str),
-    Entity,
+    /// An entity of the type with this name and, when the schema lists the ids it can have, those.
+    Entity {
+        name: String,
+        ids: Option<Vec<String>>,
+    },
 }
 
 /// One field of a declared record.
@@ -36,15 +40,6 @@ struct Field {
 /// tool whose action declares no arguments has none here.
 #[derive(Debug, Clone, Default)]
 pub struct DeclaredArguments(HashMap<String, Option<BTreeMap<String, Field>>>);
-
-/// The declared arguments of one call.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Declared {
-    /// The context's `input`, or `None` when the tool's action declares no arguments.
-    pub input: Option<Value>,
-    /// Whether the call had arguments the schema does not declare, which were left out.
-    pub left_out: bool,
-}
 
 impl DeclaredArguments {
     /// Reads the types from a schema in Cedar's JSON format, with every type name resolved.
@@ -87,21 +82,26 @@ impl DeclaredArguments {
         self.0.contains_key(name)
     }
 
-    /// The declared arguments among `input`, or why one of them cannot be used. The explanation
-    /// names the argument as the schema does and never repeats a value from the call.
-    pub fn read(&self, name: &str, input: &Map<String, Value>) -> Result<Declared, String> {
-        let Some(fields) = self.0.get(name).and_then(Option::as_ref) else {
-            return Ok(Declared {
-                input: None,
-                left_out: !input.is_empty(),
-            });
-        };
-        let mut left_out = false;
-        let input = read_record(fields, input, "", &mut left_out)?;
-        Ok(Declared {
-            input: Some(input),
-            left_out,
-        })
+    /// The declared arguments among `input`, as the context's `input`, or why one of them cannot
+    /// be used. `None` when the tool's action declares no arguments. The explanation names the
+    /// argument as the schema does and never repeats a value from the call.
+    pub fn read(&self, name: &str, input: &Map<String, Value>) -> Result<Option<Value>, String> {
+        self.fields(name)
+            .map(|fields| read_record(fields, input, ""))
+            .transpose()
+    }
+
+    /// Whether `input` has arguments the schema does not declare, at any depth, which
+    /// [`Self::read`] leaves out.
+    pub fn leaves_out(&self, name: &str, input: &Map<String, Value>) -> bool {
+        match self.fields(name) {
+            Some(fields) => record_has_undeclared(fields, input),
+            None => !input.is_empty(),
+        }
+    }
+
+    fn fields(&self, name: &str) -> Option<&BTreeMap<String, Field>> {
+        self.0.get(name)?.as_ref()
     }
 }
 
@@ -128,7 +128,19 @@ fn read_type(schema: &Value, declared: &Value) -> Result<Type, String> {
                     .collect::<Result<_, String>>()?,
             )
         }
-        "Entity" => Type::Entity,
+        "Entity" => {
+            let name = declared["name"].as_str().unwrap_or_default();
+            let (namespace, short) = name.rsplit_once("::").unwrap_or(("", name));
+            let ids = schema[namespace]["entityTypes"][short]["enum"].as_array();
+            Type::Entity {
+                name: name.to_owned(),
+                ids: ids.map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .collect()
+                }),
+            }
+        }
         "ipaddr" => Type::Extension("ip"),
         "decimal" => Type::Extension("decimal"),
         "datetime" => Type::Extension("datetime"),
@@ -147,7 +159,6 @@ fn read_record(
     fields: &BTreeMap<String, Field>,
     values: &Map<String, Value>,
     path: &str,
-    left_out: &mut bool,
 ) -> Result<Value, String> {
     let mut kept = Map::new();
     for (name, field) in fields {
@@ -165,21 +176,33 @@ fn read_record(
                 ));
             }
             Some(value) => {
-                let value = read_value(&field.kind, value, &path, left_out)?;
+                let value = read_value(&field.kind, value, &path)?;
                 kept.insert(name.clone(), value);
             }
         }
     }
-    *left_out |= values.keys().any(|name| !fields.contains_key(name));
     Ok(Value::Object(kept))
 }
 
-fn read_value(
-    kind: &Type,
-    value: &Value,
-    path: &str,
-    left_out: &mut bool,
-) -> Result<Value, String> {
+fn record_has_undeclared(fields: &BTreeMap<String, Field>, values: &Map<String, Value>) -> bool {
+    values.iter().any(|(name, value)| {
+        fields
+            .get(name)
+            .is_none_or(|field| has_undeclared(&field.kind, value))
+    })
+}
+
+fn has_undeclared(kind: &Type, value: &Value) -> bool {
+    match (kind, value) {
+        (Type::Set(element), Value::Array(items)) => {
+            items.iter().any(|item| has_undeclared(element, item))
+        }
+        (Type::Record(fields), Value::Object(values)) => record_has_undeclared(fields, values),
+        _ => false,
+    }
+}
+
+fn read_value(kind: &Type, value: &Value, path: &str) -> Result<Value, String> {
     let read = match (kind, value) {
         (Type::Text, Value::String(_)) | (Type::Bool, Value::Bool(_)) => Some(value.clone()),
         (Type::Long, Value::Number(number)) => whole_number(number).map(Value::from),
@@ -187,23 +210,41 @@ fn read_value(
             let path = format!("{path}[]");
             return items
                 .iter()
-                .map(|item| read_value(element, item, &path, left_out))
+                .map(|item| read_value(element, item, &path))
                 .collect::<Result<_, _>>()
                 .map(Value::Array);
         }
         (Type::Record(fields), Value::Object(values)) => {
-            return read_record(fields, values, path, left_out);
+            return read_record(fields, values, path);
         }
         (Type::Extension(function), Value::String(text)) => extension(function, text),
         (Type::Extension("decimal"), Value::Number(number)) => {
             extension("decimal", &decimal_text(number))
         }
-        (Type::Entity, Value::Object(entity)) => match (entity.get("type"), entity.get("id")) {
-            (Some(Value::String(kind)), Some(Value::String(id))) => {
-                Some(json!({"type": kind, "id": id}))
+        // Cedar's own JSON format for an extension value.
+        (Type::Extension(function), Value::Object(value)) => {
+            let value = value.get("__extn").unwrap_or(&Value::Null);
+            match (value["fn"].as_str(), value["arg"].as_str()) {
+                (Some(called), Some(text)) if called == *function => extension(function, text),
+                _ => None,
             }
-            _ => None,
-        },
+        }
+        (Type::Entity { name, ids }, Value::Object(value)) => {
+            let escaped = value.get("__entity").and_then(Value::as_object);
+            let entity = escaped.unwrap_or(value);
+            let field = |name| entity.get(name).and_then(Value::as_str);
+            match (field("type"), field("id")) {
+                (Some(kind), Some(id))
+                    if kind == name
+                        && ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.iter().any(|known| known == id)) =>
+                {
+                    Some(json!({"type": kind, "id": id}))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     };
     read.ok_or_else(|| format!("argument {path:?} must be {}", expected(kind)))
@@ -235,8 +276,8 @@ fn extension(function: &str, text: &str) -> Option<Value> {
         .then_some(value)
 }
 
-fn expected(kind: &Type) -> &'static str {
-    match kind {
+fn expected(kind: &Type) -> String {
+    let expected = match kind {
         Type::Text => "a string",
         Type::Long => "a whole number",
         Type::Bool => "true or false",
@@ -246,8 +287,12 @@ fn expected(kind: &Type) -> &'static str {
         Type::Extension("decimal") => "a number with at most 4 decimal places",
         Type::Extension("datetime") => "a date or time such as 2030-01-31T12:00:00Z",
         Type::Extension(_) => "a duration such as 1h30m",
-        Type::Entity => "an object with a type and an id",
-    }
+        Type::Entity { name, ids } => {
+            let known = if ids.is_some() { " it can have" } else { "" };
+            return format!("an object with the type {name:?} and an id{known}");
+        }
+    };
+    expected.to_owned()
 }
 
 #[cfg(test)]
@@ -259,7 +304,7 @@ mod tests {
         let schema = format!(
             "entity User; entity McpServer;
              type Owner = {{ name: String, admin?: Bool }};
-             namespace Shared {{ type Label = {{ key: String }}; }}
+             namespace Shared {{ type Label = {{ key: String }}; entity Colour enum [\"red\"]; }}
              action \"s/t\" appliesTo {{
                principal: User, resource: McpServer, context: {{ input: {{ {input} }} }}
              }};"
@@ -272,9 +317,11 @@ mod tests {
         let Value::Object(arguments) = arguments else {
             panic!("arguments are an object")
         };
-        declared(input)
+        let declared = declared(input);
+        let left_out = declared.leaves_out("s/t", &arguments);
+        declared
             .read("s/t", &arguments)
-            .map(|read| (read.input.expect("declared input"), read.left_out))
+            .map(|read| (read.expect("declared input"), left_out))
     }
 
     #[test]
@@ -370,7 +417,22 @@ mod tests {
             (
                 "v: User",
                 json!({"v": "alice"}),
-                "\"v\" must be an object with a type and an id",
+                "\"v\" must be an object with the type \"User\" and an id",
+            ),
+            (
+                "v: User",
+                json!({"v": {"type": "McpServer", "id": "alice"}}),
+                "\"v\" must be an object with the type \"User\" and an id",
+            ),
+            (
+                "v: Shared::Colour",
+                json!({"v": {"type": "Shared::Colour", "id": "blue"}}),
+                "\"v\" must be an object with the type \"Shared::Colour\" and an id it can have",
+            ),
+            (
+                "v: decimal",
+                json!({"v": {"__extn": {"fn": "ip", "arg": "10.0.0.1"}}}),
+                "\"v\" must be a number with at most 4 decimal places",
             ),
         ] {
             assert_eq!(
@@ -387,7 +449,8 @@ mod tests {
             read("v: Long", json!({"v": 5.0})),
             Ok((json!({"v": 5}), false))
         );
-        for value in [json!(12.5), json!("12.5")] {
+        let cedar_format = json!({"__extn": {"fn": "decimal", "arg": "12.5"}});
+        for value in [json!(12.5), json!("12.5"), cedar_format] {
             assert_eq!(
                 read("v: decimal", json!({ "v": value })),
                 Ok((
@@ -397,6 +460,13 @@ mod tests {
             );
         }
         assert!(read("v: decimal", json!({"v": 3})).is_ok());
+        let red = json!({"type": "Shared::Colour", "id": "red"});
+        for value in [red.clone(), json!({"__entity": red})] {
+            assert_eq!(
+                read("v: Shared::Colour", json!({ "v": value })),
+                Ok((json!({"v": red}), false))
+            );
+        }
         assert!(
             read(
                 "a: ipaddr, b: datetime, c: duration",

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -84,7 +84,11 @@ impl McpServer {
         };
         let requests = state.requests.clone();
         let tools = state.tools.clone();
-        let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
+        let app = Router::new()
+            .route(MCP_PATH, any(serve))
+            // How large a call may be is the gateway's to decide, so the server takes any size.
+            .layer(DefaultBodyLimit::disable())
+            .with_state(state);
         let task = tokio::spawn(async move {
             // The server only stops when the test drops it, so a serve error means the gateway
             // cannot reach it and the test reports that.

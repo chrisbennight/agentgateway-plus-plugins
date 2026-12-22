@@ -138,6 +138,8 @@ pub struct MappingError {
     /// Whether the message is about one of the call's declared arguments, which the caller can
     /// correct.
     pub invalid_argument: bool,
+    /// The call has arguments the schema does not declare.
+    pub unexamined_arguments: bool,
 }
 
 impl From<&str> for MappingError {
@@ -146,6 +148,7 @@ impl From<&str> for MappingError {
             message: message.to_owned(),
             schema_detail: None,
             invalid_argument: false,
+            unexamined_arguments: false,
         }
     }
 }
@@ -156,6 +159,7 @@ impl From<String> for MappingError {
             message,
             schema_detail: None,
             invalid_argument: false,
+            unexamined_arguments: false,
         }
     }
 }
@@ -165,6 +169,7 @@ fn schema_mismatch(message: &str, error: &dyn std::error::Error) -> MappingError
         message: message.to_owned(),
         schema_detail: Some(with_causes(error)),
         invalid_argument: false,
+        unexamined_arguments: false,
     }
 }
 
@@ -337,8 +342,10 @@ fn tool_query(
     let (action, context, kind, unexamined_arguments) = if !tools.arguments.declares(&name) {
         let unexamined = input.is_some_and(|input| !input.is_empty());
         let kind = ToolQuestionKind::General;
-        (uid(ACTION, CALL_TOOL), Context::empty(), kind, unexamined)
+        let action = uid(ACTION, &tools.call_tool);
+        (action, Context::empty(), kind, unexamined)
     } else if let Some(input) = input {
+        let unexamined = tools.arguments.leaves_out(&name, input);
         let declared = tools
             .arguments
             .read(&name, input)
@@ -346,9 +353,9 @@ fn tool_query(
                 message,
                 schema_detail: None,
                 invalid_argument: true,
+                unexamined_arguments: unexamined,
             })?;
         let context: Map<String, Value> = declared
-            .input
             .map(|input| (INPUT.to_owned(), input))
             .into_iter()
             .collect();
@@ -361,7 +368,7 @@ fn tool_query(
                         &error,
                     )
                 })?;
-        (action, context, ToolQuestionKind::Call, declared.left_out)
+        (action, context, ToolQuestionKind::Call, unexamined)
     } else {
         // The arguments are unknown, so there is no context to check against the schema; the
         // policies this question is decided with never read the context.
@@ -398,6 +405,10 @@ fn tool_query(
 /// A schema with the vocabulary for MCP tools: the entity types `McpServer` and `McpTool` and the
 /// action `call_tool`, added where the schema does not declare them, and every tool's own action
 /// a member of `call_tool` that applies to the tool and to its server.
+///
+/// A schema may already have an action `call_tool` that is not about MCP tools, such as a group of
+/// its own. Policies that name it must go on meaning what they did, so it is left alone and the
+/// action of calling any tool gets another name.
 #[derive(Debug)]
 pub struct ToolSchema {
     pub schema: Schema,
@@ -405,6 +416,9 @@ pub struct ToolSchema {
     /// asked about any tool; one that is not reads something only some questions have.
     pub general: Schema,
     pub arguments: DeclaredArguments,
+    /// The name of the action of calling any tool: [`CALL_TOOL`], unless the schema uses that name
+    /// for something else.
+    pub call_tool: String,
 }
 
 impl ToolSchema {
@@ -417,17 +431,27 @@ impl ToolSchema {
         add(&mut tool["memberOfTypes"], json!(MCP_SERVER))?;
 
         let actions = object(&mut namespace["actions"])?;
+        let applies = |action: &Value, list: &str, kind: &str| {
+            action["appliesTo"][list]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|known| known == kind))
+        };
+        let about_tools = |action: &Value| {
+            applies(action, "resourceTypes", MCP_SERVER)
+                || applies(action, "resourceTypes", MCP_TOOL)
+        };
+        let mut call_tool = CALL_TOOL.to_owned();
+        while actions
+            .get(&call_tool)
+            .is_some_and(|action| !about_tools(action))
+        {
+            call_tool.insert_str(0, "any_");
+        }
         let mut tools = Vec::new();
         for (name, action) in actions.iter_mut() {
-            let applies_to = &action["appliesTo"];
-            let applies = |list: &str, kind: &str| {
-                applies_to[list]
-                    .as_array()
-                    .is_some_and(|kinds| kinds.iter().any(|known| known == kind))
-            };
-            if name == CALL_TOOL
-                || !applies("principalTypes", USER)
-                || !(applies("resourceTypes", MCP_SERVER) || applies("resourceTypes", MCP_TOOL))
+            if *name == call_tool
+                || !applies(action, "principalTypes", USER)
+                || !about_tools(action)
             {
                 continue;
             }
@@ -436,16 +460,16 @@ impl ToolSchema {
             }
             add(
                 &mut action["memberOf"],
-                json!({"type": ACTION, "id": CALL_TOOL}),
+                json!({"type": ACTION, "id": call_tool}),
             )?;
             tools.push(name.clone());
         }
-        let call_tool = actions.entry(CALL_TOOL).or_insert_with(|| json!({}));
-        add(&mut call_tool["appliesTo"]["principalTypes"], json!(USER))?;
-        add(
-            &mut call_tool["appliesTo"]["resourceTypes"],
-            json!(MCP_TOOL),
-        )?;
+        let general_action = actions
+            .entry(call_tool.clone())
+            .or_insert_with(|| json!({}));
+        for (list, kind) in [("principalTypes", USER), ("resourceTypes", MCP_TOOL)] {
+            add(&mut general_action["appliesTo"][list], json!(kind))?;
+        }
 
         // Every tool's own action is named `<server>/<tool>`; any other name could never be asked
         // about, so it is a mistake in the schema.
@@ -468,7 +492,7 @@ impl ToolSchema {
         let arguments = DeclaredArguments::from_schema(&schema, tools.iter().map(String::as_str))?;
         let mut general = schema.clone();
         add(
-            &mut general[""]["actions"][CALL_TOOL]["appliesTo"]["resourceTypes"],
+            &mut general[""]["actions"][&call_tool]["appliesTo"]["resourceTypes"],
             json!(MCP_SERVER),
         )?;
         let parse = |schema: Value| {
@@ -483,6 +507,7 @@ impl ToolSchema {
             schema: parse(schema)?,
             general: parse(general)?,
             arguments,
+            call_tool,
         })
     }
 }

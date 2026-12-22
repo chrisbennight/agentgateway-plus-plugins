@@ -20,6 +20,8 @@ use tonic::codegen::{Body, BoxFuture, StdError};
 use tonic::server::{Grpc, NamedService, UnaryService};
 use tonic::{Code, Request, Response, Status};
 
+use crate::check::service::MAX_CHECK_BYTES;
+
 /// The gRPC service name agentgateway calls.
 pub const SERVICE_NAME: &str = "agentgateway.dev.ext_mcp.ExtMcp";
 
@@ -187,6 +189,9 @@ pub trait ExtMcp: Send + Sync + 'static {
 }
 
 /// The gRPC service around an [`ExtMcp`], routing the two methods the way generated code would.
+///
+/// It takes messages as large as the model check does: a request carries all of a call's
+/// arguments, and a response a whole tool list.
 pub struct ExtMcpService<T>(Arc<T>);
 
 impl<T> ExtMcpService<T> {
@@ -259,10 +264,12 @@ where
         Box::pin(async move {
             let response = if path == format!("/{SERVICE_NAME}/CheckRequest") {
                 Grpc::new(tonic_prost::ProstCodec::default())
+                    .max_decoding_message_size(MAX_CHECK_BYTES)
                     .unary(CheckRequestMethod(inner), request)
                     .await
             } else if path == format!("/{SERVICE_NAME}/CheckResponse") {
                 Grpc::new(tonic_prost::ProstCodec::default())
+                    .max_decoding_message_size(MAX_CHECK_BYTES)
                     .unary(CheckResponseMethod(inner), request)
                     .await
             } else {
