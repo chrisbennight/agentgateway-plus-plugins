@@ -3,12 +3,15 @@
 //! answering the `mcpGuardrails` processor, and the Cedar policy service loaded with the example
 //! policies (`examples/cedar`), whose `docs` and `tickets` servers these fakes stand in for.
 
+mod generations;
+mod official_libraries;
 mod tls;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, REGISTERED_CLIENT_ID, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
+use behaviour_tests::recording::RecordedRequest;
 use companion::admin::store::{Actor, Records, decide_tool, pending_tools, set_blocked};
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::mcp::REFUSED;
@@ -19,9 +22,10 @@ use tokio::task::JoinHandle;
 
 use crate::first_slice::check_policy;
 use crate::gateway::sha256_reference;
-use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
+use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient};
 use crate::policy::PolicyService;
 use crate::support::{Database, config_with_policy, wait_until_ready};
+use generations::OLDER_VERSIONS;
 
 const RESOURCE: &str = "https://mcp.example.test/mcp";
 const METADATA_URL: &str = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
@@ -72,6 +76,20 @@ fn keys(keys: &[(&str, Value)]) -> String {
     format!("keys: {}", json!(entries))
 }
 
+/// Stops a slice's companion service, so no request can be checked any more. Takes the two
+/// fields it changes, because clients borrow the slice's gateway.
+async fn stop_companion(
+    stop: &mut Option<oneshot::Sender<()>>,
+    companion: &mut Option<JoinHandle<Result<(), companion::Error>>>,
+) {
+    if let Some(stop) = stop.take() {
+        let _ = stop.send(());
+    }
+    if let Some(companion) = companion.take() {
+        let _ = companion.await;
+    }
+}
+
 /// The audience docs' exchanged tokens are issued for.
 const DOCS_AUDIENCE: &str = "docs-audience";
 /// The file, in the gateway's configuration directory, holding the tickets server's key.
@@ -102,11 +120,31 @@ impl Drop for Slice {
 }
 
 impl Slice {
-    async fn start(docs_transport: Transport) -> Self {
-        Self::start_with(docs_transport, Setup::default()).await
+    /// Both servers speak `transport`.
+    async fn start(transport: Transport) -> Self {
+        Self::start_with(transport, transport, str::to_owned).await
     }
 
-    async fn start_with(docs_transport: Transport, setup: Setup) -> Self {
+    /// The checked example with `edit` applied to its text once the test's addresses are in it.
+    async fn start_with(
+        docs_transport: Transport,
+        tickets_transport: Transport,
+        edit: impl FnOnce(&str) -> String,
+    ) -> Self {
+        let transports = (docs_transport, tickets_transport);
+        Self::start_set_up(transports, Setup::default(), edit).await
+    }
+
+    /// Both servers speak `transport`, and the example is changed as `setup` says.
+    async fn configured(transport: Transport, setup: Setup) -> Self {
+        Self::start_set_up((transport, transport), setup, str::to_owned).await
+    }
+
+    async fn start_set_up(
+        (docs_transport, tickets_transport): (Transport, Transport),
+        setup: Setup,
+        edit: impl FnOnce(&str) -> String,
+    ) -> Self {
         let database = Database::migrated_with_models(&[("general", "general-chat")]).await;
         let policy = PolicyService::start().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
@@ -150,13 +188,10 @@ impl Slice {
         let docs = McpServer::with_transport("docs", &["search"], docs_transport)
             .await
             .expect("docs");
-        let tickets = McpServer::with_transport(
-            "tickets",
-            &["read", "close", "delete"],
-            Transport::Stateless,
-        )
-        .await
-        .expect("tickets");
+        let tickets =
+            McpServer::with_transport("tickets", &["read", "close", "delete"], tickets_transport)
+                .await
+                .expect("tickets");
         let tls = tls::Listener::start(tickets.port()).await;
         let check = address_from_gateway(started.checks.port());
         let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
@@ -177,6 +212,7 @@ impl Slice {
             .replace("companion:9000", &check)
             .replace("http://docs:8080/mcp", &docs.url_from_gateway())
             .replace("https://tickets.example.test/mcp", &tls.url);
+        let config = edit(&config);
         let tickets_key = random_hex();
         let gateway = Gateway::start_with_text(
             &config,
@@ -214,6 +250,14 @@ impl Slice {
             .expect("token")
     }
 
+    /// Approves every tool waiting for review.
+    async fn approve_all(&self) {
+        let pool = &self.database.pool;
+        for item in pending_tools(pool, i64::MAX, 100).await.expect("pending") {
+            decide(pool, item["id"].as_i64().expect("review id"), true).await;
+        }
+    }
+
     /// A 2026-07-28 client that sends `key`, and `token` beside it if given.
     fn with_key(&self, key: &str, token: Option<&str>) -> McpClient<'_> {
         let mut client = McpClient::stateless(&self.gateway, token);
@@ -222,12 +266,9 @@ impl Slice {
     }
 
     /// Lists the tools as `client`, then approves every tool waiting for review.
-    async fn approve_all(&self, client: &mut McpClient<'_>) {
+    async fn list_and_approve(&self, client: &mut McpClient<'_>) {
         client.list_tools().await;
-        let pool = &self.database.pool;
-        for item in pending_tools(pool, i64::MAX, 10).await.expect("pending") {
-            decide(pool, item["id"].as_i64().unwrap(), true).await;
-        }
+        self.approve_all().await;
     }
 
     /// Blocks or unblocks a user or team, as an admin would.
@@ -287,8 +328,13 @@ struct AuditRow {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_another_api() {
-    let slice = Slice::start(Transport::Stateless).await;
-    for api in [MODEL_RESOURCE, ADMIN_RESOURCE] {
+    let slice = Slice::start(Transport::Dual).await;
+    for (api, version) in [
+        (MODEL_RESOURCE, STATELESS_VERSION),
+        (ADMIN_RESOURCE, STATELESS_VERSION),
+        (MODEL_RESOURCE, OLDER_VERSIONS[0]),
+        (ADMIN_RESOURCE, OLDER_VERSIONS[0]),
+    ] {
         let mut claims = slice.issuer.standard_claims("dave");
         claims["team"] = json!("support");
         claims["aud"] = json!(api);
@@ -296,15 +342,17 @@ async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_anoth
             .issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token");
-        let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+        let mut client = generations::client(&slice, Some(&token), version);
         let before = (slice.docs.requests().len(), slice.tickets.requests().len());
-        let answer = client.list_tools().await;
-        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-        assert!(
-            answer.header("www-authenticate").is_some_and(
-                |value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
-            )
-        );
+        for answer in [
+            client.list_tools().await,
+            client.call_tool("tickets_read", json!({"id": "T-1"})).await,
+        ] {
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
+            assert!(answer.header("www-authenticate").is_some_and(|value| {
+                value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
+            }));
+        }
         assert_eq!(
             (slice.docs.requests().len(), slice.tickets.requests().len()),
             before
@@ -316,8 +364,8 @@ async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_anoth
             .issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token");
-        let mut client = McpClient::stateless(&slice.gateway, Some(&token));
-        slice.approve_all(&mut client).await;
+        let mut client = generations::client(&slice, Some(&token), version);
+        slice.list_and_approve(&mut client).await;
         let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
         assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     }
@@ -328,7 +376,7 @@ async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_anoth
 #[tokio::test(flavor = "multi_thread")]
 async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
     const CLIENT_ID: &str = "one-client-id";
-    let slice = Slice::start_with(
+    let slice = Slice::configured(
         Transport::Stateless,
         Setup {
             issuer: r#"token_types = ["JWT"]
@@ -352,7 +400,7 @@ async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
     let token = slice.issuer.mint(Some("JWT"), &claims).expect("token");
 
     let mut client = McpClient::stateless(&slice.gateway, Some(&token));
-    slice.approve_all(&mut client).await;
+    slice.list_and_approve(&mut client).await;
     assert_eq!(
         client.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
@@ -410,7 +458,7 @@ async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
 #[tokio::test(flavor = "multi_thread")]
 async fn api_keys_use_tools_under_their_own_identity() {
     let [team_key, named_key, other_key, unknown_key] = [(); 4].map(|()| random_hex());
-    let slice = Slice::start_with(
+    let slice = Slice::configured(
         Transport::Stateless,
         Setup {
             sign_in: "mcp_api_keys = true",
@@ -430,7 +478,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     )
     .await;
     let mut bot = slice.with_key(&team_key, None);
-    slice.approve_all(&mut bot).await;
+    slice.list_and_approve(&mut bot).await;
 
     // The team's policy. The docs server needs a user's token, so keys are not offered it.
     // With one server for keys, its tools have no prefix.
@@ -539,7 +587,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
         dave.list_tools().await.tool_names(),
         ["tickets_close", "tickets_read"]
     );
-    slice.approve_all(&mut dave).await;
+    slice.list_and_approve(&mut dave).await;
     assert_eq!(
         dave.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
@@ -559,14 +607,14 @@ async fn api_keys_use_tools_under_their_own_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn api_keys_are_off_until_both_places_turn_them_on() {
     let key = random_hex();
-    let shipped = Slice::start_with(
+    let shipped = Slice::configured(
         Transport::Stateless,
         Setup {
             sign_in: "mcp_api_keys = true",
             ..Setup::default()
         },
     );
-    let listed = Slice::start_with(
+    let listed = Slice::configured(
         Transport::Stateless,
         Setup {
             gateway: vec![(
@@ -599,7 +647,7 @@ async fn api_keys_are_off_until_both_places_turn_them_on() {
         // People sign in as before.
         let token = slice.token("dave", "support");
         let mut dave = McpClient::stateless(&slice.gateway, Some(&token));
-        slice.approve_all(&mut dave).await;
+        slice.list_and_approve(&mut dave).await;
         assert_eq!(
             dave.list_tools().await.tool_names(),
             ["docs_search", "tickets_close", "tickets_read"]
@@ -665,10 +713,15 @@ async fn only_the_sign_in_addresses_answer_without_a_token() {
     );
     for path in paths {
         for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
-            let (status, _) = ask(method, path.clone()).await;
+            let (status, body) = ask(method, path.clone()).await;
             if open.contains(&(method, path.clone())) {
                 assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
                 assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                // Not one of the answers the gateway gives to MCP requests.
+                assert!(
+                    body.is_none_or(|body| body.get("jsonrpc").is_none()),
+                    "{method} {path}"
+                );
                 continue;
             }
             assert!(
@@ -689,7 +742,7 @@ async fn only_the_sign_in_addresses_answer_without_a_token() {
 /// client that knows only the MCP address can find where and how to sign in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_finds_sign_in_from_the_mcp_address_alone() {
-    let slice = Slice::start_with(
+    let slice = Slice::configured(
         Transport::Stateless,
         Setup {
             gateway: vec![(
@@ -765,7 +818,7 @@ async fn a_client_finds_sign_in_from_the_mcp_address_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_needs_the_gateway_for_sign_in_gets_its_requests() {
     const TENANT: &str = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555";
-    let slice = Slice::start_with(
+    let slice = Slice::configured(
         Transport::Stateless,
         Setup {
             gateway: vec![(
@@ -806,125 +859,6 @@ async fn a_provider_that_needs_the_gateway_for_sign_in_gets_its_requests() {
         .await
         .expect("answered");
     assert!(answer.status().is_server_error(), "{}", answer.status());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn only_stateless_requests_reach_servers() {
-    let slice = Slice::start(Transport::Stateless).await;
-    let token = slice.token("dave", "support");
-    let gateway = &slice.gateway;
-    let metadata = gateway
-        .client()
-        .get(gateway.url(METADATA_PATH))
-        .header("host", "elsewhere.example.test")
-        .send()
-        .await
-        .expect("metadata");
-    assert_eq!(metadata.status(), StatusCode::OK);
-    let metadata: Value = metadata.json().await.expect("JSON metadata");
-    assert_eq!(metadata["resource"], RESOURCE);
-    assert_eq!(metadata["mcp_protocol_version"], STATELESS_VERSION);
-    assert_eq!(
-        metadata["authorization_servers"],
-        json!([slice.issuer.issuer()])
-    );
-    // Without this list, the official client asks for every scope the provider advertises.
-    assert_eq!(metadata["scopes_supported"], json!(["openid"]));
-    let mut legacy = McpClient::new(gateway, Some(&token));
-    let init = legacy.initialize().await;
-    assert!(init.status.is_client_error());
-    assert!(legacy.session.is_none());
-    let old_version = gateway
-        .client()
-        .post(gateway.url(GATEWAY_MCP_PATH))
-        .bearer_auth(&token)
-        .header("accept", "application/json, text/event-stream")
-        .header("mcp-protocol-version", PROTOCOL_VERSION)
-        .header("mcp-method", "tools/list")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
-        .send()
-        .await
-        .expect("old protocol");
-    assert_eq!(old_version.status(), StatusCode::FORBIDDEN);
-    legacy.session = Some("old-session".into());
-    assert!(legacy.list_tools().await.status.is_client_error());
-    // The route must refuse DELETE before MCP can decode a session or contact a target.
-    // An invalid session alone would produce a different response.
-    assert_eq!(legacy.delete().await, StatusCode::FORBIDDEN);
-    let stream = gateway
-        .client()
-        .get(gateway.url(GATEWAY_MCP_PATH))
-        .bearer_auth(&token)
-        .header("accept", "text/event-stream")
-        .send()
-        .await
-        .expect("GET");
-    assert!(stream.status().is_client_error());
-    let mut client = McpClient::stateless(gateway, Some(&token));
-    client.session = legacy.session;
-    assert!(client.list_tools().await.status.is_client_error());
-    client.session = None;
-    let notification = client
-        .post(&json!({"jsonrpc":"2.0", "method":"tools/list", "params":{}}))
-        .await;
-    assert!(notification.status.is_client_error());
-    for (method, params) in [
-        ("resources/subscribe", json!({"uri":"docs+file:///a"})),
-        ("resources/unsubscribe", json!({"uri":"docs+file:///a"})),
-        (
-            "subscriptions/listen",
-            json!({"notifications":{"toolsListChanged":true}}),
-        ),
-        (
-            "completion/complete",
-            json!({"ref":{"type":"ref/prompt","name":"docs_search"},"argument":{"name":"text","value":"a"}}),
-        ),
-    ] {
-        let answer = client.request(method, params).await;
-        assert!(answer.status.is_client_error(), "{method}");
-    }
-    // Both methods are supported. Only the mismatch should prevent dispatch.
-    let mismatch = gateway.client().post(gateway.url(GATEWAY_MCP_PATH))
-        .bearer_auth(&token)
-        .header("accept", "application/json, text/event-stream")
-        .header("mcp-protocol-version", STATELESS_VERSION)
-        .header("mcp-method", "tools/list")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{
-            "_meta":{
-                "io.modelcontextprotocol/protocolVersion":STATELESS_VERSION,
-                "io.modelcontextprotocol/clientInfo":{"name":"behaviour-tests","version":"1.0.0"},
-                "io.modelcontextprotocol/clientCapabilities":{}
-            }
-        }})).send().await.expect("POST");
-    assert!(mismatch.status().is_client_error());
-    assert!(slice.docs.requests().is_empty());
-    assert!(slice.tickets.requests().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn modern_requests_cannot_initialize_a_legacy_only_target() {
-    let slice = Slice::start(Transport::Legacy).await;
-    let token = slice.token("dave", "support");
-    let mut client = McpClient::stateless(&slice.gateway, Some(&token));
-    let discover = client.request("server/discover", json!({})).await;
-    assert_eq!(discover.error()["code"], -32601);
-    let list = client.list_tools().await;
-    assert!(
-        list.message
-            .as_ref()
-            .is_some_and(|m| m.get("error").is_some())
-    );
-    assert_eq!(slice.docs.requests_for("server/discover").len(), 1);
-    assert_eq!(slice.docs.requests_for("tools/list").len(), 1);
-    assert!(slice.docs.requests_for("initialize").is_empty());
-    assert!(slice.tickets.requests_for("initialize").is_empty());
-    assert!(
-        slice
-            .docs
-            .requests()
-            .iter()
-            .all(|r| r.header(SESSION_HEADER).is_none())
-    );
 }
 
 /// Cedar decides every tool call and filters every tool list through the hook; a hidden tool and
@@ -1322,12 +1256,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         );
     }
     // With the companion service stopped, calls and lists are refused and reach no server.
-    if let Some(stop) = slice.stop_companion.take() {
-        let _ = stop.send(());
-    }
-    if let Some(companion) = slice.companion.take() {
-        let _ = companion.await;
-    }
+    stop_companion(&mut slice.stop_companion, &mut slice.companion).await;
     let before = slice.docs.tool_calls().len();
     let lists_before = (
         slice.docs.requests_for("tools/list").len(),

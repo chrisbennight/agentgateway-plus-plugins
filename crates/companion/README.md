@@ -536,12 +536,10 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 
 ## The MCP hook
 
-The service answers agentgateway's `ExtMcp` hook on the check address. The [tested route](../behaviour-tests/tests/companion/mcp.rs) uses a `remote` processor and the [HTTP transport rule](../../examples/agentgateway/mcp-transport.cel) as its sole `policies.authorization.rules` entry under `allow`. Set `statefulMode: stateless` on the MCP backend. The rule allows GET requests for the protected resource metadata and POST requests for MCP 2026-07-28 on `/mcp` that include an ID and omit a session header. Before dispatch, it blocks initialization, session reuse, event stream GETs, deletion, notifications, subscriptions, and completions. Agentgateway verifies that the method header matches the JSON body. No session key is needed.
-
-Use upstream servers that handle 2026-07-28 requests without initialization. A server that requires a legacy session cannot participate, including alongside a modern server.
+The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `server/discover`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked, and the hook refuses any that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** After sign-in, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
+- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
 - **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
 
@@ -553,6 +551,7 @@ mcpGuardrails:
   - kind: remote
     host: companion:9000
     methods:
+      initialize: request
       server/discover: request
       tools/call: request
       tools/list: full
