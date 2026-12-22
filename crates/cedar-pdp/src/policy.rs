@@ -254,6 +254,20 @@ impl PolicyStore {
                 schema_file.path
             ))
         })?;
+        // A schema for models alone may declare `McpServer` for a use of its own.
+        if let Err(message) = mapping::check_schema_accepts_tools(&schema) {
+            let place = &schema_file.path;
+            if schema.declares_tools() {
+                return Err(LoadError(format!(
+                    "{place}: the schema does not accept the entities this service builds from \
+                     requests: {message}"
+                )));
+            }
+            warnings.push(format!(
+                "{place}: the schema does not accept the entities this service builds for MCP \
+                 tools, so no tool can be used: {message}"
+            ));
+        }
 
         // Each file is parsed on its own so that errors point at the right file. Policies are then
         // renamed to their `@id` annotation, or to "<file name>#<position>", so ids are unique
@@ -478,8 +492,8 @@ impl PolicyStore {
             }
         };
         // When asking whether a tool could be permitted, a policy that was changed can fail where
-        // the policy as written would not (a part that was replaced decided first); skipping it,
-        // as Cedar does, can only show a tool, never hide one a caller could call.
+        // the policy as written would not (a part that was replaced decided first). It is then
+        // skipped, as Cedar does, and does not deny the question.
         let could_permit = query
             .tool
             .as_ref()
@@ -720,6 +734,7 @@ fn tool_policies(
         add(&mut about.calls, changed, &json)?;
         let bound = Bound::for_some_arguments(&json);
         if limit_policy(&mut json, bound, &mut whatever_the_values) {
+            named_entities_last(&mut json);
             about.loosened.insert(id.clone());
             changed = true;
         }
@@ -1286,6 +1301,8 @@ impl Needed<'_> {
             if let Some(made) = made.filter(|_| self.made_within.is_none()) {
                 self.made_within = Some((path[..made].to_vec(), path[made].clone()));
             }
+            // Not those after it: they hold here because the expression makes them itself.
+            path.truncate(last + 1);
             for test in path {
                 if !self.tests.contains(&test) {
                     self.tests.push(test);
@@ -1338,6 +1355,34 @@ fn whatever_the_values(part: &Value, bound: Bound, _known: &[Value]) -> Option<V
         (Some(any), Bound::AtMost) => {
             Some(json!({"&&": {"left": {"!": {"arg": any}}, "right": part}}))
         }
+    }
+}
+
+/// Puts the side of each `||` that reads an attribute of an entity the policy names, such as
+/// `User::"x".roles`, after the side that does not. The service knows the caller's attributes only,
+/// so that read fails, and a call that goes the other way must not be hidden by it. The sides of an
+/// `||` do not rely on each other: Cedar's validator does not let the right one read what only the
+/// left one tested for.
+fn named_entities_last(expression: &mut Value) {
+    let reads_one = |part: &Value| {
+        any_part(part, &|part| {
+            part["."]["left"]["Value"]["__entity"].is_object()
+        })
+    };
+    if !reads_one(expression) {
+        return;
+    }
+    if let Some(sides) = expression.get_mut("||")
+        && reads_one(&sides["left"])
+        && !reads_one(&sides["right"])
+    {
+        let left = sides["left"].take();
+        sides["left"] = std::mem::replace(&mut sides["right"], left);
+    }
+    match expression {
+        Value::Array(items) => items.iter_mut().for_each(named_entities_last),
+        Value::Object(fields) => fields.values_mut().for_each(named_entities_last),
+        _ => {}
     }
 }
 
@@ -1959,6 +2004,20 @@ mod tests {
         let error =
             PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
         assert!(error.0.contains("McpServer"), "{error}");
+    }
+
+    /// Without any tool in the schema, models go on working.
+    #[test]
+    fn a_schema_for_models_may_have_another_use_for_mcp_server() {
+        let mut schema = schema_file();
+        schema.text += "entity McpServer { tier: String };";
+        let store = PolicyStore::from_sources(schema, fixture_files()).expect("loads");
+        let model = ask(&store, "blue", &[], "chat", "llama", "general", None);
+        assert!(model.decision, "{model:?}");
+        let tool = ask_server(&store, "ml-platform", ("files", "read"), None);
+        assert_eq!(reason(&tool), "unmappable_request");
+        let about_tools = |warning: &String| warning.contains("no tool can be used");
+        assert!(store.warnings().iter().any(about_tools));
     }
 
     #[test]
@@ -2918,6 +2977,84 @@ mod tests {
         }
     }
 
+    /// The record is required, and the default is for a field of it.
+    #[test]
+    fn a_rule_with_a_default_for_an_omitted_field_is_kept() {
+        const LIMIT: &str =
+            "(if context.input.options has limit then context.input.options.limit else 0) < 10";
+        for (resource, rule, when_low) in [
+            ("McpServer", "permit", true),
+            ("McpTool", "permit", true),
+            ("McpServer", "forbid", false),
+            ("McpTool", "forbid", false),
+        ] {
+            let schema = format!(
+                r#"{VOCABULARY} entity McpServer;
+                   action "files/list" appliesTo {{ principal: User, resource: {resource},
+                     context: {{ input: {{ options: {{ limit?: Long }} }} }} }};"#
+            );
+            let everyone = if rule == "forbid" {
+                "permit (principal, action, resource);"
+            } else {
+                ""
+            };
+            let rule = format!(
+                r#"{everyone}
+                   {rule} (principal, action == Action::"files/list", resource) when {{ {LIMIT} }};"#
+            );
+            let store = store_with(&schema, &rule);
+            for (options, low) in [
+                (json!({}), true),
+                (json!({"limit": 9}), true),
+                (json!({"limit": 10}), false),
+            ] {
+                let arguments = Some(json!({"options": options}));
+                let decision = ask_server(&store, "eng", ("files", "list"), arguments);
+                assert_eq!(decision.decision, low == when_low, "{options} {rule}");
+            }
+            assert!(ask_server(&store, "eng", ("files", "list"), None).decision);
+        }
+    }
+
+    /// One way through the condition reads what the service does not know, and the other one lets
+    /// the caller use the tool.
+    #[test]
+    fn a_tool_is_shown_if_a_call_need_not_read_the_attributes_of_another_entity() {
+        const UNKNOWN: &str = r#"User::"reviewer".roles.contains("lead")"#;
+        for (condition, usable) in [
+            (
+                format!("if context.input has size then {UNKNOWN} else true"),
+                true,
+            ),
+            (
+                format!("if !(context.input has size) then true else {UNKNOWN}"),
+                true,
+            ),
+            (
+                format!("(context.input has size && {UNKNOWN}) || true"),
+                true,
+            ),
+            (
+                format!("if context.input has size then {UNKNOWN} else false"),
+                false,
+            ),
+        ] {
+            let store = store_with(
+                &only_read_declared(),
+                &format!(
+                    r#"permit (principal, action == Action::"files/read", resource)
+                       when {{ {condition} }};"#
+                ),
+            );
+            let ask = |arguments| ask_server(&store, "eng", ("files", "read"), arguments);
+            let without = ask(Some(json!({"path": "/a"})));
+            assert_eq!(without.decision, usable, "{condition} {without:?}");
+            let with = ask(Some(json!({"path": "/a", "size": 1})));
+            assert_eq!(reason(&with), "evaluation_error", "{condition}");
+            assert_eq!(ask(None).decision, usable, "{condition}");
+        }
+    }
+
     /// The default is for the record, and what is read is a field of it.
     #[test]
     fn a_rule_with_a_default_for_an_omitted_record_is_kept() {
@@ -3590,7 +3727,7 @@ mod tests {
     /// nothing if that depends on an argument.
     type Leaf = (&'static str, fn(Sample) -> bool, fn(bool) -> Option<bool>);
 
-    const ON_ARGUMENTS: [Leaf; 13] = [
+    const ON_ARGUMENTS: [Leaf; 14] = [
         (r#"principal in Team::"eng""#, |call| call.eng, Some),
         (
             r#"context.input.path like "s*""#,
@@ -3617,6 +3754,11 @@ mod tests {
             "(if context.input has range then context.input.range.low else 0) < 3",
             |call| call.low.unwrap_or(0) < 3,
             |_| Some(true),
+        ),
+        (
+            r#"(if context.input.filter has note then context.input.filter.note else "z") == "z""#,
+            |call| call.note.is_none(),
+            |_| None,
         ),
         // Tests for an argument, and reads it outside that test.
         (

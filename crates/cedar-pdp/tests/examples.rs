@@ -45,6 +45,12 @@ fn user(team: &str, organization: &str, roles: &[&str]) -> Value {
            "properties": {"team": team, "organization": organization, "roles": roles}})
 }
 
+/// An API key of a team, as the companion service names it.
+fn key(team: &str, name: &str) -> Value {
+    json!({"type": "user", "id": format!("key:{team}#{name}"),
+           "properties": {"team": team, "roles": []}})
+}
+
 /// The model groups the companion service would look up for each example model.
 fn model(name: &str) -> Value {
     let group = match name {
@@ -137,10 +143,6 @@ fn tool_question(subject: &Value, server: &str, tool: &str, arguments: Option<Va
 async fn example_tool_rules_decide_as_documented() {
     let alice = user("ml-platform", "acme", &["researcher"]);
     let dave = user("support", "globex", &[]);
-    let key = |team: &str, name: &str| {
-        json!({"type": "user", "id": format!("key:{team}#{name}"),
-               "properties": {"team": team, "roles": []}})
-    };
     let bot = key("support", "bot");
     let (digest, other) = (key("reports", "ticket-digest"), key("reports", "other"));
     let open_ended = json!({"id": "T-1", "options": {"rows": [1, null, 2.5]}, "limit": null});
@@ -207,7 +209,18 @@ async fn a_schema_that_declares_every_tool_keeps_working() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declared-tools");
     let alice = user("ml-platform", "acme", &["researcher"]);
     let dave = user("support", "globex", &[]);
+    let (digest, other) = (key("reports", "ticket-digest"), key("reports", "other"));
     for (subject, server, tool, arguments, expected) in [
+        (&digest, "tickets", "read", Some(json!({"id": "T-1"})), true),
+        (&digest, "tickets", "read", None, true),
+        (
+            &digest,
+            "tickets",
+            "close",
+            Some(json!({"id": "T-1"})),
+            false,
+        ),
+        (&other, "tickets", "read", Some(json!({"id": "T-1"})), false),
         (&alice, "docs", "search", Some(json!({"query": "a"})), true),
         (&dave, "docs", "search", None, true),
         (&dave, "tickets", "read", Some(json!({"id": "T-1"})), true),

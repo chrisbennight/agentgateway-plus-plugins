@@ -169,6 +169,11 @@ impl DeclaredArguments {
             .map(Self)
     }
 
+    /// Whether any tool action is declared.
+    pub fn declares_any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     /// Whether the tool action `name` is declared.
     pub fn declares(&self, name: &str) -> bool {
         self.0.contains_key(name)

@@ -541,6 +541,11 @@ impl ToolSchema {
         })
     }
 
+    /// Whether the schema has an action of its own for some tool.
+    pub fn declares_tools(&self) -> bool {
+        self.arguments.declares_any()
+    }
+
     /// The test to make in place of a `has` test on the arguments, in Cedar's JSON policy format,
     /// before reading what it is for. An attribute that an entity always has needs none: it is
     /// missing only when this service does not know the entity, and then the read has to fail, so
@@ -730,8 +735,12 @@ pub fn check_schema_accepts_mapped_entities(tools: &ToolSchema) -> Result<(), St
             })?;
         }
     }
-    // Any tool, so the schema must accept the server and tool entities the mapping builds (with no
-    // attributes).
+    Ok(())
+}
+
+/// Checks that the schema accepts the server and tool entities the mapping builds for any tool (with
+/// no attributes).
+pub fn check_schema_accepts_tools(tools: &ToolSchema) -> Result<(), String> {
     let subject = Subject {
         kind: SUBJECT_TYPE.to_owned(),
         id: "example-user".to_owned(),
