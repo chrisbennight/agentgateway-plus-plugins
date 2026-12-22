@@ -26,15 +26,15 @@ from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull,
 
 # One tool on each server. The MongoDB filter is an open-ended argument: any nested object.
 CALLS = [
-    ("memory_create_entities", {"entities": [{"name": "Ada", "entityType": "person", "observations": ["likes tea"]}]}),
-    ("memory_read_graph", {}),
-    ("mongodb_find", {
+    ("demo-memory_create_entities", {"entities": [{"name": "Ada", "entityType": "person", "observations": ["likes tea"]}]}),
+    ("demo-memory_read_graph", {}),
+    ("demo-mongodb_find", {
         "connectionId": "preconfigured",
         "database": "shop",
         "collection": "orders",
         "filter": {"$and": [{"status": "open"}, {"address.city": {"$in": ["Oslo", None]}}, {"total": {"$gte": 99.5}}]},
     }),
-    ("terraform_get_latest_provider_version", {"namespace": "hashicorp", "name": "random"}),
+    ("demo-terraform_get_latest_provider_version", {"namespace": "hashicorp", "name": "random"}),
 ]
 
 

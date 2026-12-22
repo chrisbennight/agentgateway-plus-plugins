@@ -7,7 +7,8 @@ It works with both generations of the library: 2.x, where MODE is `auto` or a pr
 signs in at Keycloak starting from the gateway's refusal of the first request.
 
 It keeps one connection open, and answers each line of standard input with one line of JSON:
-`{"list": true}` lists the tools and `{"call": NAME, "arguments": {...}}` calls one.
+`{"list": true}` lists the tools, `{"describe": NAME}` gives the description of one, and
+`{"call": NAME, "arguments": {...}}` calls it.
 """
 
 import asyncio
@@ -95,6 +96,9 @@ async def connect(url, mode):
 async def answer(client, request):
     if "list" in request:
         return {"tools": sorted(tool.name for tool in (await client.list_tools()).tools)}
+    if "describe" in request:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        return {"description": tools[request["describe"]].description}
     result = await client.call_tool(request["call"], request["arguments"])
     failed = result.is_error if NEW_LIBRARY else result.isError
     return {"failed": failed, "text": " ".join(part.text for part in result.content if part.type == "text")}

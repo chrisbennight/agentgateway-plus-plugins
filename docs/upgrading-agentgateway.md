@@ -110,7 +110,8 @@ Run each command from the repository root. `NEW` is the release tag being consid
    ```
 
    Write `ghcr.io/agentgateway/agentgateway:$NEW@<digest>` into `deploy/agentgateway.image` and
-   the `agentgateway` service in `compose.yaml`, then verify the signature again (step 3).
+   the services `agentgateway` and `agentgateway-mcp` in `compose.yaml`, then verify the signature
+   again (step 3).
 
    In the same commit, replace the built-in price list with the new release's and pin its
    checksum, and set `BUILT_IN_RELEASE` in `crates/companion/src/admin/proposals.rs` to `$NEW`:
@@ -134,9 +135,11 @@ Run each command from the repository root. `NEW` is the release tag being consid
    the design before going on; never change a test to accept the new behaviour without updating
    the design.
 
-6. **Run the end-to-end tests**, which build and start the whole Compose stack:
+6. **Run the end-to-end tests**, which build and start the whole Compose stack. The first command
+   installs the MCP client libraries that they use:
 
    ```sh
+   crates/behaviour-tests/mcp-demo/install.sh
    cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1 \
        --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
    ```

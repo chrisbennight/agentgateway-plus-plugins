@@ -23,13 +23,13 @@ use crate::{Stack, client, companion_settings_override, copy_policies, repositor
 const DEMO_KEY: &str = "agw-plus-demo-tools-key";
 
 /// The MCP servers by the prefix of their tools.
-const SERVERS: [&str; 3] = ["memory", "mongodb", "terraform"];
+const SERVERS: [&str; 3] = ["demo-memory", "demo-mongodb", "demo-terraform"];
 
 /// A tool of Terraform's server that takes the texts `namespace` and `name`.
-const TERRAFORM_TOOL: &str = "terraform_get_latest_provider_version";
+const TERRAFORM_TOOL: &str = "demo-terraform_get_latest_provider_version";
 
 /// The same after `a_server_is_added`.
-const SERVERS_AFTER_ADDING: [&str; 4] = ["learn", "memory", "mongodb", "terraform"];
+const SERVERS_AFTER_ADDING: [&str; 4] = ["demo-memory", "demo-mongodb", "demo-terraform", "learn"];
 
 /// The library's generation, the mode it is used in, and the protocol version it settles on.
 /// Terraform's server has no 2026-07-28 discovery, so clients that may fall back do.
@@ -141,6 +141,15 @@ impl Session {
             .unwrap_or_else(|_| panic!("{}: {answer}", self.name))
     }
 
+    /// What the caller's client is told that a tool does.
+    fn description(&mut self, tool: &str) -> String {
+        let answer = self.ask(json!({"describe": tool}));
+        let description = answer["description"].as_str();
+        description
+            .unwrap_or_else(|| panic!("{}: {answer}", self.name))
+            .to_owned()
+    }
+
     /// The servers whose tools the caller can see.
     fn servers(&mut self) -> Vec<String> {
         let mut servers: Vec<_> = self
@@ -164,7 +173,7 @@ impl Session {
     }
 
     fn uses_memory(&mut self) {
-        let text = self.text("memory_read_graph", json!({}));
+        let text = self.text("demo-memory_read_graph", json!({}));
         assert!(text.contains("likes tea"), "{}: {text}", self.name);
     }
 
@@ -183,7 +192,7 @@ impl Session {
         if let Some(connection) = connection {
             arguments["connectionId"] = json!(connection);
         }
-        let text = self.text("mongodb_find", arguments);
+        let text = self.text("demo-mongodb_find", arguments);
         for (item, matches) in [
             ("desk", true),
             ("chair", true),
@@ -400,10 +409,13 @@ async fn real_agents_use_real_servers_through_the_demo() {
             sessions.push(session);
         }
     }
-    sessions[0].uses_terraform_registry();
+    // Once with each kind of client, to go easy on the public registry.
+    for session in sessions.iter_mut().step_by(2) {
+        session.uses_terraform_registry();
+    }
     // The database is read-only for agents, whatever the policies say.
     let tools = sessions[0].tools();
-    for tool in ["mongodb_insert-many", "mongodb_drop-database"] {
+    for tool in ["demo-mongodb_insert-many", "demo-mongodb_drop-database"] {
         assert!(!tools.contains(&tool.to_owned()), "{tools:?}");
     }
 
@@ -411,11 +423,16 @@ async fn real_agents_use_real_servers_through_the_demo() {
     // for a tool that does not exist, with the same words. He can use the rest.
     for (generation, mode, _) in CLIENTS {
         let (mut bob, _) = Session::open(demo, generation, mode, Caller::Person("bob"));
-        assert_eq!(bob.servers(), ["memory", "terraform"], "{}", bob.name);
+        assert_eq!(
+            bob.servers(),
+            ["demo-memory", "demo-terraform"],
+            "{}",
+            bob.name
+        );
         let find =
             json!({"connectionId": "preconfigured", "database": "shop", "collection": "orders"});
-        let refused = bob.call("mongodb_find", find);
-        assert_eq!(bob.call("mongodb_no-such-tool", json!({})), refused);
+        let refused = bob.call("demo-mongodb_find", find);
+        assert_eq!(bob.call("demo-mongodb_no-such-tool", json!({})), refused);
         let refused = refused.to_string();
         assert!(refused.contains("not allowed"), "{}: {refused}", bob.name);
         assert!(!refused.contains("Oslo"), "{refused}");
@@ -442,11 +459,16 @@ async fn real_agents_use_real_servers_through_the_demo() {
         assert_eq!(answer["failed"], true, "{}: {answer}", session.name);
         let text = answer["text"].as_str().expect("text");
         assert!(
-            text.contains("The MCP server \"terraform\" is unavailable"),
+            text.contains("The MCP server \"demo-terraform\" is unavailable"),
             "{}: {text}",
             session.name
         );
-        assert_eq!(session.servers(), ["memory", "mongodb"], "{}", session.name);
+        assert_eq!(
+            session.servers(),
+            ["demo-memory", "demo-mongodb"],
+            "{}",
+            session.name
+        );
         session.uses_memory();
         session.uses_mongodb(Some("preconfigured"));
     }
@@ -461,7 +483,7 @@ async fn real_agents_use_real_servers_through_the_demo() {
     a_server_is_added(&stack, &gateway, &policies);
     a_tool_is_forbidden(&stack, &policies, &mut sessions[0]);
     a_server_is_upgraded(&mut stack).await;
-    the_audit_log_names_every_caller(&stack);
+    every_call_is_recorded(&stack);
 }
 
 /// The code block of the guide that starts with `first`, without its indentation in the list.
@@ -500,7 +522,7 @@ fn a_server_is_added(stack: &Stack, gateway: &Path, policies: &Path) {
         let (mut bob, _) = Session::open(demo, generation, mode, Caller::Person("bob"));
         assert_eq!(
             bob.servers(),
-            ["learn", "memory", "terraform"],
+            ["demo-memory", "demo-terraform", "learn"],
             "{}",
             bob.name
         );
@@ -511,7 +533,7 @@ fn a_server_is_added(stack: &Stack, gateway: &Path, policies: &Path) {
 
 /// The guide's policy about a single tool, which no schema declares.
 fn a_tool_is_forbidden(stack: &Stack, policies: &Path, dave: &mut Session) {
-    const TOOL: &str = "memory_delete_entities";
+    const TOOL: &str = "demo-memory_delete_entities";
     // Nothing has this name, so a call that gets through deletes nothing.
     let arguments = json!({"entityNames": ["nobody"]});
     assert!(dave.tools().contains(&TOOL.to_owned()));
@@ -537,9 +559,9 @@ fn a_tool_is_forbidden(stack: &Stack, policies: &Path, dave: &mut Session) {
     dave.uses_memory();
 }
 
-/// The MongoDB server goes from an older release to the demo's. Its tools' definitions change,
-/// nobody has to approve anything, and an admin sees what changed. The older release does not
-/// speak 2026-07-28, so the clients are those that can use an older version.
+/// The MongoDB server goes from an older release to the demo's. The descriptions and arguments of
+/// its tools change, nobody has to approve anything, and an admin sees what changed. The older
+/// release does not speak 2026-07-28, so the clients are those that can use an older version.
 async fn a_server_is_upgraded(stack: &mut Stack) {
     let admin = IdentityProvider::discover(stack)
         .await
@@ -550,70 +572,98 @@ async fn a_server_is_upgraded(stack: &mut Stack) {
     stack.mcp_demo.as_mut().expect("the demo").files.push(older);
     stack.compose_ok(&start);
     let demo = stack.mcp_demo.as_ref().expect("the demo");
+    // A tool that the two releases describe in different words.
+    const CHANGED: &str = "demo-mongodb_explain";
     let mut sessions = [2, 1].map(|generation| {
         let (mut session, _) = Session::open(demo, generation, "auto", Caller::Person("dave"));
         assert_eq!(session.servers(), SERVERS_AFTER_ADDING, "{}", session.name);
         session.uses_mongodb(None);
-        session
+        let description = session.description(CHANGED);
+        (session, description)
     });
-    let pending = review(stack, &admin, &["pending", "--server", "mongodb"]);
+    let pending = review(stack, &admin, &["pending", "--server", "demo-mongodb"]);
     let set = pending["pending_set"].as_str().expect("a set").to_owned();
-    review(stack, &admin, &["approve-all", "mongodb", &set]);
+    review(stack, &admin, &["approve-all", "demo-mongodb", &set]);
 
     stack.mcp_demo.as_mut().expect("the demo").files.pop();
     stack.compose_ok(&start);
-    for session in &mut sessions {
+    for (session, before) in &mut sessions {
         assert_eq!(session.servers(), SERVERS_AFTER_ADDING, "{}", session.name);
         session.uses_mongodb(Some("preconfigured"));
+        assert_ne!(session.description(CHANGED), *before, "{}", session.name);
     }
-    let pending = review(stack, &admin, &["pending", "--server", "mongodb"]);
-    let find = pending["items"]
-        .as_array()
-        .expect("a list")
-        .iter()
-        .find(|item| item["tool"] == "find")
-        .expect("the changed tool is listed for review");
-    let compared = review(stack, &admin, &["compare", &find["id"].to_string()]);
-    let has_connection =
-        |definition: &Value| !definition["inputSchema"]["properties"]["connectionId"].is_null();
-    assert!(!has_connection(&compared["last_approved"]));
-    assert!(has_connection(&compared["definition"]));
+    let pending = review(stack, &admin, &["pending", "--server", "demo-mongodb"]);
+    let compared = |tool: &str| {
+        let items = pending["items"].as_array().expect("a list");
+        let item = items
+            .iter()
+            .find(|item| item["tool"] == tool)
+            .unwrap_or_else(|| panic!("{tool} is not listed for review: {pending}"));
+        let review = review(stack, &admin, &["compare", &item["id"].to_string()]);
+        ["last_approved", "definition"].map(|version| review[version].clone())
+    };
+    let [before, after] = compared("explain").map(|tool| tool["description"].clone());
+    let (_, seen) = &sessions[0];
+    assert_eq!(before, seen.as_str());
+    assert!(after.is_string() && after != before, "{before} {after}");
+    let [before, after] = compared("find").map(|tool| tool["inputSchema"]["properties"].clone());
+    assert!(before["filter"].is_object() && before["connectionId"].is_null());
+    assert!(after["connectionId"].is_object(), "{after}");
 }
 
-/// Every call above is recorded under the person or the key that made it, and so is the refusal.
-/// What was asked for is not recorded.
-fn the_audit_log_names_every_caller(stack: &Stack) {
+/// Every call is recorded once, in order, under the person or the key that made it, and so is every
+/// refusal. What was asked and answered is not recorded.
+fn every_call_is_recorded(stack: &Stack) {
+    let demo = stack.mcp_demo.as_ref().expect("the demo");
     let issuer = format!(
         "http://127.0.0.1:{}/realms/agw-plus-tools#",
-        stack.mcp_demo.as_ref().expect("the demo").keycloak_port
+        demo.keycloak_port
     );
-    let calls = stack.sql(
-        "SELECT DISTINCT user_id, team_id, server_label, tool, allowed FROM audit_log \
-         WHERE point = 'mcp' AND action = 'tools/call'",
-    );
-    let calls: Vec<Vec<&str>> = calls
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| line.split('|').collect())
-        .collect();
-    let recorded = |who: &str, rest: [&str; 4]| {
-        assert!(
-            calls
-                .iter()
-                .any(|row| row[0].starts_with(who) && row[1..] == rest),
-            "no record of {who} {rest:?} in {calls:?}"
-        );
-    };
-    for (who, team) in [
-        (issuer.as_str(), "support"),
-        ("key:support#demo-agent", "support"),
-    ] {
-        recorded(who, [team, "memory", "read_graph", "t"]);
-        recorded(who, [team, "mongodb", "find", "t"]);
-        recorded(who, [team, "terraform", "get_latest_provider_version", "t"]);
+    let mut people = Vec::new();
+    for (generation, mode, _) in CLIENTS {
+        let open = |caller| Session::open(demo, generation, mode, caller).0;
+        let mut dave = open(Caller::Person("dave"));
+        let mut bob = open(Caller::Person("bob"));
+        let mut program = open(Caller::Key(DEMO_KEY));
+        let last = stack.sql("SELECT coalesce(max(id), 0) FROM audit_log");
+        dave.uses_every_server();
+        bob.uses_memory();
+        for tool in ["demo-mongodb_find", "demo-mongodb_no-such-tool"] {
+            let refused = bob.call(tool, json!({"database": "shop"}));
+            assert!(refused.to_string().contains("not allowed"), "{refused}");
+        }
+        program.uses_every_server();
+        let rows = stack.sql(&format!(
+            "SELECT user_id, team_id, server_label, tool, allowed FROM audit_log \
+             WHERE id > {} AND point = 'mcp' AND action = 'tools/call' ORDER BY id",
+            last.trim()
+        ));
+        let rows: Vec<(&str, &str)> = rows
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once('|').expect("columns"))
+            .collect();
+        let calls: Vec<&str> = rows.iter().map(|(_, call)| *call).collect();
+        let every_server = [
+            "support|demo-memory|read_graph|t",
+            "support|demo-mongodb|find|t",
+            "support|demo-terraform|get_latest_provider_version|t",
+        ];
+        let bobs = [
+            "ml-platform|demo-memory|read_graph|t",
+            "ml-platform|demo-mongodb|find|f",
+            "ml-platform|demo-mongodb|no-such-tool|f",
+        ];
+        let expected = [every_server, bobs, every_server].concat();
+        assert_eq!(calls, expected, "client {generation}.x ({mode})");
+        let callers: Vec<&str> = rows.iter().map(|(caller, _)| *caller).collect();
+        let (dave, bob) = (callers[0], callers[3]);
+        assert!(dave.starts_with(&issuer) && bob.starts_with(&issuer) && dave != bob);
+        let program = "key:support#demo-agent";
+        assert_eq!(callers, [[dave; 3], [bob; 3], [program; 3]].concat());
+        people.push([dave.to_owned(), bob.to_owned()]);
     }
-    recorded(&issuer, ["ml-platform", "mongodb", "find", "f"]);
-    recorded(&issuer, ["ml-platform", "memory", "read_graph", "t"]);
+    assert!(people.iter().all(|ids| *ids == people[0]), "{people:?}");
     let mentions = stack.sql(
         "SELECT count(*) FROM audit_log AS a \
          WHERE a::text LIKE '%Oslo%' OR a::text LIKE '%desk%' OR a::text LIKE '%likes tea%'",

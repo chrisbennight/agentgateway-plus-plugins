@@ -11,30 +11,32 @@ You need Docker with Docker Compose, and Python 3.10 or later for the first clie
 From the repository root:
 
 ```sh
-cp .env.example .env
+test -e .env || cp .env.example .env
 docker compose --profile mcp up --wait
 ```
 
 The command returns when everything is ready. **The first start is slow:** it took six and a half minutes on a GitHub test machine with four processor cores. Five of those minutes went into compiling this project's own services. Later starts reuse what was built.
 
-If you have checked out a release that contains this demo, its published images save the compiling. Set the two image variables from the release's [quick start](../../README.md#quick-start), and start with:
+If you have checked out a release that contains this demo, its published images save the compiling. Copy the two image names with their digests from that release's own page under [Releases](https://github.com/chrisbennight/agentgateway-plus-plugins/releases):
 
 ```sh
+export AGW_PLUS_COMPANION_IMAGE=<companion image>@<digest>
+export AGW_PLUS_CEDAR_PDP_IMAGE=<Cedar policy service image>@<digest>
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml --profile mcp up --wait
 ```
 
 | Server | What it does | Contacts the internet |
 |---|---|---|
-| `memory` | [Knowledge graph](https://github.com/modelcontextprotocol/servers/tree/main/src/memory) that agents write notes to and read them from | No |
-| `mongodb` | [MongoDB's MCP server](https://github.com/mongodb-js/mongodb-mcp-server) with a small database of invented orders, which agents can only read | No. By default it sends usage data to MongoDB. The demo turns that off |
-| `terraform` | [HashiCorp's MCP server](https://github.com/hashicorp/terraform-mcp-server), which looks up providers and modules | Yes: each tool asks the public Terraform registry. When it cannot be reached, these tools return an error and the others keep working. The server sends no other usage data unless you turn that on |
+| `demo-memory` | [Knowledge graph](https://github.com/modelcontextprotocol/servers/tree/main/src/memory) that agents write notes to and read them from | No |
+| `demo-mongodb` | [MongoDB's MCP server](https://github.com/mongodb-js/mongodb-mcp-server) with a small database of invented orders, which agents can only read | No. By default it sends usage data to MongoDB. The demo turns that off |
+| `demo-terraform` | [HashiCorp's MCP server](https://github.com/hashicorp/terraform-mcp-server), which looks up providers and modules | Yes: each tool asks the public Terraform registry. When it cannot be reached, these tools return an error and the others keep working. The server sends no other usage data unless you turn that on |
 
 All three have one address: `http://127.0.0.1:3100/mcp`. Two people can sign in:
 
 | User | Password | Team | May use |
 |---|---|---|---|
 | `dave` | `dave-demo-password` | support | All three servers |
-| `bob` | `bob-demo-password` | ml-platform | `memory` and `terraform` |
+| `bob` | `bob-demo-password` | ml-platform | `demo-memory` and `demo-terraform` |
 
 Programs that cannot sign in use an API key. The demo key `agw-plus-demo-tools-key` works as a member of the support team.
 
@@ -154,8 +156,8 @@ To keep one tool away from people, name it as `<server>/<tool>`. Add this to the
    @id("memory-keep-notes")
    forbid (
      principal,
-     action == Action::"memory/delete_entities",
-     resource == McpServer::"memory"
+     action == Action::"demo-memory/delete_entities",
+     resource == McpServer::"demo-memory"
    );
    ```
 

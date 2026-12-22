@@ -31,7 +31,7 @@ ADDRESS = "http://127.0.0.1:3100/mcp"
 CLIENT_ID = "agw-plus-agents"
 KEY = "agw-plus-demo-tools-key"
 # One tool of each server.
-TOOLS = ("memory_read_graph", "mongodb_find", "terraform_get_latest_provider_version")
+TOOLS = ("demo-memory_read_graph", "demo-mongodb_find", "demo-terraform_get_latest_provider_version")
 # The operator of the machine may be signed in to either client; this check must not use that.
 PRIVATE = ("ANTHROPIC_", "CLAUDE", "OPENAI_", "CODEX_")
 
@@ -142,12 +142,12 @@ def codex(env):
         for name in ("demo", "demo-key"):
             client = f"Codex, {'key' if 'key' in name else 'signed in'}"
             expect_tools(client, listed.get(name, {}))
-            result = server.ask("mcpServer/tool/call", threadId=thread, server=name, tool="mongodb_find", arguments={
+            result = server.ask("mcpServer/tool/call", threadId=thread, server=name, tool="demo-mongodb_find", arguments={
                 "connectionId": "preconfigured", "database": "shop", "collection": "orders",
                 "filter": {"$and": [{"status": "open"}, {"address.city": {"$in": ["Oslo", None]}}]}})
             if result.get("isError") or "Oslo" not in json.dumps(result["content"]):
-                sys.exit(f"{client}: mongodb_find answered {json.dumps(result)[:2000]}")
-            print(f"{client}: called mongodb_find and got the orders")
+                sys.exit(f"{client}: demo-mongodb_find answered {json.dumps(result)[:2000]}")
+            print(f"{client}: called demo-mongodb_find and got the orders")
     finally:
         server.process.terminate()
         server.process.wait(timeout=30)

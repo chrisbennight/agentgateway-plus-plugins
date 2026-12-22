@@ -208,19 +208,19 @@ routes:
       http: {requestTimeout: 8s}
     mcp: &servers
       statefulMode: stateless
-      # Puts the server's name before every tool name, as in `memory_read_graph`, also when there is
-      # one server. So no tool is renamed when you add a second one.
+      # Puts the server's name before every tool name, as in `demo-memory_read_graph`, also when
+      # there is one server. So no tool is renamed when you add a second one.
       prefixMode: always
       # When a server fails, leave out its tools and keep serving the others. This allows
       # nothing past the access check, which has its own `failureMode` above.
       failureMode: failOpen
       targets:
       # The servers, once for every route. Agents see each tool as <name>_<tool>.
-      - name: mongodb
+      - name: demo-mongodb
         mcp: {host: http://mongodb-mcp:3000/mcp}
-      - name: memory
+      - name: demo-memory
         mcp: {host: http://memory-mcp:3001/mcp}
-      - name: terraform
+      - name: demo-terraform
         mcp: {host: http://terraform-mcp:8080/mcp}
 - name: tool-calls
   matches:
