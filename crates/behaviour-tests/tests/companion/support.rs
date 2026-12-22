@@ -168,6 +168,33 @@ impl Database {
             .expect("migrations apply");
     }
 
+    /// Waits until the service has built and recorded every index it builds in the background after
+    /// it starts. A test that locks a table of a running service has to wait for this first: an
+    /// index build waits for the open transactions of others, so one that then waits for a lock the
+    /// build holds is a deadlock, which Postgres ends with an error.
+    pub async fn wait_until_indexes_are_built(&self) {
+        let indexes = companion::migrations::INDEXES;
+        let versions: Vec<i32> = indexes.iter().map(|index| index.version).collect();
+        let built = poll_until(
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || async {
+                let client = self.pool.get().await.expect("connection");
+                let recorded: i64 = client
+                    .query_one(
+                        "SELECT count(*) FROM schema_migrations WHERE version = ANY($1)",
+                        &[&versions],
+                    )
+                    .await
+                    .expect("recorded indexes")
+                    .get(0);
+                (usize::try_from(recorded) == Ok(versions.len())).then_some(())
+            },
+        )
+        .await;
+        assert!(built.is_some(), "the service never recorded its indexes");
+    }
+
     /// Runs SQL statements, failing the test if any fails.
     pub async fn execute(&self, sql: &str) {
         let client = self.pool.get().await.expect("connection");
