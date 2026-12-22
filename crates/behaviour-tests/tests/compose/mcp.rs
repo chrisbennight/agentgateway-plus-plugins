@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use behaviour_tests::{
@@ -425,6 +425,50 @@ fn report(text: &str) {
     };
 }
 
+/// Where the time of a list went that began at `began` and took `took` milliseconds, by the times at
+/// which Postgres logged the companion's statements. Both read the clock of one machine.
+fn time_spent(stack: &Stack, began: f64, took: f64) -> String {
+    let log = stack.compose_ok(&["logs", "--no-color", "--no-log-prefix", "postgres"]);
+    // When each statement began and ended, in milliseconds after the list began.
+    let statements: Vec<(f64, f64, &str)> = log
+        .lines()
+        .filter_map(|line| {
+            let (ended, rest) = line.split_once(" ms-epoch ")?;
+            let (duration, text) = rest.split_once("duration: ")?.1.split_once(" ms ")?;
+            let ended = ended.parse::<f64>().ok()? * 1000.0 - began;
+            Some((ended - duration.parse::<f64>().ok()?, ended, text))
+        })
+        .filter(|(started, ..)| *started >= 0.0)
+        .collect();
+    let first = |after: f64, text: &str| {
+        *statements
+            .iter()
+            .find(|(started, _, found)| *started >= after && found.contains(text))
+            .unwrap_or_else(|| panic!("no {text} in {statements:?}"))
+    };
+    let (review, ..) = first(0.0, "FROM mcp_review_modes");
+    let written = statements
+        .iter()
+        .rfind(|(.., text)| text.contains("UPDATE mcp_tool_reviews"))
+        .unwrap_or_else(|| panic!("no definitions in {statements:?}"));
+    let (_, recorded, _) = first(written.1, "COMMIT");
+    let audit = statements
+        .iter()
+        .find(|(started, _, text)| {
+            *started >= recorded && text.contains("execute") && text.contains("INTO audit_log")
+        })
+        .unwrap_or_else(|| panic!("no audit record in {statements:?}"));
+    format!(
+        "{review:.0} ms until the companion had the servers' answers and read the review modes, \
+         {:.0} ms recording the definitions, {:.0} ms for the policy service's answer, {:.0} ms \
+         writing the audit record, {:.0} ms sending the list to the client",
+        recorded - review,
+        audit.0 - recorded,
+        audit.1 - audit.0,
+        took - audit.1,
+    )
+}
+
 /// The programs as they ship pass on a list of thousands of tools and several megabytes, complete
 /// and filtered. When one server hangs, a common older client has 6 seconds left for the check of
 /// the list, so each list must take less.
@@ -449,7 +493,18 @@ async fn a_list_of_thousands_of_tools_arrives_complete_and_in_time() {
         .flat_map(|server| (0..TOOLS).map(move |n| format!("{server}_tool{n}")))
         .collect();
     expected.sort();
+    // Postgres then logs how long each statement took, without the values.
+    for setting in [
+        "log_line_prefix = '%n ms-epoch '",
+        "log_parameter_max_length = 0",
+        "log_min_duration_statement = 0",
+    ] {
+        shipped.stack.sql(&format!("ALTER SYSTEM SET {setting}"));
+    }
+    shipped.stack.sql("SELECT pg_reload_conf()");
     for older in [false, true] {
+        // The first list of all records every definition for review.
+        shipped.stack.sql("TRUNCATE mcp_tool_reviews");
         let mut client = if older {
             McpClient::older(&shipped.gateway, Some(&shipped.token), "2025-11-25")
         } else {
@@ -458,14 +513,26 @@ async fn a_list_of_thousands_of_tools_arrives_complete_and_in_time() {
         if older {
             client.initialize().await.result();
         }
-        // The first list of all records every definition for review.
-        for _ in 0..3 {
+        for round in 0..4 {
+            let began = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("a time after 1970");
             let started = Instant::now();
             let list = client.list_tools().await;
             let took = started.elapsed();
             assert!(list.tool_names() == expected, "a tool is missing");
+            let spent = if round == 0 {
+                let spent = time_spent(
+                    &shipped.stack,
+                    began.as_secs_f64() * 1000.0,
+                    took.as_secs_f64() * 1000.0,
+                );
+                format!(" with every definition new: {spent}")
+            } else {
+                String::new()
+            };
             report(&format!(
-                "{} tools, {:.1} MB, for {} client: {} ms",
+                "{} tools, {:.1} MB, for {} client, {} ms{spent}",
                 expected.len(),
                 list.body.len() as f64 / 1e6,
                 if older { "an older" } else { "a current" },
