@@ -213,6 +213,7 @@ pub async fn start_with_indexes(
                     .unwrap_or_default(),
                 prices: prices.clone(),
                 models: models.clone(),
+                tool_reviews: config.mcp.tool_reviews.clone(),
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))
@@ -422,7 +423,11 @@ pub async fn start_with_indexes(
         // sign-in rule, policy, and audit log.
         let mcp_hook = crate::mcp::McpHook {
             sign_in: SignInRule::from_config(&config),
-            standing: crate::mcp::Records { pool: pool.clone() },
+            standing: crate::mcp::Records {
+                pool: pool.clone(),
+                reviews: config.mcp.tool_reviews.clone(),
+                metrics: metrics.clone(),
+            },
             policy: pipeline.policy.clone(),
             audit: pipeline.audit.clone(),
             metrics: metrics.clone(),

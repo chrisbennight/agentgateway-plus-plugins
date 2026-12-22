@@ -10,7 +10,7 @@ use companion::migrations::{self, MIGRATIONS, Migration};
 use crate::support::{Database, config};
 
 /// The tables the migrations create.
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "budgets",
     "budget_usage",
     "audit_log",
@@ -20,6 +20,7 @@ const TABLES: [&str; 9] = [
     "organizations",
     "default_budgets",
     "mcp_tool_reviews",
+    "mcp_review_modes",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -47,6 +48,85 @@ async fn adding_tool_reviews_preserves_existing_admin_changes() {
         .unwrap();
     assert_eq!(row.get::<_, &str>(0), "alice");
     assert_eq!(row.get::<_, &str>(1), "true");
+}
+
+/// A tool that worked before the upgrade to review modes works after it, in the default mode and
+/// where approval is required, without being listed again, and a rejection still holds, also one
+/// whose tool had changed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 35);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    // As the release before recorded an approved tool whose text has changed since.
+    let mut edited = serde_json::json!({"name": "docs_edited", "description": "New"});
+    let definition = edited.to_string();
+    let fingerprint: String = {
+        use sha2::{Digest, Sha256};
+        edited.sort_all_objects();
+        Sha256::digest(edited.to_string().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    database
+        .execute(&format!(
+            "INSERT INTO mcp_tool_reviews
+                 (server, tool, fingerprint, definition, last_approved, state)
+             VALUES ('docs', 'approved', 'a', '{{}}', '{{}}', 'approved'),
+                    ('docs', 'new', 'b', '{{}}', NULL, 'pending'),
+                    ('docs', 'edited', '{fingerprint}', '{definition}',
+                     '{{\"name\":\"edited\",\"description\":\"Old\"}}', 'pending'),
+                    ('docs', 'rejected', 'c', '{{}}', NULL, 'rejected'),
+                    ('docs', 'changed', 'd', '{{}}', NULL, 'pending'),
+                    ('docs', 'forgiven', 'e', '{{}}', NULL, 'pending');
+             INSERT INTO admin_changes (admin, action, target_kind, target_id, after)
+             SELECT 'ada', action, 'mcp_tool', '1', jsonb_build_object('server', 'docs', 'tool', tool)
+             FROM (VALUES ('mcp_tool.approve', 'changed'), ('mcp_tool.reject', 'changed'),
+                          ('mcp_tool.reject', 'forgiven'), ('mcp_tool.approve', 'forgiven'))
+                 AS decision(action, tool)"
+        ))
+        .await;
+    migrations::apply(&mut client, MIGRATIONS).await.unwrap();
+    let records = |mode| Records {
+        pool: database.pool.clone(),
+        reviews: ToolReviewSettings {
+            mode,
+            ..Default::default()
+        },
+        metrics: Default::default(),
+    };
+    let (default, require) = (records(None), records(Some(ReviewMode::Require)));
+    let (waiting, rejected) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
+    for (tool, by_default, required) in [
+        ("approved", None, None),
+        ("new", None, waiting),
+        ("edited", None, waiting),
+        ("rejected", rejected, rejected),
+        ("changed", rejected, rejected),
+        ("forgiven", None, waiting),
+    ] {
+        assert_eq!(default.withheld("docs", tool).await.unwrap(), by_default);
+        assert_eq!(
+            require.withheld("docs", tool).await.unwrap(),
+            required,
+            "{tool}"
+        );
+    }
+    // Edited text no longer blocks, once the definition is listed again.
+    let listed = require
+        .review(&[Definition::new("docs", "edited", &mut edited)])
+        .await
+        .unwrap();
+    assert!(matches!(&listed[..], [Reviewed::AsApproved(shown)] if shown["description"] == "Old"));
+    assert_eq!(require.withheld("docs", "edited").await.unwrap(), None);
 }
 
 async fn table_count(database: &Database) -> i64 {

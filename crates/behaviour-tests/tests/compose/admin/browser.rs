@@ -256,7 +256,17 @@ impl Browser {
         .await;
     }
 
-    async fn save(&self, message: &str) {
+    /// Waits for `text` in the open dialog.
+    pub(crate) async fn dialog(&self, text: &str) {
+        self.wait_for(
+            text,
+            "return document.querySelector('dialog[open]')?.innerText.includes(arguments[0])",
+            json!([text]),
+        )
+        .await;
+    }
+
+    pub(crate) async fn save(&self, message: &str) {
         self.click("//dialog//button[@type='submit']").await;
         self.wait_for(
             message,

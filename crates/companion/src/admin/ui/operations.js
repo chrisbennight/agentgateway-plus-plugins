@@ -1,7 +1,7 @@
 // Operations pages share the dashboard's authenticated API and navigation.
 (() => {
   'use strict';
-  const {register, api, $, esc, status, pageHeader, table, dialog, refresh, count} = window.dashboard;
+  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count} = window.dashboard;
   const roles = ['admin','viewer'];
   const admin = me => me.roles.includes('admin');
   const text = value => esc(value ?? '—');
@@ -102,7 +102,7 @@
     const paths = {
       user:'people/user/'+id, team:'people/team/'+id, organization:'people/organization/'+id,
       role_mapping:'access', agent:'access', budget:'budgets', default_budget:'budgets',
-      mcp_tool:'reviews/'+id, model:'models', model_group:'models', provider_route:'prices/'+id,
+      mcp_tool:'reviews/'+id, mcp_review_mode:'reviews', model:'models', model_group:'models', provider_route:'prices/'+id,
       price_proposal:'proposals/'+id, price_version:'prices/'+change.after?.route_id
     };
     const path = paths[change.target_kind];
@@ -124,38 +124,120 @@
     }
   });
 
+  // What review does to a tool under the mode in force. The policy still decides who may use it.
+  const effect = r => r.withheld==='rejected' ? status('critical','Rejected, not usable') :
+    r.withheld ? status('pending','Waits for approval') :
+    r.change==='wording' && r.mode==='require' ? status('good','Usable, approved text shown') : status('good','Usable');
+  const changes = {new:'Never approved',wording:'Text only',behaviour:'Behaviour'};
+  const modeNotes = {
+    off:'Definitions are not recorded.',
+    record:'New and changed definitions are recorded and stay usable unless rejected.',
+    require:'New tools and changed behaviour wait for approval. Changed text waits while callers see the approved text.'
+  };
+  const sources = {admin:'chosen by an admin',settings:'from the settings file',default:'the default',deployment:'same as all servers'};
+  const reviewRows = (items,modes) => items.map(r=>{
+    const mode = modes.servers.find(s=>s.server===r.server)?.mode || modes.mode;
+    return [text(r.server),text(r.tool),text(changes[r.change])+(r.rejected_before?'<br>Rejected earlier':''),
+      effect({...r,mode}),time(r.first_seen_at),link('reviews/'+r.id,'Compare')];
+  });
+  const reviewColumns = ['Server','Tool','Change','For callers','First seen','Definition'];
+
+  function changeMode(server,current,waiting) {
+    dialog('Change review mode',`<p>${server==null?'All servers without a mode of their own':text(server)}</p>`+
+      field('mode','Mode',current.mode,['off','record','require','inherit'])+
+      `<ul>${Object.entries(modeNotes).map(([mode,note])=>`<li>${mode}: ${esc(note)}</li>`).join('')}
+        <li>inherit: use ${server==null?'the settings file or the default':'the mode of all servers'}.</li></ul>`+
+      (waiting ? `<p>${count(waiting)} tools are new or changed their behaviour. In the mode “require” they stop until someone approves them, so approve them first.</p>` : ''),
+      'Change mode',async form=>{
+        await api('/tool-review-modes',{method:'PATCH',body:{...(server==null?{}:{server}),mode:form.get('mode')}});
+        return 'Review mode changed.';
+      });
+  }
+  async function approvePending(server) {
+    const tools = [];
+    let before, set, attempts = 5;
+    do {
+      const page = await api('/tool-reviews?'+new URLSearchParams({server,limit:500,...(before?{before}:{})}));
+      // A set that changes between pages is read again from the start.
+      if (set && page.pending_set !== set) {
+        if (!--attempts) throw new Error('The pending definitions keep changing. Try again.');
+        tools.length = 0;
+        before = set = undefined;
+        continue;
+      }
+      set = page.pending_set;
+      tools.push(...page.items);
+      before = page.next_before;
+    } while (before || !set);
+    dialog('Approve all pending definitions',`<p>${text(server)}: ${count(tools.length)} tools</p>
+      <ul>${tools.map(r=>`<li>${text(r.tool)}: ${text(changes[r.change])}${r.rejected_before?', rejected earlier':''}</li>`).join('')}</ul>
+      <p>Nothing is approved if any of them changes first.</p>`,
+      'Approve all',async ()=>{
+        const answer = await api('/tool-reviews/approve-pending',{method:'POST',body:{server,pending_set:set}});
+        return count(answer.approved)+' definitions approved.';
+      });
+  }
+
   register({path:'reviews',title:'Tool reviews',icon:'wrench',group:'Operations',roles,
     async render({me,query,parts}) {
       if (!parts[0]) {
-        const page = await api('/tool-reviews?'+query);
-        return pageHeader('Tool reviews','New and changed definitions stay hidden until approved.') +
-          table('Pending definitions',['Server','Tool','First seen','Definition'],page.items.map(r=>[
-            text(r.server),text(r.tool),time(r.first_seen_at),link('reviews/'+r.id,'Compare')
-          ]),'No pending definitions.') + next('reviews',query,page);
+        const state = query.get('state') || 'pending';
+        const rejected = new URLSearchParams({state:'rejected',...(query.get('server')?{server:query.get('server')}:{})});
+        const [page,modes,refused] = await Promise.all([
+          api('/tool-reviews?'+query),api('/tool-review-modes'),state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected):null]);
+        const actions = admin(me) ? ['Actions'] : [];
+        const titles = {pending:'Pending definitions',approved:'Approved definitions',rejected:'Rejected tools'};
+        const html = pageHeader('Tool reviews',esc(modeNotes[modes.mode])) +
+          table('Review modes',['Server','Mode','Pending','Waiting for approval','Rejected',...actions],[
+            ['All servers without their own mode',text(modes.mode)+' ('+sources[modes.source]+')','—','—','—',
+              ...(admin(me)?[button('Change mode','mode','-1')]:[])],
+            ...modes.servers.map((s,i)=>[text(s.server),text(s.mode)+' ('+sources[s.source]+')',
+              link('reviews?'+new URLSearchParams({server:s.server}),count(s.pending)),s.mode==='require'?count(s.needs_approval):'—',
+              link('reviews?'+new URLSearchParams({server:s.server,state:'rejected'}),count(s.rejected)),
+              ...(admin(me)?['<div class="row-actions">'+button('Change mode','mode',i)+(s.pending?button('Approve all pending','bulk',i):'')+'</div>']:[])])
+          ]) +
+          filters('reviews',query,[['server','Server'],['state','State',['pending','approved','rejected']]]) +
+          table(titles[state]||'Definitions',reviewColumns,reviewRows(page.items,modes),
+            state==='pending'?'No pending definitions.':'No definitions.') + next('reviews',query,page) +
+          (refused?.items.length ? table('Rejected tools',reviewColumns,reviewRows(refused.items,modes)) +
+            (refused.next_before ? link('reviews?'+rejected,'All rejected tools') : '') : '');
+        return {html,bind(root) {
+          bindSearch(root,'reviews');
+          for (const control of root.querySelectorAll('[data-mode]')) {
+            const s = modes.servers[control.dataset.mode];
+            const waiting = s ? s.needs_approval : modes.servers.filter(s=>s.source==='deployment').reduce((n,s)=>n+s.needs_approval,0);
+            control.onclick = () => changeMode(s?.server,s||modes,waiting);
+          }
+          for (const control of root.querySelectorAll('[data-bulk]'))
+            control.onclick = () => approvePending(modes.servers[control.dataset.bulk].server).catch(error=>notify(error.message));
+        }};
       }
       const path = '/tool-reviews/'+encodeURIComponent(parts[0]);
       const r = await api(path);
-      const actions = r.state==='pending' && admin(me) ?
-        button('Reject','decision','reject','danger') + button('Approve','decision','approve','primary') :
-        status('neutral',r.state);
+      const actions = admin(me) ?
+        (r.state==='rejected'?'':button('Reject','decision','reject','danger')) +
+        (r.state==='approved'?'':button('Approve','decision','approve','primary')) : '';
       const html = pageHeader('Compare definitions',link('reviews','Tool reviews')+
-        ' · '+text(r.server)+' / '+text(r.tool),actions) +
+        ' · '+text(r.server)+' / '+text(r.tool)+' · '+text(r.state)+(r.change?' · '+text(changes[r.change]):'')+
+        (r.rejected_before?' · Rejected earlier':''),effect(r)+actions) +
+        (r.withheld==='rejected' ? '<p>This tool stays unusable, also when its server changes it, until an admin approves it.</p>' : '') +
         `<div class="grid cols-2"><section class="panel"><h2>Last approved</h2>${data(r.last_approved)}</section>
         <section class="panel"><h2>Submitted definition</h2>${data(r.definition)}</section></div>`;
       return {html,bind(root) {
         for (const control of root.querySelectorAll('[data-decision]')) {
-          control.onclick = () => dialog(control.textContent+' definition',`<p>${text(r.server)} / ${text(r.tool)}</p>`,
+          control.onclick = () => dialog(control.textContent+' definition',`<p>${text(r.server)} / ${text(r.tool)}</p>`+
+            (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it.</p>':''),
             control.textContent,async ()=>{
               try {
-                await api(path+'/'+control.dataset.decision,{method:'POST'});
+                await api(path+'/'+control.dataset.decision,{method:'POST',body:{state:r.state}});
               } catch (error) {
                 if (error.status !== 409) throw error;
                 // The id changes with the definition. Show the replacement or
                 // the decision made by another administrator before trying again.
                 let before;
                 do {
-                  const page = await api('/tool-reviews?limit=500'+(before?'&before='+before:''));
-                  const current = page.items.find(item=>item.server===r.server && item.tool===r.tool);
+                  const page = await api('/tool-reviews?'+new URLSearchParams({server:r.server,limit:500,...(before?{before}:{})}));
+                  const current = page.items.find(item=>item.tool===r.tool);
                   if (current) {
                     location.hash = '#/reviews/'+current.id;
                     return 'The definition changed. Review it again.';

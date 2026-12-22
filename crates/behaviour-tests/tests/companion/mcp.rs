@@ -9,7 +9,6 @@ use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
-use companion::admin::store::{Actor, decide_tool, pending_tools};
 use companion::mcp::REFUSED;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -29,18 +28,18 @@ const ADMIN_RESOURCE: &str = "https://admin.example.test";
 const SECRET_ARGUMENT: &str = "argument-that-must-not-be-logged";
 
 /// Everything the test runs.
-struct Slice {
-    database: Database,
+pub(crate) struct Slice {
+    pub(crate) database: Database,
     _policy: PolicyService,
     stop_companion: Option<oneshot::Sender<()>>,
     companion: Option<JoinHandle<Result<(), companion::Error>>>,
     issuer: TokenIssuer,
-    docs: McpServer,
-    tickets: McpServer,
+    pub(crate) docs: McpServer,
+    pub(crate) tickets: McpServer,
     _tls: tls::Listener,
     /// The stored key the tickets server is sent.
     tickets_key: String,
-    gateway: Gateway,
+    pub(crate) gateway: Gateway,
 }
 
 /// The audience docs' exchanged tokens are issued for.
@@ -73,7 +72,7 @@ impl Drop for Slice {
 }
 
 impl Slice {
-    async fn start(docs_transport: Transport) -> Self {
+    pub(crate) async fn start(docs_transport: Transport) -> Self {
         let database = Database::empty().await;
         let policy = PolicyService::start().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
@@ -161,7 +160,7 @@ impl Slice {
     }
 
     /// An access token for the MCP endpoint, for a member of `team`.
-    fn token(&self, subject: &str, team: &str) -> String {
+    pub(crate) fn token(&self, subject: &str, team: &str) -> String {
         let mut claims = self.issuer.standard_claims(subject);
         claims["aud"] = json!(RESOURCE);
         claims["team"] = json!(team);
@@ -402,19 +401,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     }
     assert_eq!(slice.docs.requests().len(), dave_first);
 
-    let before = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(before.content_text(), REFUSED);
-    assert!(dave.list_tools().await.tool_names().is_empty());
-    let pending = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(pending.content_text(), REFUSED);
-    assert!(slice.docs.tool_calls().is_empty());
-    let pool = &slice.database.pool;
-    let reviews = pending_tools(pool, i64::MAX, 10).await.expect("pending");
-    assert_eq!(reviews.len(), 4);
-    for item in reviews {
-        decide(pool, item["id"].as_i64().unwrap(), true).await;
-    }
-
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never the undeclared `delete`. The close tool is shown to
     // support although some tickets may not be closed.
@@ -522,7 +508,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // Discovery and each list carry their own caller's exchanged token.
     let (alice_tokens, dave_tokens) = (issued_for(&platform), issued_for(&support));
     let requests = slice.docs.requests();
-    assert_eq!(slice.docs.requests_for("tools/list").len(), 3);
+    assert_eq!(slice.docs.requests_for("tools/list").len(), 2);
     for (index, request) in requests.iter().enumerate() {
         let tokens = if (first_alice_request..before_dave_search).contains(&index) {
             &alice_tokens
@@ -609,8 +595,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(
         calls,
         [
-            (Some("docs"), Some("search"), false),
-            (Some("docs"), Some("search"), false),
             (Some("tickets"), Some("read"), true),
             (Some("tickets"), Some("close"), true),
             (Some("docs"), Some("search"), true),
@@ -697,40 +681,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
-    let mut definition = json!({
-        "name":"search", "description":"Changed", "inputSchema":{"type":"object"}
-    });
-    slice.docs.set_tools(vec![definition.clone()]);
-    let changed = dave.list_tools().await;
-    assert_eq!(changed.tool_names(), ["tickets_close", "tickets_read"]);
-    assert!(!changed.result().to_string().contains("Changed"));
-    let count = slice.docs.tool_calls().len();
-    let unapproved = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(unapproved.content_text(), REFUSED);
-    assert_eq!(slice.docs.tool_calls().len(), count);
-    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    decide(pool, pending[0]["id"].as_i64().unwrap(), true).await;
-    assert!(
-        dave.list_tools()
-            .await
-            .result()
-            .to_string()
-            .contains("Changed")
-    );
-    definition["inputSchema"]["required"] = json!(["query"]);
-    slice.docs.set_tools(vec![definition]);
-    assert_eq!(
-        dave.list_tools().await.tool_names(),
-        ["tickets_close", "tickets_read"]
-    );
-    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    decide(pool, pending[0]["id"].as_i64().unwrap(), false).await;
-    let rejected = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(rejected.content_text(), REFUSED);
-    assert_eq!(slice.docs.tool_calls().len(), count);
-
     // The admin history and lookup must agree with the decisions for the live calls.
     use companion::admin::store::{Caller, decisions_of_request, requests_of_caller};
     let pool = &slice.database.pool;
@@ -778,8 +728,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     for answer in [
         &failed_call,
         &failed_list,
-        &unapproved,
-        &rejected,
         &dave_list,
         &alice_list,
         &read,
@@ -836,19 +784,4 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         lists_before,
         "a tool list reached a server without its check"
     );
-}
-
-/// Approves or rejects tool review `id` as the admin ada, as the admin API does.
-async fn decide(pool: &deadpool_postgres::Pool, id: i64, approve: bool) {
-    let mut client = pool.get().await.expect("connection");
-    let transaction = client.transaction().await.expect("transaction");
-    decide_tool(
-        &transaction,
-        &Actor::person("https://issuer#ada"),
-        id,
-        approve,
-    )
-    .await
-    .expect("decided");
-    transaction.commit().await.expect("committed");
 }

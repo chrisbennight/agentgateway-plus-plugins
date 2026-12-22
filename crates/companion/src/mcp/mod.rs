@@ -14,8 +14,12 @@
 //!    filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
-//! Tool calls require current approval and a Cedar decision for the caller, server, tool, and arguments. The hook records tool definitions before asking Cedar to filter a list, and returns only approved definitions that Cedar could permit.
-//! Every refusal
+//! 4. **What review says.** The hook records the tool definitions in every list for review. An
+//!    admin can reject a tool, and a server can be set to require approval of new tools and of
+//!    changed behaviour (see [`reviews`]). By default a tool the policy permits is usable whether
+//!    or not anyone has reviewed it.
+//!
+//! A tool list shows the tools Cedar could permit and review does not withhold. Every refusal
 //! of a call, whether the tool is hidden, unknown, or refused for its arguments, has the same
 //! text ([`REFUSED`]), so a caller cannot tell them apart.
 //!
@@ -26,6 +30,7 @@
 //! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
 //! (`failClosed`) turns into a refusal.
 
+pub mod definitions;
 pub mod reviews;
 pub mod wire;
 
@@ -45,6 +50,7 @@ use crate::check::input::{Token, struct_to_json};
 use crate::check::pipeline::{AuditRecord, AuditStage, Identified, PolicyDecision, Verdict};
 use crate::check::policy::{ConfiguredPolicy, Listing};
 use crate::metrics::{CheckOutcome, Metrics, Point, Stage};
+use reviews::Reviewed;
 use wire::{ExtMcp, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass};
 
 /// The processor's `metadata` entry carrying the verified token's claims (`jwt`).
@@ -117,6 +123,9 @@ pub trait Standing: reviews::Reviews + 'static {
 /// [`Standing`] from the service's database.
 pub struct Records {
     pub pool: Pool,
+    /// The review modes of the settings file.
+    pub reviews: crate::config::ToolReviewSettings,
+    pub metrics: Arc<Metrics>,
 }
 
 impl Standing for Records {
@@ -316,13 +325,13 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .map_err(failed(Stage::Policy))?;
         record.policy_version = decision.policy_version;
         record.policy_reason = decision.policy_reason;
-        let approved = self
+        let withheld = self
             .standing
-            .approved(server, &tool)
+            .withheld(server, &tool)
             .await
             .map_err(failed(Stage::Policy))?;
-        if !approved {
-            "the current tool definition is not approved".clone_into(&mut record.reason);
+        if let Some(withheld) = withheld {
+            record.reason = format!("the tool is {}", withheld.reason());
             return Ok(Decided::Refuse {
                 told: REFUSED,
                 status: 403,
@@ -394,11 +403,17 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .map(|(server, tool)| reviews::Definition::new(server, tool, value))
             })
             .collect();
-        // Observe changes before enforcing the policy batch limit. Oversized lists still receive a single refusal record instead of an audit record for each tool.
-        self.standing
-            .observe(&definitions)
+        // Definitions are recorded even when the list is then refused, for whatever reason.
+        let reviewed = self
+            .standing
+            .review(&definitions)
             .await
             .map_err(failed(Stage::Policy))?;
+        if reviewed.len() != definitions.len() {
+            return Err(failed(Stage::Policy)(
+                "the review answered for another number of tools".into(),
+            ));
+        }
         if tools.len() > crate::check::policy::MAX_TOOLS {
             return Err(failed(Stage::Request)(
                 "the tool list holds more tools than the hook decides at once".into(),
@@ -415,37 +430,47 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the policy answered for another number of tools".into(),
             ));
         }
-        let approved = self
-            .standing
-            .visible(&definitions)
-            .await
-            .map_err(failed(Stage::Policy))?;
         let mut answers = listing
             .allowed
             .iter()
             .zip(listing.reasons.iter())
-            .zip(approved);
+            .zip(reviewed);
         let mut records = Vec::with_capacity(names.len());
         let mut keep = Vec::with_capacity(names.len());
-        for (name, raw) in names.iter().zip(raw_names.iter()) {
-            let (shown, reason) = match name {
-                Some(_) => match answers.next() {
-                    Some(((shown, reason), approved)) => (*shown && approved, reason.clone()),
-                    None => (false, None),
-                },
-                // A name that names no server the list came from cannot be called.
-                None => (false, None),
+        for ((name, raw), definition) in names.iter().zip(&raw_names).zip(tools.iter_mut()) {
+            // A name that names no server the list came from cannot be called.
+            let answer = name.as_ref().and_then(|_| answers.next());
+            let (permitted, reason, reviewed) = match answer {
+                Some(((permitted, reason), reviewed)) => {
+                    (*permitted, reason.clone(), Some(reviewed))
+                }
+                None => (false, None, None),
             };
+            let withheld = match reviewed {
+                Some(Reviewed::Withheld(withheld)) => Some(withheld),
+                Some(Reviewed::AsApproved(mut approved)) => {
+                    // The approved definition may be from before the server's name became a
+                    // prefix.
+                    approved["name"] = definition["name"].take();
+                    *definition = approved;
+                    None
+                }
+                Some(Reviewed::AsListed) | None => None,
+            };
+            let shown = permitted && withheld.is_none();
             keep.push(shown);
             let (server_label, tool, policy_version, reason_text) = match name {
                 Some((server, tool)) => (
                     Some(server.clone()),
                     Some(tool.clone()),
                     listing.policy_version.clone(),
-                    if shown {
-                        "shown in the tool list"
-                    } else {
-                        "hidden from the tool list"
+                    match withheld {
+                        // The policy comes first: it says why most callers cannot see a tool.
+                        Some(withheld) if permitted => {
+                            format!("hidden from the tool list: {}", withheld.reason())
+                        }
+                        _ if shown => "shown in the tool list".to_owned(),
+                        _ => "hidden from the tool list".to_owned(),
                     },
                 ),
                 // Decided here, without the policy: the name as listed, if it can be stored.
@@ -453,7 +478,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     None,
                     raw.clone(),
                     None,
-                    "hidden from the tool list: it names no server of the list",
+                    "hidden from the tool list: it names no server of the list".to_owned(),
                 ),
             };
             records.push(AuditRecord {
@@ -461,7 +486,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 tool,
                 allowed: shown,
                 status: 200,
-                reason: reason_text.to_owned(),
+                reason: reason_text,
                 policy_version,
                 policy_reason: reason,
                 ..record.clone()
@@ -531,7 +556,7 @@ fn tool_name(params: Option<&[u8]>) -> Option<String> {
 }
 
 /// The longest tool or server name the hook handles, in bytes; longer ones are refused or hidden.
-const MAX_NAME_BYTES: usize = 512;
+pub(crate) const MAX_NAME_BYTES: usize = 512;
 
 /// A non-empty name short enough to record, without the NUL character Postgres text cannot hold.
 fn storable_name(name: &str) -> bool {
@@ -706,6 +731,7 @@ mod tests {
     use envoy_types::pb::google::protobuf::{ListValue, Value as ProtoValue};
     use serde_json::json;
 
+    use super::reviews::Withheld;
     use super::*;
     use crate::check::pipeline::Refusal;
     use crate::config::SignIn;
@@ -727,6 +753,8 @@ mod tests {
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
         observed: Mutex<usize>,
+        /// What review says of the listed tools, in order; the rest are shown as listed.
+        reviewed: Vec<Reviewed>,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -739,17 +767,18 @@ mod tests {
     }
 
     impl reviews::Reviews for Fake {
-        async fn observe(&self, tools: &[reviews::Definition<'_>]) -> Result<(), Error> {
+        async fn review(&self, tools: &[reviews::Definition<'_>]) -> Result<Vec<Reviewed>, Error> {
             *self.0.observed.lock().unwrap() += tools.len();
-            Ok(())
+            let mut reviewed = self.0.reviewed.clone();
+            reviewed.resize(tools.len(), Reviewed::AsListed);
+            Ok(reviewed)
         }
 
-        async fn visible(&self, tools: &[reviews::Definition<'_>]) -> Result<Vec<bool>, Error> {
-            Ok(vec![true; tools.len()])
-        }
-
-        async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
-            Ok(true)
+        async fn withheld(&self, _: &str, _: &str) -> Result<Option<Withheld>, Error> {
+            Ok(match self.0.reviewed.first() {
+                Some(Reviewed::Withheld(withheld)) => Some(*withheld),
+                _ => None,
+            })
         }
     }
 
@@ -1243,6 +1272,58 @@ mod tests {
         assert_eq!(
             shown(&answer)["tools"],
             json!([{"name": "read", "inputSchema": {"type": "object"}}])
+        );
+    }
+
+    #[tokio::test]
+    async fn review_withholds_tools_and_stands_in_approved_wording() {
+        let approved = json!({"name": "write", "description": "Approved", "inputSchema": {}});
+        let names = ["files_read", "files_write", "files_delete", "docs_search"];
+        let world = world(|world| {
+            world.reviewed = vec![
+                Reviewed::Withheld(Withheld::AwaitingReview),
+                Reviewed::AsApproved(approved),
+                Reviewed::Withheld(Withheld::Rejected),
+                Reviewed::Withheld(Withheld::Rejected),
+            ];
+            for tool in ["files/read", "files/write", "files/delete"] {
+                world.could_permit.insert(tool.to_owned());
+                world.permitted.insert(tool.to_owned());
+            }
+        });
+        let hook = hook(&world);
+        let answer = hook
+            .check_response(list(&["files", "docs"], &names))
+            .await
+            .expect("answered");
+        assert_eq!(
+            shown(&answer)["tools"],
+            json!([{"name": "files_write", "description": "Approved", "inputSchema": {}}]),
+            "the approved definition is shown under the name the gateway lists now"
+        );
+        let reasons = |world: &World| -> Vec<String> {
+            let records = world.records.lock().unwrap();
+            records.iter().map(|record| record.reason.clone()).collect()
+        };
+        assert_eq!(
+            reasons(&world),
+            [
+                "hidden from the tool list: awaiting review",
+                "shown in the tool list",
+                "hidden from the tool list: rejected in review",
+                "hidden from the tool list",
+            ],
+            "a tool the policy hides is not said to be hidden by review"
+        );
+
+        let answer = hook
+            .check_request(call("read", json!({})))
+            .await
+            .expect("answered");
+        assert_eq!(answer.result, Some(wire::refusal(REFUSED)));
+        assert_eq!(
+            reasons(&world).last().map(String::as_str),
+            Some("the tool is awaiting review")
         );
     }
 

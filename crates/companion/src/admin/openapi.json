@@ -1735,7 +1735,7 @@
     },
     "/api/v1/tool-reviews": {
       "get": {
-        "summary": "List pending tool reviews, newest first",
+        "summary": "List tool reviews, newest first",
         "operationId": "list_tool_reviews",
         "x-permission": "read",
         "security": [
@@ -1747,6 +1747,26 @@
           }
         ],
         "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "pending",
+                "approved",
+                "rejected"
+              ],
+              "default": "pending"
+            }
+          },
+          {
+            "name": "server",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the tools of this MCP server."
+          },
           {
             "name": "before",
             "in": "query",
@@ -1784,6 +1804,14 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "pending_count": {
+                      "type": "integer",
+                      "description": "How many reviews of the server are pending, on every page together."
+                    },
+                    "pending_set": {
+                      "type": "string",
+                      "description": "Names exactly the reviews now pending for the server."
                     }
                   }
                 }
@@ -1802,7 +1830,8 @@
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "description": "Pending reviews by default. With state=rejected the list holds every tool that is rejected now, including those whose server has changed the definition since. With server and the pending state, pending_set names all pending reviews of that server, not only this page; send it to approve_pending_tool_reviews to approve them together."
       }
     },
     "/api/v1/tool-reviews/{id}": {
@@ -1859,7 +1888,7 @@
     },
     "/api/v1/tool-reviews/{id}/approve": {
       "post": {
-        "summary": "Approve this pending tool definition",
+        "summary": "Approve this tool definition",
         "operationId": "approve_tool_review",
         "x-permission": "review_tool_definitions",
         "security": [
@@ -1883,6 +1912,27 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "pending",
+                      "rejected"
+                    ],
+                    "default": "pending",
+                    "description": "The state you saw the review in. If it is another by now, the request is refused with 409."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
@@ -1912,12 +1962,13 @@
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
           }
-        }
+        },
+        "description": "Decides a pending review. To reverse a rejection, send the state you saw, rejected."
       }
     },
     "/api/v1/tool-reviews/{id}/reject": {
       "post": {
-        "summary": "Reject this pending tool definition",
+        "summary": "Reject this tool",
         "operationId": "reject_tool_review",
         "x-permission": "review_tool_definitions",
         "security": [
@@ -1941,6 +1992,27 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "pending",
+                      "approved"
+                    ],
+                    "default": "pending",
+                    "description": "The state you saw the review in. If it is another by now, the request is refused with 409."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The review ID identifies one observed version of a tool on a server. The fingerprint is the SHA-256 digest of the definition after object keys are sorted.",
@@ -1963,6 +2035,295 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "description": "Decides a pending review. The tool stays unusable, whatever its server changes, until an admin approves it. To withdraw an approval, send the state you saw, approved."
+      }
+    },
+    "/api/v1/tool-reviews/approve-pending": {
+      "post": {
+        "summary": "Approve every pending tool definition of one server",
+        "operationId": "approve_pending_tool_reviews",
+        "x-permission": "review_tool_definitions",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "description": "Approves exactly the reviews that pending_set names (see list_tool_reviews). If a definition was added, changed or decided since, nothing is approved and the answer is 409 with the current pending_set. Each approval has its own record of change.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "server",
+                  "pending_set"
+                ],
+                "properties": {
+                  "server": {
+                    "type": "string"
+                  },
+                  "pending_set": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "How many definitions were approved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "server",
+                    "approved"
+                  ],
+                  "properties": {
+                    "server": {
+                      "type": "string"
+                    },
+                    "approved": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        }
+      }
+    },
+    "/api/v1/tool-review-modes": {
+      "get": {
+        "summary": "The tool review modes in force",
+        "operationId": "show_tool_review_modes",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "description": "`off` records no definitions, `record` records them for review and leaves them usable, and `require` holds back new tools and changed behaviour until they are approved. A rejected tool is unusable in every mode but `off`.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "The deployment's mode, and each server with a mode of its own or recorded tools.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mode",
+                    "source",
+                    "servers"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "$ref": "#/components/schemas/ToolReviewMode"
+                    },
+                    "source": {
+                      "enum": [
+                        "admin",
+                        "settings",
+                        "default"
+                      ],
+                      "description": "Chosen by an admin while the service runs, in the settings file, or neither."
+                    },
+                    "servers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "server",
+                          "mode",
+                          "source",
+                          "pending",
+                          "approved",
+                          "rejected",
+                          "needs_approval"
+                        ],
+                        "properties": {
+                          "server": {
+                            "type": "string"
+                          },
+                          "mode": {
+                            "$ref": "#/components/schemas/ToolReviewMode"
+                          },
+                          "source": {
+                            "enum": [
+                              "admin",
+                              "settings",
+                              "deployment"
+                            ],
+                            "description": "Where the server's mode comes from; `deployment` when it has none of its own."
+                          },
+                          "pending": {
+                            "type": "integer"
+                          },
+                          "approved": {
+                            "type": "integer"
+                          },
+                          "rejected": {
+                            "type": "integer",
+                            "description": "Tools rejected now, including those whose definition changed since."
+                          },
+                          "needs_approval": {
+                            "type": "integer",
+                            "description": "Tools that `require` holds back, or would, until they are approved."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Change a tool review mode",
+        "operationId": "change_tool_review_mode",
+        "x-permission": "review_tool_definitions",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "description": "Sets the mode of one server or, without `server`, of every server that has no mode of its own. It applies to the next request at every instance and keeps every decision made. `inherit` removes the choice, so the settings file or the deployment's mode applies again. Before choosing `require` for a server already in use, approve its pending definitions, or its tools stop until someone does.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "server": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The MCP server's name in agentgateway's configuration."
+                  },
+                  "mode": {
+                    "enum": [
+                      "off",
+                      "record",
+                      "require",
+                      "inherit"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The mode that applies now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "server",
+                    "mode",
+                    "source"
+                  ],
+                  "properties": {
+                    "server": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mode": {
+                      "$ref": "#/components/schemas/ToolReviewMode"
+                    },
+                    "source": {
+                      "enum": [
+                        "admin",
+                        "settings",
+                        "default",
+                        "deployment"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -3175,6 +3536,7 @@
                 "team",
                 "organization",
                 "mcp_tool",
+                "mcp_review_mode",
                 "unpriced_model",
                 "role_mapping",
                 "model",
@@ -6275,6 +6637,7 @@
               "team",
               "organization",
               "mcp_tool",
+              "mcp_review_mode",
               "unpriced_model",
               "role_mapping",
               "model",
@@ -6336,7 +6699,10 @@
           "server",
           "tool",
           "fingerprint",
-          "state"
+          "state",
+          "change",
+          "rejected_before",
+          "withheld"
         ],
         "properties": {
           "id": {
@@ -6359,7 +6725,8 @@
             ]
           },
           "definition": {
-            "type": "object"
+            "type": "object",
+            "description": "The definition as last listed. Callers see the last approved one instead while a change of wording waits for approval in the mode `require`."
           },
           "last_approved": {
             "type": [
@@ -6374,8 +6741,36 @@
             ],
             "format": "date-time",
             "description": "When this definition was first seen, if recorded."
+          },
+          "change": {
+            "enum": [
+              "new",
+              "wording",
+              "behaviour",
+              null
+            ],
+            "description": "How a pending definition differs from the last approved one: there is none (`new`), only descriptive text changed (`wording`), or what the tool accepts, returns or promises changed (`behaviour`)."
+          },
+          "rejected_before": {
+            "type": "boolean",
+            "description": "Whether an earlier definition of this tool was rejected and none approved since, which keeps the tool unusable."
+          },
+          "withheld": {
+            "enum": [
+              "awaiting_review",
+              "rejected",
+              null
+            ],
+            "description": "Why review keeps the tool from callers under the mode in force. Null when it does not; the policy still decides who may use the tool."
           }
         }
+      },
+      "ToolReviewMode": {
+        "enum": [
+          "off",
+          "record",
+          "require"
+        ]
       },
       "Decision": {
         "type": "object",

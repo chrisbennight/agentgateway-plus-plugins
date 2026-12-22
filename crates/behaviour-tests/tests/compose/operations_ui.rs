@@ -78,6 +78,48 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
         page.heading("Tool reviews").await;
     }
     page.contains("No pending definitions").await;
+    // A rejected tool stays in view until someone approves it after all.
+    page.contains("Rejected tools").await;
+    page.contains("Rejected, not usable").await;
+    page.capture("rejected-tools").await;
+    page.click("//tr[td[text()='find']]//a[text()='Compare']")
+        .await;
+    page.heading("Compare definitions").await;
+    page.contains("until an admin approves it").await;
+    page.click("//main//button[text()='Approve']").await;
+    page.click("//dialog//button[@type='submit']").await;
+    page.heading("Tool reviews").await;
+
+    // One action approves everything pending for a server, unless it has changed since.
+    stack.sql(
+        r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition)
+           SELECT 'tickets', 'tool'||n, 'print', '{}' FROM generate_series(1,3) AS n"#,
+    );
+    page.screen(
+        "server-tool-reviews",
+        "reviews?server=tickets",
+        "Tool reviews",
+    )
+    .await;
+    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
+        .await;
+    page.dialog("tickets: 3 tools").await;
+    page.capture("approve-all").await;
+    stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool1'");
+    page.click("//dialog//button[@type='submit']").await;
+    page.dialog("have changed since they were shown").await;
+    page.click("//dialog//button[text()='Cancel']").await;
+    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
+        .await;
+    page.dialog("tickets: 3 tools").await;
+    page.save("3 definitions approved.").await;
+    page.contains("No pending definitions").await;
+    page.click("//tr[th[text()='tickets']]//button[text()='Change mode']")
+        .await;
+    page.click("//dialog//option[@value='require']").await;
+    page.save("Review mode changed.").await;
+    page.contains("require (chosen by an admin)").await;
+    page.capture("review-modes").await;
     page.screen(
         "change-history",
         &format!("changes?actor_kind=person&admin={}", encoded(erin)),
@@ -85,9 +127,11 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     )
     .await;
     page.contains(erin).await;
+    page.contains("mcp_review_mode.change").await;
     page.contains("mcp_tool.approve").await;
     page.contains("mcp_tool.reject").await;
-    page.click("//main//summary").await;
+    page.click("//tr[td[contains(.,'mcp_tool.reject')]]//summary")
+        .await;
     page.contains("pending").await;
     page.contains("rejected").await;
 }

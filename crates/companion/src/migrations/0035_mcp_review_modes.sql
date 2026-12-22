@@ -1,0 +1,38 @@
+-- Tool definition review in three modes, and what `require` and a lasting rejection need to know.
+
+-- The review modes an admin chose while the service runs. They come before those in the settings
+-- file, which apply where there is no row. The row with an empty server name is the mode of every
+-- server without one of its own.
+CREATE TABLE mcp_review_modes (
+    server text PRIMARY KEY,
+    mode text NOT NULL CHECK (mode IN ('off', 'record', 'require'))
+);
+
+-- Whether the current definition differs from `last_approved` in wording only. It counts only
+-- while `compared` is the row's fingerprint: the service compares again when it is not, as after
+-- this migration, or when an instance of an earlier release recorded another definition.
+ALTER TABLE mcp_tool_reviews ADD COLUMN compared text;
+ALTER TABLE mcp_tool_reviews ADD COLUMN wording_only boolean NOT NULL DEFAULT false;
+
+-- A rejected tool stays unusable when its server changes the definition: the new one is pending
+-- with this set, until an admin approves it.
+ALTER TABLE mcp_tool_reviews ADD COLUMN rejected_before boolean NOT NULL DEFAULT false;
+
+-- Until now a changed definition replaced a rejection, and stayed hidden because it was pending.
+-- Pending tools become usable by default, so the last decision about each is restored.
+UPDATE mcp_tool_reviews AS review SET rejected_before = true
+FROM (
+    SELECT DISTINCT ON (after->>'server', after->>'tool')
+        after->>'server' AS server, after->>'tool' AS tool, action
+    FROM admin_changes WHERE target_kind = 'mcp_tool'
+    ORDER BY after->>'server', after->>'tool', id DESC
+) AS decision
+WHERE review.state = 'pending' AND decision.action = 'mcp_tool.reject'
+  AND review.server = decision.server AND review.tool = decision.tool;
+
+ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
+ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check
+    CHECK (target_kind IN ('budget', 'default_budget', 'user', 'team', 'organization', 'mcp_tool',
+                           'mcp_review_mode', 'unpriced_model', 'role_mapping', 'model',
+                           'model_group', 'provider_route', 'price_version', 'agent',
+                           'price_proposal'));

@@ -1,10 +1,37 @@
+//! Review of MCP tool definitions.
+//!
+//! Every ordinary tool list is compared with what is recorded, and a new or changed definition is
+//! recorded as pending. What that means for callers depends on the server's [`ReviewMode`]:
+//!
+//! | | `off` | `record` (default) | `require` |
+//! |---|---|---|---|
+//! | New tool | usable | usable | waits for approval |
+//! | Wording changed | usable | usable | usable; callers see the approved definition |
+//! | Behaviour changed | usable | usable | waits for approval |
+//! | Rejected tool | usable | unusable | unusable |
+//!
+//! [`definitions`] says which change is which. A rejection belongs to the tool: it
+//! lasts through later definitions until an admin approves one. Review never permits a tool; the
+//! policy decides that.
+//!
+//! The modes an admin chose are in the database and are read with every decision, so a change of
+//! mode applies to the next request at every instance and touches no decision already made.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio_postgres::{GenericClient, Row};
 
 use super::Records;
+use super::definitions::{same_behaviour, same_for_review};
 use crate::Error;
+use crate::config::{ReviewMode, ToolReviewSettings};
+use crate::metrics::Change;
+
+/// The row of `mcp_review_modes` for every server without a mode of its own.
+const EVERY_SERVER: &str = "";
 
 pub struct Definition<'a> {
     server: &'a str,
@@ -30,82 +57,547 @@ impl<'a> Definition<'a> {
     }
 }
 
+/// Why review keeps a tool from callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withheld {
+    AwaitingReview,
+    Rejected,
+}
+
+impl Withheld {
+    /// As the audit log records it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::AwaitingReview => "awaiting review",
+            Self::Rejected => "rejected in review",
+        }
+    }
+}
+
+/// What review says about one listed tool.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reviewed {
+    /// Callers see the definition as the server listed it.
+    AsListed,
+    /// Callers see this approved definition while a change to its wording waits for review.
+    AsApproved(Value),
+    Withheld(Withheld),
+}
+
 pub trait Reviews: Send + Sync {
-    fn observe(&self, tools: &[Definition<'_>]) -> impl Future<Output = Result<(), Error>> + Send;
-    fn visible(
+    /// Records the new and changed definitions among `tools`, a server's answer to a tool list,
+    /// and says what callers see of each.
+    fn review(
         &self,
         tools: &[Definition<'_>],
-    ) -> impl Future<Output = Result<Vec<bool>, Error>> + Send;
-    fn approved(
+    ) -> impl Future<Output = Result<Vec<Reviewed>, Error>> + Send;
+
+    /// Why review stops a call to `tool`, if it does. A tool never listed has no definition to
+    /// review, which stops it only where approval is required.
+    fn withheld(
         &self,
         server: &str,
         tool: &str,
-    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Withheld>, Error>> + Send;
 }
 
-impl Reviews for Records {
-    async fn observe(&self, tools: &[Definition<'_>]) -> Result<(), Error> {
-        let servers: Vec<_> = tools.iter().map(|t| t.server).collect();
-        let names: Vec<_> = tools.iter().map(|t| t.tool).collect();
-        let fingerprints: Vec<_> = tools.iter().map(|t| t.fingerprint.as_str()).collect();
-        let texts: Vec<_> = tools.iter().map(|t| t.text.as_str()).collect();
-        // When a list repeats a tool name, pick a changed definition for review even if the last entry matches the approved one.
-        self.pool
-            .get()
-            .await?
-            .execute(
+/// Where a mode comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeSource {
+    /// Chosen by an admin while the service runs.
+    Admin,
+    Settings,
+    /// Nothing says otherwise.
+    Default,
+}
+
+impl ModeSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Settings => "settings",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// The review modes in force.
+#[derive(Clone, Debug)]
+pub struct Modes {
+    settings: ToolReviewSettings,
+    chosen: BTreeMap<String, ReviewMode>,
+}
+
+impl Modes {
+    /// The modes now, with those an admin chose for the deployment and, of single servers, for
+    /// `servers`, or for all of them.
+    pub async fn read(
+        client: &impl GenericClient,
+        settings: &ToolReviewSettings,
+        servers: Option<&[&str]>,
+    ) -> Result<Self, Error> {
+        let rows = client
+            .query(
+                "SELECT server, mode FROM mcp_review_modes
+                 WHERE $1::text[] IS NULL OR server = $2 OR server = ANY($1::text[])",
+                &[&servers, &EVERY_SERVER],
+            )
+            .await?;
+        let chosen = rows
+            .iter()
+            .map(|row| {
+                let mode = ReviewMode::named(row.try_get(1)?).ok_or("an unknown review mode")?;
+                Ok((row.try_get(0)?, mode))
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            settings: settings.clone(),
+            chosen,
+        })
+    }
+
+    /// The mode of every server without one of its own.
+    pub fn deployment(&self) -> (ReviewMode, ModeSource) {
+        match (self.chosen.get(EVERY_SERVER), self.settings.mode) {
+            (Some(mode), _) => (*mode, ModeSource::Admin),
+            (None, Some(mode)) => (mode, ModeSource::Settings),
+            (None, None) => (ReviewMode::default(), ModeSource::Default),
+        }
+    }
+
+    /// `server`'s own mode, if it has one.
+    pub fn own(&self, server: &str) -> Option<(ReviewMode, ModeSource)> {
+        self.chosen
+            .get(server)
+            .filter(|_| server != EVERY_SERVER)
+            .map(|mode| (*mode, ModeSource::Admin))
+            .or_else(|| {
+                self.settings
+                    .servers
+                    .get(server)
+                    .map(|mode| (*mode, ModeSource::Settings))
+            })
+    }
+
+    /// The mode that applies to `server`.
+    pub fn of(&self, server: &str) -> ReviewMode {
+        self.own(server).unwrap_or_else(|| self.deployment()).0
+    }
+
+    /// The servers with a mode of their own.
+    pub fn servers(&self) -> impl Iterator<Item = &str> {
+        self.chosen
+            .keys()
+            .chain(self.settings.servers.keys())
+            .map(String::as_str)
+            .filter(|server| *server != EVERY_SERVER)
+    }
+}
+
+/// Sets the mode an admin chose for `server`, or for every server without one of its own, or
+/// with no `mode` returns it to the settings file's. The caller holds the transaction and records
+/// the change.
+pub async fn choose_mode(
+    transaction: &tokio_postgres::Transaction<'_>,
+    server: Option<&str>,
+    mode: Option<ReviewMode>,
+) -> Result<(), Error> {
+    let server = server.unwrap_or(EVERY_SERVER);
+    match mode {
+        Some(mode) => {
+            transaction
+                .execute(
+                    "INSERT INTO mcp_review_modes (server, mode) VALUES ($1, $2)
+                     ON CONFLICT (server) DO UPDATE SET mode = EXCLUDED.mode",
+                    &[&server, &mode.name()],
+                )
+                .await?
+        }
+        None => {
+            transaction
+                .execute("DELETE FROM mcp_review_modes WHERE server = $1", &[&server])
+                .await?
+        }
+    };
+    Ok(())
+}
+
+/// Where a tool's review stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub approved: bool,
+    /// Rejected, as this definition or an earlier one, and not approved since.
+    pub rejected: bool,
+    /// Pending, and differing from the approved definition in wording only.
+    pub wording_only: bool,
+}
+
+impl Standing {
+    /// The columns [`Standing::from_row`] reads, of `mcp_tool_reviews`.
+    pub const COLUMNS: &str =
+        "state, rejected_before, wording_only AND compared IS NOT DISTINCT FROM fingerprint";
+
+    /// Reads [`Standing::COLUMNS`] starting at column `first`; `None` where they are null
+    /// because nothing is recorded.
+    pub fn from_row(row: &Row, first: usize) -> Result<Option<Self>, Error> {
+        let Some(state) = row.try_get::<_, Option<&str>>(first)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            approved: state == "approved",
+            rejected: state == "rejected"
+                || (state == "pending" && row.try_get::<_, bool>(first + 1)?),
+            wording_only: state == "pending" && row.try_get::<_, bool>(first + 2)?,
+        }))
+    }
+
+    /// Why review keeps a tool from callers in `mode`, given its standing if it is recorded.
+    pub fn withheld(standing: Option<Self>, mode: ReviewMode) -> Option<Withheld> {
+        match mode {
+            ReviewMode::Off => None,
+            _ if standing.is_some_and(|standing| standing.rejected) => Some(Withheld::Rejected),
+            ReviewMode::Record => None,
+            ReviewMode::Require => standing
+                .is_none_or(|standing| !standing.approved && !standing.wording_only)
+                .then_some(Withheld::AwaitingReview),
+        }
+    }
+}
+
+/// A tool as recorded.
+struct Recorded {
+    fingerprint: String,
+    /// Whether the recorded comparison with the approved definition is of this definition.
+    compared: bool,
+    standing: Standing,
+    /// The approved definition, where callers may see it instead of the current one.
+    approved: Option<String>,
+}
+
+type Key<'a> = (&'a str, &'a str);
+
+impl Records {
+    /// What is recorded about `keys`.
+    async fn recorded<'a>(
+        client: &impl GenericClient,
+        keys: &[Key<'a>],
+    ) -> Result<HashMap<Key<'a>, Recorded>, Error> {
+        let (servers, tools): (Vec<&str>, Vec<&str>) = keys.iter().copied().unzip();
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT asked.position, fingerprint,
+                         state <> 'pending' OR last_approved IS NULL
+                             OR compared IS NOT DISTINCT FROM fingerprint,
+                         {},
+                         CASE WHEN state = 'pending' AND wording_only THEN last_approved END
+                     FROM unnest($1::text[], $2::text[])
+                         WITH ORDINALITY AS asked(server, tool, position)
+                     JOIN mcp_tool_reviews USING (server, tool)",
+                    Standing::COLUMNS
+                ),
+                &[&servers, &tools],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let position = usize::try_from(row.try_get::<_, i64>(0)?)?;
+                let key = position
+                    .checked_sub(1)
+                    .and_then(|index| keys.get(index))
+                    .ok_or("a review for a tool not asked about")?;
+                Ok((
+                    *key,
+                    Recorded {
+                        fingerprint: row.try_get(1)?,
+                        compared: row.try_get(2)?,
+                        standing: Standing::from_row(row, 3)?.ok_or("a review without a state")?,
+                        approved: row.try_get(6)?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Records `changed`, each tool with the definitions listed for it, in one transaction, and
+    /// returns where each tool then stands, in the same order. Two lists at once take turns on
+    /// the tools both change.
+    async fn record(
+        &self,
+        client: &mut deadpool_postgres::Client,
+        changed: &[(Key<'_>, Vec<&Definition<'_>>)],
+        known: impl Fn(&Key<'_>) -> bool,
+    ) -> Result<Vec<Recorded>, Error> {
+        let positions: HashMap<Key<'_>, usize> = changed
+            .iter()
+            .enumerate()
+            .map(|(position, (key, _))| (*key, position))
+            .collect();
+        let newest = || changed.iter().filter_map(|(_, listed)| listed.last());
+        let servers: Vec<&str> = newest().map(|definition| definition.server).collect();
+        let tools: Vec<&str> = newest().map(|definition| definition.tool).collect();
+        let fingerprints: Vec<&str> = newest().map(|d| d.fingerprint.as_str()).collect();
+        let texts: Vec<&str> = newest().map(|d| d.text.as_str()).collect();
+        let transaction = client.transaction().await?;
+        // Adds the tools never seen, and locks and returns the others as they are.
+        let rows = transaction
+            .query(
                 "INSERT INTO mcp_tool_reviews AS current (server, tool, fingerprint, definition)
-                 SELECT DISTINCT ON (t.server, t.tool) t.server, t.tool, t.fingerprint, t.definition
-                 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
-                     WITH ORDINALITY AS t(server, tool, fingerprint, definition, position)
-                 LEFT JOIN mcp_tool_reviews AS previous USING (server, tool)
-                 ORDER BY t.server, t.tool,
-                     (t.definition IS DISTINCT FROM previous.last_approved) DESC, t.position DESC
-                 ON CONFLICT (server, tool) DO UPDATE
-                 SET id = DEFAULT, first_seen_at = DEFAULT, fingerprint = EXCLUDED.fingerprint,
-                     definition = EXCLUDED.definition, state = 'pending'
-                 WHERE current.fingerprint <> EXCLUDED.fingerprint",
-                &[&servers, &names, &fingerprints, &texts],
+                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                     AS listed(server, tool, fingerprint, definition)
+                 ORDER BY listed.server, listed.tool
+                 ON CONFLICT (server, tool) DO UPDATE SET server = current.server
+                 RETURNING server, tool, fingerprint, state, rejected_before, last_approved,
+                     definition",
+                &[&servers, &tools, &fingerprints, &texts],
+            )
+            .await?;
+        let mut found: Vec<Option<Recorded>> = changed.iter().map(|_| None).collect();
+        let (mut same, mut different) = (Updates::default(), Updates::default());
+        let mut to_review = Vec::new();
+        for row in &rows {
+            let position = *positions
+                .get(&(row.try_get(0)?, row.try_get(1)?))
+                .ok_or("a review for a tool not listed")?;
+            let state: &str = row.try_get(3)?;
+            let rejected = state == "rejected" || (state == "pending" && row.try_get(4)?);
+            let approved: Option<String> = row.try_get(5)?;
+            let approved_value: Option<Value> =
+                approved.as_deref().map(serde_json::from_str).transpose()?;
+            // A list may repeat a name. The definition to review is then the last one that is
+            // not approved already.
+            let mut current = None;
+            for definition in changed[position].1.iter().rev() {
+                let value: Value = serde_json::from_str(&definition.text)?;
+                let is_approved = approved_value
+                    .as_ref()
+                    .is_some_and(|approved| same_for_review(approved, &value));
+                if current.is_none() || !is_approved {
+                    current = Some((*definition, value, is_approved));
+                }
+                if !is_approved {
+                    break;
+                }
+            }
+            let (definition, value, is_approved) = current.ok_or("a tool without a definition")?;
+            let earlier: Value = serde_json::from_str(row.try_get(6)?)?;
+            let unchanged = same_for_review(&earlier, &value);
+            let state = match state {
+                "approved" if unchanged => "approved",
+                "rejected" if unchanged => "rejected",
+                // What an admin approved needs no second approval when a server returns to it.
+                _ if is_approved && !rejected => "approved",
+                _ => "pending",
+            };
+            let wording_only = approved_value
+                .as_ref()
+                .is_some_and(|approved| same_behaviour(approved, &value));
+            let change = if !known(&changed[position].0) {
+                Some(Change::New)
+            } else if unchanged {
+                None
+            } else if same_behaviour(&earlier, &value) {
+                Some(Change::Wording)
+            } else {
+                Some(Change::Behaviour)
+            };
+            if let (Some(change), "pending") = (change, state) {
+                to_review.push((definition.server, change));
+            }
+            let updates = if unchanged { &mut same } else { &mut different };
+            updates.push(definition, state, wording_only, rejected);
+            let standing = Standing {
+                approved: state == "approved",
+                rejected,
+                wording_only: state == "pending" && wording_only,
+            };
+            found[position] = Some(Recorded {
+                fingerprint: definition.fingerprint.clone(),
+                compared: true,
+                standing,
+                approved: approved.filter(|_| standing.wording_only),
+            });
+        }
+        same.apply(&transaction, "").await?;
+        // Another definition is another review: a decision about the earlier one does not fit it.
+        different
+            .apply(&transaction, "id = DEFAULT, first_seen_at = DEFAULT,")
+            .await?;
+        transaction.commit().await?;
+        for (server, change) in to_review {
+            self.metrics.count_tool_change(server, change);
+        }
+        found
+            .into_iter()
+            .map(|recorded| recorded.ok_or_else(|| "a listed tool was not recorded".into()))
+            .collect()
+    }
+}
+
+/// Changes to rows of `mcp_tool_reviews`, one array for each column.
+#[derive(Default)]
+struct Updates<'a> {
+    servers: Vec<&'a str>,
+    tools: Vec<&'a str>,
+    fingerprints: Vec<&'a str>,
+    texts: Vec<&'a str>,
+    states: Vec<&'static str>,
+    wording_only: Vec<bool>,
+    rejected: Vec<bool>,
+}
+
+impl<'a> Updates<'a> {
+    fn push(
+        &mut self,
+        definition: &'a Definition<'_>,
+        state: &'static str,
+        wording_only: bool,
+        rejected: bool,
+    ) {
+        self.servers.push(definition.server);
+        self.tools.push(definition.tool);
+        self.fingerprints.push(&definition.fingerprint);
+        self.texts.push(&definition.text);
+        self.states.push(state);
+        self.wording_only.push(wording_only);
+        self.rejected.push(rejected);
+    }
+
+    /// Makes the changes, with `also` set as well: a fixed piece of SQL.
+    async fn apply(
+        &self,
+        transaction: &tokio_postgres::Transaction<'_>,
+        also: &'static str,
+    ) -> Result<(), Error> {
+        if self.servers.is_empty() {
+            return Ok(());
+        }
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE mcp_tool_reviews AS review
+                     SET {also} fingerprint = new.fingerprint, definition = new.definition,
+                         state = new.state, compared = new.fingerprint,
+                         wording_only = new.wording_only, rejected_before = new.rejected
+                     FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                                 $6::boolean[], $7::boolean[])
+                         AS new(server, tool, fingerprint, definition, state, wording_only,
+                                rejected)
+                     WHERE review.server = new.server AND review.tool = new.tool"
+                ),
+                &[
+                    &self.servers,
+                    &self.tools,
+                    &self.fingerprints,
+                    &self.texts,
+                    &self.states,
+                    &self.wording_only,
+                    &self.rejected,
+                ],
             )
             .await?;
         Ok(())
     }
+}
 
-    async fn visible(&self, tools: &[Definition<'_>]) -> Result<Vec<bool>, Error> {
-        let servers: Vec<_> = tools.iter().map(|t| t.server).collect();
-        let names: Vec<_> = tools.iter().map(|t| t.tool).collect();
-        let fingerprints: Vec<_> = tools.iter().map(|t| t.fingerprint.as_str()).collect();
-        let rows = self
-            .pool
-            .get()
-            .await?
-            .query(
-                "SELECT EXISTS (
-                     SELECT 1 FROM mcp_tool_reviews AS r
-                     WHERE r.server = t.server AND r.tool = t.tool
-                       AND r.state = 'approved' AND r.fingerprint = t.fingerprint
-                 )
-                 FROM unnest($1::text[], $2::text[], $3::text[])
-                     WITH ORDINALITY AS t(server, tool, fingerprint, position)
-                 ORDER BY position",
-                &[&servers, &names, &fingerprints],
-            )
-            .await?;
-        rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+impl Reviews for Records {
+    async fn review(&self, tools: &[Definition<'_>]) -> Result<Vec<Reviewed>, Error> {
+        let servers: BTreeSet<&str> = tools.iter().map(|definition| definition.server).collect();
+        let servers: Vec<&str> = servers.into_iter().collect();
+        let mut client = self.pool.get().await?;
+        let modes = Modes::read(&**client, &self.reviews, Some(&servers)).await?;
+        let modes: HashMap<&str, ReviewMode> = servers
+            .iter()
+            .map(|server| (*server, modes.of(server)))
+            .collect();
+        let mut listed: BTreeMap<Key<'_>, Vec<&Definition<'_>>> = BTreeMap::new();
+        for definition in tools {
+            if modes[definition.server] != ReviewMode::Off {
+                listed
+                    .entry((definition.server, definition.tool))
+                    .or_default()
+                    .push(definition);
+            }
+        }
+        let keys: Vec<Key<'_>> = listed.keys().copied().collect();
+        let mut recorded = Self::recorded(&**client, &keys).await?;
+        let changed: Vec<_> = listed
+            .into_iter()
+            .filter(|(key, definitions)| {
+                recorded.get(key).is_none_or(|recorded| {
+                    !recorded.compared
+                        || definitions
+                            .iter()
+                            .any(|definition| definition.fingerprint != recorded.fingerprint)
+                })
+            })
+            .collect();
+        if !changed.is_empty() {
+            let known = |key: &Key<'_>| recorded.contains_key(key);
+            match self.record(&mut client, &changed, known).await {
+                Ok(now) => recorded.extend(changed.iter().map(|(key, _)| *key).zip(now)),
+                // Failing to record a definition is no reason to refuse the list: nobody has
+                // rejected these tools. Where approval is required, a definition that could not
+                // be compared waits, and the next list tries again. When the database is down,
+                // the audit record of the list fails too, and that refuses it.
+                Err(error) => {
+                    tracing::warn!(
+                        error = %crate::db::describe_any(&error),
+                        tools = changed.len(),
+                        "could not record MCP tool definitions for review; the next tool list \
+                         tries again"
+                    );
+                    for (key, _) in &changed {
+                        if let Some(recorded) = recorded.get_mut(key) {
+                            recorded.standing.approved = false;
+                            recorded.standing.wording_only = false;
+                        }
+                    }
+                }
+            }
+        }
+        tools
+            .iter()
+            .map(|definition| {
+                let mode = modes[definition.server];
+                let recorded = recorded.get(&(definition.server, definition.tool));
+                let standing = recorded.map(|recorded| recorded.standing);
+                if let Some(withheld) = Standing::withheld(standing, mode) {
+                    return Ok(Reviewed::Withheld(withheld));
+                }
+                Ok(
+                    match recorded.and_then(|recorded| recorded.approved.as_ref()) {
+                        Some(approved) if mode == ReviewMode::Require => {
+                            Reviewed::AsApproved(serde_json::from_str(approved)?)
+                        }
+                        _ => Reviewed::AsListed,
+                    },
+                )
+            })
+            .collect()
     }
 
-    async fn approved(&self, server: &str, tool: &str) -> Result<bool, Error> {
-        Ok(self
-            .pool
-            .get()
-            .await?
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM mcp_tool_reviews
-                 WHERE server = $1 AND tool = $2 AND state = 'approved')",
+    async fn withheld(&self, server: &str, tool: &str) -> Result<Option<Withheld>, Error> {
+        let client = self.pool.get().await?;
+        let modes = Modes::read(&**client, &self.reviews, Some(&[server])).await?;
+        let mode = modes.of(server);
+        if mode == ReviewMode::Off {
+            return Ok(None);
+        }
+        let row = client
+            .query_opt(
+                &format!(
+                    "SELECT {} FROM mcp_tool_reviews WHERE server = $1 AND tool = $2",
+                    Standing::COLUMNS
+                ),
                 &[&server, &tool],
             )
-            .await?
-            .try_get(0)?)
+            .await?;
+        let standing = match &row {
+            Some(row) => Standing::from_row(row, 0)?,
+            None => None,
+        };
+        Ok(Standing::withheld(standing, mode))
     }
 }
 
@@ -116,7 +608,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprints_include_every_field_and_ignore_object_key_order() {
+    fn a_fingerprint_covers_every_field_and_ignores_key_order() {
         let mut value = json!({"name":"read", "extra":{"a":1,"b":2}});
         let first = Definition::new("docs", "read", &mut value).fingerprint;
         let mut reordered = json!({"extra":{"b":2,"a":1},"name":"read"});
@@ -124,20 +616,64 @@ mod tests {
             first,
             Definition::new("docs", "read", &mut reordered).fingerprint
         );
-        for field in [
-            "description",
-            "inputSchema",
-            "outputSchema",
-            "annotations",
-            "extra",
+        let mut changed = value.clone();
+        changed["extra"] = json!({"a":1});
+        assert_ne!(
+            first,
+            Definition::new("docs", "read", &mut changed).fingerprint
+        );
+    }
+
+    #[test]
+    fn a_servers_own_mode_comes_first_and_an_admins_choice_before_the_settings() {
+        let settings = |text: &str| toml::from_str::<ToolReviewSettings>(text).expect("settings");
+        let modes = |text: &str, chosen: &[(&str, ReviewMode)]| Modes {
+            settings: settings(text),
+            chosen: chosen
+                .iter()
+                .map(|(server, mode)| ((*server).to_owned(), *mode))
+                .collect(),
+        };
+        use ReviewMode::{Off, Record, Require};
+        let nothing = modes("", &[]);
+        assert_eq!(nothing.deployment(), (Record, ModeSource::Default));
+        assert_eq!(nothing.of("docs"), Record);
+        let file = "mode = \"require\"\nservers.docs = \"off\"";
+        let from_file = modes(file, &[]);
+        assert_eq!(from_file.deployment(), (Require, ModeSource::Settings));
+        assert_eq!(from_file.of("docs"), Off);
+        assert_eq!(from_file.of("tickets"), Require);
+        let chosen = modes(file, &[("", Record)]);
+        assert_eq!(chosen.of("tickets"), Record);
+        assert_eq!(chosen.of("docs"), Off, "a server's own mode still applies");
+        let chosen = modes(file, &[("docs", Require)]);
+        assert_eq!(chosen.own("docs"), Some((Require, ModeSource::Admin)));
+        assert_eq!(chosen.own("tickets"), None);
+        assert_eq!(chosen.servers().collect::<BTreeSet<_>>(), ["docs"].into());
+    }
+
+    #[test]
+    fn each_mode_withholds_only_what_it_says() {
+        use ReviewMode::{Off, Record, Require};
+        let standing = |approved, rejected, wording_only| {
+            Some(Standing {
+                approved,
+                rejected,
+                wording_only,
+            })
+        };
+        let (waiting, refused) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
+        for (standing, record, require) in [
+            (None, None, waiting),
+            (standing(false, false, false), None, waiting),
+            (standing(false, false, true), None, None),
+            (standing(true, false, false), None, None),
+            (standing(false, true, false), refused, refused),
+            (standing(false, true, true), refused, refused),
         ] {
-            let mut changed = value.clone();
-            changed[field] = json!({"title":"new"});
-            assert_ne!(
-                first,
-                Definition::new("docs", "read", &mut changed).fingerprint,
-                "{field}"
-            );
+            assert_eq!(Standing::withheld(standing, Off), None);
+            assert_eq!(Standing::withheld(standing, Record), record);
+            assert_eq!(Standing::withheld(standing, Require), require);
         }
     }
 }

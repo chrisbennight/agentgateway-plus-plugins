@@ -1234,30 +1234,58 @@ async fn mcp_history_keeps_each_requests_decisions_together() {
     }
 }
 
+/// What a review says of one tool, for comparing: state, change, rejected before, withheld.
+fn standing(review: &Value) -> Value {
+    json!([
+        review["state"],
+        review["change"],
+        review["rejected_before"],
+        review["withheld"]
+    ])
+}
+
+/// Tool definitions are recorded and stay usable by default. An admin decides only what they saw,
+/// a rejection lasts until an admin approves, a decision can be reversed, one action approves a
+/// server's whole pending set, and the mode changes at once without touching a decision; through
+/// the admin API and the example command, each change recorded with who made it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_admin_decides_only_the_tool_version_they_reviewed() {
+async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviews};
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
 
     let admin = Admin::start().await;
     let token = admin.token("ada", &["gateway-admin"]);
+    let metrics = std::sync::Arc::new(companion::metrics::Metrics::default());
     let records = Records {
         pool: admin.database.pool.clone(),
+        reviews: Default::default(),
+        metrics: metrics.clone(),
     };
-    for (method, path) in [
-        ("GET", "/tool-reviews/invalid"),
-        ("POST", "/tool-reviews/9223372036854775808/approve"),
-        ("POST", "/tool-reviews/invalid/reject"),
+    for (method, path, body) in [
+        ("GET", "/tool-reviews/invalid", None),
+        ("GET", "/tool-reviews?state=lost", None),
+        ("POST", "/tool-reviews/9223372036854775808/approve", None),
+        ("POST", "/tool-reviews/invalid/reject", None),
+        (
+            "PATCH",
+            "/tool-review-modes",
+            Some(json!({"mode": "strict"})),
+        ),
+        (
+            "PATCH",
+            "/tool-review-modes",
+            Some(json!({"server": "", "mode": "off"})),
+        ),
     ] {
         let response = admin
-            .api(&token, method, path, None, StatusCode::BAD_REQUEST)
+            .api(&token, method, path, body, StatusCode::BAD_REQUEST)
             .await;
         assert_eq!(response["error"]["type"], "invalid");
     }
-    let cli = |args: &[&str]| {
+    let run = |args: &[&str]| {
         let mut child = Command::new("python3")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -1267,67 +1295,224 @@ async fn an_admin_decides_only_the_tool_version_they_reviewed() {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("start CLI");
         writeln!(child.stdin.take().unwrap(), "{token}").expect("send token");
-        let output = child.wait_with_output().expect("CLI");
-        assert!(output.status.success());
+        child.wait_with_output().expect("CLI")
+    };
+    let cli = |args: &[&str]| {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         serde_json::from_slice::<Value>(&output.stdout).expect("review")
     };
-    let observe = async |mut value: Value| {
-        records
-            .observe(&[Definition::new("docs", "search", &mut value)])
-            .await
-            .expect("discovery");
+    let list = async |server: &str, tools: &[&Value]| -> Vec<Reviewed> {
+        let mut values: Vec<Value> = tools.iter().map(|tool| (*tool).clone()).collect();
+        let names: Vec<String> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name").to_owned())
+            .collect();
+        let definitions: Vec<_> = values
+            .iter_mut()
+            .zip(&names)
+            .map(|(value, name)| Definition::new(server, name, value))
+            .collect();
+        records.review(&definitions).await.expect("review")
     };
-    let approved = async || records.approved("docs", "search").await.expect("approval");
-    let first =
-        json!({"name":"docs_search","description":"Search","inputSchema":{"type":"object"}});
-    assert!(!approved().await);
-    observe(first.clone()).await;
+    let withheld = async || records.withheld("docs", "search").await.expect("review");
+    let set_mode = |server: Option<&str>, mode: &str| {
+        let mut args = vec!["mode", mode];
+        args.extend(server.iter().flat_map(|server| ["--server", server]));
+        cli(&args)
+    };
+    let first = json!({
+        "name": "search", "description": "Search", "inputSchema": {"type": "object"}
+    });
+
+    // By default a tool nobody has listed is usable, and so is one nobody has reviewed.
+    assert_eq!(withheld().await, None);
+    assert_eq!(list("docs", &[&first]).await, [Reviewed::AsListed]);
+    assert_eq!(withheld().await, None);
     let pending = cli(&["pending"]);
+    assert_eq!(
+        standing(&pending["items"][0]),
+        json!(["pending", "new", false, null])
+    );
     let id = pending["items"][0]["id"].to_string();
-    observe(first.clone()).await;
-    assert_eq!(cli(&["pending"]), pending);
+    list("docs", &[&first]).await;
+    assert_eq!(
+        cli(&["pending"]),
+        pending,
+        "the same definition is one review"
+    );
     let comparison = cli(&["compare", &id]);
     assert_eq!(comparison["definition"], first);
     assert!(comparison["last_approved"].is_null());
     assert_eq!(cli(&["approve", &id])["state"], "approved");
-    assert!(approved().await);
-    assert!(!records.approved("other", "search").await.unwrap());
 
-    let mut changed = first.clone();
-    changed["description"] = json!("Different wording");
-    observe(changed.clone()).await;
-    assert!(!approved().await);
-    let description_id = cli(&["pending"])["items"][0]["id"].to_string();
-    assert_ne!(description_id, id);
-    let comparison = cli(&["compare", &description_id]);
+    // A change is a new review, compared with what was approved. A decision about the version
+    // seen before is refused.
+    let mut reworded = first.clone();
+    reworded["description"] = json!("Different wording");
+    assert_eq!(list("docs", &[&reworded]).await, [Reviewed::AsListed]);
+    let review = cli(&["pending"])["items"][0].clone();
+    assert_eq!(
+        standing(&review),
+        json!(["pending", "wording", false, null])
+    );
+    let stale = review["id"].to_string();
+    assert_ne!(stale, id);
+    let mut changed = reworded.clone();
+    changed["inputSchema"]["required"] = json!(["query"]);
+    assert_eq!(list("docs", &[&changed]).await, [Reviewed::AsListed]);
+    let refused = run(&["approve", &stale]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Nothing changed"));
+    let review = cli(&["pending"])["items"][0].clone();
+    assert_eq!(
+        standing(&review),
+        json!(["pending", "behaviour", false, null])
+    );
+    let changed_id = review["id"].to_string();
+    let comparison = cli(&["compare", &changed_id]);
     assert_eq!(comparison["last_approved"], first);
     assert_eq!(comparison["definition"], changed);
-    changed["inputSchema"]["required"] = json!(["query"]);
-    observe(changed.clone()).await;
-    admin
+
+    // A rejection stops the tool, also when the server changes it again or returns to the
+    // approved definition, until an admin approves.
+    let rejected = Reviewed::Withheld(Withheld::Rejected);
+    assert_eq!(cli(&["reject", &changed_id])["withheld"], "rejected");
+    assert_eq!(withheld().await, Some(Withheld::Rejected));
+    for definition in [&changed, &reworded, &first] {
+        assert_eq!(
+            list("docs", &[definition]).await,
+            std::slice::from_ref(&rejected)
+        );
+        assert_eq!(withheld().await, Some(Withheld::Rejected));
+    }
+    let listed = cli(&["rejected", "--server", "docs"]);
+    assert_eq!(
+        standing(&listed["items"][0]),
+        json!(["pending", "wording", true, "rejected"])
+    );
+    assert_eq!(cli(&["modes"])["servers"][0]["rejected"], 1);
+    let again = listed["items"][0]["id"].to_string();
+    assert_eq!(cli(&["approve", &again])["state"], "approved");
+    assert_eq!(withheld().await, None);
+
+    // A decision can be reversed, by an admin who has seen it.
+    let conflict = admin
         .api(
             &token,
             "POST",
-            &format!("/tool-reviews/{description_id}/approve"),
+            &format!("/tool-reviews/{again}/reject"),
             None,
             StatusCode::CONFLICT,
         )
         .await;
-    assert!(!approved().await);
-    let schema_id = cli(&["pending"])["items"][0]["id"].to_string();
-    assert_ne!(schema_id, description_id);
-    assert_eq!(cli(&["compare", &schema_id])["last_approved"], first);
-    assert_eq!(cli(&["reject", &schema_id])["state"], "rejected");
-    observe(changed).await;
+    assert_eq!(conflict["error"]["current"]["state"], "approved");
+    assert_eq!(cli(&["reject", "--approved", &again])["state"], "rejected");
+    assert_eq!(withheld().await, Some(Withheld::Rejected));
+    assert_eq!(cli(&["approve", "--rejected", &again])["state"], "approved");
+    assert_eq!(withheld().await, None);
+
+    // Where approval is required: other text stands back for the approved one, another schema
+    // waits, and what the approved definition said needs no second approval. The changes of mode
+    // apply to the next request and leave the decisions alone.
+    let mode = set_mode(None, "require");
+    assert_eq!(
+        mode,
+        json!({"server": null, "mode": "require", "source": "admin"})
+    );
+    assert_eq!(list("docs", &[&first]).await, [Reviewed::AsListed]);
+    let mut spaced = first.clone();
+    spaced["description"] = json!(" Search\n");
+    spaced["icons"] = json!([{"src": "https://docs.example/icon.png"}]);
+    assert_eq!(list("docs", &[&spaced]).await, [Reviewed::AsListed]);
     assert_eq!(cli(&["pending"])["items"], json!([]));
-    assert!(!approved().await);
-    observe(first.clone()).await;
-    assert!(!approved().await);
-    let rollback_id = cli(&["pending"])["items"][0]["id"].to_string();
-    assert_ne!(rollback_id, id);
+    assert_eq!(
+        list("docs", &[&reworded]).await,
+        [Reviewed::AsApproved(first.clone())]
+    );
+    assert_eq!(withheld().await, None);
+    let waiting = Reviewed::Withheld(Withheld::AwaitingReview);
+    assert_eq!(
+        list("docs", &[&changed]).await,
+        std::slice::from_ref(&waiting)
+    );
+    assert_eq!(withheld().await, Some(Withheld::AwaitingReview));
+    assert_eq!(list("docs", &[&first]).await, [Reviewed::AsListed]);
+    assert_eq!(cli(&["pending"])["items"], json!([]));
+    assert_eq!(
+        list("docs", &[&changed, &first]).await,
+        [waiting.clone(), waiting.clone()],
+        "a list that repeats a name is judged by the definition nobody approved"
+    );
+    assert_eq!(set_mode(None, "inherit")["source"], "default");
+    assert_eq!(list("docs", &[&changed]).await, [Reviewed::AsListed]);
+
+    // One server can differ from the rest, and `off` records nothing and applies no decision.
+    let tools: Vec<Value> = (0..3)
+        .map(|n| json!({"name": format!("tool{n}"), "inputSchema": {"type": "object"}}))
+        .collect();
+    let tools: Vec<&Value> = tools.iter().collect();
+    set_mode(Some("tickets"), "off");
+    assert_eq!(list("tickets", &tools).await, vec![Reviewed::AsListed; 3]);
+    assert_eq!(cli(&["pending", "--server", "tickets"])["pending_count"], 0);
+    set_mode(Some("tickets"), "require");
+    assert_eq!(list("tickets", &tools).await, vec![waiting.clone(); 3]);
+    let modes = cli(&["modes"]);
+    assert_eq!(modes["mode"], "record");
+    assert_eq!(
+        modes["servers"][1],
+        json!({"server": "tickets", "mode": "require", "source": "admin", "pending": 3,
+               "approved": 0, "rejected": 0, "needs_approval": 3})
+    );
+
+    // One action approves the whole pending set, but only the set that was shown.
+    let shown = cli(&["pending", "--server", "tickets"]);
+    let set = shown["pending_set"].as_str().expect("a set").to_owned();
+    let page = admin
+        .api(
+            &token,
+            "GET",
+            "/tool-reviews?server=tickets&limit=2",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(page["pending_set"], set, "each page names the whole set");
+    let mut later = tools.clone();
+    let another = json!({"name": "tool3", "inputSchema": {"type": "object"}});
+    later.push(&another);
+    list("tickets", &later).await;
+    assert!(!run(&["approve-all", "tickets", &set]).status.success());
+    assert_eq!(list("tickets", &later).await, vec![waiting; 4]);
+    let shown = cli(&["pending", "--server", "tickets"]);
+    let set = shown["pending_set"].as_str().expect("a set");
+    assert_eq!(
+        cli(&["approve-all", "tickets", set]),
+        json!({"server": "tickets", "approved": 4})
+    );
+    assert_eq!(list("tickets", &later).await, vec![Reviewed::AsListed; 4]);
+    assert_eq!(
+        cli(&["modes"])["servers"][0]["pending"],
+        1,
+        "docs is left alone"
+    );
+    set_mode(Some("docs"), "off");
+    let docs_id = cli(&["pending", "--server", "docs"])["items"][0]["id"].to_string();
+    assert_eq!(cli(&["reject", &docs_id])["withheld"], json!(null));
+    assert_eq!(withheld().await, None);
+    set_mode(Some("docs"), "inherit");
+    assert_eq!(withheld().await, Some(Withheld::Rejected));
+
+    // Each decision is recorded under its own review, with who made it and no definition.
     let changes = admin
         .api(
             &token,
@@ -1338,39 +1523,162 @@ async fn an_admin_decides_only_the_tool_version_they_reviewed() {
         )
         .await;
     let items = changes["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["action"], "mcp_tool.reject");
-    assert_eq!(items[0]["target_id"], schema_id);
-    assert_eq!(items[1]["admin"], admin.admin_id("ada"));
-    assert!(items[1]["recorded_at"].is_string());
-    assert_eq!(items[1]["action"], "mcp_tool.approve");
+    assert_eq!(items.len(), 10);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["admin"] == admin.admin_id("ada")
+                && item["recorded_at"].is_string()
+                && item["target_id"].as_str() == Some(&item["after"]["id"].to_string()))
+    );
     assert_eq!(
-        items[1]["after"]["fingerprint"],
+        items
+            .iter()
+            .filter(
+                |item| item["action"] == "mcp_tool.approve" && item["after"]["server"] == "tickets"
+            )
+            .count(),
+        4
+    );
+    assert_eq!(items[0]["action"], "mcp_tool.reject");
+    assert_eq!(
+        items[9]["after"]["fingerprint"],
         pending["items"][0]["fingerprint"]
     );
     assert!(!changes.to_string().contains("description"));
+    let changes = admin
+        .api(
+            &token,
+            "GET",
+            "/changes?target_kind=mcp_review_mode",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let items = changes["items"].as_array().unwrap();
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[5]["target_id"], "deployment");
+    assert_eq!(items[5]["before"]["mode"], "record");
+    assert_eq!(items[5]["after"]["mode"], "require");
+    assert_eq!(items[5]["admin"], admin.admin_id("ada"));
+    // An operator can be told of every change to a definition.
+    let exported = metrics.encode().expect("metrics");
+    for (change, count) in [("new", 4), ("behaviour", 4)] {
+        let server = if change == "new" { "tickets" } else { "docs" };
+        let line = format!(
+            "companion_mcp_tool_changes_total{{server=\"{server}\",change=\"{change}\"}} {count}"
+        );
+        assert!(exported.contains(&line), "{line}: {exported}");
+    }
+}
 
-    assert_eq!(cli(&["approve", &rollback_id])["state"], "approved");
-    let mut old = first.clone();
-    let mut different = first;
-    different["description"] = json!("Another description");
-    let conflicting = [
-        Definition::new("docs", "search", &mut different),
-        Definition::new("docs", "search", &mut old),
-    ];
-    records.observe(&conflicting).await.unwrap();
-    assert!(!approved().await);
-    let pending = cli(&["pending"]);
-    records.observe(&conflicting).await.unwrap();
-    assert_eq!(cli(&["pending"]), pending);
-    let conflicting_id = pending["items"][0]["id"].to_string();
-    let comparison = cli(&["compare", &conflicting_id]);
-    assert_eq!(comparison["definition"], different);
-    assert_eq!(comparison["last_approved"], old);
-    assert_eq!(cli(&["reject", &conflicting_id])["state"], "rejected");
-    records.observe(&conflicting).await.unwrap();
-    assert_eq!(cli(&["pending"])["items"], json!([]));
-    assert!(!approved().await);
+/// While a definition cannot be recorded, nobody loses a tool they were not refused: the list is
+/// answered, and only a server that requires approval holds the changed tool back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::migrated().await;
+    database
+        .execute("ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%')")
+        .await;
+    for (mode, expected) in [
+        (ReviewMode::Record, Reviewed::AsListed),
+        (
+            ReviewMode::Require,
+            Reviewed::Withheld(Withheld::AwaitingReview),
+        ),
+    ] {
+        let records = Records {
+            pool: database.pool.clone(),
+            reviews: ToolReviewSettings {
+                mode: Some(mode),
+                ..Default::default()
+            },
+            metrics: Default::default(),
+        };
+        let mut value = json!({"name": "search", "description": "unstorable"});
+        let reviewed = records
+            .review(&[Definition::new("docs", "search", &mut value)])
+            .await
+            .expect("the list is answered");
+        assert_eq!(reviewed, [expected], "{mode:?}");
+    }
+}
+
+/// Lists that arrive together, with the same tools in different orders and versions while an admin
+/// approves them all, take turns: every list is answered with every tool, and no recording fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+
+    let admin = Admin::start().await;
+    let token = admin.token("ada", &["gateway-admin"]);
+    let names: Vec<String> = (0..200).map(|n| format!("tool{n}")).collect();
+    let lists = (0..8).map(|list| {
+        let (pool, names) = (admin.database.pool.clone(), names.clone());
+        tokio::spawn(async move {
+            let records = Records {
+                pool,
+                reviews: Default::default(),
+                metrics: Default::default(),
+            };
+            for round in 0..5 {
+                let mut values: Vec<Value> = names
+                    .iter()
+                    .map(|name| json!({"name": name, "description": format!("{list} {round}")}))
+                    .collect();
+                let mut definitions: Vec<_> = values
+                    .iter_mut()
+                    .zip(&names)
+                    .map(|(value, name)| Definition::new("docs", name, value))
+                    .collect();
+                definitions.rotate_left(list * 20);
+                let reviewed = records.review(&definitions).await.expect("answered");
+                assert_eq!(reviewed, vec![Reviewed::AsListed; names.len()]);
+            }
+        })
+    });
+    let lists: Vec<_> = lists.collect();
+    let mut approved = 0;
+    while !lists.iter().all(tokio::task::JoinHandle::is_finished) {
+        let path = "/tool-reviews?server=docs&limit=1";
+        let shown = admin.api(&token, "GET", path, None, StatusCode::OK).await;
+        let body = json!({"server": "docs", "pending_set": shown["pending_set"]});
+        let (status, answer, _) = admin
+            .send(
+                "POST",
+                &format!("{API}/tool-reviews/approve-pending"),
+                Some(&token),
+                Some(body),
+            )
+            .await;
+        assert!(
+            [StatusCode::OK, StatusCode::CONFLICT].contains(&status),
+            "{answer}"
+        );
+        approved += answer["approved"].as_u64().unwrap_or(0);
+    }
+    for list in lists {
+        list.await.expect("a list was answered");
+    }
+    let deadlocks: i64 = admin
+        .database
+        .pool
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+            &[],
+        )
+        .await
+        .expect("statistics")
+        .get(0);
+    assert_eq!(deadlocks, 0, "after {approved} approvals");
 }
 
 /// Export and import hold to one limit, so every export can be imported again: with more

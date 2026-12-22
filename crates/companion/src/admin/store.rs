@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use deadpool_postgres::Pool;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 use tokio_postgres::types::ToSql;
 
@@ -25,8 +26,9 @@ use crate::budgets::{
     ADD_BUDGET_UNLESS_SAME_PERIODS, BudgetSpec, MAX_ID_BYTES, SETTINGS_LOCK, budget_parameters,
     parse_entry,
 };
-use crate::config::BudgetEntry;
+use crate::config::{BudgetEntry, ReviewMode, ToolReviewSettings};
 use crate::ledger::{BUDGET_LIST, BudgetState, OwnerKind, budget_state, current_starts};
+use crate::mcp::reviews::{Modes, Standing, Withheld, choose_mode};
 use crate::money::{format_dollars, parse_limit};
 use crate::period::{Period, Zone};
 
@@ -1107,7 +1109,8 @@ pub async fn search_decisions(
         WHEN a.reason LIKE 'budget % is used up' THEN 'budget'
         WHEN a.reason IN ('the user is blocked','the team is blocked') THEN 'blocked'
         WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
-        WHEN a.reason = 'the current tool definition is not approved' THEN 'unreviewed tool'
+        WHEN a.reason IN ('the tool is awaiting review','the current tool definition is not approved') THEN 'unreviewed tool'
+        WHEN a.reason = 'the tool is rejected in review' THEN 'rejected tool'
         WHEN a.reason IN ('the policy does not allow the request','the policy does not allow the call') THEN 'policy'
         ELSE a.reason END";
     let conditions = format!(
@@ -1344,82 +1347,396 @@ pub async fn requests_of_caller(
         .collect()
 }
 
-fn review_summary(row: &tokio_postgres::Row) -> Result<Value> {
+/// The columns [`review_summary`] reads, of `mcp_tool_reviews`.
+fn review_columns() -> String {
+    format!(
+        "id, server, tool, fingerprint, state,
+         to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+         last_approved IS NULL, {}",
+        Standing::COLUMNS
+    )
+}
+
+/// A review as JSON: `change` says how a pending definition differs from the approved one, and
+/// `withheld` why review keeps the tool from callers under `modes`, if it does.
+fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
+    let server: &str = row.try_get(1)?;
+    let state: &str = row.try_get(4)?;
+    let standing = Standing::from_row(row, 7)?;
+    let change = match standing {
+        _ if state != "pending" => None,
+        _ if row.try_get(6)? => Some("new"),
+        Some(standing) if standing.wording_only => Some("wording"),
+        _ => Some("behaviour"),
+    };
     Ok(json!({
         "id": row.try_get::<_, i64>(0)?,
-        "server": row.try_get::<_, &str>(1)?,
+        "server": server,
         "tool": row.try_get::<_, &str>(2)?,
         "fingerprint": row.try_get::<_, &str>(3)?,
-        "state": row.try_get::<_, &str>(4)?,
-        "first_seen_at":row.try_get::<_, Option<String>>(5)?,
+        "state": state,
+        "first_seen_at": row.try_get::<_, Option<String>>(5)?,
+        "change": change,
+        "rejected_before": state == "pending" && standing.is_some_and(|s| s.rejected),
+        "withheld": match Standing::withheld(standing, modes.of(server)) {
+            Some(Withheld::AwaitingReview) => json!("awaiting_review"),
+            Some(Withheld::Rejected) => json!("rejected"),
+            None => Value::Null,
+        },
     }))
 }
 
-pub async fn pending_tools(pool: &Pool, before: i64, limit: i64) -> Result<Vec<Value>> {
-    let rows = pool
-        .get()
-        .await?
-        .query(
-            "SELECT id, server, tool, fingerprint, state,
-                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM mcp_tool_reviews
-             WHERE state = 'pending' AND id < $1 ORDER BY id DESC LIMIT $2",
-            &[&before, &limit],
-        )
-        .await?;
-    rows.iter().map(review_summary).collect()
+/// Which tool reviews to list.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewFilter {
+    pub state: ReviewState,
+    pub server: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
 }
 
-pub async fn tool_review(pool: &Pool, id: i64) -> Result<Value> {
-    let row = pool
-        .get()
-        .await?
+/// A decision about a tool definition, or that none is made yet.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewState {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl ReviewState {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::Pending, Self::Approved, Self::Rejected]
+            .into_iter()
+            .find(|state| state.name() == name)
+    }
+}
+
+/// Tool reviews matching `filter`, newest first. Rejected ones include every tool that stays
+/// rejected although its server has changed the definition since. For the pending reviews of one
+/// server, the answer names the whole set of them (see [`approve_pending`]).
+pub async fn tool_reviews(
+    pool: &Pool,
+    settings: &ToolReviewSettings,
+    filter: &ReviewFilter,
+) -> Result<Value> {
+    let limit = page_size(filter.limit)?;
+    let mut client = pool.get().await?;
+    // One snapshot, so the set is that of the reviews shown.
+    let transaction = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await?;
+    let modes = Modes::read(&*transaction, settings, None).await?;
+    let rows = transaction
+        .query(
+            &format!(
+                "SELECT {} FROM mcp_tool_reviews
+                 WHERE (state = $1 OR ($1 = 'rejected' AND state = 'pending' AND rejected_before))
+                   AND ($2::text IS NULL OR server = $2) AND id < $3
+                 ORDER BY id DESC LIMIT $4",
+                review_columns()
+            ),
+            &[
+                &filter.state.name(),
+                &filter.server,
+                &filter.before.unwrap_or(i64::MAX),
+                &limit,
+            ],
+        )
+        .await?;
+    let items = rows
+        .iter()
+        .map(|row| review_summary(row, &modes))
+        .collect::<Result<Vec<Value>>>()?;
+    let next = (items.len() as i64 == limit)
+        .then(|| items.last().map(|item| item["id"].clone()))
+        .flatten();
+    let mut answer = json!({"items": items, "next_before": next});
+    if let Some(server) = &filter.server
+        && filter.state == ReviewState::Pending
+    {
+        let ids = pending_ids(&transaction, server, "").await?;
+        answer["pending_count"] = json!(ids.len());
+        answer["pending_set"] = json!(pending_set(&ids));
+    }
+    Ok(answer)
+}
+
+/// The ids of `server`'s pending reviews, in order. `lock` is a fixed locking clause, or empty.
+async fn pending_ids(
+    transaction: &Transaction<'_>,
+    server: &str,
+    lock: &'static str,
+) -> Result<Vec<i64>> {
+    // Rows are locked in the order a tool list locks them, so neither waits for the other in a
+    // circle.
+    let rows = transaction
+        .query(
+            &format!(
+                "SELECT id FROM mcp_tool_reviews WHERE server = $1 AND state = 'pending'
+                 ORDER BY server, tool {lock}"
+            ),
+            &[&server],
+        )
+        .await?;
+    let mut ids = rows
+        .iter()
+        .map(|row| Ok(row.try_get(0)?))
+        .collect::<Result<Vec<i64>>>()?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// Names a set of reviews. Every definition to review has an id of its own, so another
+/// definition, or one more or fewer, gives another name.
+fn pending_set(ids: &[i64]) -> String {
+    let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+    Sha256::digest(ids.join(",").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub async fn tool_review(pool: &Pool, settings: &ToolReviewSettings, id: i64) -> Result<Value> {
+    let client = pool.get().await?;
+    let row = client
         .query_opt(
-            "SELECT id, server, tool, fingerprint, state,
-                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), definition, last_approved
-             FROM mcp_tool_reviews WHERE id = $1",
+            &format!(
+                "SELECT {}, definition, last_approved FROM mcp_tool_reviews WHERE id = $1",
+                review_columns()
+            ),
             &[&id],
         )
         .await?
         .ok_or(StoreError::NotFound("no current tool review has this id"))?;
-    let mut review = review_summary(&row)?;
-    review["definition"] = json_column(&row, 6)?;
-    review["last_approved"] = json_column(&row, 7)?;
+    let modes = Modes::read(&**client, settings, None).await?;
+    let mut review = review_summary(&row, &modes)?;
+    review["definition"] = json_column(&row, 10)?;
+    review["last_approved"] = json_column(&row, 11)?;
     Ok(review)
 }
 
+/// Approves or rejects the reviews `ids` that are in the state `seen`, recording each decision,
+/// and returns them as they are now.
+async fn decide(
+    transaction: &Transaction<'_>,
+    settings: &ToolReviewSettings,
+    actor: &Actor,
+    ids: &[i64],
+    approve: bool,
+    seen: ReviewState,
+) -> Result<Vec<Value>> {
+    let (action, state) = if approve {
+        ("mcp_tool.approve", ReviewState::Approved)
+    } else {
+        ("mcp_tool.reject", ReviewState::Rejected)
+    };
+    let modes = Modes::read(transaction, settings, None).await?;
+    let rows = transaction
+        .query(
+            &format!(
+                "UPDATE mcp_tool_reviews SET state = $2, rejected_before = false,
+                     last_approved = CASE WHEN $2 = 'approved' THEN definition
+                                          ELSE last_approved END
+                 WHERE id = ANY($1) AND state = $3
+                 RETURNING {}",
+                review_columns()
+            ),
+            &[&ids, &state.name(), &seen.name()],
+        )
+        .await?;
+    let mut decided = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let after = review_summary(row, &modes)?;
+        let id = row.try_get::<_, i64>(0)?.to_string();
+        let recorded = |state: ReviewState| {
+            json!({
+                "id": after["id"],
+                "server": after["server"],
+                "tool": after["tool"],
+                "fingerprint": after["fingerprint"],
+                "state": state.name(),
+                "first_seen_at": after["first_seen_at"],
+            })
+        };
+        record_change(
+            transaction,
+            actor,
+            action,
+            ("mcp_tool", &id),
+            Some(&recorded(seen)),
+            Some(&recorded(state)),
+        )
+        .await?;
+        decided.push(after);
+    }
+    Ok(decided)
+}
+
+/// Approves or rejects one review, if it is still in the state `seen`. A decision already made
+/// can be reversed by naming it, so a mistake does not keep a tool out of use.
 pub async fn decide_tool(
     transaction: &Transaction<'_>,
+    settings: &ToolReviewSettings,
     actor: &Actor,
     id: i64,
     approve: bool,
+    seen: ReviewState,
 ) -> Result<Value> {
-    let (action, state) = if approve {
-        ("mcp_tool.approve", "approved")
-    } else {
-        ("mcp_tool.reject", "rejected")
-    };
-    let row = transaction
-        .query_opt(
-            "UPDATE mcp_tool_reviews SET state = $2,
-                 last_approved = CASE WHEN $2 = 'approved' THEN definition ELSE last_approved END
-             WHERE id = $1 AND state = 'pending'
-             RETURNING id, server, tool, fingerprint, state,
-                to_char(first_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
-            &[&id, &state],
+    if (seen == ReviewState::Approved && approve) || (seen == ReviewState::Rejected && !approve) {
+        return Err(StoreError::Invalid(
+            "the state you saw is this decision already".into(),
+        ));
+    }
+    let decided = decide(transaction, settings, actor, &[id], approve, seen).await?;
+    if let Some(review) = decided.into_iter().next() {
+        return Ok(review);
+    }
+    let current = transaction
+        .query_opt("SELECT state FROM mcp_tool_reviews WHERE id = $1", &[&id])
+        .await?;
+    Err(StoreError::Conflict(
+        "this review is no longer in the state you saw",
+        match current {
+            Some(row) => json!({"state": row.try_get::<_, &str>(0)?}),
+            None => Value::Null,
+        },
+    ))
+}
+
+/// Approves every pending review of `server` at once, if they are still the ones `shown` names
+/// (see [`tool_reviews`]).
+pub async fn approve_pending(
+    transaction: &Transaction<'_>,
+    settings: &ToolReviewSettings,
+    actor: &Actor,
+    server: &str,
+    shown: &str,
+) -> Result<Value> {
+    let ids = pending_ids(transaction, server, "FOR UPDATE").await?;
+    let current = pending_set(&ids);
+    if current != shown {
+        return Err(StoreError::Conflict(
+            "the pending reviews of this server have changed since they were shown",
+            json!({"pending_count": ids.len(), "pending_set": current}),
+        ));
+    }
+    let pending = ReviewState::Pending;
+    let items = decide(transaction, settings, actor, &ids, true, pending).await?;
+    Ok(json!({"server": server, "approved": items.len()}))
+}
+
+/// The review modes in force, with what each server has recorded.
+pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<Value> {
+    let client = pool.get().await?;
+    let modes = Modes::read(&**client, settings, None).await?;
+    let rows = client
+        .query(
+            "SELECT server, count(*) FILTER (WHERE state = 'pending'),
+                 count(*) FILTER (WHERE state = 'approved'),
+                 count(*) FILTER (WHERE rejected),
+                 count(*) FILTER (WHERE state = 'pending' AND NOT rejected AND NOT wording)
+             FROM (
+                 SELECT server, state,
+                     state = 'rejected' OR (state = 'pending' AND rejected_before) AS rejected,
+                     wording_only AND compared IS NOT DISTINCT FROM fingerprint AS wording
+                 FROM mcp_tool_reviews
+             ) AS review
+             GROUP BY server",
+            &[],
         )
-        .await?
-        .ok_or(StoreError::Conflict(
-            "this review is no longer pending",
-            Value::Null,
-        ))?;
-    let after = review_summary(&row)?;
-    let mut before = after.clone();
-    before["state"] = json!("pending");
+        .await?;
+    let mut servers: BTreeMap<&str, [i64; 4]> =
+        modes.servers().map(|server| (server, [0; 4])).collect();
+    for row in &rows {
+        let counts = [
+            row.try_get(1)?,
+            row.try_get(2)?,
+            row.try_get(3)?,
+            row.try_get(4)?,
+        ];
+        servers.insert(row.try_get(0)?, counts);
+    }
+    let servers: Vec<Value> = servers
+        .into_iter()
+        .map(|(server, [pending, approved, rejected, waiting])| {
+            let own = modes.own(server);
+            json!({
+                "server": server,
+                "mode": modes.of(server).name(),
+                "source": own.map_or("deployment", |(_, source)| source.name()),
+                "pending": pending,
+                "approved": approved,
+                "rejected": rejected,
+                "needs_approval": waiting,
+            })
+        })
+        .collect();
+    let (mode, source) = modes.deployment();
+    Ok(json!({"mode": mode.name(), "source": source.name(), "servers": servers}))
+}
+
+/// The mode that applies to `server`, or to every server without one of its own, and where it
+/// comes from.
+async fn current_mode(
+    transaction: &Transaction<'_>,
+    settings: &ToolReviewSettings,
+    server: Option<&str>,
+) -> Result<Value> {
+    let modes = Modes::read(transaction, settings, None).await?;
+    let (deployment, source) = modes.deployment();
+    let (mode, source) = match server {
+        Some(server) => modes
+            .own(server)
+            .map_or((deployment, "deployment"), |(mode, source)| {
+                (mode, source.name())
+            }),
+        None => (deployment, source.name()),
+    };
+    Ok(json!({"server": server, "mode": mode.name(), "source": source}))
+}
+
+/// Sets the review mode of `server`, or of every server without one of its own. With no `mode`
+/// the admin's choice is removed, and the settings file, or the deployment's mode, applies again.
+pub async fn set_review_mode(
+    transaction: &Transaction<'_>,
+    settings: &ToolReviewSettings,
+    actor: &Actor,
+    server: Option<&str>,
+    mode: Option<ReviewMode>,
+) -> Result<Value> {
+    if server.is_some_and(|name| {
+        name.is_empty() || name.len() > crate::mcp::MAX_NAME_BYTES || name.contains('\0')
+    }) {
+        return Err(StoreError::Invalid(
+            "server must name one MCP server; leave it out for the whole deployment".into(),
+        ));
+    }
+    // Changes of mode take turns, so each record says exactly what it replaced. Requests go on
+    // reading the modes meanwhile.
+    transaction
+        .batch_execute("LOCK TABLE mcp_review_modes IN SHARE ROW EXCLUSIVE MODE")
+        .await?;
+    let before = current_mode(transaction, settings, server).await?;
+    choose_mode(transaction, server, mode).await?;
+    let after = current_mode(transaction, settings, server).await?;
     record_change(
         transaction,
         actor,
-        action,
-        ("mcp_tool", &id.to_string()),
+        "mcp_review_mode.change",
+        ("mcp_review_mode", server.unwrap_or("deployment")),
         Some(&before),
         Some(&after),
     )

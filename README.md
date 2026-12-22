@@ -55,9 +55,9 @@ server|general-chat|429|budget 2 is used up|
   and organizations may use which models, checked before routing and again before each server
   attempt, including fallbacks.
 - **MCP tool governance.** Tool calls get Cedar decisions and the audit log like model calls,
-  with sign-in by an access token issued for the MCP listener. A tool stays hidden until an
-  admin approves its exact definition, and a changed definition recorded from a tool list is blocked
-  until it is reviewed again. Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
+  with sign-in by an access token issued for the MCP listener. New and changed
+  tool definitions are recorded for review and stay usable; a deployment or a single server can
+  [require approval first](crates/companion/README.md#review-mcp-tool-definitions). Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
   the default demo stack serves models only.
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429. The
@@ -92,7 +92,7 @@ Checked in December 2026:
 | Sign-in with your identity provider's tokens | Yes | Yes | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/jwt_auth_reference) | Yes |
 | Policy decisions recorded in an audit log | Outside service; access logs only | Built-in OPA, paid | [Needs Enterprise](https://docs.litellm.ai/docs/proxy/audit_logs) | Cedar, every decision |
 | KServe v2 `/infer` with sign-in, policy and budget checks | — | — | — | Yes, charged per call |
-| MCP tool control | [Rules per tool](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/) | Yes | Per key, team and organization | Cedar per call, logged; changed tools wait for review |
+| MCP tool control | [Rules per tool](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/) | Yes | Per key, team and organization | Cedar per call, logged; tool changes recorded for review, or held until approved |
 | Runs on | Kubernetes or standalone | Kubernetes or standalone | Anywhere | Docker Compose |
 
 A dash means we found nothing documented.
