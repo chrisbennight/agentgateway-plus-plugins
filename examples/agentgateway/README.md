@@ -203,6 +203,7 @@ What else to expect:
 - **Notifications are accepted and not passed on,** so cancelling a call stops the client from waiting but does not stop the tool.
 - **Questions from a tool.** A tool can ask the person for more input during a call on 2026-07-28 only. On older versions the server is told that the client cannot answer, and the call ends with the server's error.
 - **A handshake may come before the check.** When an older client calls a tool, agentgateway sends `initialize` to that tool's server, with the credential that server always gets, before it asks the companion. With token exchange, that credential is issued for the caller. The call itself, with its arguments, is sent only if it is allowed. When an older client lists tools, the audit log has an extra `initialize` record.
+- **A call to a failed server may be missing from the audit log.** This happens to clients of older versions when a server is stopped or answers its `initialize` with an error. The companion is then not asked, so there is no decision to record. No tool ran, and the caller gets an error that names the server. agentgateway's own log has the call, with the server, the tool and, for a caller with a token, the user (`jwt.sub`). Clients of 2026-07-28 are recorded as usual.
 - **A failed server is left out.** The others keep working. See [when a server fails](#when-a-server-fails).
 
 ### Tool names
