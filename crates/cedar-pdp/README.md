@@ -46,8 +46,10 @@ policy id:
   that requires a `Model` attribute the mapping never sets (checked for every action, with and
   without the optional team, organization, roles, and server);
 - a schema action other than `call_tool` applying to `User` and `McpServer` or `McpTool` whose name
-  is not `<server>/<tool>`, or a schema that does not accept the `McpServer` and `McpTool` entities
-  the service builds (they have no attributes);
+  is not `<server>/<tool>`, or whose server is missing from the schema's own list of servers, if it
+  has one (`entity McpServer enum [...]`);
+- a schema that does not accept the `McpServer` and `McpTool` entities the service builds (they have
+  no attributes);
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.

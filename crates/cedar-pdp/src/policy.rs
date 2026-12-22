@@ -2072,6 +2072,35 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_tool_must_be_on_a_server_the_schema_lists() {
+        let load = |schema: &str| {
+            let mut schema_file = schema_file();
+            schema_file.text.push_str(schema);
+            PolicyStore::from_sources(
+                schema_file,
+                vec![file(
+                    "tools.cedar",
+                    r#"permit (principal, action, resource in McpServer::"files");"#,
+                )],
+            )
+        };
+        let list = |servers: &str| {
+            DECLARED.replace(
+                "entity McpServer;",
+                &format!("entity McpServer enum [{servers}];"),
+            )
+        };
+        let error = load(&list(r#""file""#)).expect_err("the server is misspelled");
+        assert!(error.to_string().contains("\"files/read\""), "{error}");
+        // The right list, or none, is accepted, and tools nobody declared are as usable as before.
+        for schema in [list(r#""docs", "files""#), DECLARED.to_owned()] {
+            let store = load(&schema).expect("loads");
+            assert!(ask_server(&store, "eng", ("files", "new"), None).decision);
+            assert!(ask_server(&store, "eng", ("files", "new"), Some(json!({"a": 1}))).decision);
+        }
+    }
+
+    #[test]
     fn an_action_that_already_has_the_name_call_tool_keeps_its_meaning() {
         let mut schema = tool_schema();
         schema.text = schema.text.replace(

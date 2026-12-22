@@ -433,6 +433,7 @@ impl ToolSchema {
         let entity_types = object(&mut namespace["entityTypes"])?;
         let server = entity_types.entry(MCP_SERVER).or_insert_with(|| json!({}));
         // A schema may list the servers there are.
+        let listed_servers = server["enum"].as_array().cloned();
         let example_server = server["enum"][0].as_str().unwrap_or("example-server");
         let example_server = example_server.to_owned();
         let tool = entity_types.entry(MCP_TOOL).or_insert_with(|| json!({}));
@@ -495,6 +496,26 @@ impl ToolSchema {
                 "actions on McpServer or McpTool must be named \"<server>/<tool>\": {}",
                 misnamed.join(", ")
             ));
+        }
+        // Nor could one whose server is not among those the schema lists. Without a list, any
+        // server name may be right.
+        if let Some(servers) = listed_servers {
+            let misplaced: Vec<String> = tools
+                .iter()
+                .filter(|name| {
+                    !name
+                        .split_once(TOOL_SEPARATOR)
+                        .is_some_and(|(server, _)| servers.iter().any(|listed| listed == server))
+                })
+                .map(|name| format!("{name:?}"))
+                .collect();
+            if !misplaced.is_empty() {
+                return Err(format!(
+                    "the schema's list of McpServer names does not have the server of these \
+                     actions: {}",
+                    misplaced.join(", ")
+                ));
+            }
         }
 
         let arguments = DeclaredArguments::from_schema(&schema, tools.iter().map(String::as_str))?;
