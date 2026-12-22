@@ -45,7 +45,7 @@ const API_KEY: &str = "companion-tests-api-key";
 const API_KEY_TEAM: &str = "green";
 
 /// The form agentgateway accepts for a key written as its hash: `sha256:<hex>`.
-fn sha256_reference(key: &str) -> String {
+pub(crate) fn sha256_reference(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let hex: String = Sha256::digest(key.as_bytes())
         .iter()

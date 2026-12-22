@@ -101,14 +101,14 @@ groups:
 2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example):
 
    ```sh
-   curl -s http://127.0.0.1:15020/metrics | grep 'requests_active.*/tools/backend0/.* 1$'
+   curl -s http://127.0.0.1:15020/metrics | grep -E 'requests_active.*tools(-api-key)?/backend0/.* [1-9][0-9]*$'
    ```
 
    ```text
    agentgateway_requests_active{backend="/mcp//gateway/default/default/tools/backend0/0"} 1
    ```
 
-3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
+3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route, and `tools-api-key` has a list of its own. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
 
 Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent). It is then left out like any other failed server, and the first alert names it.
 

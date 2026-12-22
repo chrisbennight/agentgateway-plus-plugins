@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use behaviour_tests::mcp_server::{EXPLANATION, Failure};
 use companion::mcp::MISSING_SERVERS;
 
-use super::generations::{OLDER_VERSIONS, client, connect};
+use super::generations::{OLDER_VERSIONS, client, connect, with_support_key};
 use super::*;
 use crate::mcp_client::{Answer, GATEWAY_MCP_PATH};
 
@@ -66,14 +66,14 @@ async fn read(client: &mut McpClient<'_>) -> Answer {
     client.call_tool("tickets_read", json!({"id": "T-1"})).await
 }
 
-/// A call to the failed docs server says so in an answer to the caller's own request, without the
+/// A call to the failed `server` says so in an answer to the caller's own request, without the
 /// server's own sign-in challenge. (`Answer::result` finds only an answer with the caller's id.)
-fn assert_names_docs(answer: &Answer, version: &str, case: &str) {
+pub(super) fn assert_names(server: &str, answer: &Answer, version: &str, case: &str) {
     assert_eq!(answer.status, StatusCode::OK, "{case} {version}");
     assert_eq!(answer.result()["isError"], true, "{case} {version}");
     let text = answer.content_text();
     assert!(
-        text.starts_with("The MCP server \"docs\" ")
+        text.starts_with(&format!("The MCP server \"{server}\" "))
             && text.ends_with("Other servers are not affected."),
         "{case} {version}: {text}"
     );
@@ -100,11 +100,38 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
     let list = dave.list_tools().await;
     assert_eq!(list.tool_names(), TICKETS_TOOLS, "{case} {version}");
     assert_eq!(missing(&list), json!(["docs"]), "{case} {version}");
+    // The tool that Dave may not use is still known as the tickets server's, although only one
+    // server is left in the list.
+    let calls = slice.tickets.tool_calls().len();
+    let refused = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
+    assert_eq!(refused.content_text(), REFUSED, "{case} {version}");
+    assert_eq!(slice.tickets.tool_calls().len(), calls, "{case} {version}");
     assert_eq!(
         read(&mut dave).await.tool_text(),
         slice.tickets.result_text("read"),
         "{case} {version}"
     );
+}
+
+/// The policy was asked about each tool by its own name and server, although only one server was
+/// left in some lists. Otherwise a rule that forbids `delete` would not match `tickets_delete`.
+async fn assert_tools_named_correctly(slice: &Slice) {
+    let records = slice.audit().await;
+    for tool in ["read", "close", "delete"] {
+        assert!(
+            records.iter().any(|record| record.point == "mcp_list"
+                && record.server.as_deref() == Some("tickets")
+                && record.tool.as_deref() == Some(tool)
+                && record.allowed == (tool != "delete")),
+            "{tool}"
+        );
+    }
+    for tool in records.iter().filter_map(|record| record.tool.as_deref()) {
+        assert!(
+            ["search", "read", "close", "delete"].contains(&tool),
+            "{tool}"
+        );
+    }
 }
 
 /// The value of a metric of the companion service with `labels`, or 0 if it has none yet.
@@ -126,7 +153,7 @@ async fn metric(slice: &Slice, name: &str, labels: &[&str]) -> f64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers() {
-    use Failure::{Refuses, SendsOtherJson, SendsWebPage};
+    use Failure::{BreaksOff, Refuses, SendsOtherJson, SendsWebPage};
     let mut slice = approved_slice().await;
     let cases = [
         ("stopped", None),
@@ -137,6 +164,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         ("500", Some(Refuses(StatusCode::INTERNAL_SERVER_ERROR))),
         ("web page", Some(SendsWebPage)),
         ("other JSON", Some(SendsOtherJson)),
+        ("broken off", Some(BreaksOff { stream: false })),
         ("exchange refused", None),
         ("exchange failing", None),
     ];
@@ -158,7 +186,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
             assert_tickets_usable(&slice, &token, version, case).await;
             let mut dave = client(&slice, Some(&token), version);
             let failed = search(&mut dave).await;
-            assert_names_docs(&failed, version, case);
+            assert_names("docs", &failed, version, case);
             assert_eq!(
                 failed.content_text().contains("refused the credential"),
                 ["401", "403"].contains(&case),
@@ -183,6 +211,7 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
             );
         }
     }
+    assert_tools_named_correctly(&slice).await;
 }
 
 /// A server that never answers delays a list by less time than clients wait, even when the
@@ -344,7 +373,7 @@ async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
         assert_eq!(newer.status, status);
         assert_eq!(newer.error()["message"], EXPLANATION);
         let older = search(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
-        assert_names_docs(&older, OLDER_VERSIONS[0], "explains");
+        assert_names("docs", &older, OLDER_VERSIONS[0], "explains");
         assert!(older.content_text().contains(status.as_str()));
     }
 }
@@ -482,4 +511,165 @@ async fn a_tool_may_take_longer_than_a_list() {
         .fail(Some(Failure::Slow(Duration::from_secs(12))));
     let answer = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
     assert_eq!(answer.tool_text(), slice.tickets.result_text("read"));
+}
+
+/// A server that worked for hours can fail in the middle of an answer. When its connection
+/// closes, a list leaves the server out, and only the call it was answering fails. When it goes
+/// silent in one call, lists still have its tools. Calls already running, on that server or
+/// another, finish either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    for version in VERSIONS {
+        let new_client = || client(&slice, Some(&token), version);
+        let mut on_docs = new_client();
+        let on_docs = on_docs
+            .call_tool_with_progress("docs_search", json!({"query": "x"}))
+            .await;
+        let mut on_tickets = new_client();
+        let on_tickets = on_tickets
+            .call_tool_with_progress("tickets_read", json!({"id": "T-1"}))
+            .await;
+
+        slice.docs.fail(Some(Failure::BreaksOff { stream: true }));
+        let started = Instant::now();
+        assert_tickets_usable(&slice, &token, version, "broken off").await;
+        // The answer has begun, so its status is sent and the gateway cannot name the server.
+        let failed = search(&mut new_client()).await;
+        assert_eq!(failed.error()["message"], "upstream stream failed");
+        assert!(started.elapsed() < Duration::from_secs(5), "{version}");
+
+        slice.docs.fail(Some(Failure::GoesSilentInCalls));
+        let mut waiting = new_client();
+        let silent = tokio::time::timeout(Duration::from_secs(4), search(&mut waiting));
+        let others = async {
+            let list = new_client().list_tools().await;
+            assert_eq!(list.tool_names(), ALL_TOOLS, "{version}");
+            assert_eq!(missing(&list), Value::Null, "{version}");
+            let answer = read(&mut new_client()).await;
+            assert_eq!(answer.tool_text(), slice.tickets.result_text("read"));
+            Instant::now()
+        };
+        let started = Instant::now();
+        let (silent, others_done) = tokio::join!(silent, others);
+        assert!(silent.is_err(), "the silent call is still waiting");
+        assert!(others_done - started < Duration::from_secs(4), "{version}");
+
+        slice.docs.finish_call();
+        slice.tickets.finish_call();
+        for (answer, server, tool) in [
+            (on_docs, &slice.docs, "search"),
+            (on_tickets, &slice.tickets, "read"),
+        ] {
+            let text = answer.text().await.expect("readable");
+            assert!(
+                text.contains(&server.result_text(tool)),
+                "{version}: {text}"
+            );
+        }
+
+        slice.docs.fail(None);
+        assert_eq!(new_client().list_tools().await.tool_names(), ALL_TOOLS);
+        assert_eq!(
+            search(&mut new_client()).await.tool_text(),
+            slice.docs.result_text("search")
+        );
+    }
+    assert_tools_named_correctly(&slice).await;
+}
+
+/// Callers with an API key get the same errors and time limits as callers with a token. A wrong
+/// key still gets the gateway's own refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_with_a_key_are_told_about_a_failed_server_too() {
+    let key = random_hex();
+    let slice = Slice::configured(Transport::Dual, with_support_key(&key)).await;
+    let with_key = |key: &str, version: &'static str| {
+        let mut bot = client(&slice, None, version);
+        bot.api_key = Some(key.to_owned());
+        bot
+    };
+    slice
+        .list_and_approve(&mut with_key(&key, STATELESS_VERSION))
+        .await;
+    let read = async |mut bot: McpClient<'_>| bot.call_tool("read", json!({"id": "T-1"})).await;
+    slice
+        .tickets
+        .fail(Some(Failure::Refuses(StatusCode::UNAUTHORIZED)));
+    for version in VERSIONS {
+        let list = with_key(&key, version).list_tools().await;
+        assert_eq!(list.status, StatusCode::BAD_GATEWAY, "{version}");
+        assert!(list.header("www-authenticate").is_none(), "{version}");
+        assert_names(
+            "tickets",
+            &read(with_key(&key, version)).await,
+            version,
+            "key",
+        );
+        let wrong = random_hex();
+        for refused in [
+            with_key(&wrong, version).list_tools().await,
+            read(with_key(&wrong, version)).await,
+        ] {
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{version}");
+            assert!(!refused.body.contains("MCP server"), "{}", refused.body);
+        }
+    }
+    slice
+        .tickets
+        .fail(Some(Failure::Slow(Duration::from_secs(12))));
+    let slow = read(with_key(&key, STATELESS_VERSION)).await;
+    assert_eq!(slow.tool_text(), slice.tickets.result_text("read"));
+}
+
+/// The example's four routes, and the four the README adds for a second path, each have the same
+/// rules, checks and limits as the others of their kind.
+#[test]
+fn the_routes_stay_in_step() {
+    let example = include_str!("../../../../../examples/agentgateway/mcp.yaml");
+    let text = format!("{example}{}", super::generations::routes_from_readme());
+    let config = yaml_rust2::YamlLoader::load_from_str(&text).expect("YAML");
+    let routes = config[0]["routes"].as_vec().expect("routes");
+    let named = |name: &str| {
+        routes
+            .iter()
+            .find(|route| route["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("no route {name}"))
+    };
+    assert_eq!(routes.len(), 8);
+    let (first_list, first_call) = (named("tools"), named("tool-calls"));
+    for (list, call, sign_in) in [
+        ("tools", "tool-calls", "mcpAuthentication"),
+        ("tools-api-key", "tool-calls-api-key", "apiKey"),
+        ("current-tools", "current-tool-calls", "mcpAuthentication"),
+        (
+            "current-tools-api-key",
+            "current-tool-calls-api-key",
+            "apiKey",
+        ),
+    ] {
+        let (list, call) = (named(list), named(call));
+        assert!(!list["policies"][sign_in].is_badvalue());
+        assert_eq!(list["policies"][sign_in], call["policies"][sign_in]);
+        assert_eq!(list["backends"][0]["mcp"], call["backends"][0]["mcp"]);
+        for (route, first) in [(list, first_list), (call, first_call)] {
+            for rule in ["authorization", "directResponse", "mcpGuardrails"] {
+                assert_eq!(route["policies"][rule], first_list["policies"][rule]);
+            }
+            for rule in ["transformations", "timeout"] {
+                assert_eq!(route["policies"][rule], first["policies"][rule]);
+            }
+            assert_eq!(
+                route["backends"][0]["policies"],
+                first["backends"][0]["policies"]
+            );
+            if sign_in == "apiKey" {
+                assert_eq!(
+                    route["policies"]["requestHeaderModifier"]["remove"][0].as_str(),
+                    Some("authorization")
+                );
+            }
+        }
+    }
 }

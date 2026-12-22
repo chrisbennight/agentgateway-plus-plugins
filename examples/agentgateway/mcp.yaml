@@ -14,14 +14,22 @@ gateways:
       request:
         set:
           x-agw-plus-mcp-method: "coalesce(json(request.body).method, '')"
-# Tool calls have a route of their own, `tool-calls`. The two routes serve the same servers with
-# the same sign-in and checks, which the second takes from the first by reference, so change them
-# in the first.
+# There are four routes on one address: `tools` for callers with a token, `tools-api-key` for callers
+# with an API key, and for each of them a second route that takes only the tool calls. The second
+# takes its sign-in, checks and servers from the first by reference, so change them in the first.
 routes:
+# People and programs that sign in with the identity provider and send an access token.
 - name: tools
   matches:
   - path: {exact: /mcp}
   - path: {exact: /.well-known/oauth-protected-resource/mcp}
+  # Sign-in through this gateway, for providers set with `provider` or `clientId` below. Like the
+  # address above, these four answer without a token, as sign-in must. The last one passes a
+  # registration to the issuer; remove it here if clients should not register themselves.
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp}, method: GET}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/authorize}, method: GET}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/token}, method: POST}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/client-registration}, method: POST}
   policies:
     mcpAuthentication: &sign-in
       mode: strict
@@ -30,6 +38,12 @@ routes:
       resourceMetadata:
         resource: &resource https://mcp.example.test/mcp
         mcp_protocol_version: "2026-07-28"
+        # What clients ask for when they sign in. Without a list, some ask for every scope the
+        # provider advertises, and the provider may refuse. Add any scope your tokens need.
+        scopes_supported: [openid]
+      # The audiences a token may name; it needs one of them. If your provider puts another
+      # identifier in its tokens, such as a client ID, add it here and to `mcp_audiences` of the
+      # issuer in companion.toml.
       audiences: [*resource]
     # Every request here has passed sign-in, and `matches` decides which paths get here, such as
     # one below /mcp for a second route. agentgateway answers GET and DELETE on an MCP path with
@@ -104,7 +118,7 @@ routes:
     # These two apply when a list or a handshake fails as a whole. An expression that reads
     # `response.body` makes agentgateway hold every answer on the route until it is complete, so
     # this must stay off the route for tool calls, which would lose their progress messages.
-    transformations:
+    transformations: &list-answers
       response:
         metadata:
           # Every server failed, and one refused the credential the gateway uses for it. Clients
@@ -138,15 +152,16 @@ routes:
         methods: {initialize: request, server/discover: request, tools/list: full, tools/call: request}
         metadata:
           claims: jwt
+          apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
           http: {requestTimeout: 300ms}
     # How long a server that has started its answer may be silent. After that the whole list
     # fails, with the other servers' tools. Lower fails sooner, but also fails a list that a
     # healthy server is slow to put together. Clients give up after 30 s.
-    timeout: {responseIdleTimeout: 20s}
+    timeout: &list-silence {responseIdleTimeout: 20s}
   backends:
-  - policies:
+  - policies: &list-limit
       # How long each server has to begin its answer to a request before it is left out. A list
       # takes older clients up to three times this long when a server hangs, and clients give up
       # after 30 s, so above 9 s one hung server costs them every tool. Lower gives them the
@@ -168,7 +183,8 @@ routes:
               policies: {backendTLS: {}}
               subjectToken: {source: {expression: jwt.rawToken.unredacted()}}
               audiences: [docs-audience]
-      - name: tickets
+      - &tickets
+        name: tickets
         mcp: {host: https://tickets.example.test/mcp}
         policies:
           backendTLS: {root: /etc/agentgateway/tickets.crt}
@@ -190,7 +206,7 @@ routes:
     # Unchanged are successful answers, sign-in failures (a caller whose token has expired must
     # sign in again), a refusal by `directResponse`, and an error in which a 2026-07-28 server
     # says what is wrong with the call. Do not read `response.body` here (see the `tools` route).
-    transformations:
+    transformations: &failed-server
       request:
         metadata:
           # Only requests that passed sign-in get this far.
@@ -224,7 +240,58 @@ routes:
             }.merge(coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
               ? {'resultType': 'complete'} : {})})
   backends:
-  - policies:
+  - policies: &call-limit
       # How long a tool may take to begin its answer. Without this, agentgateway stops at 10 s.
       http: {requestTimeout: 600s}
     mcp: *servers
+# Callers that send an API key in `x-api-key`. No key works until you add one to `keys` here and set
+# `mcp_api_keys = true` under [sign_in] in companion.toml.
+- name: tools-api-key
+  matches:
+  - path: {exact: /mcp}
+    headers: [{name: x-api-key, value: {regex: ".*"}}]
+  policies:
+    apiKey: &keys
+      mode: strict
+      location: {header: {name: x-api-key}}
+      # One entry for each key. Policies can permit the team, or this key alone as
+      # `key:<team>#<name>`. The README shows how to make the hash.
+      #   - keyHash: sha256:<digest of the key>
+      #     metadata: {team: support, name: ticket-bot}
+      keys: []
+    # A token sent beside a key is not used, and must not reach a server.
+    requestHeaderModifier: &no-token {remove: [authorization]}
+    authorization: *transport
+    directResponse: *gateway-answers
+    transformations: *list-answers
+    mcpGuardrails: *checks
+    timeout: *list-silence
+  backends:
+  - policies: *list-limit
+    mcp: &key-servers
+      statefulMode: stateless
+      failureMode: failOpen
+      # The servers that keys can use: mark an entry above with `&name` and list it here as
+      # `*name`. Any server with a stored credential, or none, can be here. Only servers with token
+      # exchange, such as docs, cannot: that needs a user's token.
+      # With one server in the list, its tools have no prefix: `read`, not `tickets_read`.
+      targets:
+      - *tickets
+- name: tool-calls-api-key
+  matches:
+  # A tool call with a key fits the two routes above as well. This one matches both headers, so it
+  # takes the call.
+  - path: {exact: /mcp}
+    headers:
+    - {name: x-api-key, value: {regex: ".*"}}
+    - {name: x-agw-plus-mcp-method, value: {exact: tools/call}}
+  policies:
+    apiKey: *keys
+    requestHeaderModifier: *no-token
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+    transformations: *failed-server
+  backends:
+  - policies: *call-limit
+    mcp: *key-servers

@@ -52,6 +52,9 @@ pub enum Transport {
     Legacy,
     /// Stateless for a request that names [`STATELESS_VERSION`], legacy for any other.
     Dual,
+    /// Like `Legacy`, but speaks only this version: `initialize` answers with it, and requests
+    /// that name another version are refused.
+    LegacyOnly(&'static str),
 }
 
 /// How a server fails while it still accepts connections.
@@ -61,6 +64,11 @@ pub enum Failure {
     Hangs,
     /// Starts an event stream and sends nothing on it.
     GoesSilent,
+    /// Starts an event stream for every call and sends nothing on it. Everything else works.
+    GoesSilentInCalls,
+    /// Sends the headers and part of the answer to a list or call, then closes the connection, as
+    /// a server that is killed does. The answer is an event stream or one JSON message.
+    BreaksOff { stream: bool },
     /// Answers every request with this status and, for a 401, a sign-in challenge of its own.
     Refuses(StatusCode),
     /// Refuses every call with this status and a JSON-RPC error that says what is wrong, as a
@@ -247,6 +255,41 @@ fn result_text(server: &str, tool: &str) -> String {
     format!("{tool} ran on {server}")
 }
 
+/// The method of a JSON-RPC message, or nothing.
+fn method_of(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|message| message["method"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// An event stream on which nothing is sent.
+fn silence() -> Response {
+    let silence = Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
+    ([("content-type", "text/event-stream")], silence).into_response()
+}
+
+/// An answer whose connection closes after its first part.
+fn broken_off(event_stream: bool) -> Response {
+    let (content_type, part) = if event_stream {
+        (
+            "text/event-stream",
+            "event: message\ndata: {\"jsonrpc\": \"2.0\", ",
+        )
+    } else {
+        ("application/json", "{\"jsonrpc\": \"2.0\", ")
+    };
+    let parts = stream::once(async move { Ok(Bytes::from_static(part.as_bytes())) }).chain(
+        stream::once(async {
+            // Gives the first part time to leave before the connection closes.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(std::io::Error::other("the server was killed"))
+        }),
+    );
+    let body = Body::from_stream(parts);
+    ([("content-type", content_type)], body).into_response()
+}
+
 async fn serve(
     State(state): State<ServerState>,
     method: Method,
@@ -265,10 +308,16 @@ async fn serve(
         None => {}
         Some(Failure::Slow(wait)) => tokio::time::sleep(wait).await,
         Some(Failure::Hangs) => std::future::pending().await,
-        Some(Failure::GoesSilent) => {
-            let silence =
-                Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
-            return ([("content-type", "text/event-stream")], silence).into_response();
+        Some(Failure::GoesSilent) => return silence(),
+        Some(Failure::GoesSilentInCalls) => {
+            if method_of(&body) == "tools/call" {
+                return silence();
+            }
+        }
+        Some(Failure::BreaksOff { stream }) => {
+            if ["tools/list", "tools/call"].contains(&method_of(&body).as_str()) {
+                return broken_off(stream);
+            }
         }
         Some(Failure::Refuses(status)) => {
             let mut response = status.into_response();
@@ -319,6 +368,15 @@ async fn serve(
     let transport = match state.transport {
         Transport::Dual if names_stateless => Transport::Stateless,
         Transport::Dual => Transport::Legacy,
+        Transport::LegacyOnly(only) => {
+            let names_other = headers
+                .get("mcp-protocol-version")
+                .is_some_and(|version| version != only);
+            if names_other && !["initialize", "server/discover"].contains(&rpc_method) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            Transport::Legacy
+        }
         other => other,
     };
     match transport {
@@ -359,7 +417,7 @@ async fn serve(
                 return rpc_error(id, -32600, "initialize first");
             }
         }
-        Transport::Legacy => {}
+        Transport::Legacy | Transport::LegacyOnly(_) => {}
     }
     if id.is_null() {
         // Notifications get no answer.
@@ -367,7 +425,10 @@ async fn serve(
     }
     match rpc_method {
         "initialize" => {
-            let version = message["params"]["protocolVersion"].clone();
+            let version = match state.transport {
+                Transport::LegacyOnly(only) => json!(only),
+                _ => message["params"]["protocolVersion"].clone(),
+            };
             let result = json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},

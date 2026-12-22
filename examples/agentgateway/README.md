@@ -121,7 +121,8 @@ printf '%s' "$key" | sha256sum    # on macOS: shasum -a 256
 
 Write the digest as `keyHash: sha256:<digest>` with the key's `team` (and a `name`) in its
 metadata. Give the key itself to its owner through a secret store; it is never written in the
-configuration.
+configuration. The same entry works for models in [config.yaml](config.yaml) and for tools in
+[mcp.yaml](mcp.yaml); add it where the key should work.
 
 ## Running it
 
@@ -148,23 +149,26 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 ## MCP listener
 
-Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Its tool checks go to one address (`companion:9000`), not through a [check relay](#the-check-relay), so while a companion instance restarts, MCP requests that reach it are refused. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` without rewriting either path. Keep the admin interface private.
+Use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. The default Compose stack serves models only. Keep both gateways on the private network with the same companion service. Its tool checks go to one address (`companion:9000`), not through a [check relay](#the-check-relay), so while a companion instance restarts, MCP requests that reach it are refused. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp` and everything under `/.well-known/oauth-authorization-server/mcp` without rewriting the path, and pass the original `Host` and `X-Forwarded-Proto`, which sign-in through the gateway uses to build its addresses. Keep the admin interface private.
 
-Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients rely on its 401 challenge to find the sign-in metadata, and `optional` mode would skip it. Run the companion with a copy of [companion.toml](../companion/companion.toml) in which the three lines from `# mcp_resource` through `# issuer` under `[sign_in]` are uncommented. This enables the MCP URL and its example issuer without changing the model or admin audiences. List each model audience other than the model resource under the matching issuer in `sign_in.issuers`, and set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`.
+Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients rely on its 401 challenge to find the sign-in metadata, and `optional` mode would skip it. Run the companion with a copy of [companion.toml](../companion/companion.toml) in which the three lines from `# mcp_resource` through `# issuer` under `[sign_in]` are uncommented. This enables the MCP URL and its example issuer without changing the model or admin audiences. List each model audience other than the model resource under the matching issuer in `sign_in.issuers`, and set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`. [Credentials for MCP](#credentials-for-mcp) covers providers that cannot put the MCP URL in their tokens, sign-in through the gateway, and API keys.
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
+Upgrade the companion before you use this file: version 1.0.0 refuses `initialize`, so clients of older versions could not connect.
+
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, exact paths at or below `/mcp`, the [transport rule](mcp-transport.cel), and the companion as the only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the default tool prefixes, the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only remote processor. Cedar decides which tools callers can see and use. Review new and changed definitions in the admin interface before using them.
 
-All MCP routes keep these settings, which the companion's checks depend on. The other routes take them from the `tools` route by reference, so change them there:
+All MCP routes keep these settings, which the companion's checks depend on. `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
-- No `mcpAuthorization`. The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
-- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt` and the `tokenType` expression, sends `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
-- `mcpAuthentication.audiences` holds only the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`; it sets no `provider` or `clientId`, and `resourceMetadata.authorizationServers` names only the issuer.
-- The backend uses `statefulMode: stateless`. Its `failureMode: failOpen` keeps the other servers available when one fails, and is separate from the processor's `failureMode`, which must refuse. Each target has exactly one `backendAuth`: a token exchange or a stored key read from a file.
-- No expression on the `tool-calls` route reads `response.body`. agentgateway would hold each answer until the tool finished, and callers would lose its progress messages.
+- No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
+- The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
+- The guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, sends `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`, and sets a `requestTimeout`.
+- `mcpAuthentication.audiences` holds the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`, and any other audience you list in `mcp_audiences` for the issuer. If you set `resourceMetadata.authorizationServers`, name only the issuer.
+- The backend uses `statefulMode: stateless`. Its `failureMode: failOpen` keeps the other servers available when one fails, and is separate from the processor's `failureMode`, which must refuse. Each target has at most one `backendAuth`: a token exchange or a stored key read from a file. Leave it out for a server that needs no credential. That server gets neither the caller's token nor their API key.
+- No expression on `tool-calls` or `tool-calls-api-key` reads `response.body`. agentgateway would hold each answer until the tool finished, and callers would lose its progress messages.
 
 Omit `config.session.key` or set it to `disabled` on the dedicated listener.
 
@@ -175,11 +179,13 @@ Point clients at the one address, `/mcp`. A client chooses the protocol version 
 | Your MCP servers | Client that uses 2026-07-28 and can fall back | Client that uses 2025-11-25, 2025-06-18 or 2025-03-26 |
 | --- | --- | --- |
 | All support 2026-07-28 and an older version | Works, on 2026-07-28 | Works |
-| All support only older versions | Works, after falling back to 2025-11-25 | Works |
-| Some support both, some only older versions | Works, after falling back to 2025-11-25 | Works |
+| All support only older versions | Works, after falling back to an older version | Works |
+| Some support both, some only older versions | Works, after falling back to an older version | Works |
 | All support only 2026-07-28 | Works, on 2026-07-28 | Does not work: they have no version in common |
 | Some support both, some only 2026-07-28 | Works, on 2026-07-28 | Sees only the servers with older versions |
 | Some support only 2026-07-28, some only older versions | Sees only the servers with older versions | Sees only the servers with older versions |
+
+Among the older versions, the client uses the oldest that any of the servers answers with. A server that knows only 2025-06-18, for example, sets that version for the whole address.
 
 A server that treats an empty `_meta` object as a sign of 2026-07-28, as the protocol's own reference server does, refuses older clients, because agentgateway adds one to every request. Servers built with the official Python and TypeScript libraries do not.
 
@@ -205,9 +211,13 @@ The other servers keep working, and the failed one is back on the first request 
 | --- | --- | --- |
 | Is stopped, refuses the gateway's credential, or answers with an error, a web page or anything that is not MCP | Lists the other servers' tools at once | Fails at once with an error that names the server |
 | Cannot be given a token by the identity provider | The same | The same |
+| Closes the connection partway through an answer | The same | Fails at once. If the server had begun an event stream, the error is "upstream stream failed", without the server's name |
 | Accepts requests and never answers | Lists the other servers' tools. Connecting and listing take about 16 seconds, or 32 for clients of older versions | Waits until the client gives up, or 10 minutes |
-| Starts an answer and then sends nothing | **Fails for everyone who uses that address,** after 20 seconds | Waits until the client gives up, or 10 minutes |
+| Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds | Waits until the client gives up, or 10 minutes |
 
+- **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
+- **Only the answer in progress is lost.** When a server fails partway through one call, or goes silent in it, tool lists and all other calls go on.
+- **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
 - **A shorter list looks like a complete one.** Clients do not show that tools are missing. The list names the missing servers that its caller may use in `_meta`, under `io.github.chrisbennight.agentgateway-plus/missingServers`, for clients and scripts that look for it.
 - **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400, 404 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead.
 - **When no server answers, connecting fails** with an error, not with a request to sign in.
@@ -215,13 +225,13 @@ The other servers keep working, and the failed one is back on the first request 
 - **A caller who may not use a failed server** is not told about it. The exception is a client of an older version that calls a tool there by name: it learns that a server with the name it sent is failing, because agentgateway greets the server before the check.
 - **Nothing gets past the checks.** While the companion, the policy service or the database with the audit log cannot answer, every list and call is refused, whatever the servers do. The setting that leaves out a server is the backend's `failureMode`. The one that refuses is the processor's.
 
-Three limits in `mcp.yaml` decide the waiting times. Each has a comment on what a higher or lower value costs:
+Three limits in `mcp.yaml` decide the waiting times. The routes for API keys take them by reference, so there is one place to change each. Each has a comment on what a higher or lower value costs:
 
-- `requestTimeout: 8s` on the `tools` route is how long each server has to begin its answer. When a server never answers, connecting takes that long, and a list takes the same again, or three times as long for clients of older versions. Common clients give up after 30 seconds. Some have shorter limits of their own: `claude mcp list` allows 5 seconds for tools, so it reports a failed fetch while a server hangs, although a session gets the tools. Set 4 seconds if all your servers answer quickly.
-- `responseIdleTimeout: 20s` on the `tools` route is how long a server that began its answer may be silent.
-- `requestTimeout: 600s` on the `tool-calls` route is how long a tool may run before it begins its answer. The gateway cannot tell a tool that is still working from one that hangs.
+- `requestTimeout: 8s` on `tools` is how long each server has to begin its answer. When a server never answers, connecting takes that long, and a list takes the same again, or three times as long for clients of older versions. Common clients give up after 30 seconds. Some have shorter limits of their own: `claude mcp list` allows 5 seconds for tools, so it reports a failed fetch while a server hangs, although a session gets the tools. Set 4 seconds if all your servers answer quickly.
+- `responseIdleTimeout: 20s` on `tools` is how long a server that began its answer may be silent.
+- `requestTimeout: 600s` on `tool-calls` is how long a tool may run before it begins its answer. The gateway cannot tell a tool that is still working from one that hangs.
 
-A `requestTimeout` under one target's `policies.http` replaces the first and the third for that server, because both routes use the same targets.
+A `requestTimeout` under one target's `policies.http` replaces the first and the third for that server, because the routes share their targets.
 
 ### A server that goes silent
 
@@ -275,9 +285,12 @@ When you also run servers that support only older versions, add this at the end 
     mcpAuthentication: *sign-in
     authorization: *transport
     directResponse: *gateway-answers
+    transformations: *list-answers
     mcpGuardrails: *checks
+    timeout: *list-silence
   backends:
-  - mcp:
+  - policies: *list-limit
+    mcp: &current-servers
       statefulMode: stateless
       failureMode: failOpen
       targets:
@@ -286,11 +299,98 @@ When you also run servers that support only older versions, add this at the end 
         policies:
           backendTLS: {root: /etc/agentgateway/notes.crt}
           backendAuth: {key: {file: /etc/agentgateway/notes.key}}
+- name: current-tool-calls
+  matches:
+  - path: {exact: /mcp/current}
+    headers: [{name: x-agw-plus-mcp-method, value: {exact: tools/call}}]
+  policies:
+    mcpAuthentication: *sign-in
+    authorization: *transport
+    directResponse: *gateway-answers
+    transformations: *failed-server
+    mcpGuardrails: *checks
+  backends:
+  - policies: *call-limit
+    mcp: *current-servers
 ```
 
-As with any new server, declare its tools in the [Cedar schema and policies](../cedar/README.md) and approve them. The companion's configuration does not change. The route uses the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
+API keys do not work on this path until you add routes for them too:
+
+```yaml
+- name: current-tools-api-key
+  matches:
+  - path: {exact: /mcp/current}
+    headers: [{name: x-api-key, value: {regex: ".*"}}]
+  policies:
+    apiKey: *keys
+    requestHeaderModifier: *no-token
+    authorization: *transport
+    directResponse: *gateway-answers
+    transformations: *list-answers
+    mcpGuardrails: *checks
+    timeout: *list-silence
+  backends:
+  - policies: *list-limit
+    mcp: *current-servers
+- name: current-tool-calls-api-key
+  matches:
+  - path: {exact: /mcp/current}
+    headers:
+    - {name: x-api-key, value: {regex: ".*"}}
+    - {name: x-agw-plus-mcp-method, value: {exact: tools/call}}
+  policies:
+    apiKey: *keys
+    requestHeaderModifier: *no-token
+    authorization: *transport
+    directResponse: *gateway-answers
+    transformations: *failed-server
+    mcpGuardrails: *checks
+  backends:
+  - policies: *call-limit
+    mcp: *current-servers
+```
+
+They offer keys the same servers. If one of them uses token exchange, give these two routes a list without it.
+
+As with any new server, declare its tools in the [Cedar schema and policies](../cedar/README.md) and approve them. The companion's configuration does not change. These routes use the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. With one server on a route, tool names have no prefix. Clients that use only older versions cannot use this address.
 
 `companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, approvals, Cedar decisions, each way a server can fail in the table above, a stopped companion, policy service, database and audit log, and the admin history.
+
+### Credentials for MCP
+
+People and programs can use what they already have: an access token from your identity provider, or an API key.
+
+**Tokens for the MCP URL (recommended).** The provider puts the public MCP URL in the token's audience. A token with only that audience works only for these tools. The example is set up this way.
+
+**Tokens for a client ID or another audience.** Some providers cannot do that and name a client ID instead. List that value twice, in `audiences` of `mcpAuthentication` here and in `mcp_audiences` of the issuer in `companion.toml`. The same value can also be in the issuer's `audiences` for models, so one client works for both. A token with several audiences works for MCP if any one of them is the MCP URL or listed for MCP, whatever else it names, so naming the MCP URL does not limit a token that also names other APIs. A token that names only the model or admin API is refused for MCP unless you list that audience there. Listing an audience for MCP never opens the admin interface.
+
+- Register a client used only for this gateway. A client ID says which application asked for the token, not what the token is for. If you list the ID of a client that other applications share, a token given to any of them also works here.
+- If the provider's ID tokens have the same audience and type as its access tokens, set `mcp_required_claims` to a claim that only the access tokens have, such as `{ scope = "tools" }`. This is recommended for those providers and off by default. Without it, an ID token is accepted where an access token is expected.
+
+**Sign-in through the gateway.** A client that starts with only the MCP address gets a 401 answer, reads the resource metadata, and signs in with the provider. With a provider that supports [what MCP clients expect](../../docs/design.md#sign-in-and-discovery), such as Keycloak, leave out `provider` and `clientId`. Clients then sign in with the provider directly. Give each client the ID of a client you registered with the provider, or let clients register themselves if the provider allows it.
+
+Clients ask for the scopes in `resourceMetadata.scopes_supported`. Many also ask for `offline_access` when the provider advertises it, so that people do not have to sign in again often. Allow the scopes you list, and `offline_access`, for the registered client and its users, or the provider refuses the sign-in.
+
+For a provider that lacks what clients expect, set one or both of these under `mcpAuthentication`, and the gateway itself becomes the address where clients start sign-in:
+
+- `provider` for a provider that agentgateway adapts to: `auth0`, `authentik`, `descope`, `entra`, `keycloak` or `okta`, written as `provider: {entra: {}}`. With Auth0 and Okta, agentgateway asks for the first entry of `audiences`, so put the audience your provider knows first.
+- `clientId` for a client you registered with the provider. The gateway gives this ID to every MCP client that asks to register, so the provider needs no registration for each one. Register the redirect addresses of your MCP clients with it.
+
+Do not set either for a provider that names itself in its sign-in answers with the `iss` parameter, as Keycloak does. The gateway gives clients its own address as the issuer, and a client that checks the parameter, such as the official Python library, stops with an "iss mismatch" error when the provider's answer names another. The provider's metadata shows this as `authorization_response_iss_parameter_supported: true`.
+
+The route's matches open four addresses for this, each with one method, that answer without a token: the provider's sign-in metadata, `/authorize` and `/token` (used for Entra ID), and `/client-registration`. Without `clientId`, the last one passes each registration to the issuer's own registration address, `<issuer>/clients-registrations/openid-connect` unless `provider` names another, so the issuer's policy decides who may register. An issuer that trusts registrations by network address sees the gateway's address, not the client's. If you do not want that, remove the match that ends in `/client-registration`.
+
+**API keys.** For programs and clients that cannot sign in. A key lasts until you remove it, unlike an access token, so prefer sign-in for people. Keys are off for MCP until you turn them on in two places:
+
+1. Make a key as in [Making an API key entry](#making-an-api-key-entry) and add its entry to `keys` in [mcp.yaml](mcp.yaml), on the route `tools-api-key`.
+2. Set `mcp_api_keys = true` under `[sign_in]` in `companion.toml`.
+
+The client sends `x-api-key: <key>` to the same MCP address. A key listed only for models does not work for MCP.
+
+- **Permissions.** The key belongs to the `team` in its metadata, and policies for that team apply. A key that also has a `name` is a caller of its own, `key:<team>#<name>`, which a policy can permit by itself, an admin can block, and the audit log records. [mcp.cedar](../cedar/policies/mcp.cedar) shows both. In that ID, a `#` in the team is written `%23` and a `%` is written `%25`. A key without a name is recorded and permitted as its team, `apikey:<team>`, so give each key a name if you want to see in the audit log which one made a call.
+- **Servers.** The route `tools-api-key` has its own list of servers. Any server with a stored credential, or one that needs none, can be on it. Only servers with token exchange cannot, because a key has no user's token to exchange. The example has one of each kind, so its list for keys holds only `tickets`. Mark a server's entry on the first route with `&name` and add `*name` to the list to offer it to keys too.
+- **Tool names.** With one server on a route, agentgateway leaves out the server's prefix. In the example, a key therefore sees `read` where a person sees `tickets_read`. With two or more servers on both routes, the names are the same. Policies are not affected: they always name the server and the tool.
+- **A key and a token together.** The key is used and recorded as the caller. The token is not checked and is removed before the request reaches a server.
 
 ## Rules for editing this file
 

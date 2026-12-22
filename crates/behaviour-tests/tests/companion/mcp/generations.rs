@@ -4,8 +4,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use behaviour_tests::mcp_server::Failure;
+
+use super::failures::assert_names;
 use super::*;
-use crate::mcp_client::{Answer, GATEWAY_MCP_PATH, METADATA_PATH};
+use crate::mcp_client::Answer;
 
 /// The versions that start with `initialize`, newest first.
 pub(super) const OLDER_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -231,13 +234,31 @@ async fn an_older_client_cannot_connect_when_no_server_speaks_its_version() {
     assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
 }
 
-/// The route the example's README adds for servers that speak only the newest version.
-fn route_from_readme() -> &'static str {
-    include_str!("../../../../../examples/agentgateway/README.md")
-        .split_once("- name: current-tools\n")
-        .and_then(|(_, rest)| rest.split_once("```"))
-        .map(|(route, _)| route)
-        .expect("the README's route")
+/// The routes the example's README adds for servers that speak only the newest version, for
+/// callers with a token and for callers with an API key.
+pub(super) fn routes_from_readme() -> String {
+    ["- name: current-tools\n", "- name: current-tools-api-key\n"]
+        .map(|name| {
+            let route = include_str!("../../../../../examples/agentgateway/README.md")
+                .split_once(name)
+                .and_then(|(_, rest)| rest.split_once("```"))
+                .map(|(route, _)| route)
+                .expect("the README's route");
+            format!("{name}{route}")
+        })
+        .concat()
+}
+
+/// A setup in which `key` is an API key of the support team.
+pub(super) fn with_support_key(key: &str) -> Setup {
+    Setup {
+        sign_in: "mcp_api_keys = true",
+        gateway: vec![(
+            NO_KEYS,
+            keys(&[(key, json!({"team": "support", "name": "ticket-bot"}))]),
+        )],
+        ..Setup::default()
+    }
 }
 
 /// The README's second path serves a server that the main address cannot, with the same sign-in
@@ -246,19 +267,24 @@ fn route_from_readme() -> &'static str {
 async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     // The tickets server stands in for the README's `notes`: it moves to the second path with its
     // name, address and credentials, and the main address keeps only the docs server.
-    let slice = Slice::start_with(Transport::Legacy, Transport::Stateless, |config| {
-        let (before, rest) = config.split_once("      - name: tickets").expect("tickets");
-        let (target, calls) = rest.split_once("- name: tool-calls").expect("calls");
+    let key = random_hex();
+    let transports = (Transport::Legacy, Transport::Stateless);
+    let slice = Slice::start_set_up(transports, with_support_key(&key), |config| {
+        let (before, rest) = config.split_once("      - &tickets\n").expect("tickets");
+        let (target, calls) = rest.split_once("- name: tool-calls\n").expect("calls");
         let address = target
             .split_once("mcp: {host: ")
             .and_then(|(_, rest)| rest.split_once('}'))
             .map(|(address, _)| address)
             .expect("the tickets server's address");
-        let route = route_from_readme()
+        // The route for keys on the main address names the server by reference.
+        let own = format!("      - {}", target.trim_start());
+        let calls = calls.replace("      - *tickets\n", &own);
+        let route = routes_from_readme()
             .replace("https://notes.example.test/mcp", address)
             .replace("- name: notes", "- name: tickets")
             .replace("/notes.", "/tickets.");
-        format!("{before}- name: tool-calls{calls}- name: current-tools\n{route}")
+        format!("{before}- name: tool-calls\n{calls}{route}")
     })
     .await;
     let gateway = &slice.gateway;
@@ -307,6 +333,66 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
     assert_eq!(slice.tickets.tool_calls().len(), 1);
+    // An API key works here too, and a wrong one is refused by the gateway.
+    let with_key = |key: &str| {
+        let mut bot = McpClient::at(gateway.client().clone(), address.clone(), None).newest();
+        bot.api_key = Some(key.to_owned());
+        bot
+    };
+    let mut bot = with_key(&key);
+    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+    let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+    let wrong = with_key(&random_hex()).list_tools().await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    // A failed server is named here as on the main address.
+    slice
+        .tickets
+        .fail(Some(Failure::Refuses(StatusCode::INTERNAL_SERVER_ERROR)));
+    for caller in [&mut dave, &mut bot] {
+        let failed = caller.call_tool("read", json!({"id": "T-1"})).await;
+        assert_names("tickets", &failed, STATELESS_VERSION, "second path");
+    }
+}
+
+/// A server that needs no credential can have none in the example. It gets nothing of the
+/// caller's: not the token, and not the API key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_credential_does_not_get_the_callers() {
+    let key = random_hex();
+    let transports = (Transport::Dual, Transport::Dual);
+    let slice = Slice::start_set_up(transports, with_support_key(&key), |config| {
+        let (before, rest) = config.split_once("      - name: docs\n").expect("docs");
+        let (docs, rest) = rest.split_once("      - &tickets\n").expect("tickets");
+        let address = docs.lines().next().expect("the address");
+        assert!(docs.contains("backendAuth") && !address.contains("backendAuth"));
+        // Keys may use the server too, now that it needs no token exchange.
+        let rest = rest.replace("      - *tickets\n", "      - *docs\n      - *tickets\n");
+        format!("{before}      - &docs\n        name: docs\n{address}\n      - &tickets\n{rest}")
+    })
+    .await;
+    let token = slice.token("dave", "support");
+    for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
+        let mut bot = client(&slice, None, version);
+        bot.api_key = Some(key.clone());
+        for mut caller in [client(&slice, Some(&token), version), bot] {
+            slice.list_and_approve(&mut caller).await;
+            assert!(
+                caller
+                    .list_tools()
+                    .await
+                    .tool_names()
+                    .contains(&"docs_search".to_owned())
+            );
+            let found = caller.call_tool("docs_search", json!({"query": "x"})).await;
+            assert_eq!(found.tool_text(), slice.docs.result_text("search"));
+        }
+    }
+    assert_eq!(slice.docs.tool_calls().len(), 4);
+    for request in slice.docs.requests() {
+        assert_eq!(request.header("authorization"), None);
+        assert_eq!(request.header("x-api-key"), None);
+    }
 }
 
 /// What a tool sends while it runs reaches the caller while it runs. The gateway must not hold a
@@ -319,28 +405,78 @@ async fn progress_reaches_the_caller_while_the_tool_runs() {
         let mut dave = client(&slice, Some(&token), version);
         dave.list_tools().await;
         slice.approve_all().await;
-        let mut text = String::new();
-        let mut answer = tokio::time::timeout(
-            Duration::from_secs(5),
-            dave.call_tool_with_progress("tickets_read", json!({"id": "T-1"})),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{version}: no answer began while the tool was running"));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !text.contains("notifications/progress") {
-                let chunk = answer.chunk().await.expect("readable");
-                text.push_str(&String::from_utf8_lossy(
-                    &chunk.expect("the stream is open"),
-                ));
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{version}: no progress while the tool was running"));
-        let result = slice.tickets.result_text("read");
-        assert!(!text.contains(&result), "{version}: finished early");
-        slice.tickets.finish_call();
-        text.push_str(&answer.text().await.expect("readable"));
-        assert!(text.contains(&result), "{version}: {text}");
+        assert_progress_arrives(&slice, &mut dave, "tickets_read", version).await;
+    }
+}
+
+/// Calls `tool` of the tickets server, and checks that its progress arrives before its result.
+async fn assert_progress_arrives(
+    slice: &Slice,
+    client: &mut McpClient<'_>,
+    tool: &str,
+    version: &str,
+) {
+    let mut text = String::new();
+    let mut answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool_with_progress(tool, json!({"id": "T-1"})),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{version}: no answer began while the tool was running"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !text.contains("notifications/progress") {
+            let chunk = answer.chunk().await.expect("readable");
+            text.push_str(&String::from_utf8_lossy(
+                &chunk.expect("the stream is open"),
+            ));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{version}: no progress while the tool was running"));
+    let result = slice.tickets.result_text("read");
+    assert!(!text.contains(&result), "{version}: finished early");
+    slice.tickets.finish_call();
+    text.push_str(&answer.text().await.expect("readable"));
+    assert!(text.contains(&result), "{version}: {text}");
+}
+
+/// An API key works for clients of both generations. Its tool calls go through the sign-in for
+/// keys, not the one for tokens, and their progress arrives while the tool runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_work_for_clients_of_both_generations() {
+    let key = random_hex();
+    let slice = Slice::configured(Transport::Dual, with_support_key(&key)).await;
+    // Alice may not use the tickets server. The key beside her token may.
+    let token = slice.token("alice", "ml-platform");
+    for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
+        let with_key = |key: &str, token: Option<&str>| {
+            let mut bot = client(&slice, token, version);
+            bot.api_key = Some(key.to_owned());
+            bot
+        };
+        let mut bot = with_key(&key, None);
+        connect(&mut bot, version).await.result();
+        slice.list_and_approve(&mut bot).await;
+        assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+        for mut bot in [bot, with_key(&key, Some(&token))] {
+            let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+            assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+            assert_progress_arrives(&slice, &mut bot, "read", version).await;
+        }
+        let records = slice.audit().await;
+        let last = records.last().expect("a record of the call");
+        assert_eq!(last.action.as_deref(), Some("tools/call"));
+        assert_eq!(last.user.as_deref(), Some("key:support#ticket-bot"));
+
+        let calls = slice.tickets.tool_calls().len();
+        let mut wrong = with_key(&random_hex(), Some(&token));
+        for answer in [
+            wrong.list_tools().await,
+            wrong.call_tool("read", json!({"id": "T-1"})).await,
+        ] {
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
+        }
+        assert_eq!(slice.tickets.tool_calls().len(), calls);
     }
 }
 
@@ -611,4 +747,35 @@ async fn the_sign_in_metadata_names_the_address_and_the_issuer() {
         json!([slice.issuer.issuer()])
     );
     assert_eq!(metadata["mcp_protocol_version"], STATELESS_VERSION);
+    // Without this list, the official client asks for every scope the provider advertises.
+    assert_eq!(metadata["scopes_supported"], json!(["openid"]));
+}
+
+/// A server may speak only one version older than the client's and refuse requests that name
+/// another. The gateway answers `initialize` with the oldest version among its servers, so the
+/// client uses that one and gets the tools of all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_uses_the_oldest_version_among_the_servers() {
+    let old = OLDER_VERSIONS[1];
+    let slice = Slice::start_with(Transport::Dual, Transport::LegacyOnly(old), str::to_owned).await;
+    let token = slice.token("dave", "support");
+    let discovery = client(&slice, Some(&token), STATELESS_VERSION)
+        .request("server/discover", json!({}))
+        .await;
+    assert_eq!(discovery.error()["code"], -32601, "newer clients fall back");
+    let mut dave = client(&slice, Some(&token), OLDER_VERSIONS[0]);
+    assert_eq!(dave.initialize().await.result()["protocolVersion"], old);
+    let mut dave = client(&slice, Some(&token), old);
+    slice.list_and_approve(&mut dave).await;
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["docs_search", "tickets_close", "tickets_read"]
+    );
+    for (tool, arguments, server, name) in [
+        ("docs_search", json!({"query": "x"}), &slice.docs, "search"),
+        ("tickets_read", json!({"id": "T-1"}), &slice.tickets, "read"),
+    ] {
+        let answer = dave.call_tool(tool, arguments).await;
+        assert_eq!(answer.tool_text(), server.result_text(name));
+    }
 }

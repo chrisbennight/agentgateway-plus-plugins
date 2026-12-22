@@ -3,9 +3,9 @@
 //!
 //! For every request the processor sends (`CheckRequest`):
 //!
-//! 1. **Who is calling.** agentgateway's MCP sign-in has verified the caller's token; the
-//!    processor sends its claims and its type header as metadata ([`CLAIMS_ENTRY`] and
-//!    [`TOKEN_TYPE_ENTRY`]). The sign-in rule applies as for a model request (see
+//! 1. **Who is calling.** agentgateway has verified the caller's token or API key. The processor
+//!    sends the token's claims and type header ([`CLAIMS_ENTRY`] and [`TOKEN_TYPE_ENTRY`]), or the
+//!    key's metadata ([`KEY_ENTRY`]), which counts only when the settings turn keys on for MCP. The sign-in rule applies as for a model request (see
 //!    [`SignInRule::identify_mcp`]), and a blocked user or team is refused.
 //! 2. **No sessions.** The route answers requests carrying a session id before they get here.
 //!    The hook also refuses them.
@@ -52,6 +52,9 @@ pub const CLAIMS_ENTRY: &str = "claims";
 /// The processor's `metadata` entry carrying the verified token's type header. Left out when the
 /// token has none.
 pub const TOKEN_TYPE_ENTRY: &str = "tokenType";
+/// The processor's `metadata` entry carrying the verified API key's metadata (`apiKey`), on a
+/// route that accepts keys.
+pub const KEY_ENTRY: &str = "apiKey";
 /// The header carrying the MCP session id.
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
@@ -232,7 +235,11 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             }),
             _ => None,
         };
-        self.sign_in.identify_mcp(token.as_ref())
+        let api_key = match field(KEY_ENTRY).and_then(|value| value.kind.as_ref()) {
+            Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
+            _ => None,
+        };
+        self.sign_in.identify_mcp(token.as_ref(), api_key.as_ref())
     }
 
     /// Decides one request, filling in `record`.
@@ -1093,6 +1100,58 @@ mod tests {
         assert!(
             world.asked.lock().unwrap().is_empty(),
             "the policy is never asked about other arguments than the call's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_is_the_caller_only_when_the_settings_turn_keys_on() {
+        let world = world(|world| {
+            world.permitted.insert("files/read".to_owned());
+        });
+        let mut hook = hook(&world);
+        let with_key = |beside_a_token: bool| {
+            let mut request = call("read", json!({}));
+            let key = json!({KEY_ENTRY: {"team": "blue", "name": "ci"}});
+            let mut metadata = proto_struct(key.as_object().unwrap());
+            if beside_a_token {
+                metadata.fields.extend(alice().unwrap().fields);
+            }
+            request.metadata_context = Some(metadata);
+            request
+        };
+        for beside_a_token in [false, true] {
+            let answer = hook.check_request(with_key(beside_a_token)).await;
+            assert_eq!(
+                answer.expect("answered").result,
+                Some(wire::refusal(SIGN_IN))
+            );
+        }
+        hook.sign_in = SignInRule::new(&SignIn {
+            model_resource: Some("https://models.example".to_owned()),
+            mcp_resource: Some("https://mcp.example/mcp".to_owned()),
+            mcp_api_keys: true,
+            ..SignIn::default()
+        });
+        for beside_a_token in [false, true] {
+            let answer = hook.check_request(with_key(beside_a_token)).await;
+            assert!(passed(&answer.expect("answered")));
+        }
+        let records = world.records.lock().unwrap().clone();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (
+                    record.status,
+                    record.user.as_deref(),
+                    record.team.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (401, None, None),
+                (401, None, None),
+                (200, Some("key:blue#ci"), Some("blue")),
+                (200, Some("key:blue#ci"), Some("blue")),
+            ]
         );
     }
 
