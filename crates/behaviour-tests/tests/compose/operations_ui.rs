@@ -90,6 +90,25 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//button[@type='submit']").await;
     page.heading("Tool reviews").await;
 
+    // A server returns to its approved definition while an admin compares the changed one.
+    stack.sql(
+        r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition,last_approved)
+           VALUES ('docs','list','third','{"title":"new"}','{"title":"old"}')"#,
+    );
+    page.screen("returned-tool", "reviews?server=docs", "Tool reviews")
+        .await;
+    page.click("//tr[td[text()='list']]//a[text()='Compare']")
+        .await;
+    page.heading("Compare definitions").await;
+    stack.sql(
+        "UPDATE mcp_tool_reviews SET id=DEFAULT, state='approved', definition=last_approved
+         WHERE server='docs' AND tool='list'",
+    );
+    page.click("//main//button[text()='Approve']").await;
+    page.save("The definition changed. This is where its review stands now.")
+        .await;
+    page.contains("docs / list · approved").await;
+
     // One action approves everything pending for a server, unless it has changed since.
     stack.sql(
         r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition)

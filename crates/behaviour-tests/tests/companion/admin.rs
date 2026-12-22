@@ -1453,17 +1453,23 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         "a list that repeats a name is judged by the definition nobody approved"
     );
     // A change made on an old view of the mode is refused, and says what applies now.
-    let stale = json!({"mode": "off", "seen_mode": "record"});
-    let conflict = admin
-        .api(
-            &token,
-            "PATCH",
-            "/tool-review-modes",
-            Some(stale),
-            StatusCode::CONFLICT,
-        )
-        .await;
-    assert_eq!(conflict["error"]["current"]["mode"], "require");
+    for (server, mode, source) in [
+        (Value::Null, "record", "admin"),
+        (Value::Null, "require", "default"),
+        (json!("docs"), "require", "admin"),
+    ] {
+        let seen = json!({"mode": mode, "source": source});
+        let conflict = admin
+            .api(
+                &token,
+                "PATCH",
+                "/tool-review-modes",
+                Some(json!({"server": server, "mode": "off", "seen": seen})),
+                StatusCode::CONFLICT,
+            )
+            .await;
+        assert_eq!(conflict["error"]["current"]["mode"], "require");
+    }
     assert_eq!(set_mode(None, "inherit")["source"], "default");
     assert_eq!(list("docs", &[&changed]).await, [Reviewed::AsListed]);
 

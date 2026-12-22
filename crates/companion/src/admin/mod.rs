@@ -2196,8 +2196,8 @@ async fn review_modes(State(state): State<AdminState>) -> Response {
 struct ChangeReviewMode {
     server: Option<String>,
     mode: ChosenMode,
-    /// The mode in force that the admin saw, to refuse a change made on an old view.
-    seen_mode: Option<ReviewMode>,
+    /// What the admin saw, to refuse a change made on an old view.
+    seen: Option<store::SeenMode>,
 }
 
 /// A review mode, or `inherit` for none of its own.
@@ -2222,7 +2222,7 @@ async fn change_review_mode(
         ChosenMode::Require => Some(ReviewMode::Require),
         ChosenMode::Inherit => None,
     };
-    let (settings, seen) = (&state.tool_reviews, asked.seen_mode);
+    let (settings, seen) = (&state.tool_reviews, asked.seen.as_ref());
     let server = asked.server.as_deref();
     change(&state, &actor, async |transaction| {
         Ok(Answer::ok(

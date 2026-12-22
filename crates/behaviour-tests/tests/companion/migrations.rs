@@ -108,7 +108,8 @@ async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
     for (tool, by_default, required) in [
         ("approved", None, None),
         ("new", None, waiting),
-        ("edited", None, waiting),
+        // Edited text does not block, even before the definition is listed again.
+        ("edited", None, None),
         ("rejected", rejected, rejected),
         ("changed", rejected, rejected),
         ("forgiven", None, waiting),
@@ -139,7 +140,53 @@ async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
             "{change}"
         );
     }
-    // Edited text no longer blocks, once the definition is listed again.
+    // Nor does a comparison made for one definition count again when that definition comes back
+    // after the earlier release recorded another, which was then approved.
+    let schema = |kind: &str, text: &str| serde_json::json!({"description": text, "inputSchema": {"type": kind}});
+    let approve = "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition
+                   WHERE tool = 'returning'";
+    let mut first = schema("object", "Old");
+    let mut second = schema("object", "New");
+    let list = async |value: &mut serde_json::Value| {
+        let definition = Definition::new("docs", "returning", value);
+        require.review(&[definition]).await.unwrap()
+    };
+    list(&mut first).await;
+    database.execute(approve).await;
+    assert!(matches!(
+        &list(&mut second).await[..],
+        [Reviewed::AsApproved(_)]
+    ));
+    let client = database.pool.get().await.unwrap();
+    let recorded = client
+        .query_one(
+            "SELECT fingerprint, definition FROM mcp_tool_reviews WHERE tool = 'returning'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let as_earlier_release = async |fingerprint: &str, definition: &str| {
+        client
+            .execute(
+                "UPDATE mcp_tool_reviews SET state = 'pending', fingerprint = $1, definition = $2
+                 WHERE tool = 'returning'",
+                &[&fingerprint, &definition],
+            )
+            .await
+            .unwrap();
+    };
+    as_earlier_release("another", &schema("string", "New").to_string()).await;
+    database.execute(approve).await;
+    as_earlier_release(recorded.get(0), recorded.get(1)).await;
+    assert_eq!(
+        require.withheld("docs", "returning").await.unwrap(),
+        waiting
+    );
+    assert_eq!(
+        list(&mut second).await,
+        [Reviewed::Withheld(Withheld::AwaitingReview)]
+    );
+    // Callers see the approved text of the edited tool.
     let listed = require
         .review(&[Definition::new("docs", "edited", &mut edited)])
         .await

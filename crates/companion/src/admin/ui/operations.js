@@ -155,8 +155,9 @@
       'Change mode',async form=>{
         const name = server===undefined ? form.get('server').trim() : server;
         if (name==='') throw new Error('Name one server.');
-        const seen = server===undefined ? modes.servers.find(s=>s.server===name)||modes : current;
-        await api('/tool-review-modes',{method:'PATCH',body:{server:name,mode:form.get('mode'),seen_mode:seen.mode}});
+        const seen = server!==undefined ? current :
+          modes.servers.find(s=>s.server===name)||{mode:modes.mode,source:'deployment'};
+        await api('/tool-review-modes',{method:'PATCH',body:{server:name,mode:form.get('mode'),seen:{mode:seen.mode,source:seen.source}}});
         return 'Review mode changed.';
       });
   }
@@ -237,25 +238,29 @@
       return {html,bind(root) {
         for (const control of root.querySelectorAll('[data-decision]')) {
           control.onclick = () => dialog(control.textContent+' definition',`<p>${text(r.server)} / ${text(r.tool)}</p>`+
-            (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it.</p>':''),
+            (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it, unless the review mode of its server is “off”.</p>':''),
             control.textContent,async ()=>{
               try {
                 await api(path+'/'+control.dataset.decision,{method:'POST',body:{state:r.state}});
               } catch (error) {
                 if (error.status !== 409) throw error;
-                // The id changes with the definition. Show the replacement or
-                // the decision made by another administrator before trying again.
-                let before;
-                do {
-                  const page = await api('/tool-reviews?'+new URLSearchParams({server:r.server,limit:500,...(before?{before}:{})}));
-                  const current = page.items.find(item=>item.tool===r.tool);
-                  if (current) {
-                    location.hash = '#/reviews/'+current.id;
-                    return 'The definition changed. Review it again.';
-                  }
-                  before = page.next_before;
-                } while (before);
-                return 'Another administrator decided this review.';
+                // The id changes with the definition. Show the replacement, which may need no
+                // decision, or the decision made by another administrator.
+                for (const state of ['pending','approved','rejected']) {
+                  let before;
+                  do {
+                    const page = await api('/tool-reviews?'+new URLSearchParams({state,server:r.server,limit:500,...(before?{before}:{})}));
+                    const current = page.items.find(item=>item.tool===r.tool);
+                    if (current) {
+                      location.hash = '#/reviews/'+current.id;
+                      return current.id===r.id ? 'Another administrator decided this review.' :
+                        state==='pending' ? 'The definition changed. Review it again.' :
+                        'The definition changed. This is where its review stands now.';
+                    }
+                    before = page.next_before;
+                  } while (before);
+                }
+                throw error;
               }
               location.hash = '#/reviews';
               return 'Decision recorded.';

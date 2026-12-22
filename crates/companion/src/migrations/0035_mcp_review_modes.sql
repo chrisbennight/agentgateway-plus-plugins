@@ -34,20 +34,25 @@ FROM (
 WHERE review.state = 'pending' AND decision.action = 'mcp_tool.reject'
   AND review.server = decision.server AND review.tool = decision.tool;
 
--- The database carries a rejection through later definitions itself, so it also holds while an
--- instance of the earlier release, which does not know the column, runs beside this one. An
--- approval by either ends it.
-CREATE FUNCTION mcp_tool_reviews_keep_rejection() RETURNS trigger
+-- An instance of the earlier release may run beside this one for a while and does not know these
+-- columns, so the database keeps two of them right itself. It carries a rejection through later
+-- definitions; an approval by either release ends it. And when a definition is recorded without
+-- being compared, it forgets the earlier comparison, or that would count again if the definition
+-- it was made for came back after another was approved.
+CREATE FUNCTION mcp_tool_reviews_keep_consistent() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     NEW.rejected_before := NEW.state = 'pending'
         AND (OLD.state = 'rejected' OR (OLD.state = 'pending' AND OLD.rejected_before));
+    IF NEW.fingerprint <> OLD.fingerprint AND NEW.compared IS NOT DISTINCT FROM OLD.compared THEN
+        NEW.compared := NULL;
+    END IF;
     RETURN NEW;
 END;
 $$;
-CREATE TRIGGER mcp_tool_reviews_keep_rejection
-    BEFORE UPDATE OF state ON mcp_tool_reviews
-    FOR EACH ROW EXECUTE FUNCTION mcp_tool_reviews_keep_rejection();
+CREATE TRIGGER mcp_tool_reviews_keep_consistent
+    BEFORE UPDATE OF state, fingerprint ON mcp_tool_reviews
+    FOR EACH ROW EXECUTE FUNCTION mcp_tool_reviews_keep_consistent();
 
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check

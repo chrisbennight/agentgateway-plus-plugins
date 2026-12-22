@@ -244,9 +244,17 @@ pub struct Standing {
 }
 
 impl Standing {
-    /// The columns [`Standing::from_row`] reads, of `mcp_tool_reviews`.
-    pub const COLUMNS: &str =
-        "state, rejected_before, wording_only AND compared IS NOT DISTINCT FROM fingerprint";
+    /// The columns [`Standing::from_row`] reads, of `mcp_tool_reviews`: with the definitions of a
+    /// row nobody has compared yet, as an instance of an earlier release leaves it.
+    pub const COLUMNS: &str = "state, rejected_before,
+         wording_only AND compared IS NOT DISTINCT FROM fingerprint,
+         CASE WHEN state = 'pending' AND compared IS DISTINCT FROM fingerprint
+             THEN definition END,
+         CASE WHEN state = 'pending' AND compared IS DISTINCT FROM fingerprint
+             THEN last_approved END";
+
+    /// How many columns that is.
+    pub const WIDTH: usize = 5;
 
     /// Reads [`Standing::COLUMNS`] starting at column `first`; `None` where they are null
     /// because nothing is recorded.
@@ -254,11 +262,21 @@ impl Standing {
         let Some(state) = row.try_get::<_, Option<&str>>(first)? else {
             return Ok(None);
         };
+        let wording_only = match (
+            row.try_get::<_, Option<&str>>(first + 3)?,
+            row.try_get::<_, Option<&str>>(first + 4)?,
+        ) {
+            (Some(definition), Some(approved)) => same_behaviour(
+                &serde_json::from_str(approved)?,
+                &serde_json::from_str(definition)?,
+            ),
+            _ => row.try_get(first + 2)?,
+        };
         Ok(Some(Self {
             approved: state == "approved",
             rejected: state == "rejected"
                 || (state == "pending" && row.try_get::<_, bool>(first + 1)?),
-            wording_only: state == "pending" && row.try_get::<_, bool>(first + 2)?,
+            wording_only: state == "pending" && wording_only,
         }))
     }
 
@@ -320,7 +338,7 @@ impl Records {
                     Recorded {
                         content: row.try_get(1)?,
                         standing: Standing::from_row(row, 2)?.ok_or("a review without a state")?,
-                        approved: row.try_get(5)?,
+                        approved: row.try_get(2 + Standing::WIDTH)?,
                     },
                 ))
             })
