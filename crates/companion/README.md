@@ -208,11 +208,9 @@ Postgres's `max_connections` (100 by default, 3 of them reserved for superusers)
 for administration and migrations. The example with `pool_size = 16` needs 34 per instance
 or 40 with live voice enabled.
 
-When all of a pool's connections are in use, a request waits up to 1 second for one, and is then
-refused with 503. A check can wait more than once: the gateway check for the caller's record and
-the audit record, a server check for the budgets and the audit record. Live voice runs both
-checks in one call from the gateway, so all four waits count there. If the waits take longer in
-all than the gateway allows, the gateway refuses the request itself, with 403.
+When all of a pool's connections are in use, a request waits up to 250 ms for one, and is then
+refused with 503. Audit records wait up to 1 second, because model lists are recorded on the audit
+writers' connections too and can use all of them while writes are slow.
 
 ## Stopping
 
