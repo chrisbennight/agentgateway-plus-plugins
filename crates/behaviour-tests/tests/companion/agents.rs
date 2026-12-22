@@ -508,7 +508,7 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     let message = refused(
         &mut first,
         "change_tool_review_mode",
-        json!({"body": {"mode": "off"}}),
+        json!({"body": {"mode": "off", "seen": {"mode": "record", "source": "default"}}}),
         "forbidden",
     )
     .await;
@@ -519,14 +519,17 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
             every.join(",")
         ))
         .await;
-    let (is_error, mode) = outcome(
-        &second
-            .call_tool(
-                "change_tool_review_mode",
-                json!({"body": {"server": "docs", "mode": "require"}}),
-            )
-            .await,
-    );
+    let mut change = json!({"body": {"server": "docs", "mode": "require"}});
+    let message = refused(
+        &mut second,
+        "change_tool_review_mode",
+        change.clone(),
+        "invalid",
+    )
+    .await;
+    assert!(message.contains("show_tool_review_modes"), "{message}");
+    change["body"]["seen"] = json!({"mode": "record", "source": "deployment"});
+    let (is_error, mode) = outcome(&second.call_tool("change_tool_review_mode", change).await);
     assert!(!is_error, "{mode}");
     let (_, modes) = outcome(&first.call_tool("show_tool_review_modes", json!({})).await);
     assert_eq!(modes["servers"][0]["mode"], "require");

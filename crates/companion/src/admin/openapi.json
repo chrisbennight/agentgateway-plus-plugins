@@ -2149,7 +2149,7 @@
         "parameters": [],
         "responses": {
           "200": {
-            "description": "The deployment's mode, and each server with a mode of its own or recorded tools.",
+            "description": "The deployment's mode, and each server with a mode of its own or recorded tools. The deployment's mode applies to every other server, with the source `deployment`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2263,7 +2263,8 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
-                  "mode"
+                  "mode",
+                  "seen"
                 ],
                 "properties": {
                   "server": {
@@ -2301,7 +2302,7 @@
                         ]
                       }
                     },
-                    "description": "The mode in force and its source when you decided, as shown with the modes. If given, the change is refused when either is different by now. For a server not shown there, the mode is the deployment's and the source is `deployment`."
+                    "description": "The mode in force and its source when you decided, as show_tool_review_modes shows them. The change is refused when either is different by now. For a server not listed there, send the deployment's mode and the source `deployment`."
                   }
                 }
               }

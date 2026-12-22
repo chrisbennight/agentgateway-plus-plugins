@@ -1725,14 +1725,14 @@ pub struct SeenMode {
 
 /// Sets the review mode of `server`, or of every server without one of its own. With no `mode`
 /// the admin's choice is removed, and the settings file, or the deployment's mode, applies again.
-/// With `seen`, the change is refused if by now another mode applies, or the same from elsewhere.
+/// The change is refused if by now another mode than `seen` applies, or the same from elsewhere.
 pub async fn set_review_mode(
     transaction: &Transaction<'_>,
     settings: &ToolReviewSettings,
     actor: &Actor,
     server: Option<&str>,
     mode: Option<ReviewMode>,
-    seen: Option<&SeenMode>,
+    seen: &SeenMode,
 ) -> Result<Value> {
     if server.is_some_and(|name| {
         name.is_empty() || name.len() > crate::mcp::MAX_NAME_BYTES || name.contains('\0')
@@ -1747,9 +1747,7 @@ pub async fn set_review_mode(
         .batch_execute("LOCK TABLE mcp_review_modes IN SHARE ROW EXCLUSIVE MODE")
         .await?;
     let before = current_mode(transaction, settings, server).await?;
-    if seen.is_some_and(|seen| {
-        before["mode"] != seen.mode.name() || before["source"] != seen.source.as_str()
-    }) {
+    if before["mode"] != seen.mode.name() || before["source"] != seen.source.as_str() {
         return Err(StoreError::Conflict(
             "the review mode has changed since you saw it",
             before,

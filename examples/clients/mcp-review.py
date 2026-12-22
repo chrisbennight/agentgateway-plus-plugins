@@ -55,9 +55,6 @@ def main():
         body = {"server": args.server, "pending_set": args.pending_set}
     elif args.command in ("modes", "mode"):
         path = "/api/v1/tool-review-modes"
-        if args.command == "mode":
-            method = "PATCH"
-            body = {"server": args.server, "mode": args.mode}
     else:
         path += f"/{args.id}"
         if args.command in ("approve", "reject"):
@@ -69,17 +66,34 @@ def main():
     token = sys.stdin.readline().strip()
     if not token or not token.isascii() or not token.isprintable():
         parser.error("Pipe the admin API token to standard input.")
-    try:
+
+    def request(method, body=None):
         headers = {"Authorization": "Bearer " + token}
         if body is not None:
             headers["Content-Type"] = "application/json"
         connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
+        if response.status == 409 and args.command == "mode":
+            sys.exit("Nothing changed: someone else changed the mode just now. Run `modes` to see it.")
         if response.status == 409:
             sys.exit("Nothing changed: the review is not as you saw it. List it again.")
         if response.status != 200:
             sys.exit(f"The admin API request failed. HTTP {response.status}")
-        print(json.dumps(json.load(response), indent=2, ensure_ascii=True))
+        return json.load(response)
+
+    try:
+        answer = request(method, body)
+        if args.command == "mode":
+            # The API refuses a change unless it names the mode it replaces. A server that is not
+            # listed has the mode of the deployment.
+            seen = {"mode": answer["mode"], "source": answer["source"]}
+            if args.server is not None:
+                seen["source"] = "deployment"
+                for server in answer["servers"]:
+                    if server["server"] == args.server:
+                        seen = {"mode": server["mode"], "source": server["source"]}
+            answer = request("PATCH", {"server": args.server, "mode": args.mode, "seen": seen})
+        print(json.dumps(answer, indent=2, ensure_ascii=True))
     finally:
         connection.close()
 

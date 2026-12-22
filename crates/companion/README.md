@@ -612,7 +612,7 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 | `approve 42`, `reject 42` | Decides one definition. Add `--rejected` or `--approved` to reverse an earlier decision. |
 | `approve-all NAME PENDING_SET` | Approves everything pending for a server. |
 | `modes` | Shows the modes and how many tools of each server are pending, approved and rejected. |
-| `mode MODE [--server NAME]` | Changes a mode. |
+| `mode MODE [--server NAME]` | Reads the mode in force and changes it. |
 
 `/changes?target_kind=mcp_tool` and `/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. Approving together records one change for each tool.
 
@@ -1203,7 +1203,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Send `{"state": "rejected"}` or `{"state": "approved"}` to reverse the decision you saw. Returns 409 if the review changed or its state is another. |
 | `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
 | `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, how many tools are pending, approved and rejected, and the `pending_set` of each server. |
-| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. Add `seen`, the mode in force and its source as `GET` showed them, such as `{"mode": "record", "source": "default"}`, to be refused with 409 if either has changed since. |
+| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require", "seen": {"mode": "record", "source": "default"}}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. `seen` is required: the mode in force and its source, as `GET` showed them. Returns 409 if either has changed since. For a server that `GET` does not list, send the deployment's mode and the source `deployment`. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |

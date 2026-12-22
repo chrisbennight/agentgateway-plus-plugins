@@ -5,7 +5,8 @@
 
 use behaviour_tests::mcp_server::Transport;
 use companion::admin::store::{
-    Actor, ReviewFilter, ReviewState, approve_pending, decide_tool, set_review_mode, tool_reviews,
+    Actor, ReviewFilter, ReviewState, approve_pending, decide_tool, review_modes, set_review_mode,
+    tool_reviews,
 };
 use companion::config::{ReviewMode, ToolReviewSettings};
 use companion::mcp::REFUSED;
@@ -43,13 +44,28 @@ async fn reviews(slice: &Slice, server: &str, state: ReviewState) -> Value {
 
 async fn set_mode(slice: &Slice, server: Option<&str>, mode: ReviewMode) {
     let settings = ToolReviewSettings::default();
+    let modes = review_modes(&slice.database.pool, &settings)
+        .await
+        .expect("modes");
+    let own = modes["servers"]
+        .as_array()
+        .expect("servers")
+        .iter()
+        .find(|own| server.is_some_and(|server| own["server"] == server));
+    let source = match (server, own) {
+        (None, _) => &modes["source"],
+        (Some(_), Some(own)) => &own["source"],
+        (Some(_), None) => &json!("deployment"),
+    };
+    let seen = json!({"mode": own.unwrap_or(&modes)["mode"], "source": source});
+    let seen = serde_json::from_value(seen).expect("a mode");
     as_admin!(slice, |transaction, actor| set_review_mode(
         transaction,
         &settings,
         actor,
         server,
         Some(mode),
-        None
+        &seen
     ));
 }
 

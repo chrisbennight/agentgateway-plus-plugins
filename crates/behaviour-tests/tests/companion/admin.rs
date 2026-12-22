@@ -1272,18 +1272,41 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         (
             "PATCH",
             "/tool-review-modes",
-            Some(json!({"mode": "strict"})),
+            Some(json!({"mode": "strict", "seen": {"mode": "record", "source": "default"}})),
         ),
         (
             "PATCH",
             "/tool-review-modes",
-            Some(json!({"server": "", "mode": "off"})),
+            Some(json!({"server": "", "mode": "off",
+                        "seen": {"mode": "record", "source": "deployment"}})),
+        ),
+        (
+            "PATCH",
+            "/tool-review-modes",
+            Some(json!({"mode": "off", "seen": {"mode": "record"}})),
         ),
     ] {
         let response = admin
             .api(&token, method, path, body, StatusCode::BAD_REQUEST)
             .await;
         assert_eq!(response["error"]["type"], "invalid");
+    }
+    // A change that does not name the mode it replaces is refused, also one that only removes a
+    // choice, and the answer says where to read that mode.
+    for mode in ["off", "inherit"] {
+        let response = admin
+            .api(
+                &token,
+                "PATCH",
+                "/tool-review-modes",
+                Some(json!({"mode": mode})),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        let error = &response["error"];
+        assert_eq!(error["type"], "invalid");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains("GET /tool-review-modes"), "{message}");
     }
     let run = |args: &[&str]| {
         let mut child = Command::new("python3")

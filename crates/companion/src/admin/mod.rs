@@ -2196,7 +2196,8 @@ async fn review_modes(State(state): State<AdminState>) -> Response {
 struct ChangeReviewMode {
     server: Option<String>,
     mode: ChosenMode,
-    /// What the admin saw, to refuse a change made on an old view.
+    /// What the admin saw, to refuse a change made on an old view. Required, but optional here so
+    /// that the answer to a request without it can say where to read it.
     seen: Option<store::SeenMode>,
 }
 
@@ -2222,11 +2223,19 @@ async fn change_review_mode(
         ChosenMode::Require => Some(ReviewMode::Require),
         ChosenMode::Inherit => None,
     };
-    let (settings, seen) = (&state.tool_reviews, asked.seen.as_ref());
+    let Some(seen) = asked.seen else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "the field `seen` is missing: read GET /tool-review-modes (show_tool_review_modes) \
+             first, and send the mode and source it shows",
+        );
+    };
+    let settings = &state.tool_reviews;
     let server = asked.server.as_deref();
     change(&state, &actor, async |transaction| {
         Ok(Answer::ok(
-            store::set_review_mode(transaction, settings, &actor, server, mode, seen).await?,
+            store::set_review_mode(transaction, settings, &actor, server, mode, &seen).await?,
         ))
     })
     .await
