@@ -202,6 +202,8 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
 - A server that starts its answer to a tool list and then goes silent
   [makes that list fail for everyone](examples/agentgateway/README.md#a-server-that-goes-silent)
   until it recovers. There is a setup that prevents this for a server that tends to hang.
+- A server that lists a tool whose definition breaks the protocol, for example one without an
+  `inputSchema`, also [makes that list fail for everyone](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232).
 - While a server answers 404, as a proxy does for a stopped app, clients that speak only MCP
   2026-07-28 [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404). Where
   every server supports that version, a setting prevents this.
@@ -212,8 +214,9 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
 - Callers are not told when a failed server is missing from their list. Administrators see it in
   [metrics and alerts](docs/operating.md#mcp-servers-that-fail).
 - Cancelling a call does not stop the tool, because notifications are not passed on.
-- One call, one result or one server's list can be up to 16 MiB, and a list can have 10,000 tools.
-  You can [change these limits](crates/companion/README.md#limits-for-mcp).
+- One call, one result or one server's list can be up to 16 MiB. The lists of all servers together
+  can be up to 17 MiB and have 10,000 tools. You can
+  [change these limits](crates/companion/README.md#limits-for-mcp).
 - Sign-in with Microsoft Entra ID is configured as its documentation describes, but was not tested
   with a real tenant.
 
