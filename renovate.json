@@ -32,6 +32,13 @@
         "(?<depName>https://\\S+) (?<currentValue>\\S+) (?<currentDigest>[a-f0-9]{40})"
       ],
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "The official MCP client library that the MCP demo's client and guide name.",
+      "managerFilePatterns": ["/^examples/mcp/(connect\\.py|README\\.md)$/"],
+      "matchStrings": ["\\b(?<depName>mcp)==(?<currentValue>[0-9.]+)"],
+      "datasourceTemplate": "pypi"
     }
   ],
   "packageRules": [

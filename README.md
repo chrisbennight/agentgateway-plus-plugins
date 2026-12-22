@@ -57,8 +57,7 @@ server|general-chat|429|budget 2 is used up|
 - **MCP tool governance.** Tool calls get Cedar decisions and the audit log like model calls,
   with sign-in by an access token or, when turned on, an API key. New and changed
   tool definitions are recorded for review and stay usable; a deployment or a single server can
-  [require approval first](crates/companion/README.md#review-mcp-tool-definitions). Budgets apply to model requests, not tool calls. See [the MCP listener](examples/agentgateway/README.md#mcp-listener);
-  the default demo stack serves models only.
+  [require approval first](crates/companion/README.md#review-mcp-tool-definitions). Budgets apply to model requests, not tool calls. See [tools for agents](#tools-for-agents).
 - **Dollar budgets.** Budgets for each user, team and organization, several periods at once,
   such as $5 an hour and $100 a week. A used-up budget refuses the next request with 429. The
   companion charges every request itself, from its usage counts and its own price catalog per
@@ -171,6 +170,59 @@ More in the [design](docs/design.md#how-a-request-flows) and the [editable diagr
 
 <img src="docs/images/admin-audit.png" width="760" alt="The admin web page's audit log for the team support, with the request id and policy version columns hidden: a gateway check refused Dave's KServe request with status 403 because the policy does not allow it.">
 
+## Tools for agents
+
+Put the gateway in front of your MCP servers, and point the agents and clients you already use at
+its one address.
+
+- **Use any tool you are permitted to.** Nobody transcribes tools or their arguments, and
+  open-ended, nested and mixed arguments work.
+- **Keep your client and your servers.** Clients and servers on MCP 2026-07-28 and on the versions
+  from 2025 share the address. People sign in with your identity provider, and programs can use an
+  API key.
+- **See only your own tools.** A list holds what the caller may use. Every call that reaches a
+  server, and every call that a policy refuses, is recorded with the person or key that made it,
+  without arguments or results.
+- **Keep working when a server fails.** It is left out, the others stay, and it is back when it
+  recovers. An error names the server.
+- **Add a server** with one gateway entry and one policy. When a server's release changes a tool,
+  the tool stays usable and an administrator can see what changed. Approval first is a setting.
+
+**Try it:** the [MCP demo](examples/mcp/README.md) starts a gateway with three public MCP servers,
+and shows how to connect the official Python library, Claude Code and Codex. It needs no account.
+
+**Known limits:**
+
+- Tools only. Prompts and resources are not served.
+- No sessions. A server that must remember something between two calls does not work, and neither
+  does the retired HTTP+SSE transport.
+- Servers that have no MCP version in common, such as one that supports only 2026-07-28 and one that
+  supports only older versions,
+  [cannot all be fully served on one address](examples/agentgateway/README.md#which-clients-and-servers-work).
+  Give one of them a path of its own.
+- A server that starts its answer to a tool list and then goes silent
+  [makes that list fail for everyone](examples/agentgateway/README.md#a-server-that-goes-silent)
+  until it recovers. There is a setup that prevents this for a server that tends to hang.
+- A server that lists a tool whose definition breaks the protocol, for example one without an
+  `inputSchema`, also [makes that list fail for everyone](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232).
+- While a server answers 404, as a proxy does for a stopped app, clients that speak only MCP
+  2026-07-28 [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404). Where
+  every server supports that version, a setting prevents this.
+- A client that connects while a server is down may agree on a newer version than that server knows.
+  It then sees the recovered server's tools [only after it reconnects](examples/agentgateway/README.md#when-a-server-fails).
+- When a server cannot be reached, a call to it by a client on a version from 2025
+  [is not in the audit log](examples/agentgateway/README.md#which-clients-and-servers-work). No tool
+  ran, and the caller gets an error. agentgateway's own log has the attempt.
+- An error does not name the server when the server breaks off an answer that it sends as a stream.
+- Callers are not told when a failed server is missing from their list. Administrators see it in
+  [metrics and alerts](docs/operating.md#mcp-servers-that-fail).
+- Cancelling a call does not stop the tool, because notifications are not passed on.
+- One call, one result or one server's list can be up to 16 MiB. The lists of all servers together
+  can be up to 17 MiB and have 10,000 tools. You can
+  [change these limits](crates/companion/README.md#limits-for-mcp).
+- Sign-in with Microsoft Entra ID is configured as its documentation describes, but was not tested
+  with a real tenant.
+
 ## Operating it
 
 | Topic | Where to look |
@@ -185,7 +237,7 @@ More in the [design](docs/design.md#how-a-request-flows) and the [editable diagr
 
 - **Connect clients:** [curl and Python](examples/clients/README.md), [sign-in and token exchange](examples/keycloak/README.md).
 - **Control access:** [Cedar policies](examples/cedar/README.md), [gateway configuration](examples/agentgateway/README.md), [model groups](crates/companion/README.md#model-groups).
-- **Govern MCP tools:** [MCP listener](examples/agentgateway/README.md#mcp-listener), [tool review](crates/companion/README.md#review-mcp-tool-definitions).
+- **Govern MCP tools:** [demo with three public servers](examples/mcp/README.md), [MCP listener](examples/agentgateway/README.md#mcp-listener), [tool review](crates/companion/README.md#review-mcp-tool-definitions).
 - **Manage spending:** [budgets](crates/companion/README.md#budgets), [prices](crates/companion/README.md#prices), [admin API](crates/companion/README.md#the-admin-interface).
 - **Deploy and verify:** [Compose services](compose.yaml), [design and limits](docs/design.md), [release verification](RELEASING.md).
 

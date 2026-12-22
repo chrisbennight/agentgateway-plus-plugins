@@ -1,0 +1,7 @@
+{
+  "name": "agw-plus-memory-server",
+  "private": true,
+  "dependencies": {
+    "@modelcontextprotocol/server-memory": "2.2.4"
+  }
+}

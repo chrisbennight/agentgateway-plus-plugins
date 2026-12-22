@@ -110,7 +110,8 @@ Run each command from the repository root. `NEW` is the release tag being consid
    ```
 
    Write `ghcr.io/agentgateway/agentgateway:$NEW@<digest>` into `deploy/agentgateway.image` and
-   the `agentgateway` service in `compose.yaml`, then verify the signature again (step 3).
+   the services `agentgateway` and `agentgateway-mcp` in `compose.yaml`, then verify the signature
+   again (step 3).
 
    In the same commit, replace the built-in price list with the new release's and pin its
    checksum, and set `BUILT_IN_RELEASE` in `crates/companion/src/admin/proposals.rs` to `$NEW`:
