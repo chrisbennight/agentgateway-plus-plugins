@@ -135,11 +135,9 @@
     require:'New tools and changed behaviour wait for approval. Changed text waits while callers see the approved text.'
   };
   const sources = {admin:'chosen by an admin',settings:'from the settings file',default:'the default',deployment:'same as all servers'};
-  const reviewRows = (items,modes) => items.map(r=>{
-    const mode = modes.servers.find(s=>s.server===r.server)?.mode || modes.mode;
-    return [text(r.server),text(r.tool),text(changes[r.change])+(r.rejected_before?'<br>Rejected earlier':''),
-      effect({...r,mode}),time(r.first_seen_at),link('reviews/'+r.id,'Compare')];
-  });
+  const reviewRows = items => items.map(r=>[text(r.server),text(r.tool),
+    text(changes[r.change])+(r.rejected_before?'<br>Rejected earlier':''),
+    effect(r),time(r.first_seen_at),link('reviews/'+r.id,'Compare')]);
   const reviewColumns = ['Server','Tool','Change','For callers','First seen','Definition'];
 
   // `server` is null for all servers without a mode of their own, and undefined to ask for one.
@@ -206,9 +204,9 @@
               ...(admin(me)?['<div class="row-actions">'+button('Change mode','mode',i)+(s.pending?button('Approve all pending','bulk',i):'')+'</div>']:[])])
           ]) +
           filters('reviews',query,[['server','Server'],['state','State',['pending','approved','rejected']]]) +
-          table(titles[state]||'Definitions',reviewColumns,reviewRows(page.items,modes),
+          table(titles[state]||'Definitions',reviewColumns,reviewRows(page.items),
             state==='pending'?'No pending definitions.':'No definitions.') + next('reviews',query,page) +
-          (refused?.items.length ? table('Rejected tools',reviewColumns,reviewRows(refused.items,modes)) +
+          (refused?.items.length ? table('Rejected tools',reviewColumns,reviewRows(refused.items)) +
             (refused.next_before ? link('reviews?'+rejected,'All rejected tools') : '') : '');
         return {html,bind(root) {
           bindSearch(root,'reviews');

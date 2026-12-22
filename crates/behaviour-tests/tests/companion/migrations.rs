@@ -121,6 +121,12 @@ async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
             "{tool}"
         );
     }
+    // The edited text is not counted as waiting for approval either.
+    let modes = companion::admin::store::review_modes(&database.pool, &require.reviews)
+        .await
+        .unwrap();
+    assert_eq!(modes["servers"][0]["pending"], 4);
+    assert_eq!(modes["servers"][0]["needs_approval"], 2);
     // An instance of the release before may go on running for a while. It sets a changed
     // definition to pending without knowing of the rejection, which holds all the same, until
     // an approval, by that instance too, ends it.
@@ -193,6 +199,55 @@ async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
         .unwrap();
     assert!(matches!(&listed[..], [Reviewed::AsApproved(shown)] if shown["description"] == "Old"));
     assert_eq!(require.withheld("docs", "edited").await.unwrap(), None);
+}
+
+/// While the upgrade to review modes waits for a long administrative change to end, such as an
+/// import of budgets, a price update or a review, the running instances go on reading the reviews.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_review_modes_waits_for_a_change_without_holding_up_requests() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 35);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition, state)
+             VALUES ('docs', 'search', 'a', '{}', 'pending')",
+        )
+        .await;
+    let record = "INSERT INTO admin_changes (admin, action, target_kind, target_id, after)
+                  VALUES ('ada', 'user.block', 'user', 'alice', '{}')";
+    let decide = "UPDATE mcp_tool_reviews SET state = 'approved'";
+    let mut running = database.pool.get().await.unwrap();
+    let change = running.transaction().await.unwrap();
+    change.batch_execute(record).await.unwrap();
+    let upgrade =
+        tokio::spawn(async move { migrations::apply(&mut client, MIGRATIONS).await.unwrap() });
+    // A request that waits for longer than this is refused.
+    let reader = database.pool.get().await.unwrap();
+    reader
+        .batch_execute("SET lock_timeout = '300ms'")
+        .await
+        .unwrap();
+    let read = async || {
+        for _ in 0..30 {
+            reader
+                .query("SELECT state FROM mcp_tool_reviews", &[])
+                .await
+                .expect("the reviews can be read");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    read().await;
+    // The change also holds a review, and then records more: neither waits for the other for good.
+    change.batch_execute(decide).await.unwrap();
+    read().await;
+    change.batch_execute(record).await.unwrap();
+    assert!(!upgrade.is_finished());
+    change.commit().await.unwrap();
+    assert!(upgrade.await.unwrap().applied.contains(&35));
 }
 
 async fn table_count(database: &Database) -> i64 {

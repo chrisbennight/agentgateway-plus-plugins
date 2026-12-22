@@ -11,14 +11,30 @@
 
 use serde_json::{Map, Value};
 
-/// Whether review needs no new decision to treat `a` as `b`.
-pub fn same_for_review(a: &Value, b: &Value) -> bool {
-    comparable(a, Wording::Compared) == comparable(b, Wording::Compared)
+/// A definition prepared for comparison with others, so that comparing many with one prepares that
+/// one only once.
+pub struct Comparable {
+    with_wording: Value,
+    behaviour: Value,
 }
 
-/// Whether `a` and `b` differ in wording at most.
-pub fn same_behaviour(a: &Value, b: &Value) -> bool {
-    comparable(a, Wording::Ignored) == comparable(b, Wording::Ignored)
+impl Comparable {
+    pub fn new(definition: &Value) -> Self {
+        Self {
+            with_wording: comparable(definition, Wording::Compared),
+            behaviour: comparable(definition, Wording::Ignored),
+        }
+    }
+
+    /// Whether review needs no new decision to treat one as the other.
+    pub fn same_for_review(&self, other: &Self) -> bool {
+        self.with_wording == other.with_wording
+    }
+
+    /// Whether the two differ in wording at most.
+    pub fn same_behaviour(&self, other: &Self) -> bool {
+        self.behaviour == other.behaviour
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +132,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn same_for_review(a: &Value, b: &Value) -> bool {
+        Comparable::new(a).same_for_review(&Comparable::new(b))
+    }
+
+    fn same_behaviour(a: &Value, b: &Value) -> bool {
+        Comparable::new(a).same_behaviour(&Comparable::new(b))
+    }
 
     fn tool() -> Value {
         json!({

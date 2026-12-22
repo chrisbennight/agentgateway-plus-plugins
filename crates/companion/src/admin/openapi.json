@@ -6729,6 +6729,7 @@
         "required": [
           "id",
           "server",
+          "mode",
           "tool",
           "fingerprint",
           "state",
@@ -6742,6 +6743,9 @@
           },
           "server": {
             "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ToolReviewMode"
           },
           "tool": {
             "type": "string"

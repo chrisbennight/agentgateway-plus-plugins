@@ -172,6 +172,18 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//option[@value='require']").await;
     page.save("Review mode changed.").await;
     page.contains("require (chosen by an admin)").await;
+    // Callers go on using a tool whose text alone changed, and its comparison says what they see.
+    stack.sql(
+        r#"INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition,last_approved)
+           VALUES ('tickets','edited','print','{"description":"new"}','{"description":"old"}')"#,
+    );
+    page.screen("edited-tool", "reviews?server=tickets", "Tool reviews")
+        .await;
+    page.click("//tr[td[text()='edited']]//a[text()='Compare']")
+        .await;
+    page.heading("Compare definitions").await;
+    page.contains("Usable, approved text shown").await;
+    page.screen("modes-again", "reviews", "Tool reviews").await;
     // A server has a mode of its own before it has listed any tool.
     page.click("//main//button[text()='Set a server’s mode']")
         .await;

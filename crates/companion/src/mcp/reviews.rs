@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::{GenericClient, Row};
 
 use super::Records;
-use super::definitions::{same_behaviour, same_for_review};
+use super::definitions::Comparable;
 use crate::Error;
 use crate::config::{ReviewMode, ToolReviewSettings};
 use crate::metrics::Change;
@@ -62,6 +62,11 @@ impl<'a> Definition<'a> {
             text,
         }
     }
+}
+
+/// The definition recorded as `text`, prepared for comparison.
+fn comparable(text: &str) -> Result<Comparable, serde_json::Error> {
+    Ok(Comparable::new(&serde_json::from_str(text)?))
 }
 
 fn hexadecimal(bytes: &[u8]) -> String {
@@ -266,10 +271,9 @@ impl Standing {
             row.try_get::<_, Option<&str>>(first + 3)?,
             row.try_get::<_, Option<&str>>(first + 4)?,
         ) {
-            (Some(definition), Some(approved)) => same_behaviour(
-                &serde_json::from_str(approved)?,
-                &serde_json::from_str(definition)?,
-            ),
+            (Some(definition), Some(approved)) => {
+                comparable(approved)?.same_behaviour(&comparable(definition)?)
+            }
             _ => row.try_get(first + 2)?,
         };
         Ok(Some(Self {
@@ -389,17 +393,19 @@ impl Records {
             let state: &str = row.try_get(3)?;
             let rejected = state == "rejected" || (state == "pending" && row.try_get(4)?);
             let approved: Option<String> = row.try_get(5)?;
-            let approved_value: Option<Value> =
-                approved.as_deref().map(serde_json::from_str).transpose()?;
+            let last_approved = approved.as_deref().map(comparable).transpose()?;
             // A list may repeat a name. The definition to review is then the one furthest from
             // what is approved, and the last of those equally far.
             let mut current = None;
             for definition in &changed[position].1 {
-                let value: Value = serde_json::from_str(&definition.text)?;
-                let is = |same: fn(&Value, &Value) -> bool| {
-                    approved_value.as_ref().is_some_and(|a| same(a, &value))
+                let value = comparable(&definition.text)?;
+                let is = |same: fn(&Comparable, &Comparable) -> bool| {
+                    last_approved.as_ref().is_some_and(|a| same(a, &value))
                 };
-                let distance = (!is(same_behaviour), !is(same_for_review));
+                let distance = (
+                    !is(Comparable::same_behaviour),
+                    !is(Comparable::same_for_review),
+                );
                 if current
                     .as_ref()
                     .is_none_or(|(furthest, _, _)| distance >= *furthest)
@@ -409,8 +415,8 @@ impl Records {
             }
             let ((new_behaviour, new_text), definition, value) =
                 current.ok_or("a tool without a definition")?;
-            let earlier: Value = serde_json::from_str(row.try_get(6)?)?;
-            let unchanged = same_for_review(&earlier, &value);
+            let earlier = comparable(row.try_get(6)?)?;
+            let unchanged = earlier.same_for_review(&value);
             let state = match state {
                 "approved" if unchanged => "approved",
                 "rejected" if unchanged => "rejected",
@@ -423,7 +429,7 @@ impl Records {
                 Some(Change::New)
             } else if unchanged {
                 None
-            } else if same_behaviour(&earlier, &value) {
+            } else if earlier.same_behaviour(&value) {
                 Some(Change::Wording)
             } else {
                 Some(Change::Behaviour)
@@ -574,6 +580,14 @@ impl Reviews for Records {
                 // One definition that cannot be recorded keeps no other from review: each half
                 // is tried on its own, down to that one.
                 Err(error) if part.len() > 1 && concerns_the_data(&error) => {
+                    if part.len() == changed.len() {
+                        tracing::warn!(
+                            error = %crate::db::describe_any(&error),
+                            tools = part.len(),
+                            "could not record the MCP tool definitions of a list together; \
+                             recording them in smaller parts"
+                        );
+                    }
                     let (first, second) = part.split_at(part.len() / 2);
                     to_record.extend([second, first]);
                 }

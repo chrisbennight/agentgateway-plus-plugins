@@ -1357,11 +1357,13 @@ fn review_columns() -> String {
     )
 }
 
-/// A review as JSON: `change` says how a pending definition differs from the approved one, and
-/// `withheld` why review keeps the tool from callers under `modes`, if it does.
+/// A review as JSON: `mode` is the one of `modes` that applies to it, `change` says how a pending
+/// definition differs from the approved one, and `withheld` why review keeps the tool from callers
+/// in that mode, if it does.
 fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
     let server: &str = row.try_get(1)?;
     let state: &str = row.try_get(4)?;
+    let mode = modes.of(server);
     let standing = Standing::from_row(row, 7)?;
     let change = match standing {
         _ if state != "pending" => None,
@@ -1372,13 +1374,14 @@ fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
     Ok(json!({
         "id": row.try_get::<_, i64>(0)?,
         "server": server,
+        "mode": mode.name(),
         "tool": row.try_get::<_, &str>(2)?,
         "fingerprint": row.try_get::<_, &str>(3)?,
         "state": state,
         "first_seen_at": row.try_get::<_, Option<String>>(5)?,
         "change": change,
         "rejected_before": state == "pending" && standing.is_some_and(|s| s.rejected),
-        "withheld": match Standing::withheld(standing, modes.of(server)) {
+        "withheld": match Standing::withheld(standing, mode) {
             Some(Withheld::AwaitingReview) => json!("awaiting_review"),
             Some(Withheld::Rejected) => json!("rejected"),
             None => Value::Null,
@@ -1467,36 +1470,22 @@ pub async fn tool_reviews(
     if let Some(server) = &filter.server
         && filter.state == ReviewState::Pending
     {
-        let ids = pending_ids(&transaction, server, "").await?;
+        let ids = pending_ids(&transaction, server).await?;
         answer["pending_count"] = json!(ids.len());
         answer["pending_set"] = json!(pending_set(&ids));
     }
     Ok(answer)
 }
 
-/// The ids of `server`'s pending reviews, in order. `lock` is a fixed locking clause, or empty.
-async fn pending_ids(
-    transaction: &Transaction<'_>,
-    server: &str,
-    lock: &'static str,
-) -> Result<Vec<i64>> {
-    // Rows are locked in the order a tool list locks them, so neither waits for the other in a
-    // circle.
+/// The ids of `server`'s pending reviews, in order.
+async fn pending_ids(transaction: &Transaction<'_>, server: &str) -> Result<Vec<i64>> {
     let rows = transaction
         .query(
-            &format!(
-                "SELECT id FROM mcp_tool_reviews WHERE server = $1 AND state = 'pending'
-                 ORDER BY server, tool {lock}"
-            ),
+            "SELECT id FROM mcp_tool_reviews WHERE server = $1 AND state = 'pending' ORDER BY id",
             &[&server],
         )
         .await?;
-    let mut ids = rows
-        .iter()
-        .map(|row| Ok(row.try_get(0)?))
-        .collect::<Result<Vec<i64>>>()?;
-    ids.sort_unstable();
-    Ok(ids)
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
 }
 
 /// Names a set of reviews. Every definition to review has an id of its own, so another
@@ -1628,7 +1617,16 @@ pub async fn approve_pending(
     server: &str,
     shown: &str,
 ) -> Result<Value> {
-    let ids = pending_ids(transaction, server, "FOR UPDATE").await?;
+    // Rows are locked in the order a tool list locks them, so neither waits for the other in a
+    // circle. A list this waited for may have added a review, which only a new statement sees.
+    transaction
+        .execute(
+            "SELECT id FROM mcp_tool_reviews WHERE server = $1 AND state = 'pending'
+             ORDER BY server, tool FOR UPDATE",
+            &[&server],
+        )
+        .await?;
+    let ids = pending_ids(transaction, server).await?;
     let current = pending_set(&ids);
     if current != shown {
         return Err(StoreError::Conflict(
@@ -1643,9 +1641,16 @@ pub async fn approve_pending(
 
 /// The review modes in force, with what each server has recorded.
 pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<Value> {
-    let client = pool.get().await?;
-    let modes = Modes::read(&**client, settings, None).await?;
-    let rows = client
+    let mut client = pool.get().await?;
+    // One snapshot, so the counts fit together.
+    let transaction = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await?;
+    let modes = Modes::read(&*transaction, settings, None).await?;
+    let rows = transaction
         .query(
             "SELECT server, count(*) FILTER (WHERE state = 'pending'),
                  count(*) FILTER (WHERE state = 'approved'),
@@ -1662,18 +1667,38 @@ pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<
             &[],
         )
         .await?;
+    // Nobody has compared these yet, as after an upgrade. Those that differ in wording only are
+    // counted above and need no approval.
+    let not_compared = transaction
+        .query(
+            &format!(
+                "SELECT server, {} FROM mcp_tool_reviews
+                 WHERE state = 'pending' AND NOT rejected_before AND last_approved IS NOT NULL
+                   AND compared IS DISTINCT FROM fingerprint",
+                Standing::COLUMNS
+            ),
+            &[],
+        )
+        .await?;
+    let mut usable: BTreeMap<&str, i64> = BTreeMap::new();
+    for row in &not_compared {
+        if Standing::from_row(row, 1)?.is_some_and(|standing| standing.wording_only) {
+            *usable.entry(row.try_get(0)?).or_default() += 1;
+        }
+    }
     let mut servers: BTreeMap<&str, ([i64; 4], Vec<i64>)> = modes
         .servers()
         .map(|server| (server, Default::default()))
         .collect();
     for row in &rows {
+        let server: &str = row.try_get(0)?;
         let counts = [
             row.try_get(1)?,
             row.try_get(2)?,
             row.try_get(3)?,
-            row.try_get(4)?,
+            row.try_get::<_, i64>(4)? - usable.get(server).copied().unwrap_or_default(),
         ];
-        servers.insert(row.try_get(0)?, (counts, row.try_get(5)?));
+        servers.insert(server, (counts, row.try_get(5)?));
     }
     let servers: Vec<Value> = servers
         .into_iter()
@@ -1758,11 +1783,13 @@ pub async fn set_review_mode(
     if after == before {
         return Ok(after);
     }
+    // No server's name can be mistaken for the whole deployment.
+    let target = server.map_or("deployment".to_owned(), |name| format!("server:{name}"));
     record_change(
         transaction,
         actor,
         "mcp_review_mode.change",
-        ("mcp_review_mode", server.unwrap_or("deployment")),
+        ("mcp_review_mode", &target),
         Some(&before),
         Some(&after),
     )

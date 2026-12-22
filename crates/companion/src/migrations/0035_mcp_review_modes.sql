@@ -1,5 +1,24 @@
 -- Tool definition review in three modes, and what `require` and a lasting rejection need to know.
 
+-- Instances that go on running read the reviews for every request, and an import of budgets or a
+-- price update may hold the history of changes for a while. So this waits for both tables without
+-- keeping either: an attempt that takes too long lets go of both, and a request waits for one
+-- attempt at most. A change that holds one table while it waits for the other gets its turn too.
+DO $$
+BEGIN
+    LOOP
+        BEGIN
+            SET LOCAL lock_timeout = '50ms';
+            LOCK TABLE admin_changes, mcp_tool_reviews IN ACCESS EXCLUSIVE MODE;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            PERFORM pg_sleep(0.2);
+        END;
+    END LOOP;
+END;
+$$;
+SET LOCAL lock_timeout TO DEFAULT;
+
 -- The review modes an admin chose while the service runs. They come before those in the settings
 -- file, which apply where there is no row. The row with an empty server name is the mode of every
 -- server without one of its own.

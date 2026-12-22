@@ -1608,6 +1608,7 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     let items = changes["items"].as_array().unwrap();
     assert_eq!(items.len(), 6);
     assert_eq!(items[5]["target_id"], "deployment");
+    assert_eq!(items[0]["target_id"], "server:docs");
     assert_eq!(items[5]["before"]["mode"], "record");
     assert_eq!(items[5]["after"]["mode"], "require");
     assert_eq!(items[5]["admin"], admin.admin_id("ada"));
@@ -1664,7 +1665,7 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             .review(&definitions)
             .await
             .expect("the list is answered");
-        assert_eq!(reviewed, vec![expected; 20], "{mode:?}");
+        assert_eq!(reviewed, vec![expected.clone(); 20], "{mode:?}");
         let client = database.pool.get().await.expect("connection");
         let recorded: i64 = client
             .query_one(
@@ -1675,6 +1676,14 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             .expect("count")
             .get(0);
         assert_eq!(recorded, 19, "{mode:?}");
+        // Neither does a tool approved before reach callers with a change that nobody could review.
+        database
+            .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
+            .await;
+        let mut changed = json!({"inputSchema": {"const": "unstorable"}});
+        let changed = [Definition::new(server, "tool0", &mut changed)];
+        let reviewed = records.review(&changed).await.expect("answered");
+        assert_eq!(reviewed, [expected], "{mode:?}");
     }
 }
 
@@ -1872,6 +1881,79 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
     }
     review(&mut renamed).await;
     assert_eq!(review_id().await, id);
+}
+
+/// Waits until a statement in `database` waits for the lock of another transaction.
+async fn wait_for_a_blocked_statement(database: &Database) {
+    let waiting = behaviour_tests::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            let pool = database.pool.clone();
+            async move {
+                let client = pool.get().await.ok()?;
+                let row = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await
+                    .ok()?;
+                (row.get::<_, i64>(0) > 0).then_some(())
+            }
+        },
+    )
+    .await;
+    assert!(waiting.is_some(), "no statement waits for a lock");
+}
+
+/// Approving everything pending is refused when the set is not the one shown, also when a tool list
+/// takes one definition out of the set and adds another while the approval waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_that_changes_while_it_is_approved_is_not_approved() {
+    let admin = Admin::start().await;
+    let token = admin.token("ada", &["gateway-admin"]);
+    let insert = |tool: &str| {
+        format!(
+            "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition)
+             VALUES ('docs', '{tool}', '{tool}', '{{}}')"
+        )
+    };
+    admin.database.execute(&insert("shown")).await;
+    let path = "/tool-reviews?server=docs";
+    let shown = admin.api(&token, "GET", path, None, StatusCode::OK).await;
+    // Another definition becomes pending before the admin decides.
+    admin.database.execute(&insert("changed")).await;
+
+    let mut client = admin.database.pool.get().await.expect("connection");
+    let list = client.transaction().await.expect("transaction");
+    list.batch_execute(&format!(
+        "UPDATE mcp_tool_reviews SET state = 'approved' WHERE tool = 'changed'; {}",
+        insert("later")
+    ))
+    .await
+    .expect("a tool list that is being recorded");
+    let approve = admin.api(
+        &token,
+        "POST",
+        "/tool-reviews/approve-pending",
+        Some(json!({"server": "docs", "pending_set": shown["pending_set"]})),
+        StatusCode::CONFLICT,
+    );
+    let commit = async {
+        wait_for_a_blocked_statement(&admin.database).await;
+        list.commit().await.expect("recorded");
+    };
+    let (conflict, ()) = tokio::join!(approve, commit);
+    assert_eq!(conflict["error"]["current"]["pending_count"], 2);
+    let pending = admin.api(&token, "GET", path, None, StatusCode::OK).await;
+    let tools: Vec<&Value> = pending["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| &item["tool"])
+        .collect();
+    assert_eq!(tools, ["later", "shown"], "nothing was approved");
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin
@@ -2107,26 +2189,7 @@ async fn an_import_racing_a_first_request_updates_the_copied_default() {
         )
     });
     // The import waits for the first request's record.
-    let waiting = behaviour_tests::wait::poll_until(
-        Duration::from_secs(10),
-        Duration::from_millis(50),
-        || {
-            let pool = admin.database.pool.clone();
-            async move {
-                let client = pool.get().await.ok()?;
-                let row = client
-                    .query_one(
-                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
-                        &[],
-                    )
-                    .await
-                    .ok()?;
-                (row.get::<_, i64>(0) > 0).then_some(())
-            }
-        },
-    )
-    .await;
-    assert!(waiting.is_some(), "the import waits for the first request");
+    wait_for_a_blocked_statement(&admin.database).await;
     recording.commit().await.expect("the first request commits");
 
     let (status, answer) = import.await.expect("task");
