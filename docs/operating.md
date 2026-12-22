@@ -64,6 +64,64 @@ and raises `companion_reconciliation_alert` when they disagree (see
 [system health](../crates/companion/README.md#system-health) view (`GET /api/v1/health`) shows
 every companion instance, how late usage reports arrive, and each instance's reconciliation.
 
+## MCP servers that fail
+
+This applies if you serve tools with the [MCP example](../examples/agentgateway/README.md#when-a-server-fails), which describes what callers see.
+
+A failed server is left out of tool lists, and people see only that its tools are gone. These show you which server it is and since when:
+
+- **Since when:** `companion_mcp_server_last_listed_timestamp` is the last time that a list had the server's tools. It changes only when someone lists tools.
+- **How often:** `companion_mcp_server_lists_total` with `outcome="missing"` counts the lists without the server.
+- **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
+- **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
+
+The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail:
+
+```yaml
+groups:
+- name: mcp-servers
+  rules:
+  - alert: McpServerMissing
+    expr: |-
+      time() - max by (server) (companion_mcp_server_last_missing_timestamp) < 600
+      and on (server)
+      time() - max by (server) (companion_mcp_server_last_listed_timestamp) > 600
+    annotations:
+      summary: "The tools of the MCP server {{ $labels.server }} are missing from tool lists"
+  - alert: McpToolListsFail
+    expr: |-
+      sum(increase(agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}[10m])) > 0
+      or
+      sum(
+        agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"}
+        unless
+        agentgateway_mcp_requests_total{method="tools/list",outcome="gateway_error"} offset 10m
+      ) > 0
+    annotations:
+      summary: "MCP tool lists fail for every server"
+```
+
+Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all.
+
+The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If lists failed at some time and Prometheus later missed ten minutes of samples, this half can fire for up to ten minutes after the gap although lists work.
+
+`McpToolListsFail` means that no server answered, or that one server started its answer and then went silent, which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent). A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
+
+1. List the tools with any client. The list waits 20 seconds before it fails.
+2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example):
+
+   ```sh
+   curl -s http://127.0.0.1:15020/metrics | grep -E 'requests_active.*tools(-api-key)?/backend0/.* [1-9][0-9]*$'
+   ```
+
+   ```text
+   agentgateway_requests_active{backend="/mcp//gateway/default/default/tools/backend0/0"} 1
+   ```
+
+3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route, and `tools-api-key` has a list of its own. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
+
+Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent). It is then left out like any other failed server, and the first alert names it.
+
 ## Applying gateway changes
 
 agentgateway loads its configuration file directly. Nothing checks an edit before it is used, so

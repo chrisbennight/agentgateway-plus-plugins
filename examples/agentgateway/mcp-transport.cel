@@ -1,2 +1,0 @@
-request.method == 'GET' ||
-(request.method in ['DELETE', 'POST'] && (request.path == '/mcp' || request.path.startsWith('/mcp/')))

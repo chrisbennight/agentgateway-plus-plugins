@@ -75,6 +75,16 @@ timeout_ms = 150
 # max_tools_per_list = 10000
 # max_message_bytes = 17825792
 
+# Optional: how strictly new and changed MCP tool definitions are reviewed (see "Review MCP tool
+# definitions" in crates/companion/README.md). "record" is the default: they appear for review and
+# stay usable. "require" holds new tools and changed behaviour until an admin approves them. A mode
+# chosen in the dashboard replaces the same one here: the deployment's or that server's. A server
+# with a mode of its own, chosen there or here, does not follow the deployment's.
+# [mcp.tool_reviews]
+# mode = "record"
+# [mcp.tool_reviews.servers]
+# payments = "require"
+
 [sign_in]
 model_resource = "http://127.0.0.1:3000"
 # For MCP (examples/agentgateway/mcp.yaml), uncomment these three lines:

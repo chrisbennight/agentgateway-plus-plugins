@@ -46,7 +46,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 
-use crate::config::{AdminRole, BudgetEntry};
+use crate::config::{AdminRole, BudgetEntry, ReviewMode};
 use crate::http::Readiness;
 use crate::ledger::OwnerKind;
 use crate::period::Zone;
@@ -293,7 +293,7 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/tool-reviews",
         permission: Permission::Read,
         team_scoped: false,
-        handler: |method| on(method, pending_tools),
+        handler: |method| on(method, tool_reviews),
     },
     Operation {
         name: "show_tool_review",
@@ -318,6 +318,30 @@ pub const OPERATIONS: &[Operation] = &[
         permission: Permission::ReviewToolDefinitions,
         team_scoped: false,
         handler: |method| on(method, reject_tool),
+    },
+    Operation {
+        name: "approve_pending_tool_reviews",
+        method: "POST",
+        path: "/tool-reviews/approve-pending",
+        permission: Permission::ReviewToolDefinitions,
+        team_scoped: false,
+        handler: |method| on(method, approve_pending_tools),
+    },
+    Operation {
+        name: "show_tool_review_modes",
+        method: "GET",
+        path: "/tool-review-modes",
+        permission: Permission::Read,
+        team_scoped: false,
+        handler: |method| on(method, review_modes),
+    },
+    Operation {
+        name: "change_tool_review_mode",
+        method: "PATCH",
+        path: "/tool-review-modes",
+        permission: Permission::ManageToolReviewModes,
+        team_scoped: false,
+        handler: |method| on(method, change_review_mode),
     },
     Operation {
         name: "list_model_groups",
@@ -736,6 +760,8 @@ pub struct AdminState {
     /// The price catalog as this instance holds it (see [`crate::prices`]).
     pub prices: Arc<crate::prices::PriceCatalog>,
     pub models: Arc<std::sync::OnceLock<crate::models::ModelList>>,
+    /// The review modes of MCP tool definitions in the settings file.
+    pub tool_reviews: crate::config::ToolReviewSettings,
 }
 
 /// The pool the admin interface uses: a few connections of its own, with a time limit on every
@@ -2059,17 +2085,29 @@ async fn decisions(
     }
 }
 
-async fn pending_tools(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
-    let parameters = answer!(query(raw, &["before", "limit"]));
-    let limit = answer!(store::page_size(answer!(number(&parameters, "limit"))).map_err(failed));
-    let before = answer!(number(&parameters, "before")).unwrap_or(i64::MAX);
-    match store::pending_tools(&state.pool, before, limit).await {
-        Ok(items) => {
-            let next = (items.len() as i64 == limit)
-                .then(|| items.last().map(|item| item["id"].clone()))
-                .flatten();
-            ok(json!({"items": items, "next_before": next}))
-        }
+async fn tool_reviews(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+    let parameters = answer!(query(raw, &["state", "server", "before", "limit"]));
+    let shown = match parameters.get("state").map(String::as_str) {
+        None => store::ReviewState::default(),
+        Some(name) => match store::ReviewState::named(name) {
+            Some(shown) => shown,
+            None => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid",
+                    "state must be pending, approved or rejected",
+                );
+            }
+        },
+    };
+    let filter = store::ReviewFilter {
+        state: shown,
+        server: parameters.get("server").cloned(),
+        before: answer!(number(&parameters, "before")),
+        limit: answer!(number(&parameters, "limit")),
+    };
+    match store::tool_reviews(&state.pool, &state.tool_reviews, &filter).await {
+        Ok(page) => ok(page),
         Err(error) => failed(error),
     }
 }
@@ -2088,35 +2126,141 @@ fn review_id(path: ReviewId) -> Result<i64, Response> {
 
 async fn tool_review(State(state): State<AdminState>, path: ReviewId) -> Response {
     let id = answer!(review_id(path));
-    match store::tool_review(&state.pool, id).await {
+    match store::tool_review(&state.pool, &state.tool_reviews, id).await {
         Ok(review) => ok(review),
         Err(error) => failed(error),
     }
+}
+
+/// The optional body of a decision about one review: the version the admin saw, which reversing a
+/// decision needs.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seen {
+    version: Option<i64>,
 }
 
 async fn approve_tool(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     path: ReviewId,
+    bytes: Bytes,
 ) -> Response {
-    let id = answer!(review_id(path));
-    change(&state, &actor, async |transaction| {
-        Ok(Answer::ok(
-            store::decide_tool(transaction, &actor, id, true).await?,
-        ))
-    })
-    .await
+    decide_tool(&state, &actor, path, &bytes, true).await
 }
 
 async fn reject_tool(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
     path: ReviewId,
+    bytes: Bytes,
+) -> Response {
+    decide_tool(&state, &actor, path, &bytes, false).await
+}
+
+async fn decide_tool(
+    state: &AdminState,
+    actor: &Actor,
+    path: ReviewId,
+    bytes: &Bytes,
+    approve: bool,
 ) -> Response {
     let id = answer!(review_id(path));
+    let seen = if bytes.is_empty() {
+        Seen::default()
+    } else {
+        answer!(body(bytes))
+    };
+    let settings = &state.tool_reviews;
+    change(state, actor, async |transaction| {
+        Ok(Answer::ok(
+            store::decide_tool(transaction, settings, actor, id, approve, seen.version).await?,
+        ))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovePending {
+    server: String,
+    pending_set: String,
+}
+
+async fn approve_pending_tools(
+    State(state): State<AdminState>,
+    axum::Extension(actor): axum::Extension<Actor>,
+    bytes: Bytes,
+) -> Response {
+    let asked: ApprovePending = answer!(body(&bytes));
+    let settings = &state.tool_reviews;
     change(&state, &actor, async |transaction| {
         Ok(Answer::ok(
-            store::decide_tool(transaction, &actor, id, false).await?,
+            store::approve_pending(
+                transaction,
+                settings,
+                &actor,
+                &asked.server,
+                &asked.pending_set,
+            )
+            .await?,
+        ))
+    })
+    .await
+}
+
+async fn review_modes(State(state): State<AdminState>) -> Response {
+    match store::review_modes(&state.pool, &state.tool_reviews).await {
+        Ok(modes) => ok(modes),
+        Err(error) => failed(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeReviewMode {
+    server: Option<String>,
+    mode: ChosenMode,
+    /// The modes the admin saw, to refuse a change made on an old view. Required, but optional
+    /// here so that the answer to a request without it can say where to read it.
+    version: Option<String>,
+}
+
+/// A review mode, or `inherit` for none of its own.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ChosenMode {
+    Off,
+    Record,
+    Require,
+    Inherit,
+}
+
+async fn change_review_mode(
+    State(state): State<AdminState>,
+    axum::Extension(actor): axum::Extension<Actor>,
+    bytes: Bytes,
+) -> Response {
+    let asked: ChangeReviewMode = answer!(body(&bytes));
+    let mode = match asked.mode {
+        ChosenMode::Off => Some(ReviewMode::Off),
+        ChosenMode::Record => Some(ReviewMode::Record),
+        ChosenMode::Require => Some(ReviewMode::Require),
+        ChosenMode::Inherit => None,
+    };
+    let Some(version) = asked.version else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "the field `version` is missing: read GET /tool-review-modes \
+             (show_tool_review_modes) first, and send the version it shows",
+        );
+    };
+    let settings = &state.tool_reviews;
+    let server = asked.server.as_deref();
+    change(&state, &actor, async |transaction| {
+        Ok(Answer::ok(
+            store::set_review_mode(transaction, settings, &actor, server, mode, &version).await?,
         ))
     })
     .await

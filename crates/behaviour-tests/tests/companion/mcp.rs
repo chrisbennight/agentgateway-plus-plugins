@@ -3,6 +3,7 @@
 //! answering the `mcpGuardrails` processor, and the Cedar policy service loaded with the example
 //! policies (`examples/cedar`), whose `docs` and `tickets` servers these fakes stand in for.
 
+mod failures;
 mod generations;
 mod official_libraries;
 mod tls;
@@ -12,8 +13,11 @@ use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, REGISTERED_CLIENT_ID, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::recording::RecordedRequest;
-use companion::admin::store::{Actor, Records, decide_tool, pending_tools, set_blocked};
+use companion::admin::store::{
+    Actor, Records, ReviewFilter, decide_tool, set_blocked, tool_reviews,
+};
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
+use companion::config::ToolReviewSettings;
 use companion::mcp::{REFUSED, SKIPPED};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -36,18 +40,20 @@ const ADMIN_RESOURCE: &str = "https://admin.example.test";
 const SECRET_ARGUMENT: &str = "argument-that-must-not-be-logged";
 
 /// Everything the test runs.
-struct Slice {
-    database: Database,
-    _policy: PolicyService,
+pub(crate) struct Slice {
+    pub(crate) database: Database,
+    policy: PolicyService,
+    /// Where the companion service serves its metrics.
+    companion_http: std::net::SocketAddr,
     stop_companion: Option<oneshot::Sender<()>>,
     companion: Option<JoinHandle<Result<(), companion::Error>>>,
     issuer: TokenIssuer,
-    docs: McpServer,
-    tickets: McpServer,
+    pub(crate) docs: McpServer,
+    pub(crate) tickets: McpServer,
     _tls: tls::Listener,
     /// The stored key the tickets server is sent.
     tickets_key: String,
-    gateway: Gateway,
+    pub(crate) gateway: Gateway,
     /// The companion's check and HTTP ports, for a second gateway.
     checks_port: u16,
     http_port: u16,
@@ -123,7 +129,7 @@ impl Drop for Slice {
 
 impl Slice {
     /// Both servers speak `transport`.
-    async fn start(transport: Transport) -> Self {
+    pub(crate) async fn start(transport: Transport) -> Self {
         Self::start_with(transport, transport, str::to_owned).await
     }
 
@@ -228,7 +234,8 @@ impl Slice {
         .expect("gateway");
         Self {
             database,
-            _policy: policy,
+            policy,
+            companion_http: started.http,
             stop_companion: Some(stop_companion),
             companion: Some(started.finished),
             issuer,
@@ -243,21 +250,13 @@ impl Slice {
     }
 
     /// An access token for the MCP endpoint, for a member of `team`.
-    fn token(&self, subject: &str, team: &str) -> String {
+    pub(crate) fn token(&self, subject: &str, team: &str) -> String {
         let mut claims = self.issuer.standard_claims(subject);
         claims["aud"] = json!(RESOURCE);
         claims["team"] = json!(team);
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token")
-    }
-
-    /// Approves every tool waiting for review.
-    async fn approve_all(&self) {
-        let pool = &self.database.pool;
-        for item in pending_tools(pool, i64::MAX, 100).await.expect("pending") {
-            decide(pool, item["id"].as_i64().expect("review id"), true).await;
-        }
     }
 
     /// A 2026-07-28 client that sends `key`, and `token` beside it if given.
@@ -270,7 +269,21 @@ impl Slice {
     /// Lists the tools as `client`, then approves every tool waiting for review.
     async fn list_and_approve(&self, client: &mut McpClient<'_>) {
         client.list_tools().await;
-        self.approve_all().await;
+        let settings = ToolReviewSettings::default();
+        let filter = ReviewFilter::default();
+        let pending = tool_reviews(&self.database.pool, &settings, &filter)
+            .await
+            .expect("reviews");
+        let mut client = self.database.pool.get().await.expect("connection");
+        let transaction = client.transaction().await.expect("transaction");
+        let actor = Actor::person("https://issuer#ada");
+        for review in pending["items"].as_array().expect("reviews") {
+            let id = review["id"].as_i64().expect("an id");
+            decide_tool(&transaction, &settings, &actor, id, true, None)
+                .await
+                .expect("approved");
+        }
+        transaction.commit().await.expect("committed");
     }
 
     /// Blocks or unblocks a user or team, as an admin would.
@@ -367,7 +380,6 @@ async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_anoth
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token");
         let mut client = generations::client(&slice, Some(&token), version);
-        slice.list_and_approve(&mut client).await;
         let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
         assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     }
@@ -402,7 +414,6 @@ async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
     let token = slice.issuer.mint(Some("JWT"), &claims).expect("token");
 
     let mut client = McpClient::stateless(&slice.gateway, Some(&token));
-    slice.list_and_approve(&mut client).await;
     assert_eq!(
         client.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
@@ -479,6 +490,11 @@ async fn api_keys_use_tools_under_their_own_identity() {
         },
     )
     .await;
+    // Where approval is required, one approval is enough for both routes.
+    slice
+        .database
+        .execute("INSERT INTO mcp_review_modes (server, mode) VALUES ('', 'require')")
+        .await;
     let mut bot = slice.with_key(&team_key, None);
     slice.list_and_approve(&mut bot).await;
 
@@ -649,7 +665,6 @@ async fn api_keys_are_off_until_both_places_turn_them_on() {
         // People sign in as before.
         let token = slice.token("dave", "support");
         let mut dave = McpClient::stateless(&slice.gateway, Some(&token));
-        slice.list_and_approve(&mut dave).await;
         assert_eq!(
             dave.list_tools().await.tool_names(),
             ["docs_search", "tickets_close", "tickets_read"]
@@ -898,19 +913,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     }
     assert_eq!(slice.docs.requests().len(), dave_first);
 
-    let before = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(before.content_text(), REFUSED);
-    assert!(dave.list_tools().await.tool_names().is_empty());
-    let pending = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(pending.content_text(), REFUSED);
-    assert!(slice.docs.tool_calls().is_empty());
-    let pool = &slice.database.pool;
-    let reviews = pending_tools(pool, i64::MAX, 10).await.expect("pending");
-    assert_eq!(reviews.len(), 4);
-    for item in reviews {
-        decide(pool, item["id"].as_i64().unwrap(), true).await;
-    }
-
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
     // tickets server for support, and never `delete`, which is forbidden to all. The close tool is
     // shown to support although some tickets may not be closed.
@@ -1019,7 +1021,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     // Discovery and each list carry their own caller's exchanged token.
     let (alice_tokens, dave_tokens) = (issued_for(&platform), issued_for(&support));
     let requests = slice.docs.requests();
-    assert_eq!(slice.docs.requests_for("tools/list").len(), 3);
+    assert_eq!(slice.docs.requests_for("tools/list").len(), 2);
     for (index, request) in requests.iter().enumerate() {
         let tokens = if (first_alice_request..before_dave_search).contains(&index) {
             &alice_tokens
@@ -1106,8 +1108,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(
         calls,
         [
-            (Some("docs"), Some("search"), false),
-            (Some("docs"), Some("search"), false),
             (Some("tickets"), Some("read"), true),
             (Some("tickets"), Some("close"), true),
             (Some("docs"), Some("search"), true),
@@ -1213,40 +1213,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .expect("search")
         .get(0);
     assert_eq!(stored, 0, "an argument reached the audit log");
-    let mut definition = json!({
-        "name":"search", "description":"Changed", "inputSchema":{"type":"object"}
-    });
-    slice.docs.set_tools(vec![definition.clone()]);
-    let changed = dave.list_tools().await;
-    assert_eq!(changed.tool_names(), ["tickets_close", "tickets_read"]);
-    assert!(!changed.result().to_string().contains("Changed"));
-    let count = slice.docs.tool_calls().len();
-    let unapproved = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(unapproved.content_text(), REFUSED);
-    assert_eq!(slice.docs.tool_calls().len(), count);
-    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    decide(pool, pending[0]["id"].as_i64().unwrap(), true).await;
-    assert!(
-        dave.list_tools()
-            .await
-            .result()
-            .to_string()
-            .contains("Changed")
-    );
-    definition["inputSchema"]["required"] = json!(["query"]);
-    slice.docs.set_tools(vec![definition]);
-    assert_eq!(
-        dave.list_tools().await.tool_names(),
-        ["tickets_close", "tickets_read"]
-    );
-    let pending = pending_tools(pool, i64::MAX, 10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    decide(pool, pending[0]["id"].as_i64().unwrap(), false).await;
-    let rejected = dave.call_tool("docs_search", json!({"query":"x"})).await;
-    assert_eq!(rejected.content_text(), REFUSED);
-    assert_eq!(slice.docs.tool_calls().len(), count);
-
     // The admin history and lookup must agree with the decisions for the live calls.
     use companion::admin::store::{Caller, decisions_of_request, requests_of_caller};
     let pool = &slice.database.pool;
@@ -1289,8 +1255,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     for answer in [
         &failed_call,
         &failed_list,
-        &unapproved,
-        &rejected,
         &dave_list,
         &alice_list,
         &read,
@@ -1379,7 +1343,6 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
         tool("query"),
     ]);
     slice.tickets.set_tools(vec![tool("export")]);
-    slice.list_and_approve(&mut dave).await;
 
     // Whoever the policy permits the server to is shown its tools, and nobody else.
     let docs_tools = ["docs_query", "docs_run_operation"];
@@ -1458,9 +1421,12 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
         .map(|row| row.reason.as_str())
         .collect();
     let skipped = format!("allowed; {SKIPPED}no-secrets");
-    let (last, earlier) = reasons.split_at(reasons.len() - 2);
-    assert!(last.iter().all(|reason| *reason == "allowed"), "{last:?}");
-    assert_eq!(earlier, ["the policy does not allow the call", &skipped]);
+    let (earlier, last) = reasons.split_at(reasons.len() - 2);
+    assert!(
+        earlier.iter().all(|reason| *reason == "allowed"),
+        "{earlier:?}"
+    );
+    assert_eq!(last, ["the policy does not allow the call", &skipped]);
 }
 
 /// The example passes on a list of thousands of tools and several megabytes, and a call of several
@@ -1480,11 +1446,6 @@ async fn large_lists_and_calls_pass_with_the_shipped_limits() {
             })
             .collect(),
     );
-    alice.list_tools().await.result();
-    slice
-        .database
-        .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
-        .await;
     assert_eq!(alice.list_tools().await.tool_names().len(), TOOLS);
 
     let numbers: Vec<usize> = (0..500_000).collect();
@@ -1497,19 +1458,4 @@ async fn large_lists_and_calls_pass_with_the_shipped_limits() {
         let (_, received) = slice.docs.tool_calls().pop().expect("a call");
         assert!(received == arguments, "the call arrived changed");
     }
-}
-
-/// Approves or rejects tool review `id` as the admin ada, as the admin API does.
-async fn decide(pool: &deadpool_postgres::Pool, id: i64, approve: bool) {
-    let mut client = pool.get().await.expect("connection");
-    let transaction = client.transaction().await.expect("transaction");
-    decide_tool(
-        &transaction,
-        &Actor::person("https://issuer#ada"),
-        id,
-        approve,
-    )
-    .await
-    .expect("decided");
-    transaction.commit().await.expect("committed");
 }

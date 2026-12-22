@@ -297,7 +297,9 @@ textarea.input { padding: var(--sp-8) var(--sp-12); min-height: 88px; resize: ve
 .input[aria-invalid="true"] { border-color: var(--critical-fill); border-width: 2px; }
 .input.money { font-variant-numeric: tabular-nums; text-align: right; }
 .filters { display: flex; flex-wrap: wrap; gap: var(--sp-12); align-items: flex-end; margin-bottom: var(--sp-16); }
+.panel + .filters { margin-top: var(--sp-24); }
 .filters .field { min-width: 150px; }
+.row-actions { display: flex; flex-wrap: wrap; gap: var(--sp-8); }
 .filters .field.grow { flex: 1 1 220px; }
 .checkbox { display: inline-flex; gap: var(--sp-8); align-items: center; min-height: 32px; cursor: pointer; }
 .checkbox input { width: 18px; height: 18px; accent-color: var(--primary); margin: 0; }

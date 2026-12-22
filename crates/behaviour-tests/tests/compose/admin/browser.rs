@@ -241,8 +241,17 @@ impl Browser {
     }
 
     pub(crate) async fn screen(&self, name: &str, route: &str, heading: &str) {
-        self.script("location.hash='/'+arguments[0]", json!([route]))
-            .await;
+        // Setting the address starts loading only once the page hears of it. Until then the page
+        // shown before is still there, perhaps with the same heading.
+        self.post(
+            "/execute/async",
+            json!({"script":
+                "const [route,done]=arguments; const before=location.hash; location.hash='/'+route; \
+                 if (location.hash===before) done(); \
+                 else addEventListener('hashchange',()=>done(),{once:true});",
+                "args":[route]}),
+        )
+        .await;
         self.heading(heading).await;
         self.capture(name).await;
     }
@@ -256,8 +265,23 @@ impl Browser {
         .await;
     }
 
-    async fn save(&self, message: &str) {
+    /// Waits for `text` in the open dialog.
+    pub(crate) async fn dialog(&self, text: &str) {
+        self.wait_for(
+            text,
+            "return document.querySelector('dialog[open]')?.innerText.includes(arguments[0])",
+            json!([text]),
+        )
+        .await;
+    }
+
+    pub(crate) async fn save(&self, message: &str) {
         self.click("//dialog//button[@type='submit']").await;
+        self.notice(message).await;
+    }
+
+    /// Waits for `message` above the page.
+    pub(crate) async fn notice(&self, message: &str) {
         self.wait_for(
             message,
             "return document.getElementById('notice').textContent===arguments[0]",
