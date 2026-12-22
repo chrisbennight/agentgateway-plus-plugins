@@ -161,7 +161,7 @@ Before deploying, replace the public MCP URL in the companion and gateway config
 
 Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
 
-All MCP routes keep these settings, which the companion's checks depend on. `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
+All MCP routes that callers use keep these settings, which the companion's checks depend on. (The internal routes [for a server that causes trouble](#routes-of-its-own-for-a-server-that-causes-trouble) do not: they have no checks.) `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
 - No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
 - The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
