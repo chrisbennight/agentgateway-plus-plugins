@@ -578,19 +578,36 @@ impl ToolSchema {
         let (mut always, mut others) = (Vec::new(), false);
         for (tool, fields) in self.arguments.declared() {
             if arguments::is_required_of_an_entity(&self.asked_json, fields, path) {
-                always.push(json!({"Value": {"__entity": {"type": ACTION, "id": tool}}}));
+                always.push(tool);
             } else {
                 others |= path.first().is_some_and(|name| fields.contains_key(*name));
             }
         }
-        match (always.is_empty(), others) {
-            (true, _) => Some(test.clone()),
-            (false, false) => None,
-            (false, true) => {
-                let of_these = json!({"in": {"left": {"Var": "action"}, "right": {"Set": always}}});
-                Some(json!({"||": {"left": test, "right": of_these}}))
-            }
+        match self.calls_of(&always) {
+            None => Some(test.clone()),
+            Some(_) if !others => None,
+            Some(of_these) => Some(json!({"||": {"left": test, "right": of_these}})),
         }
+    }
+
+    /// A condition, in Cedar's JSON policy format, that holds for calls with these actions and no
+    /// others; none if there are no actions.
+    pub fn calls_of(&self, actions: &[&String]) -> Option<Value> {
+        let variable = json!({"Var": "action"});
+        let entity = |name: &&String| json!({"Value": {"__entity": {"type": ACTION, "id": name}}});
+        let groups = self.groups();
+        // `in` covers the members of what it names too, so an action that has some is compared alone.
+        let (groups, own): (Vec<&String>, Vec<&String>) = actions
+            .iter()
+            .partition(|name| groups.contains(name.as_str()));
+        let own: Vec<Value> = own.iter().map(entity).collect();
+        let own =
+            (!own.is_empty()).then(|| json!({"in": {"left": variable, "right": {"Set": own}}}));
+        groups
+            .iter()
+            .map(|name| json!({"==": {"left": variable, "right": entity(name)}}))
+            .chain(own)
+            .reduce(|left, right| json!({"||": {"left": left, "right": right}}))
     }
 
     /// [`Self::asked`] if these tools, with these arguments, were the only ones to ask about.
@@ -662,8 +679,9 @@ fn names_a_tool(action: &str) -> bool {
         .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
 }
 
-/// Whether the schema has an entity type of this name that is not for MCP tools: one that needs
-/// what a tool does not have, or that no tool is in a server by and that has actions of another kind.
+/// Whether the schema has an entity type of this name that is not for MCP tools: one that lists its
+/// entities, or that is not in a server, has no action of calling a tool, and needs what a tool does
+/// not have or has actions of another kind.
 fn has_another_use(namespace: &Value, name: &str) -> bool {
     let kind = &namespace["entityTypes"][name];
     if kind.is_null() {
@@ -678,15 +696,13 @@ fn has_another_use(namespace: &Value, name: &str) -> bool {
     let in_a_server = kind["memberOfTypes"]
         .as_array()
         .is_some_and(|kinds| kinds.iter().any(|kind| kind == MCP_SERVER));
-    let other_actions = || {
-        let actions = namespace["actions"].as_object();
-        actions.into_iter().flatten().any(|(action, declaration)| {
-            applies(declaration, "resourceTypes", name)
-                && action != CALL_TOOL
-                && !names_a_tool(action)
-        })
-    };
-    kind.get("enum").is_some() || needs_attributes || !in_a_server && other_actions()
+    let actions = namespace["actions"].as_object().into_iter().flatten();
+    let (calls, others): (Vec<&String>, Vec<&String>) = actions
+        .filter(|(_, declaration)| applies(declaration, "resourceTypes", name))
+        .map(|(action, _)| action)
+        .partition(|action| *action == CALL_TOOL || names_a_tool(action));
+    let for_tools = in_a_server || !calls.is_empty();
+    kind.get("enum").is_some() || !for_tools && (needs_attributes || !others.is_empty())
 }
 
 fn parse(schema: Value) -> Result<Schema, String> {

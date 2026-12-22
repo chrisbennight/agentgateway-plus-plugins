@@ -433,10 +433,6 @@ impl PolicyStore {
                         schema.call_tool
                     ));
                 }
-                // One that is valid without any argument reads none a tool may lack.
-                if !fails_in_general.contains(id) {
-                    continue;
-                }
                 if about.taken_whole.contains(id) {
                     warn(
                         "an `if`, `&&` or `||` inside a comparison that reads an argument, or an \
@@ -444,7 +440,10 @@ impl PolicyStore {
                          do not declare the argument it never makes the policy apply, even if a part \
                          of it would",
                     );
-                } else if policy.effect() == Effect::Forbid && about.loosened.contains(id) {
+                } else if policy.effect() == Effect::Forbid
+                    && (about.reads_absent.contains(id)
+                        || about.loosened.contains(id) && fails_in_general.contains(id))
+                {
                     warn(
                         "this forbid reads an argument that some MCP tools do not declare; for \
                          those tools the argument counts as absent",
@@ -691,6 +690,8 @@ struct ToolPolicies {
     could_permit: PolicySet,
     /// The policies among them whose conditions were changed for that question.
     loosened: HashSet<PolicyId>,
+    /// The policies that read something without a test although some tool lacks it.
+    reads_absent: HashSet<PolicyId>,
     /// The policies that compare `action` or `resource` in a way that does not cover members.
     names_only: HashSet<PolicyId>,
     /// The policies with an expression that counts as a whole only where the call has an argument,
@@ -750,6 +751,7 @@ fn tool_policies(
                 where_present(part, bound, known, &to_make, &mut taken_whole)
             }) {
                 changed = true;
+                about.reads_absent.insert(id.clone());
                 if let Some(calls) = as_written {
                     keep_for(calls, &written, &mut json);
                 }
@@ -782,9 +784,6 @@ fn used_as_written(
     schema: &ToolSchema,
     policies: &PolicySet,
 ) -> Result<HashMap<PolicyId, Option<Value>>, String> {
-    let action = |name: &str| json!({"Value": {"__entity": {"type": mapping::ACTION, "id": name}}});
-    let variable = json!({"Var": "action"});
-    let undeclared = json!({"==": {"left": variable, "right": action(&schema.call_tool)}});
     let misses = failing(&validate(&schema.asked, policies));
     if misses.is_empty() {
         return Ok(HashMap::new());
@@ -793,6 +792,9 @@ fn used_as_written(
     let (some, none): (Vec<PolicyId>, Vec<PolicyId>) = misses
         .into_iter()
         .partition(|id| misses_for_declared.contains(id));
+    let undeclared = json!({"==": {"left": {"Var": "action"}, "right": {"Value": {"__entity": {
+        "type": mapping::ACTION, "id": schema.call_tool,
+    }}}}});
     let declared = json!({"!": {"arg": undeclared}});
     let mut found: HashMap<PolicyId, Option<Value>> = none
         .into_iter()
@@ -821,22 +823,8 @@ fn used_as_written(
             }
         }
     }
-    let groups = schema.groups();
-    found.extend(tools.into_iter().map(|(id, tools)| {
-        let (groups, own): (Vec<&String>, Vec<&String>) = tools
-            .into_iter()
-            .partition(|name| groups.contains(name.as_str()));
-        // `in` covers the members of what it names too, so an action that has some is compared alone.
-        let own: Vec<Value> = own.into_iter().map(|name| action(name)).collect();
-        let own =
-            (!own.is_empty()).then(|| json!({"in": {"left": variable, "right": {"Set": own}}}));
-        let calls = groups
-            .into_iter()
-            .map(|name| json!({"==": {"left": variable, "right": action(name)}}))
-            .chain(own)
-            .reduce(|left, right| json!({"||": {"left": left, "right": right}}));
-        (id, calls)
-    }));
+    let tools = tools.into_iter();
+    found.extend(tools.map(|(id, tools)| (id, schema.calls_of(&tools))));
     Ok(found)
 }
 
@@ -1563,7 +1551,11 @@ fn entities_read(expression: &Value, tests: &mut Vec<Value>) {
             path.push(json!({"has": access}));
             step = &access["left"];
         }
-        // The service knows the caller. An argument is looked at in its own way.
+        // Which entity the arguments select is known only in a call.
+        if any_part(step, &|part| part["Var"] == "context") {
+            return;
+        }
+        // The service knows the caller.
         if step["Var"] == "principal" {
             path.pop();
         }
@@ -1607,6 +1599,9 @@ fn arguments_named(expression: &Value, named: &mut Vec<Value>, all_of_them: &mut
                 let rest = json!({"||": {"left": of_an_entity, "right": test}});
                 test = json!({"&&": {"left": step, "right": rest}});
             }
+            // The arguments as a whole can be an entity too.
+            let of_an_entity = json!({"has": {"left": within, "attr": OF_AN_ENTITY}});
+            test = json!({"||": {"left": of_an_entity, "right": test}});
             if let Some(always) = test_of_every_call(expression) {
                 test = json!({"&&": {"left": test, "right": {"!": {"arg": always}}}});
             }
@@ -2215,6 +2210,36 @@ mod tests {
                 PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
             assert!(error.0.contains("McpServer"), "{error}");
         }
+    }
+
+    /// The type is that of the tools, so a rule that names one must not quietly stop to apply.
+    #[test]
+    fn a_schema_whose_tools_need_attributes_stops_loading() {
+        for declaration in [
+            r#"entity McpTool { owner: String };
+               action "call_tool" appliesTo { principal: User, resource: McpTool };"#,
+            r#"entity McpTool { owner: String };
+               action "files/read" appliesTo { principal: User, resource: McpTool };"#,
+        ] {
+            let mut schema = schema_file();
+            schema.text += &format!("entity McpServer; {declaration}");
+            let error =
+                PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
+            assert!(
+                error.0.contains("McpTool") && error.0.contains("owner"),
+                "{error}"
+            );
+        }
+        // Without any tool in the schema, models go on working.
+        let store = store_with(
+            "entity McpServer; entity McpTool in [McpServer] { owner: String };",
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource == McpTool::"files/delete");"#,
+        );
+        let tool = ask_server(&store, "eng", ("files", "delete"), Some(json!({})));
+        assert_eq!(reason(&tool), "unmappable_request");
+        let about_tools = |warning: &String| warning.contains("no tool can be used");
+        assert!(store.warnings().iter().any(about_tools));
     }
 
     /// Without any tool in the schema, models go on working.
@@ -2834,6 +2859,15 @@ mod tests {
             assert_eq!(warned(&store, "p", TAKEN_WHOLE), whole, "{condition}");
             assert_eq!(warned(&store, "p", COUNTS_AS_ABSENT), !whole, "{condition}");
         }
+        // Asking for the arguments, which every call has, does not make reading one of them safe.
+        let store = store_with(
+            &schema,
+            r#"permit (principal, action, resource == McpServer::"files");
+               @id("p") forbid (principal, action, resource == McpServer::"files")
+               when { context has input &&
+                      (if principal in Team::"suspended" then "s" else context.input.path) == "s" };"#,
+        );
+        assert!(warned(&store, "p", TAKEN_WHOLE), "{:?}", store.warnings());
         // A rule on the one tool that declares the argument can be written in any form.
         let store = store_with(
             &schema,
@@ -3527,6 +3561,71 @@ mod tests {
         assert!(ask_server(&store, "eng", ("files", "share"), None).decision);
         // The argument is absent for a tool that does not declare it.
         assert!(ask_server(&store, "eng", ("files", "new"), Some(json!({}))).decision);
+    }
+
+    /// A tool can be the group of another one that declares less of the same argument.
+    #[test]
+    fn a_required_attribute_of_a_group_is_not_asked_of_its_members() {
+        let store = store_with(
+            &format!(
+                r#"{VOCABULARY} entity McpServer;
+                   action "files/share" appliesTo {{ principal: User, resource: McpTool,
+                     context: {{ input: {{ owner: User }} }} }};
+                   action "files/give" in [Action::"files/share"] appliesTo {{
+                     principal: User, resource: McpTool,
+                     context: {{ input: {{ owner: {{ name: String }} }} }} }};"#
+            ),
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource == McpServer::"files")
+               when { context.input.owner.roles.contains("guest") };"#,
+        );
+        let ask = |tool, owner: Value| {
+            let arguments = Some(json!({"owner": owner}));
+            reason(&ask_server(&store, "eng", ("files", tool), arguments)).to_owned()
+        };
+        assert_eq!(ask("give", json!({"name": "a"})), "permitted");
+        let user = |id| json!({"type": "User", "id": id});
+        assert_eq!(ask("share", user("issuer|someone")), "permitted");
+        assert_eq!(ask("share", user("issuer|other")), "evaluation_error");
+    }
+
+    /// Which entity it is, and so what it has, depends on the call.
+    #[test]
+    fn a_tool_is_shown_for_a_rule_on_an_entity_that_the_arguments_select() {
+        for (input, condition, arguments) in [
+            (
+                "User",
+                "context.input has team",
+                json!({"type": "User", "id": "issuer|someone"}),
+            ),
+            (
+                "{ owner?: User }",
+                r#"(if context.input has owner then context.input.owner else principal)
+                   has team"#,
+                json!({}),
+            ),
+            (
+                "{ owner?: User }",
+                r#"!(if context.input has owner then context.input.owner else principal)
+                   .roles.contains("guest")"#,
+                json!({}),
+            ),
+        ] {
+            let store = store_with(
+                &format!(
+                    r#"entity McpServer;
+                       action "people/show" appliesTo {{ principal: User, resource: McpServer,
+                         context: {{ input: {input} }} }};"#
+                ),
+                &format!(
+                    r#"permit (principal, action == Action::"people/show", resource)
+                       when {{ {condition} }};"#
+                ),
+            );
+            let ask = |arguments| ask_server(&store, "eng", ("people", "show"), arguments).decision;
+            assert!(ask(Some(arguments)), "{condition}");
+            assert!(ask(None), "{condition}");
+        }
     }
 
     /// Tools may declare one argument as different things. What one of them does not declare in it

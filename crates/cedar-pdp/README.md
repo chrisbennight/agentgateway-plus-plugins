@@ -193,8 +193,9 @@ a schema written before it existed needs no change. If a schema already uses the
 for something that does not apply to `McpServer` or `McpTool`, such as a group of its own, that
 action keeps its meaning. The general action is then `any_call_tool`, and the service logs a
 warning saying so. In the same way, tools have the type `AnyMcpTool` if the schema has an entity type
-`McpTool` that no tool could be: one with a required attribute or a fixed list of names, or one that
-is not `in [McpServer]` and has actions not named `<server>/<tool>`.
+`McpTool` for something else: one with a fixed list of names, or one that is not `in [McpServer]`,
+has no action `call_tool` or `<server>/<tool>`, and has other actions or a required attribute. An
+`McpTool` for MCP tools must not require an attribute, because the service does not know one.
 
 ```cedarschema
 entity McpServer;

@@ -1820,7 +1820,7 @@ async fn answer_requests(
     match store::requests_of_caller(&state.pool, caller, teams, before, limit).await {
         Ok(mut items) => {
             if own {
-                items.iter_mut().for_each(without_why_a_tool_was_refused);
+                items.iter_mut().for_each(without_hidden_tools);
             }
             let next = (items.len() as i64 == limit)
                 .then(|| items.last().map(|item| item["id"].clone()))
@@ -1831,15 +1831,24 @@ async fn answer_requests(
     }
 }
 
-/// Leaves the caller with what they were told when a tool call was refused. The recorded reason can
-/// say that a tool they may not use exists, and which arguments it takes.
-fn without_why_a_tool_was_refused(request: &mut Value) {
+/// Leaves the caller with what they were told: that a tool call was refused, or that tools were
+/// listed. The recorded decision can say that a tool they may not use exists, and which arguments it
+/// takes.
+fn without_hidden_tools(request: &mut Value) {
     let last = &mut request["last_decision"];
     if last["point"] == crate::mcp::MCP_POINT
         && last["allowed"] == false
         && last["tool"].is_string()
     {
         last["reason"] = json!(crate::mcp::REFUSED);
+    }
+    // One of the decisions about the list, each on one tool. Which one says nothing of the list.
+    if last["point"] == crate::mcp::MCP_LIST_POINT && last["status"] == 200 {
+        last["allowed"] = json!(true);
+        last["reason"] = json!("tools listed");
+        for about_the_tool in ["server", "tool", "policy_version"] {
+            last[about_the_tool] = Value::Null;
+        }
     }
 }
 
@@ -2188,7 +2197,7 @@ mod tests {
             let mut request = json!({"last_decision": {
                 "point": point, "allowed": allowed, "tool": tool, "reason": reason,
             }});
-            without_why_a_tool_was_refused(&mut request);
+            without_hidden_tools(&mut request);
             request["last_decision"]["reason"] != reason
         };
         assert!(seen("mcp", false, json!("close")));
@@ -2197,8 +2206,32 @@ mod tests {
         assert!(!seen("gateway", false, Value::Null));
         // A request without a decision stays as it is.
         let mut request = json!({"last_decision": null});
-        without_why_a_tool_was_refused(&mut request);
+        without_hidden_tools(&mut request);
         assert_eq!(request, json!({"last_decision": null}));
+    }
+
+    #[test]
+    fn callers_do_not_see_which_tools_a_list_left_out() {
+        let seen = |tool: &str, allowed: bool, reason: &str| {
+            let mut request = json!({"last_decision": {
+                "point": "mcp_list", "allowed": allowed, "status": 200, "reason": reason,
+                "server": "tickets", "tool": tool, "action": "tools/list", "policy_version": "v1",
+            }});
+            without_hidden_tools(&mut request);
+            request["last_decision"].take()
+        };
+        let hidden = seen("delete", false, "hidden from the tool list");
+        assert_eq!(hidden, seen("read", true, "shown in the tool list"));
+        assert_eq!(hidden["tool"], Value::Null);
+        assert_eq!(hidden["server"], Value::Null);
+        // A list that failed names no tool.
+        let mut request = json!({"last_decision": {
+            "point": "mcp_list", "allowed": false, "status": 503, "tool": null,
+            "reason": "the policy stage failed",
+        }});
+        let failed = request.clone();
+        without_hidden_tools(&mut request);
+        assert_eq!(request, failed);
     }
 
     /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those

@@ -172,7 +172,7 @@ impl DeclaredArguments {
     /// [`Self::read`] leaves out.
     pub fn leaves_out(&self, name: &str, input: &Map<String, Value>) -> bool {
         match self.input(name) {
-            Some(declared) => has_undeclared(declared, &Value::Object(input.clone())),
+            Some(declared) => object_has_undeclared(declared, input),
             None => !input.is_empty(),
         }
     }
@@ -338,12 +338,19 @@ fn has_undeclared(kind: &Type, value: &Value) -> bool {
         (Type::Set(element), Value::Array(items)) => {
             items.iter().any(|item| has_undeclared(element, item))
         }
-        (Type::Record(fields), Value::Object(values)) => record_has_undeclared(fields, values),
+        (kind, Value::Object(value)) => object_has_undeclared(kind, value),
+        _ => false,
+    }
+}
+
+fn object_has_undeclared(kind: &Type, value: &Map<String, Value>) -> bool {
+    match kind {
+        Type::Record(fields) => record_has_undeclared(fields, value),
         // Only the parts of Cedar's JSON format are read from these.
-        (Type::Extension(_), Value::Object(value)) => {
+        Type::Extension(_) => {
             has_other_than(value, &["__extn"]) || escaped_has_other(value, "__extn", &["fn", "arg"])
         }
-        (Type::Entity { .. }, Value::Object(value)) => {
+        Type::Entity { .. } => {
             if value.contains_key("__entity") {
                 has_other_than(value, &["__entity"])
                     || escaped_has_other(value, "__entity", &["type", "id"])
