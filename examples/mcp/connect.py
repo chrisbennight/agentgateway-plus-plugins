@@ -106,7 +106,8 @@ async def main():
         http = httpx2.AsyncClient(auth=browser_sign_in(options.url, options.client_id), timeout=60)
     async with http, Client(streamable_http_client(options.url, http_client=http), mode=options.mode) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        print(f"Connected with protocol {client.protocol_version}. You can use {len(tools)} tools.")
+        print(f"Connected with protocol {client.protocol_version}. You can use {len(tools)} tools:")
+        print(" ", ", ".join(sorted(tools)))
         for name, arguments in CALLS:
             if name not in tools:
                 print(f"\n{name}: not in your list")

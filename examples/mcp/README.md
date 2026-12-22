@@ -15,7 +15,7 @@ git clone https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 ```
 
-The demo and the model gateway are one stack. If the model gateway already runs on this computer, also from another copy of this repository, starting the demo replaces its Keycloak container, and changes that you made in Keycloak's console are lost.
+The demo and the model gateway are one stack. If the model gateway already runs on this computer, also from another copy of this repository, starting the demo replaces its Keycloak container, and changes that you made in Keycloak's console are lost. It also upgrades the stack's database, with your budgets and audit log, and an older release, such as v1.1.0, does not start with the upgraded database.
 
 Then start it:
 
@@ -181,7 +181,7 @@ A server of your own that runs in Docker needs to be on the network `tools-priva
 ## Good to know
 
 - **Two sign-in realms.** People sign in for tools at the Keycloak realm `agw-plus-tools`, which programs on your computer can reach, and for models at `agw-plus`. So `dave` has two user IDs here, with the same team in both. A real deployment has one identity provider and one ID for each person.
-- **After you recreate Keycloak,** it has new signing keys. The tools gateway restarts with it. The model gateway notices within 15 minutes, or at once with `docker compose restart agentgateway`.
+- **After you recreate Keycloak,** it has new signing keys. Docker Compose restarts both gateways with it, so that they read the new keys.
 - **Other ports.** Set `AGW_PLUS_MCP_PORT` and `AGW_PLUS_KEYCLOAK_PORT` in `.env`, and change the same two ports in `mcp_resource` and in the issuer `agw-plus-tools` in [companion.toml](../companion/companion.toml). If the demo is already running, start it again with `--force-recreate` added to the command. Signing in to the admin page works only while `AGW_PLUS_KEYCLOAK_PORT` is 8080.
 - **Notes and orders are temporary.** They are gone when their containers are removed.
 - **Large numbers of tools.** Many models choose worse from hundreds of tools. Give each team only the servers it needs.

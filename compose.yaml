@@ -284,6 +284,8 @@ services:
         condition: service_completed_successfully
       keycloak:
         condition: service_healthy
+        # A new Keycloak container has new signing keys, which the gateway reads when it starts.
+        restart: true
       companion-1:
         condition: service_healthy
       companion-2:

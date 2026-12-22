@@ -32,11 +32,9 @@ fn the_demo_gateway_works_like_the_example() {
         assert_eq!(names(demo), names(example), "{name}");
         for policy in names(example) {
             let policy = policy.as_str().expect("a name");
-            // These hold the addresses and the key.
-            if !["mcpAuthentication", "apiKey"].contains(&policy) {
-                let (demo, example) = (&demo["policies"][policy], &example["policies"][policy]);
-                assert_eq!(demo, example, "{name} {policy}");
-            }
+            let [demo, example] =
+                [demo, example].map(|route| without_addresses_and_keys(&route["policies"][policy]));
+            assert_eq!(demo, example, "{name} {policy}");
         }
         // Everything but the servers themselves.
         let backend = |route: &Yaml| {
@@ -49,4 +47,17 @@ fn the_demo_gateway_works_like_the_example() {
         };
         assert_eq!(backend(demo), backend(example), "{name}");
     }
+}
+
+/// A route's policy without what differs for sign-in: the addresses and the API keys.
+fn without_addresses_and_keys(policy: &Yaml) -> Yaml {
+    let Yaml::Hash(entries) = policy else {
+        return policy.clone();
+    };
+    let differs = ["issuer", "jwks", "resource", "audiences", "keys"];
+    let same = entries
+        .iter()
+        .filter(|(name, _)| !name.as_str().is_some_and(|name| differs.contains(&name)))
+        .map(|(name, value)| (name.clone(), without_addresses_and_keys(value)));
+    Yaml::Hash(same.collect())
 }
