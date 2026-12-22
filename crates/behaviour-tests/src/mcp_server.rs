@@ -86,6 +86,8 @@ struct ServerState {
     name: String,
     tools: Arc<Mutex<Vec<Value>>>,
     page_size: Arc<Mutex<usize>>,
+    /// Added to the text of every tool result.
+    padding: Arc<Mutex<String>>,
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
@@ -151,6 +153,7 @@ impl McpServer {
                     .collect(),
             )),
             page_size: Arc::new(Mutex::new(usize::MAX)),
+            padding: Arc::default(),
             requests: Recorder::default(),
             sessions: Arc::default(),
             transport,
@@ -195,6 +198,15 @@ impl McpServer {
             .tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = tools;
+    }
+
+    /// Adds `padding` to the text of every later tool result.
+    pub fn pad_results(&self, padding: String) {
+        *self
+            .state
+            .padding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = padding;
     }
 
     /// Lists at most `size` tools at a time from now on.
@@ -499,7 +511,8 @@ async fn serve(
                 .iter()
                 .any(|known| known["name"] == tool)
             {
-                let text = result_text(&state.name, tool);
+                let mut text = result_text(&state.name, tool);
+                text.push_str(&state.padding.lock().unwrap_or_else(PoisonError::into_inner));
                 let mut result = json!({"content": [{"type": "text", "text": text}]});
                 if transport == Transport::Stateless {
                     result["resultType"] = json!("complete");

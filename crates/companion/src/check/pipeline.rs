@@ -231,6 +231,8 @@ pub struct AuditRecord {
 pub struct ToolCounts {
     /// `None` counts the tools whose name names no server of the list. Nobody can call those.
     pub server: Option<String>,
+    /// All of them, with those that nobody can call because their name is empty, too long or holds
+    /// a zero character. No other number counts those.
     pub offered: u64,
     pub shown: u64,
     pub hidden_by_policy: u64,

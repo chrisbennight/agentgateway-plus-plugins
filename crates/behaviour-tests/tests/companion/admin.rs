@@ -1028,6 +1028,16 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
              ]) AS reason",
         )
         .await;
+    // Older versions recorded each tool that a list left out. The caller was refused nothing.
+    admin
+        .database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, request_id, point, server_label, user_id, team_id,
+                                    tool, action, allowed, status, reason)
+             VALUES (now(), NULL, 'mcp_list', 'docs', 'https://issuer#dave', 'green', 'search',
+                     'tools/list', false, 200, 'the policy does not allow the tool')",
+        )
+        .await;
     for (query, member, count) in [
         ("view=refusals&team=green", "refusals", 1),
         ("team=green&reason=policy", "items", 2),

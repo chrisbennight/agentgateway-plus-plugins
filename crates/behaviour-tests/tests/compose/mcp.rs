@@ -440,24 +440,19 @@ fn time_spent(stack: &Stack, began: f64, took: f64) -> String {
         })
         .filter(|(started, ..)| *started >= 0.0)
         .collect();
-    let first = |after: f64, text: &str| {
-        *statements
-            .iter()
-            .find(|(started, _, found)| *started >= after && found.contains(text))
-            .unwrap_or_else(|| panic!("no {text} in {statements:?}"))
+    // Postgres logs a statement when it ends, in whole milliseconds, so the order of the log says
+    // better than the times which came after which.
+    let after = |position: usize, texts: [&str; 2]| {
+        (position..statements.len())
+            .find(|at| texts.iter().all(|text| statements[*at].2.contains(text)))
+            .unwrap_or_else(|| panic!("no {texts:?} in {statements:?}"))
     };
-    let (review, ..) = first(0.0, "FROM mcp_review_modes");
-    let written = statements
-        .iter()
-        .rfind(|(.., text)| text.contains("UPDATE mcp_tool_reviews"))
-        .unwrap_or_else(|| panic!("no definitions in {statements:?}"));
-    let (_, recorded, _) = first(written.1, "COMMIT");
-    let audit = statements
-        .iter()
-        .find(|(started, _, text)| {
-            *started >= recorded && text.contains("execute") && text.contains("INTO audit_log")
-        })
-        .unwrap_or_else(|| panic!("no audit record in {statements:?}"));
+    let review = after(0, ["execute", "FROM mcp_review_modes"]);
+    let written = after(review, ["execute", "UPDATE mcp_tool_reviews"]);
+    let committed = after(written, ["statement", "COMMIT"]);
+    let audit = after(committed, ["execute", "INTO audit_log"]);
+    let (review, recorded) = (statements[review].0, statements[committed].1);
+    let audit = statements[audit];
     format!(
         "{review:.0} ms until the companion had the servers' answers and read the review modes, \
          {:.0} ms recording the definitions, {:.0} ms for the policy service's answer, {:.0} ms \

@@ -1439,7 +1439,8 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     assert_eq!(last, ["the policy does not allow the call", &skipped]);
 }
 
-/// The example passes on a call of several megabytes, or with very many values, unchanged.
+/// The example passes on a call of several megabytes, or with very many values, unchanged, and a
+/// result of several megabytes too.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_calls_pass_with_the_shipped_limits() {
     let slice = Slice::start(Transport::Stateless).await;
@@ -1455,4 +1456,8 @@ async fn large_calls_pass_with_the_shipped_limits() {
         let (_, received) = slice.docs.tool_calls().pop().expect("a call");
         assert!(received == arguments, "the call arrived changed");
     }
+    slice.docs.pad_results("x".repeat(8 << 20));
+    let answer = alice.call_tool("docs_search", json!({})).await;
+    let expected = slice.docs.result_text("search") + &"x".repeat(8 << 20);
+    assert!(answer.tool_text() == expected, "the result arrived changed");
 }

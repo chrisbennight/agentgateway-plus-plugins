@@ -1159,9 +1159,10 @@ pub async fn search_decisions(
         AND a.id < $11"
     );
     let sql = if refusals {
+        // Older versions recorded every tool left out of a list, with the status of the list.
         format!(
             "SELECT to_char(a.recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD'), {category},count(*)
-            {conditions} GROUP BY 1,2 ORDER BY 1 DESC,2 LIMIT $12"
+            {conditions} AND NOT (a.point='mcp_list' AND a.status=200) GROUP BY 1,2 ORDER BY 1 DESC,2 LIMIT $12"
         )
     } else {
         format!("SELECT {DECISION_COLUMNS} {conditions} ORDER BY a.id DESC LIMIT $12")
