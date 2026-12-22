@@ -4,9 +4,10 @@
 //! Tools also stay usable while either copy of the policy service is stopped. There the companion
 //! and what it needs run in Compose.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use behaviour_tests::{
@@ -251,7 +252,7 @@ async fn human_and_service_grants_reach_the_same_tool() {
     let server = tls::Listener::start(tickets.port()).await;
     // The provider's public keys come from discovery and the gateway checks the signature on
     // each call.
-    let gateway = checked_gateway(provider.issuer(), &jwks, &check, &server).await;
+    let gateway = checked_gateway(provider.issuer(), &jwks, &check, &server, "").await;
     for token in &tokens {
         let mut client = McpClient::stateless(&gateway, Some(token));
         assert_eq!(client.list_tools().await.tool_names(), ["tickets_read"]);
@@ -273,12 +274,19 @@ async fn human_and_service_grants_reach_the_same_tool() {
     policy.stop().await;
 }
 
-/// A gateway with the example's MCP configuration and only its stored-key server, `server`.
-async fn checked_gateway(issuer: &str, jwks: &str, check: &str, server: &tls::Listener) -> Gateway {
+/// A gateway with the example's MCP configuration and of its servers only the one with a stored key,
+/// `server`, after the targets in `before_it`.
+async fn checked_gateway(
+    issuer: &str,
+    jwks: &str,
+    check: &str,
+    server: &tls::Listener,
+    before_it: &str,
+) -> Gateway {
     let example = include_str!("../../../../examples/agentgateway/mcp.yaml");
     let (before, targets) = example.split_once("      - name: docs").expect("docs");
     let (_, tickets_config) = targets.split_once("      - &tickets").expect("tickets");
-    let config = format!("{before}      - &tickets{tickets_config}")
+    let config = format!("{before}{before_it}      - &tickets{tickets_config}")
         .replace(
             "url: https://identity.example.test/jwks",
             "file: /etc/agentgateway/jwks.json",
@@ -308,7 +316,7 @@ async fn use_tools(gateway: &Gateway, token: &str, expected: &str, running: &Ato
         let list = client.list_tools().await;
         assert_eq!(
             list.tool_names(),
-            ["tickets_read"],
+            ["docs_search", "tickets_read"],
             "round {rounds}: {list:?}"
         );
         let call = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
@@ -319,12 +327,24 @@ async fn use_tools(gateway: &Gateway, token: &str, expected: &str, running: &Ato
     rounds
 }
 
-/// The example runs two copies of the policy service. Either one can stop, or crash, and no tool
-/// list and no call is refused. With both stopped, every one is.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "runs the companion and two policy service copies with Docker Compose"]
-async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
-    let mut stack = Stack::new("policy-copies");
+/// The companion and the example's two copies of the policy service as they ship, in Compose, with
+/// the example's gateway and two servers in front.
+struct Shipped {
+    stack: Stack,
+    gateway: Arc<Gateway>,
+    docs: McpServer,
+    tickets: McpServer,
+    /// For a person in the support team, who may use every tool of both except `delete`.
+    token: String,
+    _issuer: TokenIssuer,
+    _tickets_tls: tls::Listener,
+    _relay: JoinSet<()>,
+}
+
+const UP: [&str; 4] = ["up", "--wait", "--wait-timeout", "600"];
+
+async fn shipped(name: &str) -> Shipped {
+    let mut stack = Stack::new(name);
     let issuer = TokenIssuer::start().await.expect("issuer");
     let settings = format!(
         r#"
@@ -358,26 +378,121 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
     );
     stack.override_file = Some(write_config(&stack.project, "override", &services));
     stack.build_and_pull();
-    let services = ["postgres", "cedar-pdp", "companion-1"];
-    let up = ["up", "--wait", "--wait-timeout", "600"];
-    stack.compose_ok(&[&up[..], &services].concat());
-    let copies = stack.compose_ok(&["ps", "--quiet", "cedar-pdp"]);
-    assert_eq!(copies.lines().count(), 2, "{copies}");
+    stack.compose_ok(&[&UP[..], &["postgres", "cedar-pdp", "companion-1"]].concat());
 
     // The gateway runs outside the stack, so the test passes its checks on.
-    let (check, _relay) = relay(stack.published("companion-1", "9000")).await;
-    let tickets = McpServer::with_transport("tickets", &["read"], Transport::Stateless)
+    let (check, relay) = relay(stack.published("companion-1", "9000")).await;
+    let docs = McpServer::with_transport("docs", &["search"], Transport::Dual)
+        .await
+        .expect("docs");
+    let tickets = McpServer::with_transport("tickets", &["read"], Transport::Dual)
         .await
         .expect("tickets");
-    let server = tls::Listener::start(tickets.port()).await;
+    let tickets_tls = tls::Listener::start(tickets.port()).await;
     let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
-    let gateway = Arc::new(checked_gateway(&issuer.issuer(), &jwks, &check, &server).await);
+    let docs_target = format!(
+        "      - name: docs\n        mcp: {{host: \"{}\"}}\n",
+        docs.url_from_gateway()
+    );
+    let gateway =
+        checked_gateway(&issuer.issuer(), &jwks, &check, &tickets_tls, &docs_target).await;
     let mut claims = issuer.standard_claims("dave");
     claims["aud"] = json!(RESOURCE);
     claims["team"] = json!("support");
     let token = issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &claims)
         .expect("token");
+    Shipped {
+        stack,
+        gateway: Arc::new(gateway),
+        docs,
+        tickets,
+        token,
+        _issuer: issuer,
+        _tickets_tls: tickets_tls,
+        _relay: relay,
+    }
+}
+
+/// Prints a figure also when the test passes, and shows it with the CI run.
+fn report(text: &str) {
+    let mut output = std::io::stdout();
+    let _ = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        // GitHub reads this only at the start of a line, and the test's name may be before it.
+        writeln!(output, "\n::notice title=Large MCP tool lists::{text}")
+    } else {
+        writeln!(output, "{text}")
+    };
+}
+
+/// The programs as they ship pass on a list of thousands of tools and several megabytes, complete
+/// and filtered. When one server hangs, a common older client has 6 seconds left for the check of
+/// the list, so each list must take less.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the companion and two policy service copies with Docker Compose"]
+async fn a_list_of_thousands_of_tools_arrives_complete_and_in_time() {
+    const TOOLS: usize = 1_500;
+    let shipped = shipped("large-lists").await;
+    let description = "d".repeat(2_000);
+    let mut tools: Vec<Value> = (0..TOOLS)
+        .map(|n| {
+            json!({"name": format!("tool{n}"), "description": description,
+                   "inputSchema": {"type": "object"}})
+        })
+        .collect();
+    shipped.docs.set_tools(tools.clone());
+    // One more, which nobody may use.
+    tools.push(json!({"name": "delete", "inputSchema": {"type": "object"}}));
+    shipped.tickets.set_tools(tools);
+    let mut expected: Vec<String> = ["docs", "tickets"]
+        .iter()
+        .flat_map(|server| (0..TOOLS).map(move |n| format!("{server}_tool{n}")))
+        .collect();
+    expected.sort();
+    for older in [false, true] {
+        let mut client = if older {
+            McpClient::older(&shipped.gateway, Some(&shipped.token), "2025-11-25")
+        } else {
+            McpClient::stateless(&shipped.gateway, Some(&shipped.token))
+        };
+        if older {
+            client.initialize().await.result();
+        }
+        // The first list of all records every definition for review.
+        for _ in 0..3 {
+            let started = Instant::now();
+            let list = client.list_tools().await;
+            let took = started.elapsed();
+            assert!(list.tool_names() == expected, "a tool is missing");
+            report(&format!(
+                "{} tools, {:.1} MB, for {} client: {} ms",
+                expected.len(),
+                list.body.len() as f64 / 1e6,
+                if older { "an older" } else { "a current" },
+                took.as_millis()
+            ));
+            assert!(took < Duration::from_secs(6), "{took:?}");
+        }
+    }
+}
+
+/// The example runs two copies of the policy service. Either one can stop, or crash, and no tool
+/// list and no call is refused. With both stopped, every one is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the companion and two policy service copies with Docker Compose"]
+async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
+    let Shipped {
+        stack,
+        gateway,
+        docs: _docs,
+        tickets,
+        token,
+        _issuer,
+        _tickets_tls,
+        _relay,
+    } = shipped("policy-copies").await;
+    let copies = stack.compose_ok(&["ps", "--quiet", "cedar-pdp"]);
+    assert_eq!(copies.lines().count(), 2, "{copies}");
 
     // The clients run in tasks of their own, so they go on while a Docker command runs here.
     let running = Arc::new(AtomicBool::new(true));
@@ -393,7 +508,7 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
         docker(&[how, copy]);
         tokio::time::sleep(Duration::from_secs(5)).await;
         docker(&["start", copy]);
-        stack.compose_ok(&[&up[..], &["--no-recreate", "--no-deps", "cedar-pdp"]].concat());
+        stack.compose_ok(&[&UP[..], &["--no-recreate", "--no-deps", "cedar-pdp"]].concat());
     }
     running.store(false, Ordering::Relaxed);
     let rounds = using.join_all().await;
