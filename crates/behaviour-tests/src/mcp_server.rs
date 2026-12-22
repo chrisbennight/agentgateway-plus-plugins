@@ -85,6 +85,7 @@ pub enum Failure {
 struct ServerState {
     name: String,
     tools: Arc<Mutex<Vec<Value>>>,
+    page_size: Arc<Mutex<usize>>,
     requests: Recorder<RecordedRequest>,
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
@@ -149,6 +150,7 @@ impl McpServer {
                     })
                     .collect(),
             )),
+            page_size: Arc::new(Mutex::new(usize::MAX)),
             requests: Recorder::default(),
             sessions: Arc::default(),
             transport,
@@ -193,6 +195,15 @@ impl McpServer {
             .tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = tools;
+    }
+
+    /// Lists at most `size` tools at a time from now on.
+    pub fn set_page_size(&self, size: usize) {
+        *self
+            .state
+            .page_size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = size;
     }
 
     /// Lets one call that asked for progress finish. Until then the server has sent one progress
@@ -457,14 +468,27 @@ async fn serve(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            if transport == Transport::Stateless {
-                rpc_result(
-                    id,
-                    json!({"resultType":"complete", "tools": tools, "ttlMs":0, "cacheScope":"private"}),
-                )
-            } else {
-                rpc_result(id, json!({"tools": tools}))
+            let page = *state
+                .page_size
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // The cursor is the position of the first tool of the page.
+            let start = message["params"]["cursor"]
+                .as_str()
+                .and_then(|cursor| cursor.parse().ok())
+                .unwrap_or(0)
+                .min(tools.len());
+            let end = start.saturating_add(page).min(tools.len());
+            let mut result = json!({"tools": tools[start..end]});
+            if end < tools.len() {
+                result["nextCursor"] = json!(end.to_string());
             }
+            if transport == Transport::Stateless {
+                result["resultType"] = json!("complete");
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
+            rpc_result(id, result)
         }
         "tools/call" => {
             let tool = message["params"]["name"].as_str().unwrap_or_default();

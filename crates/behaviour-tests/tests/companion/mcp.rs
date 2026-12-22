@@ -7,6 +7,7 @@ mod failures;
 mod generations;
 mod official_libraries;
 mod tls;
+mod tool_names;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
@@ -499,27 +500,30 @@ async fn api_keys_use_tools_under_their_own_identity() {
     slice.list_and_approve(&mut bot).await;
 
     // The team's policy. The docs server needs a user's token, so keys are not offered it.
-    // With one server for keys, its tools have no prefix.
-    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
-    let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+    // Its tools have the server's name in front, although keys have only this server.
+    assert_eq!(
+        bot.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
+    let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-    let refused = bot.call_tool("close", json!({"id": "SEC-1"})).await;
+    let refused = bot.call_tool("tickets_close", json!({"id": "SEC-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
 
     // The policy that names one key permits that key, and not another of its team.
     let mut digest = slice.with_key(&named_key, None);
-    assert_eq!(digest.list_tools().await.tool_names(), ["read"]);
-    let read = digest.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(digest.list_tools().await.tool_names(), ["tickets_read"]);
+    let read = digest.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     let mut other = slice.with_key(&other_key, None);
     assert!(other.list_tools().await.tool_names().is_empty());
-    let refused = other.call_tool("read", json!({"id": "T-1"})).await;
+    let refused = other.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
 
     // A key beside a person's token: the key is the caller, and the token goes nowhere.
     let token = slice.token("dave", "ml-platform");
     let mut both = slice.with_key(&team_key, Some(&token));
-    let read = both.call_tool("read", json!({"id": "T-2"})).await;
+    let read = both.call_tool("tickets_read", json!({"id": "T-2"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
 
     // The server got its stored key every time, and neither credential of the caller.
@@ -571,19 +575,19 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let calls = slice.tickets.tool_calls().len();
     let id = "key:support#ticket-bot";
     slice.set_blocked(Records::Users, id, true).await;
-    let blocked = bot.call_tool("read", json!({"id": "T-1"})).await;
+    let blocked = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(blocked.result()["isError"], true);
     assert_eq!(slice.tickets.tool_calls().len(), calls);
     digest
-        .call_tool("read", json!({"id": "T-1"}))
+        .call_tool("tickets_read", json!({"id": "T-1"}))
         .await
         .tool_text();
     slice.set_blocked(Records::Users, id, false).await;
-    bot.call_tool("read", json!({"id": "T-1"}))
+    bot.call_tool("tickets_read", json!({"id": "T-1"}))
         .await
         .tool_text();
     slice.set_blocked(Records::Teams, "reports", true).await;
-    let blocked = digest.call_tool("read", json!({"id": "T-1"})).await;
+    let blocked = digest.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(blocked.result()["isError"], true);
 
     // A key that is not listed is refused, and a client without a credential still gets the
@@ -600,7 +604,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     );
     let support = slice.token("dave", "support");
     let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
-    // Tools reviewed on the route for keys are the same tools here, under longer names.
+    // Tools reviewed on the route for keys are the same tools here, under the same names.
     assert_eq!(
         dave.list_tools().await.tool_names(),
         ["tickets_close", "tickets_read"]
@@ -610,7 +614,10 @@ async fn api_keys_use_tools_under_their_own_identity() {
         dave.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
-    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+    assert_eq!(
+        bot.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
     let logs = slice.gateway.logs_now().await;
     assert!(
         [&team_key, &named_key, &other_key]
