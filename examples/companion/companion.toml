@@ -72,7 +72,8 @@ timeout_ms = 150
 # Optional: how strictly new and changed MCP tool definitions are reviewed (see "Review MCP tool
 # definitions" in crates/companion/README.md). "record" is the default: they appear for review and
 # stay usable. "require" holds new tools and changed behaviour until an admin approves them. A mode
-# chosen in the dashboard comes before the ones here.
+# chosen in the dashboard replaces the same one here: the deployment's or that server's. A server
+# with a mode of its own, chosen there or here, does not follow the deployment's.
 # [mcp.tool_reviews]
 # mode = "record"
 # [mcp.tool_reviews.servers]
