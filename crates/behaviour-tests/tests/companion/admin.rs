@@ -1838,6 +1838,131 @@ async fn a_change_that_cannot_be_recorded_is_compared_with_what_is_recorded_by_t
     }
 }
 
+/// The answer to a commit can get lost: recording fails, yet the change is stored. Callers then get
+/// what the review shows, as if recording had succeeded. The test stores the change on another
+/// connection and refuses only the statement that records, once it has waited for that change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::migrated().await;
+    let list = async |mode: ReviewMode, tool: &str, listed: &[Value]| {
+        let records = Records {
+            pool: database.pool.clone(),
+            reviews: ToolReviewSettings {
+                mode: Some(mode),
+                ..Default::default()
+            },
+            metrics: Default::default(),
+        };
+        let mut listed = listed.to_vec();
+        let definitions: Vec<_> = listed
+            .iter_mut()
+            .map(|value| Definition::new(mode.name(), tool, value))
+            .collect();
+        let reviewed = records.review(&definitions).await.expect("answered");
+        let called = records.withheld(mode.name(), tool).await.expect("answered");
+        (reviewed, called)
+    };
+    let approved = json!({"description": "Reads", "inputSchema": {"const": 1}});
+    let reworded = json!({"description": "Reads more", "inputSchema": {"const": 1}});
+    let changed = json!({"description": "Reads", "inputSchema": {"const": 2}});
+    let waits = Withheld::AwaitingReview;
+    let held_back = Reviewed::Withheld(waits);
+    let cases = [
+        (
+            "changed",
+            vec![changed.clone()],
+            vec![Reviewed::AsListed],
+            (vec![held_back.clone()], Some(waits)),
+        ),
+        (
+            "reworded",
+            vec![reworded],
+            vec![Reviewed::AsListed],
+            (vec![Reviewed::AsApproved(approved.clone())], None),
+        ),
+        // The review shows the changed one of the two, although the other is listed last.
+        (
+            "twice",
+            vec![changed, approved.clone()],
+            vec![Reviewed::AsListed, Reviewed::Repeated],
+            (vec![held_back; 2], Some(waits)),
+        ),
+    ];
+    let modes = [ReviewMode::Record, ReviewMode::Require];
+
+    // What the companion itself stores for each change, taken back again.
+    for mode in modes {
+        for (tool, _, _, _) in &cases {
+            list(mode, tool, std::slice::from_ref(&approved)).await;
+        }
+    }
+    database
+        .execute(
+            "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition;
+             CREATE TABLE earlier AS SELECT * FROM mcp_tool_reviews",
+        )
+        .await;
+    for mode in modes {
+        for (tool, listed, _, _) in &cases {
+            list(mode, tool, listed).await;
+        }
+    }
+    let copy = |source: &str| {
+        format!(
+            "UPDATE mcp_tool_reviews AS review
+             SET id = DEFAULT, state = source.state, definition = source.definition,
+                 fingerprint = source.fingerprint, compared = source.compared,
+                 content = source.content, wording_only = source.wording_only,
+                 change_not_recorded = source.change_not_recorded
+             FROM {source} AS source
+             WHERE review.server = source.server AND review.tool = source.tool"
+        )
+    };
+    database
+        .execute(&format!(
+            "CREATE TABLE stored AS SELECT * FROM mcp_tool_reviews;
+             {};
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'the answer is lost' USING ERRCODE = 'connection_failure';
+             END $$;
+             CREATE TRIGGER refuse BEFORE UPDATE ON mcp_tool_reviews
+                 FOR EACH ROW WHEN (current_query() LIKE 'INSERT INTO mcp_tool_reviews%')
+                 EXECUTE FUNCTION refuse();",
+            copy("earlier")
+        ))
+        .await;
+
+    for mode in modes {
+        for (tool, listed, in_record, in_require) in &cases {
+            let mut client = database.pool.get().await.expect("connection");
+            let change = client.transaction().await.expect("transaction");
+            change
+                .batch_execute(&format!(
+                    "{} AND review.server = '{}' AND review.tool = '{tool}'",
+                    copy("stored"),
+                    mode.name()
+                ))
+                .await
+                .expect("the change is stored");
+            let commit = async {
+                wait_for_a_blocked_statement(&database).await;
+                change.commit().await.expect("committed");
+            };
+            let (answer, ()) = tokio::join!(list(mode, tool, listed), commit);
+            let expected = match mode {
+                ReviewMode::Require => in_require.clone(),
+                _ => (in_record.clone(), None),
+            };
+            assert_eq!(answer, expected, "{tool} in {mode:?}");
+        }
+    }
+}
+
 /// A database that accepts no changes is asked once for a whole list, not once for each tool, so
 /// the caller is answered quickly.
 #[tokio::test(flavor = "multi_thread")]
