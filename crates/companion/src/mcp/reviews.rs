@@ -22,6 +22,7 @@ use std::future::Future;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::Severity;
 use tokio_postgres::{GenericClient, Row};
 
 use super::Records;
@@ -364,22 +365,33 @@ impl Records {
     }
 
     /// Records `changed`, each tool with the definitions listed for it, and returns where each
-    /// tool then stands, in the same order.
+    /// tool then stands, in the same order. `client` stays the caller's for the next statement,
+    /// unless the error may have broken it: then the next statement takes another.
     async fn record(
         &self,
+        client: &mut Option<deadpool_postgres::Object>,
         changed: &[(Key<'_>, Vec<&Definition<'_>>)],
     ) -> Result<Vec<Recorded>, Error> {
-        let mut client = self.pool.get().await?;
-        let recorded = self.record_on(&mut client, changed).await;
-        // The error may be that of a broken connection, which the pool notices only a moment
-        // later. Until then it would hand the same one out again.
-        if recorded
-            .as_ref()
-            .is_err_and(|error| !concerns_the_data(error))
+        let recorded = self.record_on(self.connected(client).await?, changed).await;
+        // The pool notices a broken connection only a moment later. Until then it would hand the
+        // same one out again.
+        if recorded.as_ref().is_err_and(may_break_the_connection)
+            && let Some(broken) = client.take()
         {
-            drop(deadpool_postgres::Object::take(client));
+            drop(deadpool_postgres::Object::take(broken));
         }
         recorded
+    }
+
+    /// The connection `client` holds, or a new one that it holds from then on.
+    async fn connected<'c>(
+        &self,
+        client: &'c mut Option<deadpool_postgres::Object>,
+    ) -> Result<&'c mut deadpool_postgres::Object, Error> {
+        if client.is_none() {
+            *client = Some(self.pool.get().await?);
+        }
+        client.as_mut().ok_or_else(|| "no connection".into())
     }
 
     /// Records `changed` in one transaction. Two lists at once take turns on the tools both
@@ -509,11 +521,12 @@ impl Records {
     /// The mark holds none of what the database may have refused, and every instance sees it.
     async fn mark_not_recorded<'a>(
         &self,
+        client: &mut Option<deadpool_postgres::Object>,
         changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
         now: &mut HashMap<Key<'a>, Recorded>,
     ) -> Result<(), Error> {
         let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
-        let client = self.pool.get().await?;
+        let client = self.connected(client).await?;
         let rows = client
             .query(
                 &format!(
@@ -658,6 +671,18 @@ fn concerns_the_data(error: &Error) -> bool {
     }
 }
 
+/// Whether the connection may be unusable after `error`. It is not when the database reported the
+/// error of one statement only.
+fn may_break_the_connection(error: &Error) -> bool {
+    error
+        .downcast_ref::<tokio_postgres::Error>()
+        .is_some_and(|error| {
+            error
+                .as_db_error()
+                .is_none_or(|error| error.parsed_severity() != Some(Severity::Error))
+        })
+}
+
 impl Reviews for Records {
     async fn review(&self, tools: &[Definition<'_>]) -> Result<Vec<Reviewed>, Error> {
         let servers: BTreeSet<&str> = tools.iter().map(|definition| definition.server).collect();
@@ -687,7 +712,8 @@ impl Reviews for Records {
             .filter(|server| modes[server] == ReviewMode::Require)
             .collect();
         let mut recorded = Self::recorded(&**client, &keys, &requiring).await?;
-        drop(client);
+        // Recording uses the same connection, so it does not fail because none is free by then.
+        let mut client = Some(client);
         // One name with several definitions is one tool: a call names only the tool. Callers see the
         // definition that review shows or, if none could be recorded, the last one listed.
         let repeated: Vec<Key<'_>> = listed
@@ -725,7 +751,7 @@ impl Reviews for Records {
         let mut to_record = vec![&changed[..]];
         let mut failed: Vec<&(Key<'_>, Vec<&Definition<'_>>)> = Vec::new();
         while let Some(part) = to_record.pop().filter(|part| !part.is_empty()) {
-            match self.record(part).await {
+            match self.record(&mut client, part).await {
                 Ok(now) => recorded.extend(part.iter().map(|(key, _)| *key).zip(now)),
                 // One definition that cannot be recorded keeps no other from review: each half
                 // is tried on its own, down to that one.
@@ -762,7 +788,7 @@ impl Reviews for Records {
         // too, and that refuses it.
         if !failed.is_empty() {
             let mut now = HashMap::new();
-            if let Err(error) = self.mark_not_recorded(&failed, &mut now).await {
+            if let Err(error) = self.mark_not_recorded(&mut client, &failed, &mut now).await {
                 tracing::warn!(
                     error = %crate::db::describe_any(&error),
                     tools = failed.len(),
@@ -780,6 +806,7 @@ impl Reviews for Records {
             // This includes tools that another list recorded first in the meantime.
             recorded.extend(now);
         }
+        drop(client);
         // The approved definition is handed out once for each name: a repeat of the name would be
         // an exact copy, and a list of many short repeats would take a great deal of memory.
         let mut handed_out = BTreeSet::new();

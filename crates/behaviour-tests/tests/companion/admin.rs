@@ -1342,7 +1342,9 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     };
     let withheld = async || records.withheld("docs", "search").await.expect("review");
     let set_mode = |server: Option<&str>, mode: &str| {
-        let mut args = vec!["mode", mode];
+        let modes = cli(&["modes"]);
+        let version = modes["version"].as_str().expect("version");
+        let mut args = vec!["mode", mode, version];
         args.extend(server.iter().flat_map(|server| ["--server", server]));
         cli(&args)
     };
@@ -1836,6 +1838,43 @@ async fn a_change_that_cannot_be_recorded_is_compared_with_what_is_recorded_by_t
             "{tool}"
         );
     }
+}
+
+/// A list keeps its connection until its changes are recorded. If it gave the connection back in
+/// between, another request could take it, and the change would go unrecorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_records_its_changes_when_every_other_connection_is_wanted() {
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+    use deadpool_postgres::Timeouts;
+
+    let database = Database::migrated().await;
+    let url = database.url.parse().expect("url");
+    let records = Records {
+        pool: companion::db::pool(url, 1).expect("pool"),
+        reviews: Default::default(),
+        metrics: Default::default(),
+    };
+    let mut value = json!({"description": "Search"});
+    let definitions = [Definition::new("docs", "search", &mut value)];
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let list = async {
+        let reviewed = records.review(&definitions).await.expect("answered");
+        answered.send(()).expect("still waiting");
+        reviewed
+    };
+    // Waits for the only connection as long as it takes, and keeps it until the list is answered.
+    let other = async {
+        let client = records.pool.timeout_get(&Timeouts::new()).await;
+        let _held = client.expect("connection");
+        answer.await.expect("answered");
+    };
+    let (reviewed, ()) = tokio::join!(biased; list, other);
+    assert_eq!(reviewed, [Reviewed::AsListed]);
+    let recorded = "SELECT count(*) FROM mcp_tool_reviews WHERE tool = 'search'";
+    let client = database.pool.get().await.expect("connection");
+    let count: i64 = client.query_one(recorded, &[]).await.expect("count").get(0);
+    assert_eq!(count, 1);
 }
 
 /// The answer to a commit can get lost: recording fails, yet the change is stored. Callers then get

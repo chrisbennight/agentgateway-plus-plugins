@@ -30,6 +30,7 @@ def main():
     commands.add_parser("modes", help="Show the review modes and what each server has recorded")
     mode = commands.add_parser("mode", help="Change a review mode")
     mode.add_argument("mode", choices=["off", "record", "require", "inherit"])
+    mode.add_argument("version", help="The version that `modes` printed")
     mode.add_argument("--server", help="Change one server, not all servers without their own mode")
     args = parser.parse_args()
     origin = urlsplit(args.url)
@@ -57,6 +58,9 @@ def main():
         body = {"server": args.server, "pending_set": args.pending_set}
     elif args.command in ("modes", "mode"):
         path = "/api/v1/tool-review-modes"
+        if args.command == "mode":
+            method = "PATCH"
+            body = {"server": args.server, "mode": args.mode, "version": args.version}
     else:
         path += f"/{args.id}"
         if args.command in ("approve", "reject"):
@@ -69,27 +73,19 @@ def main():
     if not token or not token.isascii() or not token.isprintable():
         parser.error("Pipe the admin API token to standard input.")
 
-    def request(method, body=None):
+    try:
         headers = {"Authorization": "Bearer " + token}
         if body is not None:
             headers["Content-Type"] = "application/json"
         connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
         if response.status == 409 and args.command == "mode":
-            sys.exit("Nothing changed: someone else changed the mode just now. Run `modes` to see it.")
+            sys.exit("Nothing changed: the modes are not as you saw them. Run `modes` again.")
         if response.status == 409:
             sys.exit("Nothing changed: the review is not as you saw it. List it again.")
         if response.status != 200:
             sys.exit(f"The admin API request failed. HTTP {response.status}")
-        return json.load(response)
-
-    try:
-        answer = request(method, body)
-        if args.command == "mode":
-            # The API refuses a change unless it names the modes it was decided on.
-            answer = request("PATCH", {"server": args.server, "mode": args.mode,
-                                       "version": answer["version"]})
-        print(json.dumps(answer, indent=2, ensure_ascii=True))
+        print(json.dumps(json.load(response), indent=2, ensure_ascii=True))
     finally:
         connection.close()
 
