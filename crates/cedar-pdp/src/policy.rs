@@ -28,7 +28,7 @@
 //! load, so that the part never makes the policy apply where the argument is absent: in effect
 //! `context.input has path && part`, and the opposite under `!` and `unless`. The rest of the
 //! condition still counts. An attribute of the resource, which no server or tool has, is treated in
-//! the same way.
+//! the same way. A policy that itself tests for all it reads is asked as written.
 //!
 //! The parts are found through `&&`, `||`, `!`, `if`, and a comparison with `true` or `false`. An
 //! `if` whose test cannot be decided without the argument makes the policy apply only if both
@@ -46,11 +46,15 @@
 //! - in a `forbid`, so that the policy applies only when it applies for every argument, because
 //!   otherwise some arguments may avoid it.
 //!
-//! A policy that was changed and then fails to evaluate (a part that was replaced decided first) is
-//! skipped, which can only show a tool. So the answer is yes whenever some arguments could be
-//! permitted (it may also be yes when the conditions on the arguments can never all hold). It only
-//! decides what a caller is shown; every call is decided with its own arguments. Every other tool is
-//! listed exactly when a call of it is permitted.
+//! An attribute of an entity other than the caller, such as `User::"x".roles`, is unknown to the
+//! service unless `x` is the caller, and a call that reads it is refused. So a changed `permit` does
+//! not apply where it is read. A changed `forbid` that reads it is skipped, which can only show a
+//! tool.
+//!
+//! So the answer is yes whenever some arguments could be permitted (it may also be yes when the
+//! conditions on the arguments can never all hold). It only decides what a caller is shown; every
+//! call is decided with its own arguments. Every other tool is listed exactly when a call of it is
+//! permitted.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -700,6 +704,20 @@ fn tool_policies(
     policies: &PolicySet,
 ) -> Result<(ToolPolicies, ToolPolicies), LoadError> {
     let (mut about_servers, mut about_tools) = (ToolPolicies::default(), ToolPolicies::default());
+    let mut covering = PolicySet::new();
+    for policy in policies.policies() {
+        let mut json = policy_json(policy)?;
+        let names_tools = names_tools(&json, &schema.tool_type);
+        cover_members(&mut json, schema, names_tools);
+        let policy = Policy::from_json(Some(policy.id().clone()), json)
+            .map_err(|error| cannot_derive(policy.id(), &error))?;
+        let id = policy.id().clone();
+        covering
+            .add(policy)
+            .map_err(|error| cannot_derive(&id, &error))?;
+    }
+    // Any other policy tests for all it reads that some tool may lack, so it is asked as written.
+    let reads_untested = failing(&validate(&schema.asked, &covering));
     for policy in policies.policies() {
         let id = policy.id();
         let add = |set: &mut PolicySet, changed: bool, json: &Value| {
@@ -724,17 +742,24 @@ fn tool_policies(
         }
         let mut taken_whole = false;
         let mut changed = covered.changed;
-        changed |= limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
-            let to_make = |test: &Value| schema.test_before_reading(test);
-            where_present(part, bound, known, &to_make, &mut taken_whole)
-        });
+        if reads_untested.contains(id) {
+            changed |= limit_policy(&mut json, Bound::AtMost, &mut |part, bound, known| {
+                let to_make = |test: &Value| schema.test_before_reading(test);
+                where_present(part, bound, known, &to_make, &mut taken_whole)
+            });
+        }
         if taken_whole {
             about.taken_whole.insert(id.clone());
         }
         add(&mut about.calls, changed, &json)?;
         let bound = Bound::for_some_arguments(&json);
-        if limit_policy(&mut json, bound, &mut whatever_the_values) {
-            named_entities_last(&mut json);
+        let mut loosened = json.clone();
+        if limit_policy(&mut loosened, bound, &mut whatever_the_values) {
+            // A forbid that fails to evaluate is skipped, which can only show a tool.
+            if json["effect"] == "permit" {
+                loosened = where_known(json, &mut whatever_the_values);
+            }
+            json = loosened;
             about.loosened.insert(id.clone());
             changed = true;
         }
@@ -1177,7 +1202,8 @@ const MAX_TESTS_DECIDED: usize = 2;
 ///
 /// In `(if input has a then input.a.b else 0) < 5` the read of `a.b` needs `a`, but the part does
 /// not: it tests for `a` itself. Such a test is decided first, and the part is then taken as it is
-/// with `a` and as it is without.
+/// with `a` and as it is without. A test guards a read of something else in the same way, but
+/// comes second: taking the part as a whole there only leaves out what it is without `a`.
 fn where_present(
     part: &Value,
     bound: Bound,
@@ -1209,10 +1235,14 @@ fn where_decided(
         absent,
         to_make,
         tests: Vec::new(),
-        made_within: None,
+        made_of_a_read: None,
+        made_before_a_read: None,
     };
     needed.find(part, &mut known.to_vec());
-    if let Some((before, test)) = needed.made_within
+    if needed.tests.iter().any(|test| absent.contains(test)) {
+        return Some(json!({"Value": bound == Bound::AtLeast}));
+    }
+    if let Some((before, test)) = needed.made_of_a_read.or(needed.made_before_a_read)
         && decisions < MAX_TESTS_DECIDED
     {
         let known = [known, &before[..]].concat();
@@ -1264,7 +1294,9 @@ struct Needed<'a> {
     tests: Vec<Value>,
     /// The first test that the expression makes itself before it reads something further in without
     /// a test, and the tests to make before that one.
-    made_within: Option<(Vec<Value>, Value)>,
+    made_of_a_read: Option<(Vec<Value>, Value)>,
+    /// The same before it reads something else without a test.
+    made_before_a_read: Option<(Vec<Value>, Value)>,
 }
 
 impl Needed<'_> {
@@ -1293,13 +1325,20 @@ impl Needed<'_> {
             }
             return;
         }
+        let counts = |test: &Value| !self.outside.contains(test) && (self.to_make)(test).is_some();
         let mut path = path_tests(expression, ".");
-        path.retain(|test| !self.outside.contains(test) && (self.to_make)(test).is_some());
+        path.retain(counts);
         if let Some(last) = path.iter().rposition(|test| !known.contains(test)) {
-            // A test for a field reads the record it is in, so it needs the tests before it too.
-            let made = path[..last].iter().position(|test| known.contains(test));
-            if let Some(made) = made.filter(|_| self.made_within.is_none()) {
-                self.made_within = Some((path[..made].to_vec(), path[made].clone()));
+            // This is read only where the tests made on the way here hold. A test for a field reads
+            // the record it is in, so it needs the tests before it too.
+            if let Some(made) = path[..last].iter().position(|test| known.contains(test)) {
+                let made = || (path[..made].to_vec(), path[made].clone());
+                self.made_of_a_read.get_or_insert_with(made);
+            } else if let Some(made) = known.iter().find(|test| counts(test)) {
+                let mut before = path_tests(made, "has");
+                before.retain(|test| test != made && counts(test));
+                self.made_before_a_read
+                    .get_or_insert_with(|| (before, made.clone()));
             }
             // Not those after it: they hold here because the expression makes them itself.
             path.truncate(last + 1);
@@ -1358,31 +1397,84 @@ fn whatever_the_values(part: &Value, bound: Bound, _known: &[Value]) -> Option<V
     }
 }
 
-/// Puts the side of each `||` that reads an attribute of an entity the policy names, such as
-/// `User::"x".roles`, after the side that does not. The service knows the caller's attributes only,
-/// so that read fails, and a call that goes the other way must not be hidden by it. The sides of an
-/// `||` do not rely on each other: Cedar's validator does not let the right one read what only the
-/// left one tested for.
-fn named_entities_last(expression: &mut Value) {
-    let reads_one = |part: &Value| {
-        any_part(part, &|part| {
-            part["."]["left"]["Value"]["__entity"].is_object()
-        })
+/// Changes a `permit` as [`limit_policy`] does, and so that it does not apply where a call would fail
+/// to evaluate it, because it reads an attribute of an entity the service does not know, such as
+/// `User::"x".roles` for another caller. Only a part that is evaluated counts, as in a call.
+fn where_known(mut permit: Value, part: &mut Limit) -> Value {
+    let guard = |part: Value, reads: Vec<Value>, bound: Bound| match (all(reads), bound) {
+        (None, _) => part,
+        (Some(known), Bound::AtLeast) => json!({"&&": {"left": known, "right": part}}),
+        (Some(known), Bound::AtMost) => {
+            json!({"||": {"left": {"!": {"arg": known}}, "right": part}})
+        }
     };
-    if !reads_one(expression) {
-        return;
+    let reads_of = |part: &Value| {
+        let mut reads = Vec::new();
+        entities_read(part, &mut reads);
+        reads
+    };
+    // What a condition reads in any case comes first, whatever the rest of it is.
+    let conditions = permit["conditions"].as_array().into_iter().flatten();
+    let always: Vec<Vec<Value>> = conditions
+        .map(|condition| reads_of(&condition["body"]))
+        .collect();
+    limit_policy(
+        &mut permit,
+        Bound::AtLeast,
+        &mut |expression, bound, known| {
+            let reads = reads_of(expression);
+            let limited = part(expression, bound, known);
+            if reads.is_empty() {
+                return limited;
+            }
+            let limited = limited.unwrap_or_else(|| expression.clone());
+            Some(guard(limited, reads, bound))
+        },
+    );
+    let conditions = permit["conditions"].as_array_mut().into_iter().flatten();
+    for (condition, reads) in conditions.zip(always) {
+        let bound = if condition["kind"] == "unless" {
+            Bound::AtMost
+        } else {
+            Bound::AtLeast
+        };
+        condition["body"] = guard(condition["body"].take(), reads, bound);
     }
-    if let Some(sides) = expression.get_mut("||")
-        && reads_one(&sides["left"])
-        && !reads_one(&sides["right"])
-    {
-        let left = sides["left"].take();
-        sides["left"] = std::mem::replace(&mut sides["right"], left);
+    permit
+}
+
+/// Adds a `has` test for each attribute of an entity other than the caller that `expression` reads
+/// whenever it is evaluated. The test does not hold for an entity the service does not know.
+fn entities_read(expression: &Value, tests: &mut Vec<Value>) {
+    for operator in ["&&", "||"] {
+        if let Some(sides) = expression.get(operator) {
+            return entities_read(&sides["left"], tests);
+        }
     }
-    match expression {
-        Value::Array(items) => items.iter_mut().for_each(named_entities_last),
-        Value::Object(fields) => fields.values_mut().for_each(named_entities_last),
-        _ => {}
+    if let Some(choice) = expression.get("if-then-else") {
+        return entities_read(&choice["if"], tests);
+    }
+    if let Some(access) = expression.get(".") {
+        let (mut path, mut step) = (vec![json!({"has": access})], &access["left"]);
+        while let Some(access) = step.get(".") {
+            path.push(json!({"has": access}));
+            step = &access["left"];
+        }
+        // The service knows the caller. An argument is looked at in its own way.
+        if step["Var"] == "principal" {
+            path.pop();
+        }
+        if step["Var"] == "principal" || step["Value"]["__entity"].is_object() {
+            for test in path.into_iter().rev() {
+                if !tests.contains(&test) {
+                    tests.push(test);
+                }
+            }
+            return;
+        }
+    }
+    for child in children(expression) {
+        entities_read(child, tests);
     }
 }
 
@@ -3037,29 +3129,48 @@ mod tests {
     #[test]
     fn a_tool_is_shown_if_a_call_need_not_read_the_attributes_of_another_entity() {
         const UNKNOWN: &str = r#"User::"reviewer".roles.contains("lead")"#;
-        for (condition, usable) in [
+        for (kind, condition, usable) in [
             (
+                "when",
                 format!("if context.input has size then {UNKNOWN} else true"),
                 true,
             ),
             (
+                "when",
                 format!("if !(context.input has size) then true else {UNKNOWN}"),
                 true,
             ),
             (
+                "when",
                 format!("(context.input has size && {UNKNOWN}) || true"),
                 true,
             ),
             (
+                "when",
                 format!("if context.input has size then {UNKNOWN} else false"),
                 false,
+            ),
+            (
+                "unless",
+                format!("if context.input has size then {UNKNOWN} else false"),
+                true,
+            ),
+            (
+                "unless",
+                format!("context.input has size && {UNKNOWN}"),
+                true,
+            ),
+            (
+                "unless",
+                format!("context.input has size && !{UNKNOWN} || context.input has size"),
+                true,
             ),
         ] {
             let store = store_with(
                 &only_read_declared(),
                 &format!(
                     r#"permit (principal, action == Action::"files/read", resource)
-                       when {{ {condition} }};"#
+                       {kind} {{ {condition} }};"#
                 ),
             );
             let ask = |arguments| ask_server(&store, "eng", ("files", "read"), arguments);
@@ -3067,7 +3178,82 @@ mod tests {
             assert_eq!(without.decision, usable, "{condition} {without:?}");
             let with = ask(Some(json!({"path": "/a", "size": 1})));
             assert_eq!(reason(&with), "evaluation_error", "{condition}");
-            assert_eq!(ask(None).decision, usable, "{condition}");
+            assert_eq!(ask(None).decision, usable, "{kind} {condition}");
+        }
+        // Every call reads them first, and so fails.
+        for (kind, condition) in [
+            ("when", format!("{UNKNOWN} || context.input has size")),
+            ("when", format!("{UNKNOWN} && context.input has size")),
+            ("unless", format!("{UNKNOWN} && context.input has size")),
+            (
+                "unless",
+                format!("if {UNKNOWN} then context.input has size else false"),
+            ),
+        ] {
+            let store = store_with(
+                &only_read_declared(),
+                &format!(
+                    r#"permit (principal, action == Action::"files/read", resource)
+                       {kind} {{ {condition} }};"#
+                ),
+            );
+            for arguments in [json!({"path": "/a"}), json!({"path": "/a", "size": 1})] {
+                let call = ask_server(&store, "eng", ("files", "read"), Some(arguments));
+                assert_eq!(reason(&call), "evaluation_error", "{condition}");
+            }
+            let shown = ask_server(&store, "eng", ("files", "read"), None);
+            assert!(!shown.decision, "{kind} {condition}");
+        }
+    }
+
+    /// For a tool with neither argument the rule compares 2 with 3, whatever other tools declare.
+    #[test]
+    fn a_test_for_one_argument_can_guard_another_one() {
+        const RULE: &str = r#"permit (principal, action, resource == McpServer::"files") unless {
+            (if context.input has size then context.input.count else 2) > 3 };"#;
+        let other = r#"action "files/other" appliesTo { principal: User, resource: McpTool,
+            context: { input: { size: Long } } };"#;
+        for schema in [
+            VOCABULARY.to_owned() + "entity McpServer;",
+            format!("{VOCABULARY} entity McpServer; {other}"),
+        ] {
+            let store = store_with(&schema, RULE);
+            let call = ask_server(&store, "eng", ("files", "new"), Some(json!({"a": 1})));
+            assert!(call.decision, "{schema} {call:?}");
+        }
+    }
+
+    /// However deep the field is, a rule that tests for all it reads is asked as written.
+    #[test]
+    fn a_default_for_a_field_deep_in_the_arguments_is_kept() {
+        let schema = r#"entity McpServer;
+            action "files/list" appliesTo { principal: User, resource: McpServer,
+              context: { input: { options?: { page?: { limit?: { value: Long } } } } } };"#;
+        const LIMIT: &str = "(if context.input has options && context.input.options has page &&
+            context.input.options.page has limit
+            then context.input.options.page.limit.value else 0) < 10";
+        for scope in [
+            r#"action == Action::"files/list", resource"#,
+            r#"action, resource == McpServer::"files""#,
+        ] {
+            let store = store_with(
+                schema,
+                &format!(
+                    "permit (principal, action, resource);
+                     forbid (principal, {scope}) when {{ {LIMIT} }};"
+                ),
+            );
+            for (arguments, allowed) in [
+                (json!({}), false),
+                (json!({"options": {}}), false),
+                (json!({"options": {"page": {}}}), false),
+                (json!({"options": {"page": {"limit": {"value": 9}}}}), false),
+                (json!({"options": {"page": {"limit": {"value": 10}}}}), true),
+            ] {
+                let call = ask_server(&store, "eng", ("files", "list"), Some(arguments.clone()));
+                assert_eq!(call.decision, allowed, "{arguments} {scope}");
+            }
+            assert!(ask_server(&store, "eng", ("files", "list"), None).decision);
         }
     }
 
@@ -3785,7 +3971,7 @@ mod tests {
         (
             "(if context.input has size then context.input.count else 2) > 3",
             |call| call.size.is_some() && call.count > 3,
-            |_| None,
+            |_| Some(false),
         ),
         (
             r#"context.input.filter.kind == "a""#,
