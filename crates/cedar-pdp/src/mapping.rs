@@ -522,6 +522,16 @@ impl ToolSchema {
             }
         }
 
+        // A rule on them would never apply, and nothing would say so.
+        if let Some(input) = arguments::declared_input(&schema, &call_tool)?
+            && !matches!(&input, arguments::Type::Record(fields) if fields.is_empty())
+        {
+            return Err(format!(
+                "the action {call_tool:?} cannot declare arguments; declare them on the action of \
+                 each tool that has them, \"<server>/<tool>\""
+            ));
+        }
+
         let arguments = DeclaredArguments::from_schema(&schema, tools.iter().map(String::as_str))?;
         let mut general = schema.clone();
         add(
@@ -603,6 +613,17 @@ impl ToolSchema {
         parse(schema)
     }
 
+    /// The actions that others are members of.
+    pub fn groups(&self) -> HashSet<&str> {
+        let actions = self.asked_json[""]["actions"].as_object().into_iter();
+        actions
+            .flat_map(Map::values)
+            .filter_map(|action| action["memberOf"].as_array())
+            .flatten()
+            .filter_map(|group| group["id"].as_str())
+            .collect()
+    }
+
     /// For the action of each declared tool, and for [`Self::call_tool`], what [`Self::asked`] would
     /// be if it were the only one to ask about. Each schema leaves out the other tools' actions, so
     /// that many tools do not make each check slow, except those that `named` contains.
@@ -612,14 +633,9 @@ impl ToolSchema {
     ) -> Result<impl Iterator<Item = Result<(&'a String, Schema), String>>, String> {
         let mut others = self.asked_json.clone();
         let actions = object(&mut others[""]["actions"])?;
-        let groups: HashSet<String> = actions
-            .values()
-            .filter_map(|action| action["memberOf"].as_array())
-            .flatten()
-            .filter_map(|group| group["id"].as_str().map(str::to_owned))
-            .collect();
+        let groups = self.groups();
         actions.retain(|name, _| {
-            !self.arguments.declares(name) || named.contains(name) || groups.contains(name)
+            !self.arguments.declares(name) || named.contains(name) || groups.contains(name.as_str())
         });
         for action in actions.values_mut() {
             object(action)?.remove("appliesTo");

@@ -51,6 +51,8 @@ policy id:
 - a schema that declares `call_tool` or a tool's own action but does not accept the `McpServer` and
   `McpTool` entities the service builds (they have no attributes). In a schema without either this
   is only a warning, and every question about a tool is denied;
+- a schema whose `call_tool` declares arguments: declare them on the action of each tool that has
+  them;
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.

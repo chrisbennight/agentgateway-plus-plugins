@@ -821,19 +821,20 @@ fn used_as_written(
             }
         }
     }
+    let groups = schema.groups();
     found.extend(tools.into_iter().map(|(id, tools)| {
-        let (general, own): (Vec<&String>, Vec<&String>) = tools
+        let (groups, own): (Vec<&String>, Vec<&String>) = tools
             .into_iter()
-            .partition(|name| **name == schema.call_tool);
-        // `in` covers the members of what it names, and every tool is a member of the general action.
+            .partition(|name| groups.contains(name.as_str()));
+        // `in` covers the members of what it names too, so an action that has some is compared alone.
         let own: Vec<Value> = own.into_iter().map(|name| action(name)).collect();
         let own =
             (!own.is_empty()).then(|| json!({"in": {"left": variable, "right": {"Set": own}}}));
-        let general = (!general.is_empty()).then(|| undeclared.clone());
-        let calls = match (general, own) {
-            (Some(general), Some(own)) => Some(json!({"||": {"left": general, "right": own}})),
-            (general, own) => general.or(own),
-        };
+        let calls = groups
+            .into_iter()
+            .map(|name| json!({"==": {"left": variable, "right": action(name)}}))
+            .chain(own)
+            .reduce(|left, right| json!({"||": {"left": left, "right": right}}));
         (id, calls)
     }));
     Ok(found)
@@ -1556,6 +1557,7 @@ fn entities_read(expression: &Value, tests: &mut Vec<Value>) {
         return;
     }
     if let Some(access) = expression.get(".") {
+        entities_read(&access["left"], tests);
         let (mut path, mut step) = (vec![json!({"has": access})], &access["left"]);
         while let Some(access) = step.get(".") {
             path.push(json!({"has": access}));
@@ -1565,14 +1567,14 @@ fn entities_read(expression: &Value, tests: &mut Vec<Value>) {
         if step["Var"] == "principal" {
             path.pop();
         }
-        if step["Var"] == "principal" || step["Value"]["__entity"].is_object() {
+        if step.get("Var").is_none() || step["Var"] == "principal" {
             for test in path.into_iter().rev() {
                 if !tests.contains(&test) {
                     tests.push(test);
                 }
             }
-            return;
         }
+        return;
     }
     for child in children(expression) {
         entities_read(child, tests);
@@ -3243,6 +3245,15 @@ mod tests {
             ),
             (
                 "when",
+                r#"if context.input has size
+                   then (if principal in Team::"eng" then User::"reviewer" else principal)
+                     .roles.contains("lead")
+                   else true"#
+                    .to_owned(),
+                true,
+            ),
+            (
+                "when",
                 format!("(context.input has size && {UNKNOWN}) || true"),
                 true,
             ),
@@ -3343,6 +3354,64 @@ mod tests {
                 let call = ask_server(&store, "eng", ("files", tool), Some(json!({"q": "a"})));
                 assert!(call.decision, "{tool} {call:?}");
             }
+        }
+    }
+
+    /// One declared tool can be the group of another one that lacks what the rule reads.
+    #[test]
+    fn a_rule_used_as_written_for_a_tool_is_not_used_so_for_its_members() {
+        let store = store_with(
+            &format!(
+                r#"{VOCABULARY} entity McpServer;
+                   action "files/read" appliesTo {{ principal: User, resource: McpTool,
+                     context: {{ input: {{ path: String }} }} }};
+                   action "files/preview" in [Action::"files/read"] appliesTo {{
+                     principal: User, resource: McpTool, context: {{ input: {{ query: String }} }} }};"#
+            ),
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource == McpServer::"files")
+               when { context.input.path like "*secret*" };"#,
+        );
+        let ask = |tool, arguments| ask_server(&store, "eng", ("files", tool), Some(arguments));
+        assert!(ask("preview", json!({"query": "a"})).decision);
+        assert!(ask("read", json!({"path": "/a"})).decision);
+        assert!(!ask("read", json!({"path": "/secret"})).decision);
+    }
+
+    /// The arguments as a whole can name an entity, such as the user a call is about.
+    #[test]
+    fn a_tool_may_declare_its_arguments_as_one_entity() {
+        let store = store_with(
+            r#"entity McpServer;
+               action "people/show" appliesTo { principal: User, resource: McpServer,
+                 context: { input: User } };"#,
+            r#"permit (principal, action == Action::"people/show", resource)
+               when { context.input == principal };
+               permit (principal, action, resource == McpServer::"docs");"#,
+        );
+        let ask = |arguments| ask_server(&store, "eng", ("people", "show"), arguments);
+        assert!(ask(Some(json!({"type": "User", "id": "issuer|someone"}))).decision);
+        assert!(!ask(Some(json!({"type": "User", "id": "issuer|other"}))).decision);
+        let wrong = ask(Some(json!({"type": "Team", "id": "issuer|someone"})));
+        assert_eq!(reason(&wrong), "invalid_argument");
+        assert!(ask(None).decision);
+        assert!(ask_server(&store, "eng", ("docs", "any"), Some(json!({"a": 1}))).decision);
+    }
+
+    #[test]
+    fn the_general_action_cannot_declare_arguments() {
+        let load = |context: &str| {
+            let mut schema = schema_file();
+            schema.text += &format!(
+                r#"entity McpServer; entity McpTool in [McpServer];
+                   action "call_tool" appliesTo {{ principal: User, resource: McpTool{context} }};"#
+            );
+            PolicyStore::from_sources(schema, fixture_files())
+        };
+        let error = load(", context: { input: { archive?: Bool } }").expect_err("no tool has it");
+        assert!(error.0.contains("\"<server>/<tool>\""), "{error}");
+        for context in ["", ", context: { input: {} }"] {
+            load(context).expect("loads");
         }
     }
 

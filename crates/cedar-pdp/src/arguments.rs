@@ -129,9 +129,10 @@ fn type_json(kind: &Type) -> Value {
 }
 
 /// The declared arguments of every tool that has an action of its own, by the action's name. A
-/// tool whose action declares no arguments has none here.
+/// tool whose action declares no arguments has none here. They are a record, or an entity that the
+/// arguments as a whole name.
 #[derive(Debug, Clone, Default)]
-pub struct DeclaredArguments(HashMap<String, Option<Fields>>);
+pub struct DeclaredArguments(HashMap<String, Option<Type>>);
 
 impl DeclaredArguments {
     /// Reads the types from a schema in Cedar's JSON format, with every type name resolved.
@@ -143,27 +144,8 @@ impl DeclaredArguments {
         tools
             .into_iter()
             .map(|tool| {
-                let context = &schema[""]["actions"][tool]["appliesTo"]["context"];
-                let input = if context.is_null() {
-                    None
-                } else {
-                    match read_type(schema, context)
-                        .map_err(|error| format!("tool action {tool:?}: {error}"))?
-                    {
-                        Type::Record(mut context) => context.remove(INPUT),
-                        _ => None,
-                    }
-                };
-                let fields = match input.map(|input| input.kind) {
-                    None => None,
-                    Some(Type::Record(fields)) => Some(fields),
-                    Some(_) => {
-                        return Err(format!(
-                            "tool action {tool:?}: the context's \"input\" must be a record"
-                        ));
-                    }
-                };
-                Ok((tool.to_owned(), fields))
+                let input = declared_input(schema, tool)?;
+                Ok((tool.to_owned(), input))
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -178,16 +160,19 @@ impl DeclaredArguments {
     /// be used. `None` when the tool's action declares no arguments. The explanation names the
     /// argument as the schema does and never repeats a value from the call.
     pub fn read(&self, name: &str, input: &Map<String, Value>) -> Result<Option<Value>, String> {
-        self.fields(name)
-            .map(|fields| read_record(fields, input, ""))
+        self.input(name)
+            .map(|declared| match declared {
+                Type::Record(fields) => read_record(fields, input, ""),
+                whole => read_value(whole, &Value::Object(input.clone()), INPUT),
+            })
             .transpose()
     }
 
     /// Whether `input` has arguments the schema does not declare, at any depth, which
     /// [`Self::read`] leaves out.
     pub fn leaves_out(&self, name: &str, input: &Map<String, Value>) -> bool {
-        match self.fields(name) {
-            Some(fields) => record_has_undeclared(fields, input),
+        match self.input(name) {
+            Some(declared) => has_undeclared(declared, &Value::Object(input.clone())),
             None => !input.is_empty(),
         }
     }
@@ -195,19 +180,18 @@ impl DeclaredArguments {
     /// Every argument the tool action `name` declares, for telling what a call can have. Only the
     /// names in it mean anything.
     pub fn everything(&self, name: &str) -> Option<Value> {
-        self.fields(name).map(|fields| names(fields, false))
+        self.input(name).map(|declared| names_in(declared, false))
     }
 
     /// The arguments among [`Self::everything`] that every call of the tool has.
     pub fn required(&self, name: &str) -> Option<Value> {
-        self.fields(name).map(|fields| names(fields, true))
+        self.input(name).map(|declared| names_in(declared, true))
     }
 
-    /// The arguments of the tools that declare any.
+    /// The arguments of the tools that declare any by name.
     pub fn declarations(&self) -> Declarations {
-        let declared = self.0.iter();
-        declared
-            .filter_map(|(name, fields)| Some((name.clone(), fields.clone()?)))
+        self.declared()
+            .map(|(name, fields)| (name.clone(), fields.clone()))
             .collect()
     }
 
@@ -216,15 +200,32 @@ impl DeclaredArguments {
         self.0.keys()
     }
 
-    /// The name and the arguments of each tool that declares any.
+    /// The name and the arguments of each tool that declares any by name.
     pub fn declared(&self) -> impl Iterator<Item = (&String, &Fields)> {
         let tools = self.0.iter();
-        tools.filter_map(|(name, fields)| Some((name, fields.as_ref()?)))
+        tools.filter_map(|(name, declared)| match declared {
+            Some(Type::Record(fields)) => Some((name, fields)),
+            _ => None,
+        })
     }
 
-    fn fields(&self, name: &str) -> Option<&Fields> {
+    fn input(&self, name: &str) -> Option<&Type> {
         self.0.get(name)?.as_ref()
     }
+}
+
+/// The type that the action `tool` declares for the arguments, if it declares any.
+pub fn declared_input(schema: &Value, tool: &str) -> Result<Option<Type>, String> {
+    let context = &schema[""]["actions"][tool]["appliesTo"]["context"];
+    if context.is_null() {
+        return Ok(None);
+    }
+    let context =
+        read_type(schema, context).map_err(|error| format!("tool action {tool:?}: {error}"))?;
+    Ok(match context {
+        Type::Record(mut context) => context.remove(INPUT).map(|input| input.kind),
+        _ => None,
+    })
 }
 
 /// Reads a type in Cedar's JSON schema format. Cedar has already accepted the schema, so a common
@@ -311,16 +312,17 @@ fn names(fields: &Fields, only_required: bool) -> Value {
     fields
         .iter()
         .filter(|(_, field)| field.required || !only_required)
-        .map(|(name, field)| {
-            let inner = match &field.kind {
-                Type::Record(fields) => names(fields, only_required),
-                Type::Entity { .. } => json!({OF_AN_ENTITY: true}),
-                _ => Value::Bool(true),
-            };
-            (name.clone(), inner)
-        })
+        .map(|(name, field)| (name.clone(), names_in(&field.kind, only_required)))
         .collect::<Map<_, _>>()
         .into()
+}
+
+fn names_in(kind: &Type, only_required: bool) -> Value {
+    match kind {
+        Type::Record(fields) => names(fields, only_required),
+        Type::Entity { .. } => json!({OF_AN_ENTITY: true}),
+        _ => Value::Bool(true),
+    }
 }
 
 fn record_has_undeclared(fields: &Fields, values: &Map<String, Value>) -> bool {
