@@ -1490,7 +1490,8 @@ mod tests {
         });
         let hook = hook(&world);
         let answer = hook.check_response(list(&["files", "down"], &["files_read"]));
-        let answer = tokio::time::timeout(Duration::from_secs(10), answer)
+        // Well within the time that the example gives this check.
+        let answer = tokio::time::timeout(Duration::from_secs(1), answer)
             .await
             .expect("the list does not wait for the names")
             .expect("answered");

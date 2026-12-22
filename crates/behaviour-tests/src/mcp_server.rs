@@ -62,10 +62,9 @@ pub enum Transport {
 pub enum Failure {
     /// Takes requests and never answers.
     Hangs,
-    /// Starts an event stream and sends nothing on it.
-    GoesSilent,
-    /// Starts an event stream for every call and sends nothing on it. Everything else works.
-    GoesSilentInCalls,
+    /// Starts an event stream for every request with this method and sends nothing on it.
+    /// Everything else works.
+    GoesSilentIn(&'static str),
     /// Sends the headers and part of the answer to a list or call, then closes the connection, as
     /// a server that is killed does. The answer is an event stream or one JSON message.
     BreaksOff { stream: bool },
@@ -308,9 +307,8 @@ async fn serve(
         None => {}
         Some(Failure::Slow(wait)) => tokio::time::sleep(wait).await,
         Some(Failure::Hangs) => std::future::pending().await,
-        Some(Failure::GoesSilent) => return silence(),
-        Some(Failure::GoesSilentInCalls) => {
-            if method_of(&body) == "tools/call" {
+        Some(Failure::GoesSilentIn(silent)) => {
+            if method_of(&body) == silent {
                 return silence();
             }
         }
