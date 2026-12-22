@@ -1640,6 +1640,50 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
     }
 }
 
+/// A database that accepts no changes is asked once for a whole list, not once for each tool, so
+/// the caller is answered quickly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_refuses_every_change_is_not_asked_tool_by_tool() {
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+
+    let database = Database::migrated().await;
+    // A sequence keeps counting when a transaction fails.
+    database
+        .execute(
+            "CREATE SEQUENCE attempts;
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM nextval('attempts');
+                 RAISE EXCEPTION 'read-only' USING ERRCODE = 'read_only_sql_transaction';
+             END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON mcp_tool_reviews
+                 FOR EACH STATEMENT EXECUTE FUNCTION refuse();",
+        )
+        .await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: Default::default(),
+        metrics: Default::default(),
+    };
+    let names: Vec<String> = (0..3000).map(|n| format!("tool{n}")).collect();
+    let mut values = vec![json!({"description": "Reads"}); names.len()];
+    let definitions: Vec<_> = values
+        .iter_mut()
+        .zip(&names)
+        .map(|(value, name)| Definition::new("docs", name, value))
+        .collect();
+    let reviewed = records.review(&definitions).await.expect("answered");
+    assert_eq!(reviewed, vec![Reviewed::AsListed; names.len()]);
+    let client = database.pool.get().await.expect("connection");
+    let attempts: i64 = client
+        .query_one("SELECT last_value FROM attempts", &[])
+        .await
+        .expect("attempts")
+        .get(0);
+    assert_eq!(attempts, 1);
+}
+
 /// One tool may have another name on another route, with or without its server's name in front.
 /// Lists from both take the same review, and once it is recorded they write nothing.
 #[tokio::test(flavor = "multi_thread")]

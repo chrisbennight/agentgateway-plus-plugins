@@ -503,6 +503,21 @@ impl<'a> Updates<'a> {
     }
 }
 
+/// Whether the database, or this service reading what it returned, objects to the definitions
+/// themselves. Any other failure, such as a full disk or a database that accepts no changes, would
+/// meet each of them alike.
+fn concerns_the_data(error: &Error) -> bool {
+    match error.downcast_ref::<tokio_postgres::Error>() {
+        // Data exceptions, broken constraints, and values over a limit of the database.
+        Some(error) => error.code().is_some_and(|code| {
+            ["22", "23", "54"]
+                .iter()
+                .any(|class| code.code().starts_with(class))
+        }),
+        None => error.is::<serde_json::Error>(),
+    }
+}
+
 impl Reviews for Records {
     async fn review(&self, tools: &[Definition<'_>]) -> Result<Vec<Reviewed>, Error> {
         let servers: BTreeSet<&str> = tools.iter().map(|definition| definition.server).collect();
@@ -540,7 +555,7 @@ impl Reviews for Records {
                 Ok(now) => recorded.extend(part.iter().map(|(key, _)| *key).zip(now)),
                 // One definition that cannot be recorded keeps no other from review: each half
                 // is tried on its own, down to that one.
-                Err(_) if part.len() > 1 && !client.is_closed() => {
+                Err(error) if part.len() > 1 && concerns_the_data(&error) => {
                     let (first, second) = part.split_at(part.len() / 2);
                     to_record.extend([second, first]);
                 }
