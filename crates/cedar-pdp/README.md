@@ -48,9 +48,9 @@ policy id:
 - a schema action other than `call_tool` applying to `User` and `McpServer` or `McpTool` whose name
   is not `<server>/<tool>`, or whose server is missing from the schema's own list of servers, if it
   has one (`entity McpServer enum [...]`);
-- a schema that declares MCP tools but does not accept the `McpServer` and `McpTool` entities the
-  service builds (they have no attributes). In a schema without tools this is only a warning, and
-  every question about a tool is denied;
+- a schema that declares `call_tool` or a tool's own action but does not accept the `McpServer` and
+  `McpTool` entities the service builds (they have no attributes). In a schema without either this
+  is only a warning, and every question about a tool is denied;
 - policy templates (not supported), or two policies with the same id.
 
 Validator warnings, such as a policy that can never apply, are logged but do not stop startup.

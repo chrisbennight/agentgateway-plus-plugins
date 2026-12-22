@@ -423,6 +423,8 @@ pub struct ToolSchema {
     /// The entity type of MCP tools: [`MCP_TOOL`], unless the schema uses that name for something
     /// else.
     pub tool_type: String,
+    /// Whether the schema as written has actions of calling a tool: `call_tool`, or a tool's own.
+    pub declares_tools: bool,
     /// A server the schema accepts, for the startup check.
     example_server: String,
 }
@@ -475,6 +477,10 @@ impl ToolSchema {
             )?;
             tools.push(name.clone());
         }
+        let declares_tools = !tools.is_empty()
+            || actions
+                .get(&call_tool)
+                .is_some_and(|action| applies(action, "principalTypes", USER));
         let general_action = actions
             .entry(call_tool.clone())
             .or_insert_with(|| json!({}));
@@ -537,13 +543,9 @@ impl ToolSchema {
             arguments,
             call_tool,
             tool_type,
+            declares_tools,
             example_server,
         })
-    }
-
-    /// Whether the schema has an action of its own for some tool.
-    pub fn declares_tools(&self) -> bool {
-        self.arguments.declares_any()
     }
 
     /// The test to make in place of a `has` test on the arguments, in Cedar's JSON policy format,

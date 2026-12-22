@@ -257,7 +257,7 @@ impl PolicyStore {
         // A schema for models alone may declare `McpServer` for a use of its own.
         if let Err(message) = mapping::check_schema_accepts_tools(&schema) {
             let place = &schema_file.path;
-            if schema.declares_tools() {
+            if schema.declares_tools {
                 return Err(LoadError(format!(
                     "{place}: the schema does not accept the entities this service builds from \
                      requests: {message}"
@@ -2004,6 +2004,22 @@ mod tests {
         let error =
             PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
         assert!(error.0.contains("McpServer"), "{error}");
+    }
+
+    /// The same without an action for any single tool.
+    #[test]
+    fn a_schema_with_only_call_tool_is_about_tools_too() {
+        for resource in ["McpServer", "McpTool"] {
+            let mut schema = schema_file();
+            schema.text += &format!(
+                r#"entity McpServer {{ tier: String }};
+                   entity McpTool in [McpServer];
+                   action "call_tool" appliesTo {{ principal: User, resource: {resource} }};"#
+            );
+            let error =
+                PolicyStore::from_sources(schema, fixture_files()).expect_err("needs attributes");
+            assert!(error.0.contains("McpServer"), "{error}");
+        }
     }
 
     /// Without any tool in the schema, models go on working.
