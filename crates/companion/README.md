@@ -397,7 +397,7 @@ warning. The limit is `timeout_ms`, or one of the two [limits for MCP](#limits-f
 | What happens | Result |
 |---|---|
 | Either copy stops, crashes or restarts | Tool lists, tool calls and model requests keep working. |
-| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls with a JSON-RPC error. |
+| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls as [`temporarily_unavailable`](#why-an-mcp-request-was-refused). |
 | A copy accepts connections but does not answer | Questions sent to it are refused after the time limit; the other copy is not asked. |
 | A policy has a mistake | Both copies read the same files, so both apply it. |
 | The machine or its Docker service stops | Both copies stop with it. |
@@ -1663,7 +1663,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP a gRPC error). |
+| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`). |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
 | `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
 | `companion_mcp_tool_changes_total` | `server`, `change` (`new`, `wording`, `behaviour`) | New and changed MCP tool definitions recorded for review. |

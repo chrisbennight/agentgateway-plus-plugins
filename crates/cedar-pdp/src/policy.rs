@@ -440,7 +440,7 @@ impl PolicyStore {
                         EvaluationError::TypeError(_) | EvaluationError::RecordAttrDoesNotExist(_)
                     )
                 {
-                    unmet.push(tools::wrong_argument(error.inner(), context));
+                    unmet.push(error.inner());
                 }
                 continue;
             }
@@ -472,7 +472,8 @@ impl PolicyStore {
                 None
             }
             CedarDecision::Deny => {
-                wrong.append(&mut unmet);
+                let unmet = unmet.into_iter();
+                wrong.extend(unmet.map(|error| tools::wrong_argument(error, context)));
                 the_only_one(wrong)
             }
         };
