@@ -319,8 +319,12 @@ context with anything else is denied.
 
 Earlier versions refused a tool the schema did not declare, and a call with an argument it did not
 list. Existing schemas and policies still load and permit what they did, and those refusals are
-gone. Check two things:
+gone. Check three things:
 
+- **A schema that already has the names `McpTool` or `call_tool` can stop startup**, because they now
+  have a meaning. If `McpTool` is the type of your tools, remove its required attributes or mark them
+  optional (`owner?: String`), and name each action on it `<server>/<tool>`. If `call_tool` declares
+  arguments, declare them on the action of each tool that has them.
 - **A policy that names a group of tools does not cover new ones.** The earlier examples permitted
   a server through such a group. Change one line per server, and the tool declarations can go,
   except those with an argument a policy reads:
