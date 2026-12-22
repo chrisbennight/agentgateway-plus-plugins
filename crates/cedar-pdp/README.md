@@ -214,8 +214,9 @@ The subject is mapped as above.
 **How values are read.** Objects, arrays, texts, and true or false keep their type, at any depth. An
 argument that is `null` counts as not given. Cedar compares only whole numbers, so a number with a
 fraction counts as the next whole number up. So `> 100` and `<= 100` are exact, while `>= 100`,
-`< 100` and `== 100` take 99.5 for 100. A number too large for Cedar counts as its largest, 9223372036854775807. Nothing in the
-arguments is taken for a Cedar entity or function.
+`< 100` and `== 100` take 99.5 for 100. A sum adds the numbers after this rounding. A number too
+large for Cedar counts as its largest, 9223372036854775807. Nothing in the arguments is taken for a
+Cedar entity or function.
 
 **Which tools are listed.** A question with no `input` (no `context`, or an empty one) asks whether
 the tool could be permitted for some arguments, which is what a client needs to show a caller only the
