@@ -13,6 +13,7 @@
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -22,7 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot};
 
 use crate::recording::{RecordedRequest, Recorder};
 use crate::{AbortOnDrop, Result, address_from_gateway, bind_any_port};
@@ -33,6 +35,13 @@ pub const MCP_PATH: &str = "/mcp";
 /// The header that carries the session id in the Streamable HTTP transport.
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const STATELESS_VERSION: &str = "2026-07-28";
+
+/// The challenge a server that refuses its credential sends. It is meant for the gateway, so it
+/// must not reach a client.
+pub const OWN_CHALLENGE: &str = r#"Bearer resource_metadata="https://server.example.test/.well-known/oauth-protected-resource/mcp""#;
+
+/// What a server that [`Failure::Explains`] says.
+pub const EXPLANATION: &str = "the query must not be empty";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Transport {
@@ -45,6 +54,26 @@ pub enum Transport {
     Dual,
 }
 
+/// How a server fails while it still accepts connections.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Failure {
+    /// Takes requests and never answers.
+    Hangs,
+    /// Starts an event stream and sends nothing on it.
+    GoesSilent,
+    /// Answers every request with this status and, for a 401, a sign-in challenge of its own.
+    Refuses(StatusCode),
+    /// Refuses every call with this status and a JSON-RPC error that says what is wrong, as a
+    /// 2026-07-28 server does. Lists still work.
+    Explains(StatusCode),
+    /// Answers with a web page, as a proxy in front of a stopped server may do.
+    SendsWebPage,
+    /// Answers with JSON that is not an MCP message.
+    SendsOtherJson,
+    /// Answers correctly after this long.
+    Slow(Duration),
+}
+
 #[derive(Clone)]
 struct ServerState {
     name: String,
@@ -53,16 +82,38 @@ struct ServerState {
     sessions: Arc<Mutex<u32>>,
     transport: Transport,
     finish: Arc<Notify>,
+    failure: Arc<Mutex<Option<Failure>>>,
 }
 
 /// A running fake MCP server. It stops when dropped.
 pub struct McpServer {
     port: u16,
-    name: String,
-    tools: Arc<Mutex<Vec<Value>>>,
-    requests: Recorder<RecordedRequest>,
-    finish: Arc<Notify>,
-    _task: AbortOnDrop,
+    state: ServerState,
+    running: Option<Running>,
+}
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    task: AbortOnDrop,
+}
+
+impl Running {
+    fn start(listener: TcpListener, state: ServerState) -> Self {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
+        let task = tokio::spawn(async move {
+            // A serve error means the gateway cannot reach the server, and the test reports that.
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        Self {
+            stop,
+            task: AbortOnDrop(task),
+        }
+    }
 }
 
 impl McpServer {
@@ -91,39 +142,57 @@ impl McpServer {
             sessions: Arc::default(),
             transport,
             finish: Arc::default(),
+            failure: Arc::default(),
         };
-        let finish = state.finish.clone();
-        let requests = state.requests.clone();
-        let tools = state.tools.clone();
-        let app = Router::new().route(MCP_PATH, any(serve)).with_state(state);
-        let task = tokio::spawn(async move {
-            // The server only stops when the test drops it, so a serve error means the gateway
-            // cannot reach it and the test reports that.
-            let _ = axum::serve(listener, app).await;
-        });
         Ok(Self {
             port,
-            name: name.to_owned(),
-            tools,
-            requests,
-            finish,
-            _task: AbortOnDrop(task),
+            running: Some(Running::start(listener, state.clone())),
+            state,
         })
     }
 
+    /// Stops listening and closes the connections, so new ones are refused.
+    pub async fn stop(&mut self) {
+        if let Some(Running { stop, mut task }) = self.running.take() {
+            let _ = stop.send(());
+            // Ends early only if a connection stays busy, and then dropping the task is enough.
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task.0).await;
+        }
+    }
+
+    /// Listens again on the same port after [`McpServer::stop`].
+    pub async fn restart(&mut self) -> Result<()> {
+        let listener = TcpListener::bind(("0.0.0.0", self.port)).await?;
+        self.running = Some(Running::start(listener, self.state.clone()));
+        Ok(())
+    }
+
+    /// Makes every later request fail this way, or answers normally again.
+    pub fn fail(&self, failure: Option<Failure>) {
+        *self
+            .state
+            .failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = failure;
+    }
+
     pub fn set_tools(&self, tools: Vec<Value>) {
-        *self.tools.lock().unwrap_or_else(PoisonError::into_inner) = tools;
+        *self
+            .state
+            .tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = tools;
     }
 
     /// Lets one call that asked for progress finish. Until then the server has sent one progress
     /// notification and keeps the stream open.
     pub fn finish_call(&self) {
-        self.finish.notify_one();
+        self.state.finish.notify_one();
     }
 
     /// The server's name, which appears in every tool result.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.state.name
     }
 
     /// The URL at which the gateway container reaches the server.
@@ -138,7 +207,7 @@ impl McpServer {
 
     /// Every request received, in order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
-        self.requests.all()
+        self.state.requests.all()
     }
 
     /// The JSON-RPC requests received with method `method`, in order.
@@ -170,7 +239,7 @@ impl McpServer {
 
     /// The text this server answers a call of `tool` with.
     pub fn result_text(&self, tool: &str) -> String {
-        result_text(&self.name, tool)
+        result_text(&self.state.name, tool)
     }
 }
 
@@ -191,6 +260,44 @@ async fn serve(
         headers.clone(),
         body.clone(),
     ));
+    let failure = *state.failure.lock().unwrap_or_else(PoisonError::into_inner);
+    match failure {
+        None => {}
+        Some(Failure::Slow(wait)) => tokio::time::sleep(wait).await,
+        Some(Failure::Hangs) => std::future::pending().await,
+        Some(Failure::GoesSilent) => {
+            let silence =
+                Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
+            return ([("content-type", "text/event-stream")], silence).into_response();
+        }
+        Some(Failure::Refuses(status)) => {
+            let mut response = status.into_response();
+            if status == StatusCode::UNAUTHORIZED {
+                // Its path is the gateway's own, so a client that follows it is misled.
+                response
+                    .headers_mut()
+                    .insert("www-authenticate", HeaderValue::from_static(OWN_CHALLENGE));
+            }
+            return response;
+        }
+        Some(Failure::Explains(status)) => {
+            let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if message["method"] == "tools/call" {
+                let error = json!({"code": -32602, "message": EXPLANATION});
+                return (
+                    status,
+                    axum::Json(json!({"jsonrpc": "2.0", "id": message["id"], "error": error})),
+                )
+                    .into_response();
+            }
+        }
+        Some(Failure::SendsWebPage) => {
+            return axum::response::Html("<h1>Sorry</h1>").into_response();
+        }
+        Some(Failure::SendsOtherJson) => {
+            return axum::Json(json!({"status": "ok"})).into_response();
+        }
+    }
     match method {
         Method::POST => {}
         // Ending a session: the server keeps no state, so there is nothing to forget.

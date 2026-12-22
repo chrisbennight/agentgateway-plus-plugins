@@ -10,7 +10,7 @@ gateways:
     port: 3000
     # Names the method in the body, for the routes below to match. It replaces any value the
     # caller sent.
-    transformations:
+    transformations: &name-method
       request:
         set:
           x-agw-plus-mcp-method: "coalesce(json(request.body).method, '')"
@@ -101,20 +101,33 @@ routes:
         status: 200
         headers: *json
         bodyExpression: *method-not-found
-    # For older clients, agentgateway sends a handshake of its own before `tools/list`. When that
-    # handshake is refused, the answer carries its id, 0, and the client would wait for an answer
-    # to its own id until it times out. Put the client's id back. An expression that reads
+    # These two apply when a list or a handshake fails as a whole. An expression that reads
     # `response.body` makes agentgateway hold every answer on the route until it is complete, so
     # this must stay off the route for tool calls, which would lose their progress messages.
     transformations:
-      conditional:
-      - condition: |-
-          request.method == 'POST' && json(request.body).method == 'tools/list' &&
-          coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28'
-        response:
-          body: |-
-            coalesce(json(response.body).id, json(request.body).id) != json(request.body).id
-            ? toJson(json(response.body).merge({'id': json(request.body).id})) : null
+      response:
+        metadata:
+          # Every server failed, and one refused the credential the gateway uses for it. Clients
+          # take a 401 or 403 for a failed sign-in at this address, so they get a 502 instead,
+          # without that server's own sign-in challenge.
+          refused: |-
+            response.code in [401, 403] &&
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'APIKeyAuth', 'Authorization'])
+        set:
+          ":status": "metadata.refused ? 502 : response.code"
+          content-type: "metadata.refused ? 'application/json' : response.headers['content-type']"
+          www-authenticate: "metadata.refused ? null : response.headers['www-authenticate']"
+        # For older clients, agentgateway sends a handshake of its own before `tools/list`. When
+        # that is refused, the answer carries its id, 0, and the client would wait for an answer
+        # to its own id until it times out. Put the client's id back.
+        body: |-
+          metadata.refused
+          ? toJson({'jsonrpc': '2.0', 'id': coalesce(json(request.body).id, null), 'error': {'code': -32603, 'message':
+              'No MCP server is available. At least one refused the credential the gateway uses for it. An administrator needs to check it.'}})
+          : (coalesce(json(request.body).method, '') == 'tools/list' &&
+             coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28' &&
+             coalesce(json(response.body).id, json(request.body).id) != json(request.body).id
+             ? toJson(json(response.body).merge({'id': json(request.body).id})) : null)
     mcpGuardrails: &checks
       processors:
       - kind: remote
@@ -128,8 +141,18 @@ routes:
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
           http: {requestTimeout: 300ms}
-  backends: &servers
-  - mcp:
+    # How long a server that has started its answer may be silent. After that the whole list
+    # fails, with the other servers' tools. Lower fails sooner, but also fails a list that a
+    # healthy server is slow to put together. Clients give up after 30 s.
+    timeout: {responseIdleTimeout: 20s}
+  backends:
+  - policies:
+      # How long each server has to begin its answer to a request before it is left out. A list
+      # takes older clients up to three times this long when a server hangs, and clients give up
+      # after 30 s, so above 9 s one hung server costs them every tool. Lower gives them the
+      # other tools sooner, but leaves out healthy servers that are slow to wake up.
+      http: {requestTimeout: 8s}
+    mcp: &servers
       statefulMode: stateless
       # When a server fails, leave out its tools and keep serving the others. This allows
       # nothing past the access check, which has its own `failureMode` above.
@@ -161,4 +184,47 @@ routes:
     authorization: *transport
     directResponse: *gateway-answers
     mcpGuardrails: *checks
-  backends: *servers
+    # A failed server gives a bare HTTP error that does not say which server failed, and for an
+    # older client it can carry the id of agentgateway's own handshake, which makes some clients
+    # drop the connection. Turn it into a result of the caller's own request that names the server.
+    # Unchanged are successful answers, sign-in failures (a caller whose token has expired must
+    # sign in again), a refusal by `directResponse`, and an error in which a 2026-07-28 server
+    # says what is wrong with the call. Do not read `response.body` here (see the `tools` route).
+    transformations:
+      request:
+        metadata:
+          # Only requests that passed sign-in get this far.
+          server: mcp.tool.target
+      response:
+        metadata:
+          # The server that failed and its status, or null.
+          failure: |-
+            response.code >= 400 && coalesce(metadata.server, '') != '' &&
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'APIKeyAuth']) &&
+            !('mcp-session-id' in request.headers) && coalesce(json(request.body).id, null) != null &&
+            !(response.code in [400, 404, 422] &&
+              coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28' &&
+              coalesce(response.headers['content-type'], '').startsWith('application/json'))
+            ? {'server': metadata.server, 'status': response.code} : null
+        set:
+          ":status": "metadata.failure == null ? response.code : 200"
+          content-type: "metadata.failure == null ? response.headers['content-type'] : 'application/json'"
+          # A server's own sign-in challenge is meant for the gateway. A client would follow it.
+          www-authenticate: "metadata.failure == null ? response.headers['www-authenticate'] : null"
+        body: |-
+          metadata.failure == null ? null : toJson({
+            'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {
+              'isError': true,
+              'content': [{'type': 'text', 'text':
+                'The MCP server "' + metadata.failure.server + (metadata.failure.status in [401, 403]
+                ? '" refused the credential the gateway uses for it (HTTP status ' + string(metadata.failure.status) +
+                  '). An administrator needs to check that credential.'
+                : '" is unavailable or did not answer correctly (HTTP status ' + string(metadata.failure.status) +
+                  '). The tool may not have run.') + ' Other servers are not affected.'}]
+            }.merge(coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+              ? {'resultType': 'complete'} : {})})
+  backends:
+  - policies:
+      # How long a tool may take to begin its answer. Without this, agentgateway stops at 10 s.
+      http: {requestTimeout: 600s}
+    mcp: *servers

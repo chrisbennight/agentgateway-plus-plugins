@@ -44,7 +44,7 @@ use crate::check::identity::{Caller, SignInRule};
 use crate::check::input::{Token, struct_to_json};
 use crate::check::pipeline::{AuditRecord, AuditStage, Identified, PolicyDecision, Verdict};
 use crate::check::policy::{ConfiguredPolicy, Listing};
-use crate::metrics::{CheckOutcome, Metrics, Point, Stage};
+use crate::metrics::{CheckOutcome, McpListOutcome, Metrics, Point, Stage};
 use wire::{ExtMcp, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass};
 
 /// The processor's `metadata` entry carrying the verified token's claims (`jwt`).
@@ -61,6 +61,10 @@ pub const REFUSED: &str = "This request is not allowed.";
 
 /// What a caller without a usable token is told.
 const SIGN_IN: &str = "Sign in with an access token.";
+
+/// The entry of a tool list's `_meta` that names the servers whose tools are missing from it.
+/// It holds only servers with an approved tool that the caller could be permitted to call.
+pub const MISSING_SERVERS: &str = "io.github.chrisbennight.agentgateway-plus/missingServers";
 
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
@@ -343,6 +347,40 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         }
     }
 
+    /// Records which servers a tool list has tools of. agentgateway leaves out a server that
+    /// fails without telling the caller, so this is where an operator can see it. Returns the
+    /// servers without tools.
+    fn note_servers(
+        &self,
+        servers: &[String],
+        names: &[Option<(String, String)>],
+        now: SystemTime,
+    ) -> Vec<String> {
+        let mut missing = Vec::new();
+        for server in servers {
+            let listed = names.iter().flatten().any(|(name, _)| name == server);
+            let outcome = if listed {
+                McpListOutcome::Listed
+            } else {
+                missing.push(server.clone());
+                McpListOutcome::Missing
+            };
+            if !self.metrics.count_mcp_list(server, outcome, now) {
+                continue;
+            }
+            if listed {
+                tracing::info!(server, "this MCP server's tools are in the tool list again");
+            } else {
+                tracing::warn!(
+                    server,
+                    "a tool list has no tools of this MCP server; agentgateway's log gives the \
+                     reason if the server failed"
+                );
+            }
+        }
+        missing
+    }
+
     /// Filters a tool list, writing one record per tool. Returns the result to send instead.
     async fn filter_tools(
         &self,
@@ -386,6 +424,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
+        let missing = self.note_servers(&response.service_names, &names, now);
         let definitions: Vec<_> = names
             .iter()
             .zip(tools.iter_mut())
@@ -404,7 +443,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the tool list holds more tools than the hook decides at once".into(),
             ));
         }
-        let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
+        let mut asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
+        let listed = asked.len();
+        // The policy also says which of the missing servers the caller may be told about.
+        if !missing.is_empty() {
+            let room = crate::check::policy::MAX_TOOLS - tools.len();
+            asked.extend(
+                self.standing
+                    .known(&missing, room)
+                    .await
+                    .map_err(failed(Stage::Policy))?,
+            );
+        }
         let listing = self
             .policy
             .list_tools(&caller, &asked)
@@ -415,6 +465,13 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the policy answered for another number of tools".into(),
             ));
         }
+        let mut told: Vec<&str> = asked[listed..]
+            .iter()
+            .zip(&listing.allowed[listed..])
+            .filter(|(_, allowed)| **allowed)
+            .map(|((server, _), _)| server.as_str())
+            .collect();
+        told.dedup();
         let approved = self
             .standing
             .visible(&definitions)
@@ -469,6 +526,15 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         }
         let mut kept = keep.into_iter();
         tools.retain(|_| kept.next().unwrap_or(false));
+        if !told.is_empty()
+            && let Some(fields) = result.as_object_mut()
+            && let Some(meta) = fields
+                .entry("_meta")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+        {
+            meta.insert(MISSING_SERVERS.to_owned(), told.into());
+        }
         // Every record is written, in one statement, before the list is answered.
         self.audit
             .record_together(&records)
@@ -750,6 +816,17 @@ mod tests {
 
         async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
             Ok(true)
+        }
+
+        async fn known(
+            &self,
+            servers: &[String],
+            _limit: usize,
+        ) -> Result<Vec<(String, String)>, Error> {
+            Ok(servers
+                .iter()
+                .flat_map(|server| ["read", "write"].map(|tool| (server.clone(), tool.to_owned())))
+                .collect())
         }
     }
 
@@ -1243,6 +1320,38 @@ mod tests {
         assert_eq!(
             shown(&answer)["tools"],
             json!([{"name": "read", "inputSchema": {"type": "object"}}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_list_names_the_missing_servers_the_caller_may_use() {
+        let world = world(|world| {
+            for tool in ["files/read", "down/read", "down/write"] {
+                world.could_permit.insert(tool.to_owned());
+            }
+        });
+        let hook = hook(&world);
+        // The caller may use `down` and not `secret`, so only the first is named.
+        for (servers, tool, missing) in [
+            (&["files", "down", "secret"][..], "files_read", Some("down")),
+            (&["files", "secret"], "files_read", None),
+            (&["files"], "read", None),
+        ] {
+            let answer = hook
+                .check_response(list(servers, &[tool]))
+                .await
+                .expect("answered");
+            let result = shown(&answer);
+            let expected = missing.map_or(Value::Null, |server| json!([server]));
+            assert_eq!(result["_meta"][MISSING_SERVERS], expected, "{servers:?}");
+            assert_eq!(result["tools"][0]["name"], tool);
+        }
+        // The missing servers' tools were not listed, so they are not recorded as listed.
+        let records = world.records.lock().unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|r| r.server_label.as_deref() == Some("files"))
         );
     }
 

@@ -64,16 +64,21 @@ async fn run_client(slice: &Slice, token: &str, kind: &str, ask: bool) -> Value 
 
 /// A slice whose docs server is an official library's, listening on `port`.
 async fn slice_with_docs(port: u16) -> Slice {
+    slice_with_docs_and(port, str::to_owned).await
+}
+
+/// The same, with `edit` applied to the configuration afterwards.
+async fn slice_with_docs_and(port: u16, edit: impl FnOnce(&str) -> String) -> Slice {
     let slice = Slice::start_with(Transport::Dual, Transport::Dual, |config| {
         let docs = config
             .lines()
             .find(|line| line.contains("mcp: {host: http://"))
             .expect("the docs server");
         let address = address_from_gateway(port);
-        config.replace(
+        edit(&config.replace(
             docs,
             &format!("        mcp: {{host: http://{address}/mcp}}"),
-        )
+        ))
     })
     .await;
     let token = slice.token("dave", "support");
@@ -86,6 +91,19 @@ async fn slice_with_docs(port: u16) -> Slice {
 /// Every client connects, lists exactly the tools its caller may use, calls one on each server,
 /// and is refused a hidden one, in the version `expected` names for it.
 async fn assert_clients_work(slice: &Slice, expected: &[(&str, &str)]) {
+    let tools = ["docs_search", "tickets_close", "tickets_read"];
+    let search = json!({"text": "found budgets", "refused": false});
+    assert_clients_see(slice, expected, &tools, &search).await;
+}
+
+/// The same with other `tools` in the list and another answer to a `search` at the docs server.
+/// That call comes first, so the others show that the client's connection survived it.
+async fn assert_clients_see(
+    slice: &Slice,
+    expected: &[(&str, &str)],
+    tools: &[&str],
+    search: &Value,
+) {
     let token = slice.token("dave", "support");
     for (kind, version) in expected {
         let seen = run_client(slice, &token, kind, false).await;
@@ -94,10 +112,10 @@ async fn assert_clients_work(slice: &Slice, expected: &[(&str, &str)]) {
             json!({
                 "version": version,
                 "session": null,
-                "tools": ["docs_search", "tickets_close", "tickets_read"],
+                "tools": tools,
                 "prompts": [],
                 "resources": [],
-                "search": {"text": "found budgets", "refused": false},
+                "search": search,
                 "read": {"text": slice.tickets.result_text("read"), "refused": false},
                 "hidden": {"text": REFUSED, "refused": true},
             }),
@@ -158,4 +176,76 @@ async fn official_clients_reach_an_older_server_with_sessions_beside_a_newer_one
         seen["asked"],
         json!({"text": "Client does not support form elicitation.", "refused": true})
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
+async fn official_clients_go_on_after_calling_a_stopped_server() {
+    let (docs, port) = start_docs("current").await;
+    let slice = slice_with_docs(port).await;
+    drop(docs);
+    assert_clients_see(
+        &slice,
+        &[
+            ("automatic", "2026-07-28"),
+            ("pinned", "2026-07-28"),
+            ("default", "2025-11-25"),
+            ("older", "2025-11-25"),
+        ],
+        &["tickets_close", "tickets_read"],
+        &json!({
+            "text": "The MCP server \"docs\" is unavailable or did not answer correctly \
+                     (HTTP status 500). The tool may not have run. Other servers are not affected.",
+            "refused": true,
+        }),
+    )
+    .await;
+}
+
+/// The README's gateway and routes for the docs server, which listens on `port`, put into
+/// `config` as the README says.
+fn with_routes_of_its_own(config: &str, port: u16) -> String {
+    let readme = include_str!("../../../../../examples/agentgateway/README.md");
+    let block = |start: &str| {
+        let (_, rest) = readme.split_once(start).expect("the README's block");
+        let (block, _) = rest.split_once("```").expect("the end of the block");
+        format!("{start}{block}")
+    };
+    let address = address_from_gateway(port);
+    let routes = block("- name: docs-calls\n").replace("docs:8080", &address);
+    let gateway = block("  servers:\n    port: 3001\n");
+    let (gateways, rest) = config.split_once("routes:\n").expect("routes");
+    let rest = rest.replace(
+        &format!("http://{address}/mcp"),
+        "http://127.0.0.1:3001/docs",
+    );
+    format!("{gateways}{gateway}routes:\n{rest}{routes}")
+}
+
+/// A server built with the older official library starts its answer to a list and never finishes
+/// it. With the README's routes of its own, every client still gets the other servers' tools and
+/// can still call the silent server's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
+async fn a_silent_official_server_with_routes_of_its_own_does_not_stop_the_others() {
+    let (_docs, port) = start_docs("silent").await;
+    let slice = slice_with_docs_and(port, |config| with_routes_of_its_own(config, port)).await;
+    let clients = [
+        ("automatic", "2025-11-25"),
+        ("default", "2025-11-25"),
+        ("older", "2025-11-25"),
+    ];
+    assert_clients_work(&slice, &clients).await;
+    let token = slice.token("dave", "support");
+    McpClient::new(&slice.gateway, Some(&token))
+        .call_tool("docs_search", json!({"query": "silence"}))
+        .await
+        .tool_text();
+    assert_clients_see(
+        &slice,
+        &clients,
+        &["tickets_close", "tickets_read"],
+        &json!({"text": "found budgets", "refused": false}),
+    )
+    .await;
 }

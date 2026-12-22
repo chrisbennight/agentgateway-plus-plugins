@@ -189,6 +189,11 @@ impl TokenIssuer {
             Some((status, error.to_owned()));
     }
 
+    /// Makes the token endpoint answer exchanges again after [`TokenIssuer::refuse_exchanges`].
+    pub fn accept_exchanges(&self) {
+        *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// The URL from which the gateway container fetches the key set.
     pub fn jwks_url_from_gateway(&self) -> String {
         format!("{}{JWKS_PATH}", self.issuer())

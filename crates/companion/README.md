@@ -534,7 +534,7 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `server/discover`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked, and the hook refuses any that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as the sole incoming audience across all upstreams. The companion also requires `sign_in.model_resource` to distinguish model tokens and refuses a token that names more than one of these APIs. The processor forwards verified claims and the token type on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call.
+- **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool only if an admin has approved that exact definition and Cedar could permit a call. When agentgateway leaves out a server that failed, the list names that server in `_meta`, under `io.github.chrisbennight.agentgateway-plus/missingServers`, if the caller could use one of its approved tools.
 - **Calls.** On each `tools/call`, the companion checks for recorded approval and asks Cedar to evaluate the caller, server, tool, and arguments. A direct call before discovery is refused. Hidden, unknown, and refused tools all return `This request is not allowed.` See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603. Use a short timeout because the gateway otherwise waits up to 10 seconds.
 
@@ -1520,9 +1520,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 ## Metrics
 
-`GET /metrics` serves, in the Prometheus text format. Labels carry only fixed words, except the
-three spending metrics at the end, which carry the user, team, organization, and model each charge
-was recorded under:
+`GET /metrics` serves, in the Prometheus text format. Labels carry only fixed words, except those of the three spending metrics, which carry the user, team, organization, and model each charge was recorded under, and of the MCP server and price source metrics, which carry names from your configuration:
 
 | Metric | Labels | Meaning |
 |---|---|---|
@@ -1544,6 +1542,8 @@ was recorded under:
 | `companion_reconciliation_shortfall`, `companion_reconciliation_excess` | `counter` (`reports`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) | The latest difference over the horizon (see [Reconciliation](#reconciliation)): counted but not recorded, or recorded but not counted; zero when they agree. |
 | `companion_reconciliation_failures_total` | | Comparisons skipped because a gateway's metrics or the ledger could not be read. |
 | `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
+| `companion_mcp_server_lists_total` | `server`, `outcome` (`listed`, `missing`) | MCP tool lists, by server and whether the server's tools were in agentgateway's list. A server that fails, or has no tools, is `missing`. |
+| `companion_mcp_server_last_listed_timestamp` | `server` | When a list last had tools of each MCP server, in seconds since 1970 (zero if none has since this instance started). |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
@@ -1561,7 +1561,8 @@ instance that charged it, however often its report is delivered.
 
 Alerts should watch `failed` checks, `unmatched` and `rejected` usage records, failed exports,
 `companion_unpriced_usage_total`, and a `companion_price_source_last_success_timestamp` older
-than a few of the source's intervals.
+than a few of the source's intervals. If you serve MCP tools, add the alerts for
+[MCP servers that fail](../../docs/operating.md#mcp-servers-that-fail).
 
 ## Container image
 

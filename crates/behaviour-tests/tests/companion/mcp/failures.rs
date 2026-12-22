@@ -1,0 +1,485 @@
+//! What callers and operators see when an MCP server fails, through the checked example with its
+//! own time limits: the other servers keep working for both protocol generations, a call says
+//! which server failed, and the checks are never skipped.
+
+use std::time::{Duration, Instant};
+
+use behaviour_tests::mcp_server::{EXPLANATION, Failure};
+use companion::mcp::MISSING_SERVERS;
+
+use super::generations::{OLDER_VERSIONS, client, connect};
+use super::*;
+use crate::mcp_client::{Answer, GATEWAY_MCP_PATH};
+
+/// One client version of each generation.
+const VERSIONS: [&str; 2] = [STATELESS_VERSION, OLDER_VERSIONS[0]];
+const ALL_TOOLS: [&str; 3] = ["docs_search", "tickets_close", "tickets_read"];
+const TICKETS_TOOLS: [&str; 2] = ["tickets_close", "tickets_read"];
+/// How long the official clients wait for an answer to a list.
+const CLIENTS_WAIT: Duration = Duration::from_secs(30);
+
+/// A slice whose tools are approved.
+async fn approved_slice() -> Slice {
+    let slice = Slice::start(Transport::Dual).await;
+    let token = slice.token("dave", "support");
+    client(&slice, Some(&token), STATELESS_VERSION)
+        .list_tools()
+        .await;
+    slice.approve_all().await;
+    slice
+}
+
+/// A client of `version` that waits as long as the official ones.
+fn patient_client<'a>(slice: &'a Slice, token: &str, version: &'static str) -> McpClient<'a> {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CLIENTS_WAIT)
+        .build()
+        .expect("a client");
+    let url = slice.gateway.url(GATEWAY_MCP_PATH);
+    if version == STATELESS_VERSION {
+        McpClient::at(http, url, Some(token)).newest()
+    } else {
+        McpClient::at(http, url, Some(token))
+    }
+}
+
+/// The servers a tool list says are missing from it.
+fn missing(list: &Answer) -> Value {
+    list.result()["_meta"][MISSING_SERVERS].clone()
+}
+
+async fn gateway_metrics(slice: &Slice) -> String {
+    reqwest::get(slice.gateway.stats_url("/metrics"))
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("readable")
+}
+
+async fn search(client: &mut McpClient<'_>) -> Answer {
+    client.call_tool("docs_search", json!({"query": "x"})).await
+}
+
+async fn read(client: &mut McpClient<'_>) -> Answer {
+    client.call_tool("tickets_read", json!({"id": "T-1"})).await
+}
+
+/// A call to the failed docs server says so in an answer to the caller's own request, without the
+/// server's own sign-in challenge. (`Answer::result` finds only an answer with the caller's id.)
+fn assert_names_docs(answer: &Answer, version: &str, case: &str) {
+    assert_eq!(answer.status, StatusCode::OK, "{case} {version}");
+    assert_eq!(answer.result()["isError"], true, "{case} {version}");
+    let text = answer.content_text();
+    assert!(
+        text.starts_with("The MCP server \"docs\" ")
+            && text.ends_with("Other servers are not affected."),
+        "{case} {version}: {text}"
+    );
+    assert!(
+        answer.header("www-authenticate").is_none(),
+        "{case} {version}"
+    );
+    let complete = answer.result().get("resultType") == Some(&json!("complete"));
+    assert_eq!(complete, version == STATELESS_VERSION, "{case}");
+}
+
+/// With docs failing, a client connects, sees and uses the tickets server, and is told which
+/// server is missing.
+async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str, case: &str) {
+    let mut dave = client(slice, Some(token), version);
+    if (version, case) == (STATELESS_VERSION, "404") {
+        // A server that speaks only older versions may answer 404 as well, so a client that can
+        // fall back does.
+        let answer = dave.request("server/discover", json!({})).await;
+        assert_eq!(answer.error()["code"], -32601);
+    } else {
+        connect(&mut dave, version).await.result();
+    }
+    let list = dave.list_tools().await;
+    assert_eq!(list.tool_names(), TICKETS_TOOLS, "{case} {version}");
+    assert_eq!(missing(&list), json!(["docs"]), "{case} {version}");
+    assert_eq!(
+        read(&mut dave).await.tool_text(),
+        slice.tickets.result_text("read"),
+        "{case} {version}"
+    );
+}
+
+/// The value of a metric of the companion service with `labels`, or 0 if it has none yet.
+async fn metric(slice: &Slice, name: &str, labels: &[&str]) -> f64 {
+    let text = reqwest::get(format!("http://{}/metrics", slice.companion_http))
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("readable");
+    text.lines()
+        .find(|line| {
+            line.split_once('{').is_some_and(|(found, _)| found == name)
+                && labels.iter().all(|label| line.contains(label))
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .map_or(0.0, |value| value.parse().expect("a number"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers() {
+    use Failure::{Refuses, SendsOtherJson, SendsWebPage};
+    let mut slice = approved_slice().await;
+    let cases = [
+        ("stopped", None),
+        ("401", Some(Refuses(StatusCode::UNAUTHORIZED))),
+        ("403", Some(Refuses(StatusCode::FORBIDDEN))),
+        ("404", Some(Refuses(StatusCode::NOT_FOUND))),
+        ("429", Some(Refuses(StatusCode::TOO_MANY_REQUESTS))),
+        ("500", Some(Refuses(StatusCode::INTERNAL_SERVER_ERROR))),
+        ("web page", Some(SendsWebPage)),
+        ("other JSON", Some(SendsOtherJson)),
+        ("exchange refused", None),
+        ("exchange failing", None),
+    ];
+    for (case, failure) in cases {
+        slice.docs.fail(failure);
+        match case {
+            "stopped" => slice.docs.stop().await,
+            "exchange refused" => slice
+                .issuer
+                .refuse_exchanges(StatusCode::BAD_REQUEST, "invalid_grant"),
+            "exchange failing" => slice
+                .issuer
+                .refuse_exchanges(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+            _ => {}
+        }
+        // agentgateway keeps exchanged tokens for a while, so each case has its own caller.
+        let token = slice.token(&format!("dave-{}", case.replace(' ', "-")), "support");
+        for version in VERSIONS {
+            assert_tickets_usable(&slice, &token, version, case).await;
+            let mut dave = client(&slice, Some(&token), version);
+            let failed = search(&mut dave).await;
+            assert_names_docs(&failed, version, case);
+            assert_eq!(
+                failed.content_text().contains("refused the credential"),
+                ["401", "403"].contains(&case),
+                "{case}: {}",
+                failed.content_text()
+            );
+        }
+        // The next request finds the server again. Nothing is restarted but the server itself.
+        slice.docs.fail(None);
+        slice.issuer.accept_exchanges();
+        if case == "stopped" {
+            slice.docs.restart().await.expect("the port is free");
+        }
+        for version in VERSIONS {
+            let mut dave = client(&slice, Some(&token), version);
+            let list = dave.list_tools().await;
+            assert_eq!(list.tool_names(), ALL_TOOLS, "after {case} {version}");
+            assert_eq!(missing(&list), Value::Null, "after {case} {version}");
+            assert_eq!(
+                search(&mut dave).await.tool_text(),
+                slice.docs.result_text("search")
+            );
+        }
+    }
+}
+
+/// A server that never answers delays a list by less time than clients wait, even when the
+/// healthy server beside it is slow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
+    let slice = approved_slice().await;
+    slice.docs.fail(Some(Failure::Hangs));
+    slice
+        .tickets
+        .fail(Some(Failure::Slow(Duration::from_secs(5))));
+    let token = slice.token("dave", "support");
+    let list = async |version: &'static str| {
+        let list = patient_client(&slice, &token, version).list_tools().await;
+        assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version}");
+        assert_eq!(missing(&list), json!(["docs"]), "{version}");
+    };
+    let older = async {
+        let mut dave = patient_client(&slice, &token, OLDER_VERSIONS[0]);
+        connect(&mut dave, OLDER_VERSIONS[0]).await.result();
+        list(OLDER_VERSIONS[0]).await;
+    };
+    tokio::join!(list(STATELESS_VERSION), older);
+}
+
+/// A server that starts an answer and then sends nothing is the one failure that takes the whole
+/// list with it. It ends within the documented time, calls to the other servers keep working, and
+/// lists return when the server recovers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_goes_silent_fails_lists_but_not_calls_to_others() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    slice.docs.fail(Some(Failure::GoesSilent));
+    // agentgateway closes the connection, which the clients report as a failed list.
+    let started = Instant::now();
+    let failed = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CLIENTS_WAIT)
+        .build()
+        .expect("a client")
+        .post(slice.gateway.url(GATEWAY_MCP_PATH))
+        .bearer_auth(&token)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", OLDER_VERSIONS[0])
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send();
+    // While the list waits, the gateway's metrics show the position of the server it waits for,
+    // counted from 0. Docs is the first target.
+    let positions = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let text = gateway_metrics(&slice).await;
+        text.lines()
+            .filter(|line| line.contains("requests_active") && line.contains("/tools/backend0/"))
+            .filter(|line| line.ends_with("} 1"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (list, waiting) = tokio::join!(failed, positions);
+    assert!(list.is_err_and(|error| !error.is_timeout()));
+    assert!(started.elapsed() < CLIENTS_WAIT);
+    assert_eq!(
+        waiting,
+        [
+            "agentgateway_requests_active{backend=\"/mcp//gateway/default/default/tools/backend0/0\"} 1"
+        ]
+    );
+    // Afterwards they show only that a list failed.
+    let metrics = gateway_metrics(&slice).await;
+    let failures: Vec<&str> = metrics
+        .lines()
+        .filter(|line| line.contains("mcp_requests_total") && line.contains("gateway_error"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("method=\"tools/list\"") && failures[0].ends_with("} 1"));
+    for version in VERSIONS {
+        assert_eq!(
+            read(&mut client(&slice, Some(&token), version))
+                .await
+                .tool_text(),
+            slice.tickets.result_text("read")
+        );
+    }
+    slice.docs.fail(None);
+    let list = client(&slice, Some(&token), OLDER_VERSIONS[0])
+        .list_tools()
+        .await;
+    assert_eq!(list.tool_names(), ALL_TOOLS);
+}
+
+/// When no server answers, the client is told so, never to sign in: only the gateway's own
+/// refusal of the caller's token may do that.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_gateway_asks_a_caller_to_sign_in() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    // Passes sign-in, which allows for clocks that differ, and is then refused by the exchange.
+    let mut claims = slice.issuer.standard_claims("late");
+    claims["aud"] = json!(RESOURCE);
+    claims["team"] = json!("support");
+    claims["exp"] = json!(claims["iat"].as_i64().expect("a time") - 20);
+    let expired = slice
+        .issuer
+        .mint(Some(ACCESS_TOKEN_TYPE), &claims)
+        .expect("token");
+    let connects = async |dave: &mut McpClient<'_>, version: &str| {
+        if version == STATELESS_VERSION {
+            dave.request("server/discover", json!({})).await
+        } else {
+            dave.initialize().await
+        }
+    };
+    for version in VERSIONS {
+        let mut late = client(&slice, Some(&expired), version);
+        for answer in [
+            connects(&mut late, version).await,
+            late.list_tools().await,
+            search(&mut late).await,
+        ] {
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
+            assert!(
+                answer.header("www-authenticate").is_some_and(
+                    |value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
+                ),
+                "{version}"
+            );
+        }
+    }
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        slice.docs.fail(Some(Failure::Refuses(status)));
+        slice.tickets.fail(Some(Failure::Refuses(status)));
+        for version in VERSIONS {
+            let mut dave = client(&slice, Some(&token), version);
+            for answer in [connects(&mut dave, version).await, dave.list_tools().await] {
+                assert_eq!(answer.status, StatusCode::BAD_GATEWAY, "{version}");
+                assert!(answer.header("www-authenticate").is_none(), "{version}");
+                assert!(
+                    answer.error()["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("No MCP server is available."))
+                );
+            }
+        }
+    }
+}
+
+/// A 2026-07-28 server that refuses a call can say what is wrong with it, and that reaches the
+/// caller. For an older client the refusal names the server and the status.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ] {
+        slice.docs.fail(Some(Failure::Explains(status)));
+        let newer = search(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
+        assert_eq!(newer.status, status);
+        assert_eq!(newer.error()["message"], EXPLANATION);
+        let older = search(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
+        assert_names_docs(&older, OLDER_VERSIONS[0], "explains");
+        assert!(older.content_text().contains(status.as_str()));
+    }
+}
+
+/// A failed server changes nothing for a caller who may not use it. Alice is not told that
+/// tickets is missing, and her calls to it are refused as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
+    let slice = approved_slice().await;
+    let token = slice.token("alice", "ml-platform");
+    slice
+        .tickets
+        .fail(Some(Failure::Refuses(StatusCode::INTERNAL_SERVER_ERROR)));
+    for version in VERSIONS {
+        let list = client(&slice, Some(&token), version).list_tools().await;
+        assert_eq!(list.tool_names(), ["docs_search"]);
+        assert_eq!(missing(&list), Value::Null);
+        assert!(!list.body.contains("tickets"), "{}", list.body);
+    }
+    let refused = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
+    assert_eq!(refused.content_text(), REFUSED);
+    // agentgateway greets the server before it asks about an older client's call, so the answer
+    // is about the greeting. It holds only the server name the caller sent.
+    let greeted = read(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
+    assert!(
+        greeted
+            .content_text()
+            .starts_with("The MCP server \"tickets\" is unavailable")
+    );
+    assert!(slice.tickets.tool_calls().is_empty());
+}
+
+/// An operator can see which server is left out and since when.
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_and_logs_name_the_missing_server_and_since_when() {
+    let mut slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    let count = async |slice: &Slice, server: &str, outcome: &str| {
+        metric(
+            slice,
+            "companion_mcp_server_lists_total",
+            &[
+                &format!("server=\"{server}\""),
+                &format!("outcome=\"{outcome}\""),
+            ],
+        )
+        .await
+    };
+    let last = async |slice: &Slice, server: &str| {
+        metric(
+            slice,
+            "companion_mcp_server_last_listed_timestamp",
+            &[&format!("server=\"{server}\"")],
+        )
+        .await
+    };
+    assert_eq!(count(&slice, "docs", "missing").await, 0.0);
+    let seen = last(&slice, "docs").await;
+    assert!(seen > 0.0, "the time docs was last listed");
+    slice.docs.stop().await;
+    // The times are in seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    client(&slice, Some(&token), STATELESS_VERSION)
+        .list_tools()
+        .await;
+    assert_eq!(count(&slice, "docs", "missing").await, 1.0);
+    assert_eq!(count(&slice, "tickets", "missing").await, 0.0);
+    assert_eq!(last(&slice, "docs").await, seen);
+    assert!(last(&slice, "tickets").await > seen);
+    let logs = slice.gateway.logs_now().await;
+    assert!(
+        logs.contains("upstream 'docs' failed during fanout, skipping"),
+        "{logs}"
+    );
+}
+
+/// Skipping a failed server never lets a list or a call past a check that cannot be made.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
+    for broken in ["audit log", "policy service", "database", "companion"] {
+        let mut slice = approved_slice().await;
+        let token = slice.token("dave", "support");
+        slice.docs.stop().await;
+        assert_tickets_usable(&slice, &token, STATELESS_VERSION, broken).await;
+        match broken {
+            "audit log" => {
+                let database = slice.database.pool.get().await.expect("connection");
+                database
+                    .batch_execute("ALTER TABLE audit_log RENAME TO audit_log_unavailable")
+                    .await
+                    .expect("the audit log is gone");
+            }
+            "policy service" => slice.policy.stop().await,
+            "database" => slice.database.stop().await,
+            _ => stop_companion(&mut slice.stop_companion, &mut slice.companion).await,
+        }
+        let reached = || {
+            (
+                slice.tickets.tool_calls().len(),
+                slice.tickets.requests_for("tools/list").len(),
+            )
+        };
+        let before = reached();
+        for version in VERSIONS {
+            let mut dave = client(&slice, Some(&token), version);
+            let list = dave.list_tools().await;
+            assert_eq!(
+                list.error()["message"],
+                "guardrail check failed",
+                "{broken} {version}"
+            );
+            let call = read(&mut dave).await;
+            assert_eq!(
+                call.error()["message"],
+                "guardrail check failed",
+                "{broken} {version}"
+            );
+        }
+        assert_eq!(reached().0, before.0, "{broken}");
+        if broken == "companion" {
+            // The other checks record or decide a list once the servers have answered.
+            assert_eq!(reached().1, before.1);
+        }
+    }
+}
+
+/// A tool may run longer than agentgateway's own limit of 10 seconds, although it sends nothing
+/// until it is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_may_take_longer_than_a_list() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    slice
+        .tickets
+        .fail(Some(Failure::Slow(Duration::from_secs(12))));
+    let answer = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
+    assert_eq!(answer.tool_text(), slice.tickets.result_text("read"));
+}

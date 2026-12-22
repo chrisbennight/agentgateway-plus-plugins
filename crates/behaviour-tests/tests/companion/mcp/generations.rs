@@ -1,17 +1,21 @@
 //! Clients and servers of every supported protocol version through the checked example: which
-//! combinations work, what the gateway answers itself, and what happens when a server is down.
+//! combinations work, and what the gateway answers itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use super::*;
 use crate::mcp_client::{Answer, GATEWAY_MCP_PATH, METADATA_PATH};
 
 /// The versions that start with `initialize`, newest first.
-const OLDER_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+pub(super) const OLDER_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// A client of `version`.
-fn client<'a>(slice: &'a Slice, token: Option<&str>, version: &'static str) -> McpClient<'a> {
+pub(super) fn client<'a>(
+    slice: &'a Slice,
+    token: Option<&str>,
+    version: &'static str,
+) -> McpClient<'a> {
     if version == STATELESS_VERSION {
         McpClient::stateless(&slice.gateway, token)
     } else {
@@ -20,7 +24,7 @@ fn client<'a>(slice: &'a Slice, token: Option<&str>, version: &'static str) -> M
 }
 
 /// Connects as a client of `version` does: by discovery, or by `initialize` and its notification.
-async fn connect(client: &mut McpClient<'_>, version: &str) -> Answer {
+pub(super) async fn connect(client: &mut McpClient<'_>, version: &str) -> Answer {
     if version == STATELESS_VERSION {
         return client.request("server/discover", json!({})).await;
     }
@@ -162,18 +166,22 @@ async fn an_older_server_is_served_with_a_newer_one() {
             .enumerate()
             .map(|(index, request)| (format!("docs-session-{}", index + 1), caller(request)))
             .collect();
-        let mut callers = HashSet::new();
-        for method in ["tools/list", "tools/call"] {
+        // Dave lists twice, Alice once, and only Dave calls the docs server.
+        for (method, people) in [
+            ("tools/list", vec!["dave", "dave", "alice"]),
+            ("tools/call", vec!["dave"]),
+        ] {
+            let mut callers = Vec::new();
             for request in slice.docs.requests_for(method) {
                 let session = request
                     .header(SESSION_HEADER)
                     .expect("the server's session");
                 let caller = caller(&request);
                 assert_eq!(opened.get(session), Some(&caller), "{method} in {session}");
-                callers.insert(caller);
+                callers.push(caller);
             }
+            assert_eq!(callers, people, "{method}");
         }
-        assert_eq!(callers.len(), 2, "both callers reached the server");
     }
 }
 
@@ -299,49 +307,6 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
     assert_eq!(slice.tickets.tool_calls().len(), 1);
-}
-
-/// One server is down. The others are still served to both generations, and the access check is
-/// still required: skipping a failed server must not let anything past it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_server_does_not_stop_the_others_or_the_checks() {
-    let mut slice = Slice::start_with(Transport::Dual, Transport::Dual, |config| {
-        let docs = config
-            .lines()
-            .find(|line| line.contains("mcp: {host: http://"))
-            .expect("the docs server");
-        // A port nothing listens on.
-        config.replace(docs, "        mcp: {host: http://127.0.0.1:9/mcp}")
-    })
-    .await;
-    let token = slice.token("dave", "support");
-    for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
-        let mut dave = client(&slice, Some(&token), version);
-        connect(&mut dave, version).await.result();
-        dave.list_tools().await;
-        slice.approve_all().await;
-        assert_eq!(
-            dave.list_tools().await.tool_names(),
-            ["tickets_close", "tickets_read"],
-            "{version}"
-        );
-        let read = dave.call_tool("tickets_read", json!({"id": "T-1"})).await;
-        assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-    }
-    stop_companion(&mut slice.stop_companion, &mut slice.companion).await;
-    let calls = slice.tickets.tool_calls().len();
-    let lists = slice.tickets.requests_for("tools/list").len();
-    for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
-        let mut dave = client(&slice, Some(&token), version);
-        for answer in [
-            dave.list_tools().await,
-            dave.call_tool("tickets_read", json!({"id": "T-1"})).await,
-        ] {
-            assert_eq!(answer.error()["message"], "guardrail check failed");
-        }
-    }
-    assert_eq!(slice.tickets.tool_calls().len(), calls);
-    assert_eq!(slice.tickets.requests_for("tools/list").len(), lists);
 }
 
 /// What a tool sends while it runs reaches the caller while it runs. The gateway must not hold a
@@ -552,6 +517,7 @@ async fn the_gateway_answers_what_no_server_should_see() {
         "prompts/get",
         "resources/read",
         "resources/subscribe",
+        "resources/unsubscribe",
         "subscriptions/listen",
         "completion/complete",
         "logging/setLevel",
