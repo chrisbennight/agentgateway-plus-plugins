@@ -240,9 +240,12 @@ when { context.input.id like "SEC-*" };
 #### A rule on a whole server that reads an argument
 
 An argument that a tool does not declare counts as absent, for lists and calls alike, whether or not
-the tool itself is declared. So a rule on a whole server is applied as written to every tool of it:
+the tool itself is declared. So a rule on a whole server is applied as written to every tool of it.
+Write such a rule with `resource == McpServer::"files"`, and declare the tools for `McpTool`. With
+`resource in McpServer::"files"`, or tools declared for `McpServer`, Cedar's own check refuses the
+rule at startup if a tool it covers does not declare the argument.
 
-| Rule on the server `files` | A tool that does not declare the argument |
+| Rule on the server `files` (`resource == McpServer::"files"`) | A tool that does not declare the argument |
 |---|---|
 | `forbid ... when { context.input.path like "*secret*" }` | not refused by this rule |
 | `forbid ... when { context.input.path like "*secret*" \|\| principal in Team::"suspended" }` | refused for the suspended team only |
@@ -273,10 +276,20 @@ warning that names the policy is logged when it loads:
   `[...].contains(action)`**, such as `[action].contains(...)` or `containsAny`. It does not cover a
   tool with an action of its own, or a server's tools.
 
-A warning also names each `forbid` that reads an argument some tool may lack, and each policy that
-reads an argument some tool declares with another type. **Calls of that tool are refused** with reason
-`evaluation_error` when the policy needs the argument; declare the argument with the same type, or
-limit the rule to the other tools.
+A warning also names each `forbid` that reads an argument some tool may lack.
+
+**A policy cannot read an argument that two of its tools declare with different types**, such as
+`path` as a `String` in one and a `Long` in the other. The service then refuses to start, or keeps
+the policies it had if it is reloading, and names the policy, the argument, and both tools. Limit the
+rule to the tools it is meant for, or declare the argument with one type:
+
+```cedar
+forbid (principal, action == Action::"files/read", resource)
+when { context.input.path like "*secret*" };
+```
+
+A policy with hundreds of nested conditions, such as a long chain of `if` and `else`, takes seconds
+to load; write separate policies instead.
 
 Actions can still be grouped (`action "tickets/close" in [Action::"writes"]`) and a group named in
 a policy (`action in Action::"writes"`). A group covers only the tools declared in it.

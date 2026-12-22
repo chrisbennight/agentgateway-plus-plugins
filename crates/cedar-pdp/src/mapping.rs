@@ -55,7 +55,7 @@ use cedar_policy::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::arguments::DeclaredArguments;
+use crate::arguments::{self, Declarations, DeclaredArguments};
 use crate::authzen::{Action, Evaluation, Resource, Subject};
 
 /// The AuthZEN subject type the service accepts.
@@ -405,8 +405,10 @@ pub struct ToolSchema {
     /// asked about any tool; one that is not reads something only some questions have.
     pub general: Schema,
     /// The same as `schema`, with the context every question has: a tool that declares no arguments
-    /// has an empty `input`. A policy fails here if it cannot read an argument some tool declares.
+    /// has an empty `input`, and `call_tool` applies to a whole server too. A policy fails here if it
+    /// cannot be decided for some tool.
     pub asked: Schema,
+    asked_json: Value,
     pub arguments: DeclaredArguments,
     /// The name of the action of calling any tool: [`CALL_TOOL`], unless the schema uses that name
     /// for something else.
@@ -513,31 +515,50 @@ impl ToolSchema {
             &mut general[""]["actions"][&call_tool]["appliesTo"]["resourceTypes"],
             json!(MCP_SERVER),
         )?;
-        let mut asked = schema.clone();
+        let mut asked_json = general.clone();
         for name in tools.iter().chain([&call_tool]) {
             if arguments.everything(name).is_none() {
-                let empty = json!({"type": "Record", "attributes": {}});
-                asked[""]["actions"][name]["appliesTo"]["context"] =
-                    json!({"type": "Record", "attributes": {INPUT: empty}});
+                asked_json[""]["actions"][name]["appliesTo"]["context"] =
+                    context_type(&arguments::Fields::new());
             }
         }
-        let parse = |schema: Value| {
-            Schema::from_json_value(schema).map_err(|error| {
-                format!(
-                    "cannot add the vocabulary for MCP tools: {}",
-                    with_causes(&error)
-                )
-            })
-        };
         Ok(Self {
             schema: parse(schema)?,
             general: parse(general)?,
-            asked: parse(asked)?,
+            asked: parse(asked_json.clone())?,
+            asked_json,
             arguments,
             call_tool,
             example_server,
         })
     }
+
+    /// [`Self::asked`] if these tools, with these arguments, were the only ones to ask about.
+    pub fn asked_about(&self, tools: &Declarations) -> Result<Schema, String> {
+        let mut schema = self.asked_json.clone();
+        for (name, action) in object(&mut schema[""]["actions"])? {
+            if let Some(fields) = tools.get(name) {
+                action["appliesTo"]["context"] = context_type(fields);
+            } else {
+                object(action)?.remove("appliesTo");
+            }
+        }
+        parse(schema)
+    }
+}
+
+fn parse(schema: Value) -> Result<Schema, String> {
+    Schema::from_json_value(schema).map_err(|error| {
+        format!(
+            "cannot add the vocabulary for MCP tools: {}",
+            with_causes(&error)
+        )
+    })
+}
+
+/// The type of the context of a question about a tool with these arguments.
+fn context_type(arguments: &arguments::Fields) -> Value {
+    json!({"type": "Record", "attributes": {INPUT: arguments::record_type(arguments)}})
 }
 
 /// The members of a JSON object, which is made if it is absent.

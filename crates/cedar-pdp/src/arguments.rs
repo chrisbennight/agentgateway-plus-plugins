@@ -6,6 +6,7 @@
 //! declared type, because a rule that reads it could not be decided otherwise.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use cedar_policy::Context;
 use serde_json::{Map, Number, Value, json};
@@ -14,12 +15,12 @@ use crate::mapping::INPUT;
 
 /// The declared type of an argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Type {
+pub enum Type {
     Text,
     Long,
     Bool,
     Set(Box<Type>),
-    Record(BTreeMap<String, Field>),
+    Record(Fields),
     /// One of Cedar's extension types, by the name of the function that makes a value of it.
     Extension(&'static str),
     /// An entity of the type with this name and, when the schema lists the ids it can have, those.
@@ -31,15 +32,79 @@ enum Type {
 
 /// One field of a declared record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Field {
-    kind: Type,
+pub struct Field {
+    pub kind: Type,
     required: bool,
+}
+
+/// The arguments one tool declares, by name.
+pub type Fields = BTreeMap<String, Field>;
+/// The arguments of the tools that declare any, by the name of the tool's action.
+pub type Declarations = BTreeMap<String, Fields>;
+
+/// Written as in a Cedar schema.
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text => f.write_str("String"),
+            Self::Long => f.write_str("Long"),
+            Self::Bool => f.write_str("Bool"),
+            Self::Set(element) => write!(f, "Set<{element}>"),
+            Self::Record(fields) => {
+                f.write_str("{ ")?;
+                for (position, (name, field)) in fields.iter().enumerate() {
+                    let comma = if position == 0 { "" } else { ", " };
+                    let optional = if field.required { "" } else { "?" };
+                    write!(f, "{comma}{name}{optional}: {}", field.kind)?;
+                }
+                f.write_str(" }")
+            }
+            Self::Extension(function) => f.write_str(extension_type(function)),
+            Self::Entity { name, .. } => f.write_str(name),
+        }
+    }
+}
+
+/// The name of the extension type whose values this function makes.
+fn extension_type(function: &'static str) -> &'static str {
+    match function {
+        "ip" => "ipaddr",
+        // The others have the name of their function.
+        other => other,
+    }
+}
+
+/// A record with these fields, in Cedar's JSON schema format.
+pub fn record_type(fields: &Fields) -> Value {
+    let attributes: Map<String, Value> = fields
+        .iter()
+        .map(|(name, field)| {
+            let mut declared = type_json(&field.kind);
+            declared["required"] = json!(field.required);
+            (name.clone(), declared)
+        })
+        .collect();
+    json!({"type": "Record", "attributes": attributes})
+}
+
+fn type_json(kind: &Type) -> Value {
+    match kind {
+        Type::Text => json!({"type": "String"}),
+        Type::Long => json!({"type": "Long"}),
+        Type::Bool => json!({"type": "Boolean"}),
+        Type::Set(element) => json!({"type": "Set", "element": type_json(element)}),
+        Type::Record(fields) => record_type(fields),
+        Type::Extension(function) => {
+            json!({"type": "Extension", "name": extension_type(function)})
+        }
+        Type::Entity { name, .. } => json!({"type": "Entity", "name": name}),
+    }
 }
 
 /// The declared arguments of every tool that has an action of its own, by the action's name. A
 /// tool whose action declares no arguments has none here.
 #[derive(Debug, Clone, Default)]
-pub struct DeclaredArguments(HashMap<String, Option<BTreeMap<String, Field>>>);
+pub struct DeclaredArguments(HashMap<String, Option<Fields>>);
 
 impl DeclaredArguments {
     /// Reads the types from a schema in Cedar's JSON format, with every type name resolved.
@@ -106,7 +171,15 @@ impl DeclaredArguments {
         self.fields(name).map(every_field)
     }
 
-    fn fields(&self, name: &str) -> Option<&BTreeMap<String, Field>> {
+    /// The arguments of the tools that declare any.
+    pub fn declarations(&self) -> Declarations {
+        let declared = self.0.iter();
+        declared
+            .filter_map(|(name, fields)| Some((name.clone(), fields.clone()?)))
+            .collect()
+    }
+
+    fn fields(&self, name: &str) -> Option<&Fields> {
         self.0.get(name)?.as_ref()
     }
 }
@@ -161,11 +234,7 @@ fn read_type(schema: &Value, declared: &Value) -> Result<Type, String> {
     })
 }
 
-fn read_record(
-    fields: &BTreeMap<String, Field>,
-    values: &Map<String, Value>,
-    path: &str,
-) -> Result<Value, String> {
+fn read_record(fields: &Fields, values: &Map<String, Value>, path: &str) -> Result<Value, String> {
     let mut kept = Map::new();
     for (name, field) in fields {
         let path = if path.is_empty() {
@@ -190,7 +259,7 @@ fn read_record(
     Ok(Value::Object(kept))
 }
 
-fn every_field(fields: &BTreeMap<String, Field>) -> Value {
+fn every_field(fields: &Fields) -> Value {
     fields
         .iter()
         .map(|(name, field)| {
@@ -204,7 +273,7 @@ fn every_field(fields: &BTreeMap<String, Field>) -> Value {
         .into()
 }
 
-fn record_has_undeclared(fields: &BTreeMap<String, Field>, values: &Map<String, Value>) -> bool {
+fn record_has_undeclared(fields: &Fields, values: &Map<String, Value>) -> bool {
     values.iter().any(|(name, value)| {
         fields
             .get(name)

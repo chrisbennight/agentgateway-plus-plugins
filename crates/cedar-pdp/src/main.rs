@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use cedar_pdp::authzen::Metadata;
 use cedar_pdp::http::{AppState, DEFAULT_MAX_BODY_BYTES, router};
-use cedar_pdp::policy::PolicyStore;
+use cedar_pdp::policy::{PolicyStore, STACK_BYTES};
 use clap::Parser;
 use tracing::Level;
 
@@ -134,6 +134,7 @@ fn main() -> ExitCode {
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(STACK_BYTES)
         .build()
     {
         Ok(runtime) => runtime,

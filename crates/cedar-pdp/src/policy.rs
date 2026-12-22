@@ -50,7 +50,7 @@
 //! decides what a caller is shown; every call is decided with its own arguments. Every other tool is
 //! listed exactly when a call of it is permitted.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::authzen::{Decision, Evaluation};
+use crate::clash::{self, Clash};
 use crate::mapping::{self, ACTIONS, ToolQuestionKind, ToolSchema};
 
 /// The file extension of policy files read from a policy directory.
@@ -77,6 +78,11 @@ pub const MAX_LISTED_POLICIES: usize = 32;
 /// The longest policy id, in bytes. With [`MAX_LISTED_POLICIES`] this keeps every decision a few
 /// kilobytes, well inside the size callers accept.
 pub const MAX_POLICY_ID_BYTES: usize = 256;
+
+/// The stack a thread needs to load policies or decide with them. Cedar works on a condition by
+/// recursion: with too little stack for a deeply nested one, loading would stop the process and
+/// every decision would fail. Only the part that is used takes memory.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// The decision context member that says a call had arguments no policy could see, because the
 /// schema does not declare them. It never names them.
@@ -204,6 +210,20 @@ impl PolicyStore {
     /// Parses and validates already-read sources.
     pub fn from_sources(
         schema_file: SourceFile,
+        policy_files: Vec<SourceFile>,
+    ) -> Result<Self, LoadError> {
+        let loading = std::thread::Builder::new()
+            .name("load policies".to_owned())
+            .stack_size(STACK_BYTES)
+            .spawn(move || Self::load_sources(schema_file, policy_files))
+            .map_err(|error| LoadError(format!("cannot start a thread to load: {error}")))?;
+        loading
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn load_sources(
+        schema_file: SourceFile,
         mut policy_files: Vec<SourceFile>,
     ) -> Result<Self, LoadError> {
         policy_files.sort_by(|a, b| a.name.cmp(&b.name));
@@ -300,7 +320,28 @@ impl PolicyStore {
                 None => problems.push(format!("policy {id}: {error}")),
             }
         }
+        let place = |id: &PolicyId| file_of(id).map_or("", |file| file.path.as_str());
+        let explained = |about: &[&ToolPolicies]| -> (Vec<String>, Vec<String>) {
+            let (mut clashes, mut others) = (Vec::new(), Vec::new());
+            for (id, why) in undecided(&schema, about) {
+                let place = place(&id);
+                match why {
+                    Undecided::Clash(clash) => {
+                        clashes.push(format!("{place}: policy {id}: {clash}"));
+                    }
+                    Undecided::Other(error) => others.push(format!(
+                        "{place}: policy {id}: it does not fit the MCP tools it is about, so calls \
+                         of them may be refused: {error}"
+                    )),
+                }
+            }
+            (clashes, others)
+        };
         if !problems.is_empty() {
+            // Cedar's own report of two types for one argument does not say which tools have them.
+            if let Ok((about_servers, about_tools)) = tool_policies(&schema, &policies) {
+                problems.extend(explained(&[&about_servers, &about_tools]).0);
+            }
             return Err(LoadError(problems.join("\n")));
         }
         // Warnings come from the schema in which the policy can be asked about every tool, so a
@@ -331,13 +372,15 @@ impl PolicyStore {
             ));
         }
         let (about_servers, about_tools) = tool_policies(&schema, &policies)?;
+        let (clashes, others) = explained(&[&about_servers, &about_tools]);
+        if !clashes.is_empty() {
+            return Err(LoadError(clashes.join("\n")));
+        }
+        warnings.extend(others);
         for about in [&about_servers, &about_tools] {
-            // In these an argument is read only where the call has it, so what is left to fail is
-            // one that some tool declares with a type the policy cannot use.
-            let unreadable = failing(&validate(&schema.asked, &about.calls));
             for policy in about.calls.policies() {
                 let id = policy.id();
-                let place = file_of(id).map_or("", |file| file.path.as_str());
+                let place = place(id);
                 let mut warn = |text: &str| warnings.push(format!("{place}: policy {id}: {text}"));
                 if about.names_only.contains(id) {
                     warn(&format!(
@@ -346,12 +389,6 @@ impl PolicyStore {
                          tools; write `in`, `==`, or `[...].contains(action)`",
                         schema.call_tool
                     ));
-                }
-                if unreadable.contains(id) {
-                    warn(
-                        "an argument it reads is declared with another type for some MCP tool; \
-                         calls of that tool are refused when the policy needs the argument",
-                    );
                 }
                 // One that is valid without any argument reads none a tool may lack.
                 if !fails_in_general.contains(id) {
@@ -573,6 +610,36 @@ fn failing(result: &ValidationResult) -> HashSet<PolicyId> {
         .validation_errors()
         .map(|error| error.policy_id().clone())
         .collect()
+}
+
+/// Why a policy cannot be decided for some MCP tool.
+enum Undecided {
+    /// It reads an argument that the tool declares with a type it cannot use.
+    Clash(Clash),
+    /// Any other mistake. Cedar accepts such a policy as written if no declared action is about it.
+    /// The schema may be older than the vocabulary for tools, so it only leads to a warning.
+    Other(String),
+}
+
+/// The policies that cannot be decided for some MCP tool, in the order of their ids. They read an
+/// argument only where the call has it, so one that a tool lacks is no reason.
+fn undecided(schema: &ToolSchema, about: &[&ToolPolicies]) -> BTreeMap<PolicyId, Undecided> {
+    let mut found = BTreeMap::new();
+    for about in about {
+        for error in validate(&schema.asked, &about.calls).validation_errors() {
+            let id = error.policy_id();
+            if found.contains_key(id) {
+                continue;
+            }
+            let clash = about
+                .calls
+                .policy(id)
+                .and_then(|policy| clash::find(schema, policy));
+            let why = clash.map_or_else(|| Undecided::Other(error.to_string()), Undecided::Clash);
+            found.insert(id.clone(), why);
+        }
+    }
+    found
 }
 
 /// The policies asked about MCP tools, for each kind of question.
@@ -2107,9 +2174,9 @@ mod tests {
     }
 
     const NOT_COVERED: &str = "does not cover a tool with an action of its own";
+    const DOES_NOT_FIT: &str = "does not fit the MCP tools";
     const TAKEN_WHOLE: &str = "counts as a whole";
     const COUNTS_AS_ABSENT: &str = "the argument counts as absent";
-    const OTHER_TYPE: &str = "declared with another type";
 
     #[test]
     fn a_policy_in_a_form_that_is_not_followed_is_named_in_a_warning() {
@@ -2276,7 +2343,6 @@ mod tests {
         ] {
             for schema in [&schema, &declared] {
                 let store = store_with(schema, &policies);
-                assert!(!warned(&store, "tools.cedar#1", OTHER_TYPE));
                 // A rule that may refuse a whole tool for what it lacks is named.
                 let named = store
                     .warnings()
@@ -2411,21 +2477,192 @@ mod tests {
         }
     }
 
+    fn try_store(schema: &str, policies: &str) -> Result<PolicyStore, LoadError> {
+        let mut schema_file = schema_file();
+        schema_file.text.push_str(schema);
+        PolicyStore::from_sources(schema_file, vec![file("tools.cedar", policies)])
+    }
+
+    /// `files/read` with `path` as text, and `files/seek`, for the entity type `seek_is_for`, with
+    /// `path` as a number.
+    fn two_types_of_path(seek_is_for: &str) -> String {
+        only_read_declared()
+            + "entity McpTool in [McpServer];"
+            + &format!(
+                r#"action "files/seek" in [Action::"files"] appliesTo {{
+                     principal: User, resource: {seek_is_for},
+                     context: {{ input: {{ path: Long }} }} }};"#
+            )
+    }
+
     #[test]
-    fn a_tool_that_declares_an_argument_with_another_type_is_named_in_a_warning() {
-        let schema = only_read_declared()
-            + r#"entity McpTool in [McpServer];
-                 action "files/seek" appliesTo {
-                   principal: User, resource: McpTool, context: { input: { path: Long } } };"#;
-        let policies = r#"@id("all") permit (principal, action, resource == McpServer::"files");
-            @id("p") forbid (principal, action, resource == McpServer::"files")
-            when { context.input.path like "*secret*" };"#;
-        let store = store_with(&schema, policies);
-        assert!(warned(&store, "p", OTHER_TYPE), "{:?}", store.warnings());
-        assert!(!warned(&store, "all", OTHER_TYPE));
-        // A tool that only lacks the argument is no reason for it.
-        let store = store_with(&schema.replace("path: Long", "from: Long"), policies);
-        assert!(!warned(&store, "p", OTHER_TYPE), "{:?}", store.warnings());
+    fn a_policy_that_reads_an_argument_two_tools_declare_with_different_types_is_refused() {
+        let secret = r#"context.input.path like "*secret*""#;
+        for rule in [
+            format!(r#"forbid (principal, action, resource) when {{ {secret} }};"#),
+            format!(
+                r#"forbid (principal, action, resource == McpServer::"files") when {{ {secret} }};"#
+            ),
+            format!(
+                r#"permit (principal, action, resource is McpTool in McpServer::"files")
+                   when {{ {secret} }};"#
+            ),
+            format!(
+                r#"forbid (principal, action in Action::"files", resource)
+                   when {{ principal in Team::"ops" && !({secret} || context.input has size) }};"#
+            ),
+        ] {
+            let policies = format!(
+                r#"@id("all") permit (principal, action, resource == McpServer::"files");
+                   @id("p") {rule}"#
+            );
+            // For a tool declared for the server Cedar refuses it too, as it always did.
+            for seek_is_for in ["McpTool", "McpServer"] {
+                let error = try_store(&two_types_of_path(seek_is_for), &policies)
+                    .expect_err(&rule)
+                    .0;
+                for part in [
+                    "policies/tools.cedar: policy p: it reads the argument \"path\"",
+                    "\"files/read\" declares as String",
+                    "\"files/seek\" as Long",
+                    r#"limit it to the tools it is meant for, such as `action == Action::"files/read"`"#,
+                ] {
+                    assert!(error.contains(part), "{part}\n{error}");
+                }
+                assert!(!error.contains("policy all"), "{error}");
+            }
+        }
+    }
+
+    /// What the message about two types says to do, and policies that never read the argument for
+    /// both tools.
+    #[test]
+    fn a_policy_that_reads_the_argument_for_one_of_the_tools_loads() {
+        let schema = two_types_of_path("McpTool");
+        let secret = r#"context.input.path like "*secret*""#;
+        for rule in [
+            format!(
+                r#"forbid (principal, action == Action::"files/read", resource)
+                   when {{ {secret} }};"#
+            ),
+            format!(
+                r#"forbid (principal, action, resource == McpServer::"files")
+                   when {{ action == Action::"files/read" && {secret} }};"#
+            ),
+        ] {
+            let store = store_with(
+                &schema,
+                &format!(r#"permit (principal, action, resource == McpServer::"files"); {rule}"#),
+            );
+            let ask = |tool: &str, path: Value| {
+                let arguments = Some(json!({"path": path}));
+                ask_server(&store, "eng", ("files", tool), arguments).decision
+            };
+            assert!(!ask("read", json!("/secret")), "{rule}");
+            assert!(ask("read", json!("/a")), "{rule}");
+            assert!(ask("seek", json!(3)), "{rule}");
+        }
+        for rule in [
+            r#"permit (principal, action, resource == McpServer::"files");"#,
+            r#"permit (principal, action, resource in McpServer::"files")
+               when { context.input has path };"#,
+        ] {
+            let store = store_with(&schema, rule);
+            for (tool, path) in [("read", json!("/a")), ("seek", json!(3))] {
+                let arguments = Some(json!({"path": path}));
+                let decision = ask_server(&store, "eng", ("files", tool), arguments);
+                assert!(decision.decision, "{tool} {rule} {decision:?}");
+            }
+        }
+        // A tool that only lacks the argument is no reason to refuse the policy.
+        store_with(
+            &schema.replace("path: Long", "from: Long"),
+            &format!(
+                r#"forbid (principal, action, resource == McpServer::"files") when {{ {secret} }};"#
+            ),
+        );
+    }
+
+    #[test]
+    fn a_policy_that_reads_an_argument_as_a_type_no_tool_declares_is_refused() {
+        let error = try_store(
+            &two_types_of_path("McpTool")
+                .replace("files/read", "files/x")
+                .replace("path: String, ", ""),
+            r#"@id("p") forbid (principal, action, resource == McpServer::"files")
+               when { context.input.path like "*secret*" };"#,
+        )
+        .expect_err("the only `path` is a number")
+        .0;
+        for part in [
+            "policy p: it cannot read the argument \"path\" of \"files/seek\"",
+            "declares it as Long",
+        ] {
+            assert!(error.contains(part), "{part}\n{error}");
+        }
+    }
+
+    /// The two tools are found among many, without a check for each.
+    #[test]
+    fn a_clash_is_found_quickly_in_a_large_schema() {
+        let mut schema = two_types_of_path("McpTool");
+        for number in 0..1_000 {
+            schema.push_str(&format!(
+                r#"action "files/other-{number}" appliesTo {{
+                     principal: User, resource: McpTool,
+                     context: {{ input: {{ size: Long, filter?: {{ path?: String }} }} }} }};"#
+            ));
+        }
+        let started = std::time::Instant::now();
+        let error = try_store(
+            &schema,
+            r#"@id("p") forbid (principal, action, resource == McpServer::"files")
+               when { context.input.path like "*secret*" };"#,
+        )
+        .expect_err("two types")
+        .0;
+        assert!(error.contains("\"files/seek\" as Long"), "{error}");
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    /// Cedar accepts such a policy because no declared action is about it, so a deployment may
+    /// already have one.
+    #[test]
+    fn a_mistake_in_a_policy_about_tools_nobody_declared_is_named_in_a_warning() {
+        let store = store_with(
+            "entity McpServer;",
+            r#"@id("p") permit (principal, action, resource == McpServer::"files")
+               when { principal.typo == "x" };"#,
+        );
+        assert!(
+            warned(&store, "p", DOES_NOT_FIT) && warned(&store, "p", "`typo`"),
+            "{:?}",
+            store.warnings()
+        );
+    }
+
+    /// A policy that Cedar accepts as written stays accepted, without a warning about a mistake.
+    #[test]
+    fn a_policy_that_never_reads_the_argument_for_a_tool_goes_on_loading() {
+        let schema = two_types_of_path("McpServer") + r#"action "call_tool";"#;
+        for policy in [
+            // An action of the deployment's own that has the name `call_tool` and no tools.
+            r#"forbid (principal, action == Action::"call_tool", resource)
+               when { context.input.path like "*secret*" };"#,
+            r#"permit (principal, action, resource)
+               when { resource is McpServer
+                      && [McpServer::"files", McpServer::"docs"].contains(resource) };"#,
+            r#"forbid (principal, action, resource == McpServer::"files")
+               when { action == Action::"files/read" && context.input.path like "*secret*" };"#,
+            r#"permit (principal, action, resource) when { resource == McpServer::"files" };"#,
+        ] {
+            let store = store_with(&schema, policy);
+            assert!(
+                !warned(&store, "tools.cedar#1", DOES_NOT_FIT),
+                "{policy} {:?}",
+                store.warnings()
+            );
+        }
     }
 
     /// A condition with many steps, each a chain of `if` and `else`.
@@ -2461,7 +2698,7 @@ mod tests {
     /// In a build that is not optimized, that takes more than the thread of a test has.
     fn with_a_large_stack(test: fn()) {
         std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
+            .stack_size(STACK_BYTES)
             .spawn(test)
             .expect("starts")
             .join()
@@ -2768,7 +3005,12 @@ mod tests {
             let load = |schema: &str| {
                 let mut schema_file = schema_file();
                 schema_file.text.push_str(schema);
-                PolicyStore::from_sources(schema_file, vec![file("p.cedar", &text)])
+                let loaded = PolicyStore::from_sources(schema_file, vec![file("p.cedar", &text)]);
+                // No tool declares an argument with another type here.
+                if let Err(error) = &loaded {
+                    assert!(!error.0.contains("the argument"), "{text}\n{error}");
+                }
+                loaded
             };
             let (Ok(before), Ok(after)) = (load(SCHEMA), load(&with_others)) else {
                 continue;
@@ -2776,7 +3018,7 @@ mod tests {
             loaded += 1;
             for store in [&before, &after] {
                 let problem = |warning: &String| {
-                    warning.contains(OTHER_TYPE) || warning.contains(NOT_COVERED)
+                    warning.contains(DOES_NOT_FIT) || warning.contains(NOT_COVERED)
                 };
                 assert!(!store.warnings().iter().any(problem), "{text}");
             }

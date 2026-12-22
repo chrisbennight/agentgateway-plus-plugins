@@ -29,14 +29,14 @@ impl Drop for Service {
 }
 
 impl Service {
-    fn start(policies: &Path, log: PathBuf) -> Self {
+    fn start(schema: &Path, policies: &Path, log: PathBuf) -> Self {
         // A port that was free a moment ago.
         let address = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a free port");
         let child = Command::new(env!("CARGO_BIN_EXE_cedar-pdp"))
             .arg("--schema")
-            .arg(fixtures().join("schema.cedarschema"))
+            .arg(schema)
             .arg("--policies")
             .arg(policies)
             .arg("--listen")
@@ -91,12 +91,15 @@ impl Service {
 
     /// Whether a user in the support team may use the expensive model.
     fn support_may_use_frontier_large(&self) -> Option<bool> {
-        let body = serde_json::json!({
+        self.permits(&serde_json::json!({
             "subject": {"type": "user", "id": "dave", "properties": {"team": "support"}},
             "action": {"name": "chat"},
             "resource": {"type": "model", "id": "frontier-large",
                          "properties": {"group": "premium"}},
-        });
+        }))
+    }
+
+    fn permits(&self, body: &serde_json::Value) -> Option<bool> {
         let answer = self.request("POST", "/access/v1/evaluation", &body.to_string())?;
         let value: serde_json::Value = serde_json::from_str(&answer).ok()?;
         value["decision"].as_bool()
@@ -150,7 +153,11 @@ fn sighup_reloads_the_policies_and_keeps_the_last_good_set_when_new_ones_fail() 
     for name in ["general.cedar", "expensive.cedar", "kserve.cedar"] {
         std::fs::copy(fixtures().join("policies").join(name), dir.join(name)).expect("copy policy");
     }
-    let mut service = Service::start(&dir, dir.with_extension("log"));
+    let mut service = Service::start(
+        &fixtures().join("schema.cedarschema"),
+        &dir,
+        dir.with_extension("log"),
+    );
     // A hang-up as soon as the service listens reloads the unchanged policies; it does not stop
     // the service.
     service.hang_up();
@@ -206,4 +213,102 @@ fn sighup_reloads_the_policies_and_keeps_the_last_good_set_when_new_ones_fail() 
         "the first policies are back in use",
     );
     assert_eq!(service.support_may_use_frontier_large(), Some(false));
+}
+
+/// Declaring a tool can make a policy that was right impossible to decide. The service says so and
+/// goes on with what it had.
+#[test]
+fn a_reload_that_gives_an_argument_a_second_type_is_refused_and_changes_nothing() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reload-two-types");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("clear temporary directory");
+    }
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let fixture =
+        std::fs::read_to_string(fixtures().join("schema.cedarschema")).expect("read schema");
+    let tool = |name: &str, kind: &str| {
+        format!(
+            "action \"files/{name}\" appliesTo {{ principal: User, resource: McpTool, \
+             context: {{ input: {{ path: {kind} }} }} }};\n"
+        )
+    };
+    let one_type = format!(
+        "{fixture}\nentity McpServer;\nentity McpTool in [McpServer];\n{}",
+        tool("read", "String")
+    );
+    let schema = dir.join("schema.cedarschema");
+    std::fs::write(&schema, &one_type).expect("write schema");
+    let policies = dir.join("tools.cedar");
+    std::fs::write(
+        &policies,
+        "permit (principal, action, resource == McpServer::\"files\");\n\
+         @id(\"no-secrets\") forbid (principal, action, resource == McpServer::\"files\") \
+         when { context.input.path like \"*secret*\" };\n",
+    )
+    .expect("write policies");
+    let mut service = Service::start(&schema, &policies, dir.join("service.log"));
+    let first = service.version().expect("a version");
+    let may_call = |service: &Service, tool: &str, path: serde_json::Value| {
+        service.permits(&serde_json::json!({
+            "subject": {"type": "user", "id": "dave", "properties": {"team": "support"}},
+            "action": {"name": tool},
+            "resource": {"type": "mcp_server", "id": "files"},
+            "context": {"input": {"path": path}},
+        }))
+    };
+
+    std::fs::write(&schema, one_type + &tool("seek", "Long")).expect("write schema");
+    service.hang_up();
+    service.wait_for_log("cannot reload the Cedar schema and policies");
+    service.wait_for_log(
+        "policy no-secrets: it reads the argument \"path\", which \"files/read\" declares as \
+         String and \"files/seek\" as Long",
+    );
+    assert!(service.is_running());
+    assert_eq!(service.version().as_deref(), Some(first.as_str()));
+    assert_eq!(may_call(&service, "seek", 3.into()), Some(true));
+    assert_eq!(may_call(&service, "read", "/a".into()), Some(true));
+    assert_eq!(may_call(&service, "read", "/secret".into()), Some(false));
+}
+
+/// Cedar decides nested conditions by recursion, so the threads of the service need room for it, at
+/// startup, on a reload, and when they answer.
+#[test]
+fn a_deeply_nested_condition_is_loaded_reloaded_and_decided() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reload-nested");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("clear temporary directory");
+    }
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let schema = dir.join("schema.cedarschema");
+    let fixture =
+        std::fs::read_to_string(fixtures().join("schema.cedarschema")).expect("read schema");
+    std::fs::write(&schema, fixture + "\nentity McpServer;\n").expect("write schema");
+    let policies = dir.join("tools.cedar");
+    let nested = |steps: usize| {
+        let steps: String = (0..steps)
+            .map(|step| format!("if principal in Team::\"t{step}\" then false else "))
+            .collect();
+        format!(
+            "permit (principal, action, resource == McpServer::\"files\") when {{ {steps}true }};\n"
+        )
+    };
+    std::fs::write(&policies, nested(100)).expect("write policies");
+    let service = Service::start(&schema, &policies, dir.join("service.log"));
+    let permits = || {
+        service.permits(&serde_json::json!({
+            "subject": {"type": "user", "id": "dave", "properties": {"team": "support"}},
+            "action": {"name": "read"},
+            "resource": {"type": "mcp_server", "id": "files"},
+        }))
+    };
+    assert_eq!(permits(), Some(true));
+    let first = service.version().expect("a version");
+    std::fs::write(&policies, nested(110)).expect("write policies");
+    service.hang_up();
+    service.wait_for(
+        |version| version.is_some_and(|version| version != first),
+        "the new policies are in use",
+    );
+    assert_eq!(permits(), Some(true));
 }
