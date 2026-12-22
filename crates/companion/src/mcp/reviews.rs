@@ -22,7 +22,6 @@ use std::future::Future;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio_postgres::error::Severity;
 use tokio_postgres::{GenericClient, Row};
 
 use super::Records;
@@ -99,9 +98,6 @@ pub enum Reviewed {
     /// Callers see this approved definition while a change to its wording waits for review.
     AsApproved(Value),
     Withheld(Withheld),
-    /// Another entry of the list with the same name stands for the tool. A call names only the
-    /// tool, so callers lose nothing, and they see no definition that review does not show.
-    Repeated,
 }
 
 pub trait Reviews: Send + Sync {
@@ -250,9 +246,6 @@ pub struct Standing {
     pub rejected: bool,
     /// Pending, and differing from the approved definition in wording only.
     pub wording_only: bool,
-    /// A list showed another behaviour than the recorded one, which is not recorded: the
-    /// database refused it, or the list holds several definitions of one name.
-    pub change_not_recorded: bool,
 }
 
 impl Standing {
@@ -263,11 +256,10 @@ impl Standing {
          CASE WHEN state = 'pending' AND compared IS DISTINCT FROM fingerprint
              THEN definition END,
          CASE WHEN state = 'pending' AND compared IS DISTINCT FROM fingerprint
-             THEN last_approved END,
-         change_not_recorded";
+             THEN last_approved END";
 
     /// How many columns that is.
-    pub const WIDTH: usize = 6;
+    pub const WIDTH: usize = 5;
 
     /// Reads [`Standing::COLUMNS`] starting at column `first`; `None` where they are null
     /// because nothing is recorded.
@@ -289,7 +281,6 @@ impl Standing {
             rejected: state == "rejected"
                 || (state == "pending" && row.try_get::<_, bool>(first + 1)?),
             wording_only: state == "pending" && wording_only,
-            change_not_recorded: row.try_get(first + 5)?,
         }))
     }
 
@@ -300,9 +291,7 @@ impl Standing {
             _ if standing.is_some_and(|standing| standing.rejected) => Some(Withheld::Rejected),
             ReviewMode::Record => None,
             ReviewMode::Require => standing
-                .is_none_or(|standing| {
-                    standing.change_not_recorded || !(standing.approved || standing.wording_only)
-                })
+                .is_none_or(|standing| !standing.approved && !standing.wording_only)
                 .then_some(Withheld::AwaitingReview),
         }
     }
@@ -333,8 +322,7 @@ impl Records {
             .query(
                 &format!(
                     "SELECT asked.position,
-                         CASE WHEN compared = fingerprint AND NOT change_not_recorded
-                             THEN content END, {},
+                         CASE WHEN compared = fingerprint THEN content END, {},
                          CASE WHEN state = 'pending' AND wording_only AND server = ANY($3)
                              THEN last_approved END
                      FROM unnest($1::text[], $2::text[])
@@ -364,39 +352,10 @@ impl Records {
             .collect()
     }
 
-    /// Records `changed`, each tool with the definitions listed for it, and returns where each
-    /// tool then stands, in the same order. `client` stays the caller's for the next statement,
-    /// unless the error may have broken it: then the next statement takes another.
+    /// Records `changed`, each tool with the definitions listed for it, in one transaction, and
+    /// returns where each tool then stands, in the same order. Two lists at once take turns on
+    /// the tools both change.
     async fn record(
-        &self,
-        client: &mut Option<deadpool_postgres::Object>,
-        changed: &[(Key<'_>, Vec<&Definition<'_>>)],
-    ) -> Result<Vec<Recorded>, Error> {
-        let recorded = self.record_on(self.connected(client).await?, changed).await;
-        // The pool notices a broken connection only a moment later. Until then it would hand the
-        // same one out again.
-        if recorded.as_ref().is_err_and(may_break_the_connection)
-            && let Some(broken) = client.take()
-        {
-            drop(deadpool_postgres::Object::take(broken));
-        }
-        recorded
-    }
-
-    /// The connection `client` holds, or a new one that it holds from then on.
-    async fn connected<'c>(
-        &self,
-        client: &'c mut Option<deadpool_postgres::Object>,
-    ) -> Result<&'c mut deadpool_postgres::Object, Error> {
-        if client.is_none() {
-            *client = Some(self.pool.get().await?);
-        }
-        client.as_mut().ok_or_else(|| "no connection".into())
-    }
-
-    /// Records `changed` in one transaction. Two lists at once take turns on the tools both
-    /// change.
-    async fn record_on(
         &self,
         client: &mut deadpool_postgres::Object,
         changed: &[(Key<'_>, Vec<&Definition<'_>>)],
@@ -441,13 +400,10 @@ impl Records {
             // A list may repeat a name. The definition to review is then the one furthest from
             // what is approved, and the last of those equally far.
             let mut current = None;
-            let mut listed = Vec::with_capacity(changed[position].1.len());
             for definition in &changed[position].1 {
-                listed.push((*definition, comparable(&definition.text)?));
-            }
-            for (definition, value) in &listed {
+                let value = comparable(&definition.text)?;
                 let is = |same: fn(&Comparable, &Comparable) -> bool| {
-                    last_approved.as_ref().is_some_and(|a| same(a, value))
+                    last_approved.as_ref().is_some_and(|a| same(a, &value))
                 };
                 let distance = (
                     !is(Comparable::same_behaviour),
@@ -462,10 +418,8 @@ impl Records {
             }
             let ((new_behaviour, new_text), definition, value) =
                 current.ok_or("a tool without a definition")?;
-            // The review shows one of them, so an approval says nothing about another behaviour.
-            let change_not_recorded = listed.iter().any(|(_, other)| !other.same_behaviour(value));
             let earlier = comparable(row.try_get(6)?)?;
-            let unchanged = earlier.same_for_review(value);
+            let unchanged = earlier.same_for_review(&value);
             let state = match state {
                 "approved" if unchanged => "approved",
                 "rejected" if unchanged => "rejected",
@@ -478,7 +432,7 @@ impl Records {
                 Some(Change::New)
             } else if unchanged {
                 None
-            } else if earlier.same_behaviour(value) {
+            } else if earlier.same_behaviour(&value) {
                 Some(Change::Wording)
             } else {
                 Some(Change::Behaviour)
@@ -487,12 +441,11 @@ impl Records {
                 to_review.push((definition.server, change));
             }
             let updates = if unchanged { &mut same } else { &mut different };
-            updates.push(definition, state, wording_only, change_not_recorded);
+            updates.push(definition, state, wording_only);
             let standing = Standing {
                 approved: state == "approved",
                 rejected,
                 wording_only: state == "pending" && wording_only,
-                change_not_recorded,
             };
             found[position] = Some(Recorded {
                 content: Some(definition.content.clone()),
@@ -514,75 +467,6 @@ impl Records {
             .map(|recorded| recorded.ok_or_else(|| "a listed tool was not recorded".into()))
             .collect()
     }
-
-    /// Marks the tools among `changed`, which could not be recorded, that differ from what is
-    /// recorded in more than wording: no approval of that, earlier or later, fits them. Adds to
-    /// `now` what is recorded of each tool, with its mark, also when the marks cannot be written.
-    /// The mark holds none of what the database may have refused, and every instance sees it.
-    async fn mark_not_recorded<'a>(
-        &self,
-        client: &mut Option<deadpool_postgres::Object>,
-        changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
-        now: &mut HashMap<Key<'a>, Recorded>,
-    ) -> Result<(), Error> {
-        let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
-        let client = self.connected(client).await?;
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT asked.position, id, definition, last_approved,
-                         CASE WHEN compared = fingerprint THEN content END, {}
-                     FROM unnest($1::text[], $2::text[])
-                         WITH ORDINALITY AS asked(server, tool, position)
-                     JOIN mcp_tool_reviews USING (server, tool)",
-                    Standing::COLUMNS
-                ),
-                &[&servers, &tools],
-            )
-            .await?;
-        let mut ids = Vec::new();
-        for row in &rows {
-            let position = usize::try_from(row.try_get::<_, i64>(0)?)?;
-            let (key, listed) = position
-                .checked_sub(1)
-                .and_then(|index| changed.get(index))
-                .ok_or("a review for a tool not asked about")?;
-            // Definitions that cannot be compared may differ in anything.
-            let same_behaviour = comparable(row.try_get(2)?).is_ok_and(|recorded| {
-                listed.iter().all(|definition| {
-                    comparable(&definition.text).is_ok_and(|value| recorded.same_behaviour(&value))
-                })
-            });
-            // A standing that cannot be read must not keep the others from being marked.
-            let standing = Standing::from_row(row, 5).ok().flatten();
-            if !same_behaviour || standing.is_none() {
-                ids.push(row.try_get::<_, i64>(1)?);
-            }
-            if let Some(mut standing) = standing {
-                standing.change_not_recorded |= !same_behaviour;
-                let recorded = Recorded {
-                    content: row.try_get(4)?,
-                    standing,
-                    approved: row.try_get(3)?,
-                };
-                now.insert(*key, recorded);
-            }
-        }
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // The id changes with the definition, so one recorded meanwhile gets no mark. Rows are
-        // locked in the order every change of several locks them.
-        client
-            .execute(
-                "UPDATE mcp_tool_reviews SET change_not_recorded = true WHERE id IN (
-                     SELECT id FROM mcp_tool_reviews WHERE id = ANY($1)
-                     ORDER BY server, tool FOR UPDATE)",
-                &[&ids],
-            )
-            .await?;
-        Ok(())
-    }
 }
 
 /// Changes to rows of `mcp_tool_reviews`, one array for each column.
@@ -595,24 +479,16 @@ struct Updates<'a> {
     texts: Vec<&'a str>,
     states: Vec<&'static str>,
     wording_only: Vec<bool>,
-    changes_not_recorded: Vec<bool>,
 }
 
 impl<'a> Updates<'a> {
-    fn push(
-        &mut self,
-        definition: &'a Definition<'_>,
-        state: &'static str,
-        wording_only: bool,
-        change_not_recorded: bool,
-    ) {
+    fn push(&mut self, definition: &'a Definition<'_>, state: &'static str, wording_only: bool) {
         self.servers.push(definition.server);
         self.tools.push(definition.tool);
         self.fingerprints.push(&definition.fingerprint);
         self.texts.push(&definition.text);
         self.states.push(state);
         self.wording_only.push(wording_only);
-        self.changes_not_recorded.push(change_not_recorded);
         self.contents.push(&definition.content);
     }
 
@@ -632,12 +508,11 @@ impl<'a> Updates<'a> {
                     "UPDATE mcp_tool_reviews AS review
                      SET {also} fingerprint = new.fingerprint, definition = new.definition,
                          state = new.state, compared = new.fingerprint,
-                         wording_only = new.wording_only, content = new.content,
-                         change_not_recorded = new.change_not_recorded
+                         wording_only = new.wording_only, content = new.content
                      FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-                                 $6::boolean[], $7::text[], $8::boolean[])
+                                 $6::boolean[], $7::text[])
                          AS new(server, tool, fingerprint, definition, state, wording_only,
-                                content, change_not_recorded)
+                                content)
                      WHERE review.server = new.server AND review.tool = new.tool"
                 ),
                 &[
@@ -648,7 +523,6 @@ impl<'a> Updates<'a> {
                     &self.states,
                     &self.wording_only,
                     &self.contents,
-                    &self.changes_not_recorded,
                 ],
             )
             .await?;
@@ -656,38 +530,11 @@ impl<'a> Updates<'a> {
     }
 }
 
-/// Whether the database, or this service reading what it returned, objects to the definitions
-/// themselves. Any other failure, such as a full disk or a database that accepts no changes, would
-/// meet each of them alike.
-fn concerns_the_data(error: &Error) -> bool {
-    match error.downcast_ref::<tokio_postgres::Error>() {
-        // Data exceptions, broken constraints, and values over a limit of the database.
-        Some(error) => error.code().is_some_and(|code| {
-            ["22", "23", "54"]
-                .iter()
-                .any(|class| code.code().starts_with(class))
-        }),
-        None => error.is::<serde_json::Error>(),
-    }
-}
-
-/// Whether the connection may be unusable after `error`. It is not when the database reported the
-/// error of one statement only.
-fn may_break_the_connection(error: &Error) -> bool {
-    error
-        .downcast_ref::<tokio_postgres::Error>()
-        .is_some_and(|error| {
-            error
-                .as_db_error()
-                .is_none_or(|error| error.parsed_severity() != Some(Severity::Error))
-        })
-}
-
 impl Reviews for Records {
     async fn review(&self, tools: &[Definition<'_>]) -> Result<Vec<Reviewed>, Error> {
         let servers: BTreeSet<&str> = tools.iter().map(|definition| definition.server).collect();
         let servers: Vec<&str> = servers.into_iter().collect();
-        let client = self.pool.get().await?;
+        let mut client = self.pool.get().await?;
         let modes = Modes::read(&**client, &self.reviews, Some(&servers)).await?;
         let modes: HashMap<&str, ReviewMode> = servers
             .iter()
@@ -712,32 +559,6 @@ impl Reviews for Records {
             .filter(|server| modes[server] == ReviewMode::Require)
             .collect();
         let mut recorded = Self::recorded(&**client, &keys, &requiring).await?;
-        // Recording uses the same connection, so it does not fail because none is free by then.
-        let mut client = Some(client);
-        // One name with several definitions is one tool: a call names only the tool. Callers see the
-        // definition that review shows or, if none could be recorded, the last one listed.
-        let repeated: Vec<Key<'_>> = listed
-            .iter()
-            .filter(|(_, definitions)| {
-                definitions
-                    .iter()
-                    .any(|definition| definition.content != definitions[0].content)
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        if let Some((server, tool)) = repeated.first() {
-            tracing::warn!(
-                server,
-                tool,
-                more = repeated.len() - 1,
-                "an MCP server lists a tool more than once with different definitions; callers \
-                 see one of them at most"
-            );
-        }
-        let last_listed: HashMap<Key<'_>, &str> = listed
-            .iter()
-            .filter_map(|(key, listed)| Some((*key, listed.last()?.content.as_str())))
-            .collect();
         let changed: Vec<_> = listed
             .into_iter()
             .filter(|(key, definitions)| {
@@ -748,102 +569,44 @@ impl Reviews for Records {
                 })
             })
             .collect();
-        let mut to_record = vec![&changed[..]];
-        let mut failed: Vec<&(Key<'_>, Vec<&Definition<'_>>)> = Vec::new();
-        while let Some(part) = to_record.pop().filter(|part| !part.is_empty()) {
-            match self.record(&mut client, part).await {
-                Ok(now) => recorded.extend(part.iter().map(|(key, _)| *key).zip(now)),
-                // One definition that cannot be recorded keeps no other from review: each half
-                // is tried on its own, down to that one.
-                Err(error) if part.len() > 1 && concerns_the_data(&error) => {
-                    if part.len() == changed.len() {
-                        tracing::warn!(
-                            error = %crate::db::describe_any(&error),
-                            tools = part.len(),
-                            "could not record the MCP tool definitions of a list together; \
-                             recording them in smaller parts"
-                        );
-                    }
-                    let (first, second) = part.split_at(part.len() / 2);
-                    to_record.extend([second, first]);
-                }
+        if !changed.is_empty() {
+            match self.record(&mut client, &changed).await {
+                Ok(now) => recorded.extend(changed.iter().map(|(key, _)| *key).zip(now)),
+                // The caller still gets the list: nobody has rejected these tools. Where approval
+                // is required, the list leaves out the new and changed ones, and the next list
+                // tries again.
                 Err(error) => {
                     tracing::warn!(
                         error = %crate::db::describe_any(&error),
-                        tools = part.len(),
-                        server = part[0].0.0,
-                        tool = part[0].0.1,
-                        "could not record MCP tool definitions for review; the next tool list \
-                         tries again"
+                        tools = changed.len(),
+                        server = changed[0].0.0,
+                        tool = changed[0].0.1,
+                        "could not record new and changed MCP tool definitions for review; the \
+                         next tool list tries again"
                     );
-                    failed.extend(part);
+                    for (key, _) in &changed {
+                        if let Some(recorded) = recorded.get_mut(key) {
+                            recorded.standing.approved = false;
+                            recorded.standing.wording_only = false;
+                        }
+                    }
                 }
             }
-        }
-        // Failing to record a definition is no reason to refuse the list: nobody has rejected the
-        // tool. Where approval is required, a change of wording shows callers the approved
-        // definition, as when it is recorded, and any other keeps the tool from them until a list
-        // is recorded. The mark is set where no approval is required too, as that may change
-        // before the next list. When the database is down, the audit record of the list fails
-        // too, and that refuses it.
-        if !failed.is_empty() {
-            let mut now = HashMap::new();
-            if let Err(error) = self.mark_not_recorded(&mut client, &failed, &mut now).await {
-                tracing::warn!(
-                    error = %crate::db::describe_any(&error),
-                    tools = failed.len(),
-                    server = failed[0].0.0,
-                    tool = failed[0].0.1,
-                    "could not mark MCP tools whose changes are not recorded; where approval is \
-                     required, those approved before can be called until the next tool list"
-                );
-            }
-            for (key, _) in failed {
-                if let Some(recorded) = recorded.get_mut(key) {
-                    recorded.standing.change_not_recorded = true;
-                }
-            }
-            // This includes tools that another list recorded first in the meantime.
-            recorded.extend(now);
         }
         drop(client);
-        // The approved definition is handed out once for each name: a repeat of the name would be
-        // an exact copy, and a list of many short repeats would take a great deal of memory.
-        let mut handed_out = BTreeSet::new();
-        let mut shown = last_listed;
-        for definition in tools {
-            let key = (definition.server, definition.tool);
-            if recorded
-                .get(&key)
-                .is_some_and(|recorded| recorded.content.as_ref() == Some(&definition.content))
-            {
-                shown.insert(key, &definition.content);
-            }
-        }
         tools
             .iter()
             .map(|definition| {
                 let mode = modes[definition.server];
-                let key = (definition.server, definition.tool);
-                let recorded = recorded.get(&key);
+                let recorded = recorded.get(&(definition.server, definition.tool));
                 let standing = recorded.map(|recorded| recorded.standing);
                 if let Some(withheld) = Standing::withheld(standing, mode) {
                     return Ok(Reviewed::Withheld(withheld));
                 }
                 Ok(
                     match recorded.and_then(|recorded| recorded.approved.as_ref()) {
-                        Some(_) if mode == ReviewMode::Require && !handed_out.insert(key) => {
-                            Reviewed::Repeated
-                        }
                         Some(approved) if mode == ReviewMode::Require => {
                             Reviewed::AsApproved(serde_json::from_str(approved)?)
-                        }
-                        // There is none for a server whose definitions are not reviewed.
-                        _ if shown
-                            .get(&key)
-                            .is_some_and(|shown| *shown != definition.content) =>
-                        {
-                            Reviewed::Repeated
                         }
                         _ => Reviewed::AsListed,
                     },
@@ -944,7 +707,6 @@ mod tests {
                 approved,
                 rejected,
                 wording_only,
-                change_not_recorded: false,
             })
         };
         let (waiting, refused) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
@@ -955,14 +717,6 @@ mod tests {
             (standing(true, false, false), None, None),
             (standing(false, true, false), refused, refused),
             (standing(false, true, true), refused, refused),
-            (
-                standing(true, false, false).map(|standing| Standing {
-                    change_not_recorded: true,
-                    ..standing
-                }),
-                None,
-                waiting,
-            ),
         ] {
             assert_eq!(Standing::withheld(standing, Off), None);
             assert_eq!(Standing::withheld(standing, Record), record);

@@ -126,11 +126,9 @@
 
   // What review does to a tool under the mode in force. The policy still decides who may use it.
   // During an upgrade an instance of an earlier release may answer, which does not say.
-  // An approval alone does not release a tool of which a list showed a behaviour that is not recorded.
-  const unrecorded = r => r.withheld==='awaiting_review' && (r.state==='approved' || r.change==='wording');
   const effect = r => r.withheld===undefined ? status('pending','Not known until the upgrade is complete') :
     r.withheld==='rejected' ? status('critical','Rejected, not usable') :
-    r.withheld ? status('pending',unrecorded(r) ? 'Held back, another behaviour was listed' : 'Waits for approval') :
+    r.withheld ? status('pending','Waits for approval') :
     r.change==='wording' && r.mode==='require' ? status('good','Usable, approved text shown') : status('good','Usable');
   const changes = {new:'Never approved',wording:'Text only',behaviour:'Behaviour'};
   const modeNotes = {
@@ -181,26 +179,8 @@
       <p>Nothing is approved if any of them changes first.</p>`,
       'Approve all',async ()=>{
         const answer = await api('/tool-reviews/approve-pending',{method:'POST',body:{server,pending_set:shown}});
-        const approved = count(answer.approved)+' definitions approved.';
-        // They are approved either way, so failing to look is no reason to report an error.
-        const held = await stillHeld(server,tools).catch(() => 0);
-        if (!held) return approved;
-        location.hash = '#/reviews?'+new URLSearchParams({server,state:'approved'});
-        return approved+' The approval does not release '+count(held)+' of them. Compare them here to see why.';
+        return count(answer.approved)+' definitions approved.';
       });
-  }
-  // How many of `tools`, newest first as they were listed, stay held back although approved.
-  async function stillHeld(server,tools) {
-    const ids = new Set(tools.map(r=>r.id));
-    const oldest = tools[tools.length-1].id;
-    let held = 0;
-    let before = tools[0].id+1;
-    do {
-      const page = await api('/tool-reviews?'+new URLSearchParams({server,state:'approved',limit:500,before}));
-      held += page.items.filter(r=>ids.has(r.id)&&unrecorded(r)).length;
-      before = page.next_before;
-    } while (before>oldest);
-    return held;
   }
 
   register({path:'reviews',title:'Tool reviews',icon:'wrench',group:'Operations',roles,
@@ -265,7 +245,6 @@
         ' · '+text(r.server)+' / '+text(r.tool)+' · '+text(r.state)+(r.change?' · '+text(changes[r.change]):'')+
         (r.rejected_before?' · Rejected earlier':''),effect(r)+actions) +
         (r.withheld==='rejected' ? '<p>This tool stays unusable, also when its server changes it, until an admin approves it.</p>' : '') +
-        (unrecorded(r) ? '<p>A tool list showed a behaviour that is not recorded here, so no approval releases the tool yet. Either recording it failed, or the server lists this name more than once with different behaviour, which must be corrected at the server. The next tool list that is recorded and shows only one behaviour settles it.</p>' : '') +
         `<div class="grid cols-2"><section class="panel"><h2>Last approved</h2>${data(r.last_approved)}</section>
         <section class="panel"><h2>Submitted definition</h2>${data(r.definition)}</section></div>`;
       return {html,bind(root) {
@@ -274,8 +253,7 @@
             (control.dataset.decision==='reject'?'<p>Nobody can use the tool until an admin approves it, unless the review mode of its server is “off”.</p>':''),
             control.textContent,async ()=>{
               try {
-                const decided = await api(path+'/'+control.dataset.decision,{method:'POST',body:{version:r.version}});
-                if (unrecorded(decided)) return 'Approved, but the tool stays held back. This page says why.';
+                await api(path+'/'+control.dataset.decision,{method:'POST',body:{version:r.version}});
               } catch (error) {
                 if (error.status !== 409) throw error;
                 // The id changes with the definition. Show the replacement, which may need no

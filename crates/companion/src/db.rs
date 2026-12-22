@@ -109,18 +109,13 @@ pub async fn wait_until_reachable(pool: &Pool, limit: Duration) -> Result<(), Er
 }
 
 /// A description of a database error that is safe to log: the SQLSTATE code and a fixed category
-/// for its class, with the name of the constraint that refused the change, if there is one.
-/// Postgres's own message, detail, and hint are never included, because they can quote the values
-/// of a row or the bytes Postgres refused.
+/// for its class. Postgres's own message, detail, and hint are never included, because they can
+/// quote the values of a row or the bytes Postgres refused.
 pub fn describe(error: &tokio_postgres::Error) -> String {
     match error.as_db_error() {
         Some(db_error) => {
             let code = db_error.code().code();
-            let constraint = db_error
-                .constraint()
-                .map(|name| format!(", constraint {name}"))
-                .unwrap_or_default();
-            format!("Postgres error {code} ({}{constraint})", category(code))
+            format!("Postgres error {code} ({})", category(code))
         }
         None => error.to_string(),
     }

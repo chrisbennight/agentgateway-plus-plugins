@@ -1630,35 +1630,21 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     }
 }
 
-/// While a definition cannot be recorded, nobody loses a tool they were not refused: the list is
-/// answered, and only a server that requires approval holds the changed tool back, from calls too.
-/// The other definitions of the list are recorded.
+/// When definitions cannot be recorded, callers still get the list. Only where approval is required
+/// are the new and changed tools missing from it, and the next list tries again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
+async fn a_failure_to_record_costs_callers_no_other_tool() {
     use companion::config::{ReviewMode, ToolReviewSettings};
     use companion::mcp::Records;
     use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
 
     let database = Database::migrated().await;
-    database
-        .execute(
-            "ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%');
-             CREATE FUNCTION cut_off() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-                 PERFORM pg_terminate_backend(pg_backend_pid());
-                 RETURN NEW;
-             END $$;
-             CREATE TRIGGER cut_off BEFORE UPDATE ON mcp_tool_reviews
-                 FOR EACH ROW WHEN (NEW.definition LIKE '%breaking%') EXECUTE FUNCTION cut_off();",
-        )
-        .await;
+    let waits = Withheld::AwaitingReview;
     for (mode, expected) in [
         (ReviewMode::Record, Reviewed::AsListed),
-        (
-            ReviewMode::Require,
-            Reviewed::Withheld(Withheld::AwaitingReview),
-        ),
+        (ReviewMode::Require, Reviewed::Withheld(waits)),
     ] {
+        let server = mode.name();
         let records = Records {
             pool: database.pool.clone(),
             reviews: ToolReviewSettings {
@@ -1667,424 +1653,46 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             },
             metrics: Default::default(),
         };
-        let server = mode.name();
-        let mut values: Vec<Value> = (0..20)
-            .map(|n| json!({"description": if n == 13 { "unstorable" } else { "Reads" }}))
-            .collect();
-        let names: Vec<String> = (0..20).map(|n| format!("tool{n}")).collect();
-        let definitions: Vec<_> = values
-            .iter_mut()
-            .zip(&names)
-            .map(|(value, name)| Definition::new(server, name, value))
-            .collect();
-        let reviewed = records
-            .review(&definitions)
-            .await
-            .expect("the list is answered");
-        assert_eq!(reviewed, vec![expected.clone(); 20], "{mode:?}");
+        let list = async |tools: &[(&str, &str)]| {
+            let mut values: Vec<Value> = tools
+                .iter()
+                .map(|(_, schema)| json!({"inputSchema": {"const": schema}}))
+                .collect();
+            let definitions: Vec<_> = values
+                .iter_mut()
+                .zip(tools)
+                .map(|(value, (tool, _))| Definition::new(server, tool, value))
+                .collect();
+            records.review(&definitions).await.expect("answered")
+        };
+        list(&[("same", "first"), ("changed", "first")]).await;
+        database
+            .execute(
+                "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition;
+                 ALTER TABLE mcp_tool_reviews ADD CONSTRAINT refuse
+                     CHECK (definition NOT LIKE '%second%')",
+            )
+            .await;
+        let later = [("same", "first"), ("changed", "second"), ("new", "first")];
+        let answer = [Reviewed::AsListed, expected.clone(), expected];
+        assert_eq!(list(&later).await, answer, "{mode:?}");
+        let called = records.withheld(server, "same").await.expect("asked");
+        assert_eq!(called, None, "{mode:?}");
+
+        database
+            .execute("ALTER TABLE mcp_tool_reviews DROP CONSTRAINT refuse")
+            .await;
+        assert_eq!(list(&later).await, answer, "{mode:?}");
         let client = database.pool.get().await.expect("connection");
-        let recorded: i64 = client
+        let pending: i64 = client
             .query_one(
-                "SELECT count(*) FROM mcp_tool_reviews WHERE server = $1",
+                "SELECT count(*) FROM mcp_tool_reviews WHERE server = $1 AND state = 'pending'",
                 &[&server],
             )
             .await
             .expect("count")
             .get(0);
-        assert_eq!(recorded, 19, "{mode:?}");
-        // Neither does a tool approved before reach callers with a change that nobody could review,
-        // and an approval of what was recorded earlier does not change that.
-        let approve = "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition";
-        database.execute(approve).await;
-        let list = async |mut value: Value| {
-            let definition = [Definition::new(server, "tool0", &mut value)];
-            let reviewed = records.review(&definition).await.expect("answered");
-            let called = records.withheld(server, "tool0").await.expect("answered");
-            (reviewed[0].clone(), called)
-        };
-        let stopped = (mode == ReviewMode::Require).then_some(Withheld::AwaitingReview);
-        let changed = || json!({"inputSchema": {"const": "unstorable"}});
-        assert_eq!(list(changed()).await, (expected.clone(), stopped));
-        database.execute(approve).await;
-        let called = records.withheld(server, "tool0").await.expect("answered");
-        assert_eq!(called, stopped);
-        // It holds as well where approval is required only from now on.
-        let requiring = Records {
-            pool: database.pool.clone(),
-            reviews: ToolReviewSettings {
-                mode: Some(ReviewMode::Require),
-                ..Default::default()
-            },
-            metrics: Default::default(),
-        };
-        let called = requiring.withheld(server, "tool0").await.expect("answered");
-        assert_eq!(called, Some(Withheld::AwaitingReview), "{mode:?}");
-        // The next list that is recorded settles it.
-        let reads = || json!({"description": "Reads"});
-        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
-        // A change of text alone stops nothing, but one of behaviour on top of it does. Where
-        // approval is required, callers see the approved text.
-        let shown = match mode {
-            ReviewMode::Require => Reviewed::AsApproved(reads()),
-            _ => Reviewed::AsListed,
-        };
-        assert_eq!(
-            list(json!({"description": "unstorable"})).await,
-            (shown, None)
-        );
-        list(json!({"description": "Reads more"})).await;
-        assert_eq!(list(changed()).await, (expected.clone(), stopped));
-        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
-        // Approving the first definition of a tool does not release a change shown since.
-        let first = json!({"description": "First"}).to_string();
-        let insert = "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition)
-                      VALUES ($1, 'fresh', 'first', $2)";
-        client
-            .execute(insert, &[&server, &first])
-            .await
-            .expect("a review");
-        let mut fresh = changed();
-        let fresh = [Definition::new(server, "fresh", &mut fresh)];
-        let reviewed = records.review(&fresh).await.expect("answered");
-        assert_eq!(reviewed[0], expected, "{mode:?}");
-        database.execute(approve).await;
-        let called = records.withheld(server, "fresh").await.expect("answered");
-        assert_eq!(called, stopped);
-        // The same holds when the connection breaks while the change is recorded.
-        assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
-        let breaking = json!({"inputSchema": {"const": "breaking"}});
-        assert_eq!(list(breaking).await, (expected.clone(), stopped));
-        // Of several definitions of one name, callers see at most one.
-        let mut values = [
-            json!({"description": "unstorable"}),
-            json!({"description": "unstorable too"}),
-        ];
-        let repeats = values
-            .each_mut()
-            .map(|value| Definition::new(server, "new", value));
-        let reviewed = records.review(&repeats).await.expect("answered");
-        let first = match mode {
-            ReviewMode::Require => expected.clone(),
-            _ => Reviewed::Repeated,
-        };
-        assert_eq!(reviewed, [first, expected], "{mode:?}");
-    }
-}
-
-/// A change that cannot be recorded is held back as well when, just before that shows, an admin
-/// approves the earlier definition or another instance records the change. List and call agree,
-/// and the next list that is recorded settles it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_change_that_cannot_be_recorded_is_compared_with_what_is_recorded_by_then() {
-    use companion::config::{ReviewMode, ToolReviewSettings};
-    use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
-
-    let database = Database::migrated().await;
-    let first = r#"{"inputSchema":{"const":1}}"#;
-    database
-        .execute(&format!(
-            "ALTER TABLE mcp_tool_reviews ADD CHECK (definition NOT LIKE '%unstorable%');
-             INSERT INTO mcp_tool_reviews
-                 (server, tool, fingerprint, definition, state, last_approved)
-             VALUES ('docs', 'pending', 'a', '{first}', 'pending', NULL),
-                    ('docs', 'approved', 'a', '{first}', 'approved', '{first}')"
-        ))
-        .await;
-    let records = Records {
-        pool: database.pool.clone(),
-        reviews: ToolReviewSettings {
-            mode: Some(ReviewMode::Require),
-            ..Default::default()
-        },
-        metrics: Default::default(),
-    };
-    let list = async |tool: &str, mut value: Value| {
-        let reviewed = records
-            .review(&[Definition::new("docs", tool, &mut value)])
-            .await
-            .expect("answered");
-        let called = records.withheld("docs", tool).await.expect("answered");
-        (reviewed[0].clone(), called)
-    };
-    let waits = Withheld::AwaitingReview;
-    for (tool, meanwhile) in [
-        ("pending", "state = 'approved', last_approved = definition"),
-        (
-            "approved",
-            r#"id = DEFAULT, state = 'pending', fingerprint = 'b',
-               definition = '{"inputSchema":{"const":2}}'"#,
-        ),
-    ] {
-        let mut client = database.pool.get().await.expect("connection");
-        let change = client.transaction().await.expect("transaction");
-        change
-            .batch_execute(&format!(
-                "UPDATE mcp_tool_reviews SET {meanwhile} WHERE tool = '{tool}'"
-            ))
-            .await
-            .expect("the change made meanwhile");
-        let changed = json!({"inputSchema": {"const": 2}, "description": "unstorable"});
-        let commit = async {
-            wait_for_a_blocked_statement(&database).await;
-            change.commit().await.expect("committed");
-        };
-        let (answer, ()) = tokio::join!(list(tool, changed), commit);
-        assert_eq!(answer, (Reviewed::Withheld(waits), Some(waits)), "{tool}");
-        let first = serde_json::from_str(first).expect("a definition");
-        assert_eq!(
-            list(tool, first).await,
-            (Reviewed::AsListed, None),
-            "{tool}"
-        );
-    }
-}
-
-/// A list keeps its connection until its changes are recorded. If it gave the connection back in
-/// between, another request could take it, and the change would go unrecorded.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_list_records_its_changes_when_every_other_connection_is_wanted() {
-    use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
-    use deadpool_postgres::Timeouts;
-
-    let database = Database::migrated().await;
-    let url = database.url.parse().expect("url");
-    let records = Records {
-        pool: companion::db::pool(url, 1).expect("pool"),
-        reviews: Default::default(),
-        metrics: Default::default(),
-    };
-    let mut value = json!({"description": "Search"});
-    let definitions = [Definition::new("docs", "search", &mut value)];
-    let (answered, answer) = tokio::sync::oneshot::channel();
-    let list = async {
-        let reviewed = records.review(&definitions).await.expect("answered");
-        answered.send(()).expect("still waiting");
-        reviewed
-    };
-    // Waits for the only connection as long as it takes, and keeps it until the list is answered.
-    let other = async {
-        let client = records.pool.timeout_get(&Timeouts::new()).await;
-        let _held = client.expect("connection");
-        answer.await.expect("answered");
-    };
-    let (reviewed, ()) = tokio::join!(biased; list, other);
-    assert_eq!(reviewed, [Reviewed::AsListed]);
-    let recorded = "SELECT count(*) FROM mcp_tool_reviews WHERE tool = 'search'";
-    let client = database.pool.get().await.expect("connection");
-    let count: i64 = client.query_one(recorded, &[]).await.expect("count").get(0);
-    assert_eq!(count, 1);
-}
-
-/// The answer to a commit can get lost: recording fails, yet the change is stored. Callers then get
-/// what the review shows, as if recording had succeeded. The test stores the change on another
-/// connection and refuses only the statement that records, once it has waited for that change.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_change_that_was_stored_although_recording_failed_is_shown_as_stored() {
-    use companion::config::{ReviewMode, ToolReviewSettings};
-    use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
-
-    let database = Database::migrated().await;
-    let list = async |mode: ReviewMode, tool: &str, listed: &[Value]| {
-        let records = Records {
-            pool: database.pool.clone(),
-            reviews: ToolReviewSettings {
-                mode: Some(mode),
-                ..Default::default()
-            },
-            metrics: Default::default(),
-        };
-        let mut listed = listed.to_vec();
-        let definitions: Vec<_> = listed
-            .iter_mut()
-            .map(|value| Definition::new(mode.name(), tool, value))
-            .collect();
-        let reviewed = records.review(&definitions).await.expect("answered");
-        let called = records.withheld(mode.name(), tool).await.expect("answered");
-        (reviewed, called)
-    };
-    let approved = json!({"description": "Reads", "inputSchema": {"const": 1}});
-    let reworded = json!({"description": "Reads more", "inputSchema": {"const": 1}});
-    let changed = json!({"description": "Reads", "inputSchema": {"const": 2}});
-    let waits = Withheld::AwaitingReview;
-    let held_back = Reviewed::Withheld(waits);
-    let cases = [
-        (
-            "changed",
-            vec![changed.clone()],
-            vec![Reviewed::AsListed],
-            (vec![held_back.clone()], Some(waits)),
-        ),
-        (
-            "reworded",
-            vec![reworded],
-            vec![Reviewed::AsListed],
-            (vec![Reviewed::AsApproved(approved.clone())], None),
-        ),
-        // The review shows the changed one of the two, although the other is listed last.
-        (
-            "twice",
-            vec![changed.clone(), approved.clone()],
-            vec![Reviewed::AsListed, Reviewed::Repeated],
-            (vec![held_back.clone(); 2], Some(waits)),
-        ),
-        // Nothing was recorded when the list was read, and another list stored the other one.
-        (
-            "first",
-            vec![approved.clone(), changed],
-            vec![Reviewed::AsListed, Reviewed::Repeated],
-            (vec![held_back; 2], Some(waits)),
-        ),
-    ];
-    let modes = [ReviewMode::Record, ReviewMode::Require];
-
-    // What the companion itself stores for each change, taken back again. It is listed the other way
-    // round here, which matters only to a tool that was never approved.
-    for mode in modes {
-        for (tool, _, _, _) in &cases {
-            list(mode, tool, std::slice::from_ref(&approved)).await;
-        }
-    }
-    database
-        .execute(
-            "UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition;
-             DELETE FROM mcp_tool_reviews WHERE tool = 'first';
-             CREATE TABLE earlier AS SELECT * FROM mcp_tool_reviews",
-        )
-        .await;
-    for mode in modes {
-        for (tool, listed, _, _) in &cases {
-            let reversed: Vec<Value> = listed.iter().rev().cloned().collect();
-            list(mode, tool, &reversed).await;
-        }
-    }
-    let copy = |source: &str| {
-        format!(
-            "UPDATE mcp_tool_reviews AS review
-             SET id = DEFAULT, state = source.state, definition = source.definition,
-                 fingerprint = source.fingerprint, compared = source.compared,
-                 content = source.content, wording_only = source.wording_only,
-                 change_not_recorded = source.change_not_recorded
-             FROM {source} AS source
-             WHERE review.server = source.server AND review.tool = source.tool"
-        )
-    };
-    database
-        .execute(&format!(
-            "CREATE TABLE stored AS SELECT * FROM mcp_tool_reviews;
-             {};
-             DELETE FROM mcp_tool_reviews WHERE tool = 'first';
-             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-                 RAISE EXCEPTION 'the answer is lost' USING ERRCODE = 'connection_failure';
-             END $$;
-             CREATE TRIGGER refuse BEFORE UPDATE ON mcp_tool_reviews
-                 FOR EACH ROW WHEN (current_query() LIKE 'INSERT INTO mcp_tool_reviews%')
-                 EXECUTE FUNCTION refuse();",
-            copy("earlier")
-        ))
-        .await;
-
-    for mode in modes {
-        for (tool, listed, in_record, in_require) in &cases {
-            let mut client = database.pool.get().await.expect("connection");
-            let change = client.transaction().await.expect("transaction");
-            change
-                .batch_execute(&format!(
-                    "{} AND review.server = '{server}' AND review.tool = '{tool}';
-                     INSERT INTO mcp_tool_reviews OVERRIDING SYSTEM VALUE
-                     SELECT * FROM stored WHERE server = '{server}' AND tool = '{tool}'
-                     ON CONFLICT DO NOTHING",
-                    copy("stored"),
-                    server = mode.name()
-                ))
-                .await
-                .expect("the change is stored");
-            let commit = async {
-                wait_for_a_blocked_statement(&database).await;
-                change.commit().await.expect("committed");
-            };
-            let (answer, ()) = tokio::join!(list(mode, tool, listed), commit);
-            let expected = match mode {
-                ReviewMode::Require => in_require.clone(),
-                _ => (in_record.clone(), None),
-            };
-            assert_eq!(answer, expected, "{tool} in {mode:?}");
-        }
-    }
-}
-
-/// A database that accepts no changes is asked once for a whole list, not once for each tool, so
-/// the caller is answered quickly.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_database_that_refuses_every_change_is_not_asked_tool_by_tool() {
-    use companion::config::{ReviewMode, ToolReviewSettings};
-    use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
-
-    let database = Database::migrated().await;
-    // A sequence keeps counting when a transaction fails.
-    database
-        .execute(
-            "INSERT INTO mcp_tool_reviews
-                 (server, tool, fingerprint, definition, state, last_approved)
-             VALUES ('strict', 'edited', 'a', '{\"description\":\"Reads\"}', 'approved',
-                     '{\"description\":\"Reads\"}');
-             CREATE SEQUENCE attempts;
-             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-                 PERFORM nextval('attempts');
-                 RAISE EXCEPTION 'read-only' USING ERRCODE = 'read_only_sql_transaction';
-             END $$;
-             CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON mcp_tool_reviews
-                 FOR EACH STATEMENT EXECUTE FUNCTION refuse();",
-        )
-        .await;
-    let records = Records {
-        pool: database.pool.clone(),
-        reviews: Default::default(),
-        metrics: Default::default(),
-    };
-    let names: Vec<String> = (0..3000).map(|n| format!("tool{n}")).collect();
-    let mut values = vec![json!({"description": "Reads"}); names.len()];
-    let definitions: Vec<_> = values
-        .iter_mut()
-        .zip(&names)
-        .map(|(value, name)| Definition::new("docs", name, value))
-        .collect();
-    let reviewed = records.review(&definitions).await.expect("answered");
-    assert_eq!(reviewed, vec![Reviewed::AsListed; names.len()]);
-    let client = database.pool.get().await.expect("connection");
-    let attempts: i64 = client
-        .query_one("SELECT last_value FROM attempts", &[])
-        .await
-        .expect("attempts")
-        .get(0);
-    assert_eq!(attempts, 1);
-    // Where approval is required, callers keep a tool of which only the text changed.
-    let records = Records {
-        reviews: ToolReviewSettings {
-            mode: Some(ReviewMode::Require),
-            ..Default::default()
-        },
-        ..records
-    };
-    for (changed, expected) in [
-        (
-            json!({"description": "Reads more"}),
-            Reviewed::AsApproved(json!({"description": "Reads"})),
-        ),
-        (
-            json!({"description": "Reads", "inputSchema": {"const": 1}}),
-            Reviewed::Withheld(Withheld::AwaitingReview),
-        ),
-    ] {
-        let mut changed = changed;
-        let definition = [Definition::new("strict", "edited", &mut changed)];
-        let reviewed = records.review(&definition).await.expect("answered");
-        assert_eq!(reviewed, [expected]);
+        assert_eq!(pending, 2, "{mode:?}");
     }
 }
 
@@ -2217,11 +1825,10 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
         listed("Search", "object"),
     ])
     .await;
-    assert_eq!(answer, vec![waits.clone(); 3]);
+    assert_eq!(answer, vec![waits; 3]);
     let answer = review(&mut [listed("Edited", "object"), listed("Search", "object")]).await;
     let approved = Reviewed::AsApproved(listed("Search", "object"));
-    // Callers see the approved definition once, not a copy for every repeat.
-    assert_eq!(answer, vec![approved, Reviewed::Repeated]);
+    assert_eq!(answer, vec![approved; 2]);
     // The same list on a route that gives the tool another name is no new review.
     let review_id = async || -> i64 {
         let client = database.pool.get().await.expect("connection");
@@ -2311,81 +1918,6 @@ async fn a_set_that_changes_while_it_is_approved_is_not_approved() {
         .map(|item| &item["tool"])
         .collect();
     assert_eq!(tools, ["later", "shown"], "nothing was approved");
-}
-
-/// By default too, a list that repeats a name shows callers only the definition that is there to
-/// review, so a server cannot hide a change behind an entry that stays the same.
-#[tokio::test(flavor = "multi_thread")]
-async fn callers_see_no_repeated_entry_that_review_does_not_show() {
-    use companion::config::{ReviewMode, ToolReviewSettings};
-    use companion::mcp::Records;
-    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
-
-    let database = Database::migrated().await;
-    let records = Records {
-        pool: database.pool.clone(),
-        reviews: Default::default(),
-        metrics: Default::default(),
-    };
-    for (first, expected) in [
-        ("Search", Reviewed::AsListed),
-        ("Something else", Reviewed::Repeated),
-    ] {
-        // Every list is answered in the same way, however often it comes.
-        for _ in 0..2 {
-            let mut values = [
-                json!({"description": first}),
-                json!({"description": "Search"}),
-            ];
-            let definitions: Vec<_> = values
-                .iter_mut()
-                .map(|value| Definition::new("docs", "search", value))
-                .collect();
-            let reviewed = records.review(&definitions).await.expect("answered");
-            assert_eq!(reviewed, [expected.clone(), Reviewed::AsListed]);
-        }
-    }
-    let client = database.pool.get().await.expect("connection");
-    let shown: String = client
-        .query_one("SELECT definition FROM mcp_tool_reviews", &[])
-        .await
-        .expect("one review")
-        .get(0);
-    assert_eq!(shown, r#"{"description":"Search"}"#);
-
-    // Where approval is required, approving the definition shown releases no call while the server
-    // lists another behaviour under the same name.
-    let records = Records {
-        reviews: ToolReviewSettings {
-            mode: Some(ReviewMode::Require),
-            ..Default::default()
-        },
-        ..records
-    };
-    let waits = Withheld::AwaitingReview;
-    let list = async |schemas: &[i32]| {
-        let mut values: Vec<Value> = schemas
-            .iter()
-            .map(|schema| json!({"inputSchema": {"const": schema}}))
-            .collect();
-        let definitions: Vec<_> = values
-            .iter_mut()
-            .map(|value| Definition::new("docs", "write", value))
-            .collect();
-        let reviewed = records.review(&definitions).await.expect("answered");
-        let called = records.withheld("docs", "write").await.expect("answered");
-        (reviewed, called)
-    };
-    for _ in 0..2 {
-        let held_back = (vec![Reviewed::Withheld(waits); 2], Some(waits));
-        assert_eq!(list(&[1, 2]).await, held_back);
-        database
-            .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
-            .await;
-        let called = records.withheld("docs", "write").await.expect("answered");
-        assert_eq!(called, Some(waits));
-    }
-    assert_eq!(list(&[1]).await, (vec![Reviewed::AsListed], None));
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin

@@ -6781,7 +6781,7 @@
               "rejected",
               null
             ],
-            "description": "Why review keeps the tool from callers under the mode in force. Null when it does not; the policy still decides who may use the tool. An approved tool, or one whose `change` is `wording`, is `awaiting_review` when its server changed it in more than wording and that could not be recorded, or when its server lists several definitions of its name that differ in more than wording. The next recorded tool list settles it, once it holds one of them only, and no approval does."
+            "description": "Why review keeps the tool from callers under the mode in force. Null when it does not; the policy still decides who may use the tool."
           }
         }
       },

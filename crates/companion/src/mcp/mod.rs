@@ -455,7 +455,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             };
             let withheld = match reviewed {
                 Some(Reviewed::Withheld(withheld)) => Some(withheld.reason()),
-                Some(Reviewed::Repeated) => Some("another entry of its name is listed"),
                 Some(Reviewed::AsApproved(mut approved)) => {
                     // The approved definition may be from before the server's name became a
                     // prefix.
