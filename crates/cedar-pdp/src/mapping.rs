@@ -111,6 +111,8 @@ pub struct ToolQuestion {
     /// The request whose resource is the tool.
     pub request: Request,
     pub kind: ToolQuestionKind,
+    /// The request's context, in JSON.
+    pub context: Value,
     /// The call has arguments the schema does not declare, which no policy saw.
     pub unexamined_arguments: bool,
 }
@@ -339,6 +341,7 @@ fn tool_query(
     let entities = Entities::from_entities(entities, Some(&tools.schema))
         .map_err(|error| schema_mismatch("entities do not match the schema", &error))?;
 
+    let mut context_json = json!({});
     let (action, context, kind, unexamined_arguments) = if !tools.arguments.declares(&name) {
         let unexamined = input.is_some_and(|input| !input.is_empty());
         let kind = ToolQuestionKind::General;
@@ -355,13 +358,10 @@ fn tool_query(
                 invalid_argument: true,
                 unexamined_arguments: unexamined,
             })?;
-        let context: Map<String, Value> = declared
-            .map(|input| (INPUT.to_owned(), input))
-            .into_iter()
-            .collect();
+        context_json = declared.map_or(json!({}), |input| json!({ INPUT: input }));
         let action = uid(ACTION, &name);
         let context =
-            Context::from_json_value(Value::Object(context), Some((&tools.schema, &action)))
+            Context::from_json_value(context_json.clone(), Some((&tools.schema, &action)))
                 .map_err(|error| {
                     schema_mismatch(
                         "the arguments do not match the tool's input in the schema",
@@ -397,6 +397,7 @@ fn tool_query(
         tool: Some(ToolQuestion {
             request: ask(tool_uid)?,
             kind,
+            context: context_json,
             unexamined_arguments,
         }),
     })
@@ -419,6 +420,8 @@ pub struct ToolSchema {
     /// The name of the action of calling any tool: [`CALL_TOOL`], unless the schema uses that name
     /// for something else.
     pub call_tool: String,
+    /// A server the schema accepts, for the startup check.
+    example_server: String,
 }
 
 impl ToolSchema {
@@ -426,7 +429,10 @@ impl ToolSchema {
     pub fn new(mut schema: Value) -> Result<Self, String> {
         let namespace = &mut schema[""];
         let entity_types = object(&mut namespace["entityTypes"])?;
-        entity_types.entry(MCP_SERVER).or_insert_with(|| json!({}));
+        let server = entity_types.entry(MCP_SERVER).or_insert_with(|| json!({}));
+        // A schema may list the servers there are.
+        let example_server = server["enum"][0].as_str().unwrap_or("example-server");
+        let example_server = example_server.to_owned();
         let tool = entity_types.entry(MCP_TOOL).or_insert_with(|| json!({}));
         add(&mut tool["memberOfTypes"], json!(MCP_SERVER))?;
 
@@ -508,6 +514,7 @@ impl ToolSchema {
             general: parse(general)?,
             arguments,
             call_tool,
+            example_server,
         })
     }
 }
@@ -611,7 +618,7 @@ pub fn check_schema_accepts_mapped_entities(tools: &ToolSchema) -> Result<(), St
     };
     let resource = Resource {
         kind: MCP_SERVER_RESOURCE_TYPE.to_owned(),
-        id: "example-server".to_owned(),
+        id: tools.example_server.clone(),
         properties: None,
     };
     let request = Evaluation {

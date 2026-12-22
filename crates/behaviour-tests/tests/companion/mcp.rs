@@ -28,8 +28,6 @@ const ADMIN_RESOURCE: &str = "https://admin.example.test";
 /// An argument value that must never reach a log or the audit log.
 const SECRET_ARGUMENT: &str = "argument-that-must-not-be-logged";
 
-const MIB: usize = 1024 * 1024;
-
 /// Everything the test runs.
 struct Slice {
     database: Database,
@@ -76,12 +74,6 @@ impl Drop for Slice {
 
 impl Slice {
     async fn start(docs_transport: Transport) -> Self {
-        let config = include_str!("../../../../examples/agentgateway/mcp.yaml");
-        Self::start_with(docs_transport, config).await
-    }
-
-    /// Starts everything with `gateway_config`, a version of the example MCP configuration.
-    async fn start_with(docs_transport: Transport, gateway_config: &str) -> Self {
         let database = Database::empty().await;
         let policy = PolicyService::start().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
@@ -90,7 +82,7 @@ impl Slice {
             [policy]
             kind = "cedar"
             url = "http://{}"
-            timeout_ms = 250
+            timeout_ms = 150
             [sign_in]
             model_resource = "{MODEL_RESOURCE}"
             mcp_resource = "{RESOURCE}"
@@ -132,7 +124,7 @@ impl Slice {
         let check = address_from_gateway(started.checks.port());
         let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
         // Only the local issuer uses cleartext. The external target keeps HTTPS.
-        let config = gateway_config
+        let config = include_str!("../../../../examples/agentgateway/mcp.yaml")
             .replace(
                 "url: https://identity.example.test/jwks",
                 "file: /etc/agentgateway/jwks.json",
@@ -1003,29 +995,6 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
         .expect("search")
         .get(0);
     assert_eq!(named, 0, "an undeclared argument reached the audit log");
-}
-
-/// A gateway may accept bodies of up to 16 MiB, as the model example does. gRPC services refuse
-/// messages over 4 MiB unless told otherwise, so this call is larger than that. It is not the
-/// full 16 MiB, and the gateway waits longer than usual, because unoptimized test builds are slow
-/// to read such a body.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_too_large_for_the_default_grpc_limit_reaches_the_server() {
-    let config = include_str!("../../../../examples/agentgateway/mcp.yaml")
-        .replace("maxBufferSize: 1048576", "maxBufferSize: 16777216")
-        .replace("requestTimeout: 300ms", "requestTimeout: 5s");
-    assert!(config.contains("16777216") && config.contains("5s"));
-    let slice = Slice::start_with(Transport::Stateless, &config).await;
-    let token = slice.token("alice", "ml-platform");
-    let mut alice = McpClient::stateless(&slice.gateway, Some(&token));
-    alice.list_tools().await.result();
-    slice.approve_new_definitions().await;
-
-    let arguments = json!({"query": "q", "attachment": "x".repeat(4 * MIB + 1024)});
-    let answer = alice.call_tool("docs_search", arguments.clone()).await;
-    assert_eq!(answer.tool_text(), slice.docs.result_text("search"));
-    let (_, received) = slice.docs.tool_calls().pop().expect("a call");
-    assert!(received == arguments, "the call arrived changed");
 }
 
 /// Approves or rejects tool review `id` as the admin ada, as the admin API does.

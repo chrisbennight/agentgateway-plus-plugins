@@ -198,8 +198,31 @@ fn has_undeclared(kind: &Type, value: &Value) -> bool {
             items.iter().any(|item| has_undeclared(element, item))
         }
         (Type::Record(fields), Value::Object(values)) => record_has_undeclared(fields, values),
+        // Only the parts of Cedar's JSON format are read from these.
+        (Type::Extension(_), Value::Object(value)) => {
+            has_other_than(value, &["__extn"]) || escaped_has_other(value, "__extn", &["fn", "arg"])
+        }
+        (Type::Entity { .. }, Value::Object(value)) => {
+            if value.contains_key("__entity") {
+                has_other_than(value, &["__entity"])
+                    || escaped_has_other(value, "__entity", &["type", "id"])
+            } else {
+                has_other_than(value, &["type", "id"])
+            }
+        }
         _ => false,
     }
+}
+
+fn has_other_than(value: &Map<String, Value>, known: &[&str]) -> bool {
+    value.keys().any(|name| !known.contains(&name.as_str()))
+}
+
+fn escaped_has_other(value: &Map<String, Value>, escape: &str, known: &[&str]) -> bool {
+    value
+        .get(escape)
+        .and_then(Value::as_object)
+        .is_some_and(|inner| has_other_than(inner, known))
 }
 
 fn read_value(kind: &Type, value: &Value, path: &str) -> Result<Value, String> {
@@ -461,6 +484,11 @@ mod tests {
         }
         assert!(read("v: decimal", json!({"v": 3})).is_ok());
         let red = json!({"type": "Shared::Colour", "id": "red"});
+        let more = json!({"v": {"type": "Shared::Colour", "id": "red", "shade": "dark"}});
+        assert_eq!(
+            read("v: Shared::Colour", more),
+            Ok((json!({"v": red}), true))
+        );
         for value in [red.clone(), json!({"__entity": red})] {
             assert_eq!(
                 read("v: Shared::Colour", json!({ "v": value })),
