@@ -187,10 +187,10 @@ impl PolicyStore {
         let version = policy_version(&schema_file, &policy_files);
         let mut warnings = Vec::new();
 
-        let (schema, schema_warnings) = Schema::from_cedarschema_str(&schema_file.text)
+        let (declared, schema_warnings) = Schema::from_cedarschema_str(&schema_file.text)
             .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
         warnings.extend(schema_warnings.map(|warning| describe(&schema_file, None, &warning)));
-        check_schema_vocabulary(&schema, &schema_file)?;
+        check_schema_vocabulary(&declared, &schema_file)?;
         // Each file is parsed on its own so that errors point at the right file. Policies are then
         // renamed to their `@id` annotation, or to "<file name>#<position>", so ids are unique
         // across files and stable when other files change.
@@ -245,7 +245,8 @@ impl PolicyStore {
                 .find(|(known, _)| known == id)
                 .map(|(_, index)| &policy_files[*index])
         };
-        // Tools need no declaration, so the policies are checked against a schema that has them.
+        // Tools need no declaration, so the policies about them are checked against a schema that has
+        // them.
         let (json, _) = schema_str_to_json_with_resolved_types(&schema_file.text)
             .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
         let (schema, undeclared) = ToolSchema::new(json, &policies)
@@ -265,9 +266,20 @@ impl PolicyStore {
         })?;
 
         let mut unknown_arguments = BTreeSet::new();
-        let result =
-            Validator::new(schema.schema.clone()).validate(&policies, ValidationMode::Strict);
-        for error in result.validation_errors() {
+        // The others are checked against the schema as it is. A policy for every resource may read
+        // what only models have, and stays right when the first MCP server is added.
+        let mut checks = [
+            (schema.schema.clone(), PolicySet::new()),
+            (declared, PolicySet::new()),
+        ];
+        for policy in policies.policies() {
+            let (_, set) = &mut checks[usize::from(!is_about_tools(policy))];
+            set.add(policy.clone())
+                .map_err(|error| LoadError(format!("policy {}: {error}", policy.id())))?;
+        }
+        let results = checks
+            .map(|(schema, set)| Validator::new(schema).validate(&set, ValidationMode::Strict));
+        for error in results.iter().flat_map(|result| result.validation_errors()) {
             let id = error.policy_id();
             if tools::may_lack_argument(error) {
                 // An argument the schema declares as optional is spelled as intended.
@@ -307,7 +319,10 @@ impl PolicyStore {
                 alternatives.join(", ")
             ));
         }
-        for warning in result.validation_warnings() {
+        for warning in results
+            .iter()
+            .flat_map(|result| result.validation_warnings())
+        {
             let id = warning.policy_id();
             // The schema need not say that a tool takes the argument a policy tests for with `has`,
             // and the validator then takes the policy to be impossible.
@@ -390,8 +405,9 @@ impl PolicyStore {
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. For a permit that
         // is right, because it then permits nothing. A forbid that was skipped could have applied,
-        // so it refuses the request, with two exceptions that keep a policy about one tool's
-        // argument from stopping other tools:
+        // so it refuses the request, with exceptions that keep a policy from stopping tools it is
+        // not about:
+        // - The forbid says nothing of MCP servers and reads an attribute that only models have.
         // - The call lacks the argument the forbid reads: the forbid is not about this call.
         // - The argument has another type than the forbid expects, or is a text that is no address,
         //   decimal or time where the forbid reads one, and the forbid is about a whole server: its
@@ -409,6 +425,8 @@ impl PolicyStore {
                 .is_none_or(|policy| !matches!(policy.action_constraint(), ActionConstraint::Any));
             match error.inner() {
                 EvaluationError::RecordAttrDoesNotExist(_) if tool => {}
+                EvaluationError::EntityAttrDoesNotExist(_)
+                    if tool && !policy.is_some_and(is_about_tools) => {}
                 EvaluationError::TypeError(_)
                 | EvaluationError::FailedExtensionFunctionExecution(_)
                     if tool && !names_the_tool =>
@@ -606,6 +624,13 @@ fn split(expression: Value, operator: &str, parts: &mut Vec<Value>) {
 /// Whether a condition of `policy` reads the arguments of a call.
 fn reads_arguments(policy: &Policy) -> bool {
     policy.to_json().is_ok_and(|policy| reads_context(&policy))
+}
+
+/// Whether `policy` says that it is about MCP servers or their tools.
+fn is_about_tools(policy: &Policy) -> bool {
+    policy
+        .to_json()
+        .is_ok_and(|policy| tools::is_about_tools(&policy))
 }
 
 /// Whether a policy condition, in Cedar's JSON policy format, reads the `context` variable.
@@ -1495,6 +1520,62 @@ mod tests {
                     .any(|text| text.contains("(`||`)")),
                 "{condition}"
             );
+        }
+    }
+
+    /// Policies for every resource that read what only models have, in a schema without MCP servers.
+    #[test]
+    fn policies_about_models_keep_working_when_the_first_mcp_server_is_added() {
+        let models = r#"
+            @id("general") permit (principal, action, resource) when { resource.group == "general" };
+            @id("no-old") forbid (principal, action, resource) when { resource.group == "old" };"#;
+        for policies in [models.to_owned(), format!("{models}{PERMIT_FILES}")] {
+            let tools = Undeclared::new(&policies);
+            assert_eq!(tools.0.warnings(), Vec::<String>::new());
+            for (group, permitted) in [("general", true), ("old", false)] {
+                let decision = ask(&tools.0, "eng", &[], "chat", "m", group, None);
+                assert_eq!(decision.decision, permitted);
+            }
+            let permitted = policies.contains(PERMIT_FILES);
+            assert_eq!(tools.listed("read"), permitted);
+            assert_eq!(tools.callable("read", json!({"path": "/a"})), permitted);
+        }
+        // A policy about MCP servers that reads what only models have is still a mistake.
+        let mistake = r#"forbid (principal, action, resource is McpServer) when { resource.group == "old" };"#;
+        let error = PolicyStore::from_sources(schema_file(), vec![file("p.cedar", mistake)])
+            .expect_err("does not load");
+        assert!(error.0.contains("attribute `group`"), "{error}");
+    }
+
+    #[test]
+    fn a_tool_declared_without_arguments_does_not_stop_rules_about_arguments() {
+        for context in [
+            "",
+            ", context: {}",
+            ", context: { input: {} }",
+            ", context: Input",
+        ] {
+            let mut schema = schema_file();
+            write!(
+                schema.text,
+                "type Input = {{ input: {{ verbose?: Bool }} }};\nentity McpServer;\naction \"files/all\";\naction \"files/status\" appliesTo {{ principal: User, resource: McpServer{context} }};"
+            )
+            .expect("writes to a text");
+            for condition in [
+                r#"context.input.path like "*secret*""#,
+                r#"context.input has path && context.input.path like "*secret*""#,
+            ] {
+                let policies = format!(
+                    r#"{PERMIT_FILES} forbid (principal, action, resource == McpServer::"files") when {{ {condition} }};"#
+                );
+                let tools = Undeclared(
+                    PolicyStore::from_sources(schema.clone(), vec![file("p.cedar", &policies)])
+                        .expect("loads"),
+                );
+                assert!(tools.listed("status"));
+                assert!(tools.callable("status", json!({})));
+                assert!(!tools.callable("read", json!({"path": "secret"})));
+            }
         }
     }
 

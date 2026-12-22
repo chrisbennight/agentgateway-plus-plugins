@@ -60,8 +60,14 @@ impl ToolSchema {
             read.add(&policy["conditions"]);
         }
         let mut extensions = HashMap::new();
-        if let Some(actions) = schema[""]["actions"].as_object() {
+        if let Some(actions) = schema[""]["actions"].as_object_mut() {
             named.retain(|name| !actions.contains_key(name));
+            let tools = actions.iter_mut().filter(|(name, _)| is_tool_name(name));
+            for applies_to in tools.filter_map(|(_, tool)| tool.get_mut("appliesTo")) {
+                may_have_arguments(applies_to);
+            }
+        }
+        if let Some(actions) = schema[""]["actions"].as_object() {
             for (name, action) in actions {
                 let context = &action["appliesTo"]["context"];
                 if let Some(Declared::Record(mut context)) = Declared::read(context, &schema)
@@ -78,9 +84,7 @@ impl ToolSchema {
             schema[""]["actions"][name] = json!({"appliesTo": {
                 "principalTypes": [USER],
                 "resourceTypes": [MCP_SERVER],
-                "context": {"type": "Record", "attributes": {
-                    INPUT: {"type": "Record", "attributes": {}},
-                }},
+                "context": no_arguments(),
             }});
         }
         let schema = Schema::from_json_value(schema).map_err(|error| error.to_string())?;
@@ -171,6 +175,41 @@ impl Declared {
             "duration" => |text| RestrictedExpression::new_duration(text),
             _ => return None,
         }))
+    }
+}
+
+/// The type of a tool call's context when nothing is known of the arguments.
+fn no_arguments() -> Value {
+    json!({"type": "Record", "attributes": {INPUT: {"type": "Record", "attributes": {}}}})
+}
+
+/// Adds the arguments to what a declared tool applies to if its declaration leaves them out. The
+/// policies about all tools of a server are checked for this one too, and may read arguments.
+fn may_have_arguments(applies_to: &mut Value) {
+    let Some(applies_to) = applies_to.as_object_mut() else {
+        return;
+    };
+    let context = applies_to.entry("context").or_insert_with(no_arguments);
+    if let Some(attributes) = context.get_mut("attributes").and_then(Value::as_object_mut) {
+        attributes
+            .entry(INPUT)
+            .or_insert_with(|| no_arguments()["attributes"][INPUT].take());
+    }
+}
+
+/// Whether `policy`, in Cedar's JSON format, names an MCP server or a tool, or says that it is
+/// about MCP servers.
+pub fn is_about_tools(policy: &Value) -> bool {
+    match policy {
+        Value::Object(fields) => {
+            let text = |name: &str| fields.get(name).and_then(Value::as_str);
+            text("type") == Some(MCP_SERVER)
+                || text("entity_type") == Some(MCP_SERVER)
+                || (text("type") == Some("Action") && text("id").is_some_and(is_tool_name))
+                || fields.values().any(is_about_tools)
+        }
+        Value::Array(items) => items.iter().any(is_about_tools),
+        _ => false,
     }
 }
 

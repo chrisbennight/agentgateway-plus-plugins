@@ -1832,13 +1832,14 @@ async fn answer_requests(
 }
 
 /// Leaves the caller with what they were told: that a tool call was refused, or that tools were
-/// listed. The recorded decision can say that a tool they may not use exists, and which arguments it
-/// takes.
+/// listed. A decision recorded after the policies were asked can say that a tool they may not use
+/// exists, and which arguments it takes. An earlier refusal, for example because the caller is
+/// blocked, is about no tool and stays.
 fn without_hidden_tools(request: &mut Value) {
     let last = &mut request["last_decision"];
     if last["point"] == crate::mcp::MCP_POINT
         && last["allowed"] == false
-        && last["tool"].is_string()
+        && !last["policy_version"].is_null()
     {
         last["reason"] = json!(crate::mcp::REFUSED);
     }
@@ -2192,18 +2193,20 @@ mod tests {
 
     #[test]
     fn callers_do_not_see_why_a_tool_call_was_refused() {
-        let seen = |point: &str, allowed: bool, tool: Value| {
+        let replaced = |point: &str, allowed: bool, policy_version: Value| {
             let reason = "the policy does not allow the call: policy a cannot be decided";
             let mut request = json!({"last_decision": {
-                "point": point, "allowed": allowed, "tool": tool, "reason": reason,
+                "point": point, "allowed": allowed, "tool": "close", "reason": reason,
+                "policy_version": policy_version,
             }});
             without_hidden_tools(&mut request);
             request["last_decision"]["reason"] != reason
         };
-        assert!(seen("mcp", false, json!("close")));
-        assert!(!seen("mcp", true, json!("close")));
-        assert!(!seen("mcp", false, Value::Null));
-        assert!(!seen("gateway", false, Value::Null));
+        assert!(replaced("mcp", false, json!("v1")));
+        assert!(!replaced("mcp", true, json!("v1")));
+        assert!(!replaced("gateway", false, json!("v1")));
+        // Refused before any policy was asked, for example because the caller is blocked.
+        assert!(!replaced("mcp", false, Value::Null));
         // A request without a decision stays as it is.
         let mut request = json!({"last_decision": null});
         without_hidden_tools(&mut request);

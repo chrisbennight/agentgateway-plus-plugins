@@ -38,7 +38,8 @@ policy id:
   being skipped;
 - a schema or policy that does not parse;
 - a policy that fails Cedar's validator in strict mode against the schema. MCP tools and their
-  arguments are the exception: they need no declaration (see [MCP tools](#mcp-tools));
+  arguments are the exception: they need no declaration (see [MCP tools](#mcp-tools)). A policy for
+  every `resource` may read an attribute that only models have; for tools it then does not apply;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
   `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
@@ -249,8 +250,8 @@ policy says `context.input.id like "SEC-*"`:
 A text that is not an address, decimal or time where the policy reads one with `ip`, `decimal`,
 `datetime` or `duration` is treated like another type.
 
-So a caller can avoid a `forbid` about a whole server by sending another type. Name the tool where
-that matters. Two limits of Cedar itself: `==` between two types is false and not an error, so
+So a caller can avoid a `forbid` about a whole server by sending another type. Where that matters,
+name the tool in the policy's action; naming it only in the condition is not enough. Two limits of Cedar itself: `==` between two types is false and not an error, so
 `context.input.id == "7"` does not match the number 7, and a sum that is too large makes a `forbid`
 refuse that call, whether it names the tool or not.
 

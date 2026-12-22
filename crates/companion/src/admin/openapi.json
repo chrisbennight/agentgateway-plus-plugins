@@ -6486,7 +6486,7 @@
               "object",
               "null"
             ],
-            "description": "The last server or model list decision, or null when neither was recorded. For MCP, this shows the hook decision or the last tool list decision. Check the request under `/decisions` to see all tools. A person's own history does not say which tools a list left out, or why a tool call was refused.",
+            "description": "The last server or model list decision, or null when neither was recorded. For MCP, this shows the hook decision or the last tool list decision. Check the request under `/decisions` to see all tools. A person's own history does not say which tools a list left out, or why the policies or the review of tools refused a tool call.",
             "properties": {
               "point": {
                 "enum": [
