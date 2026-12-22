@@ -1024,14 +1024,17 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
                  'the policy does not allow the call',
                  'the policy does not allow the call: argument \"id\" must be a string',
                  'the policy does not allow the call; arguments the policy schema does not declare were not examined',
+                 'the current tool definition is not approved; the policy allows the call',
+                 'the current tool definition is not approved; the policy does not allow the call: argument \"id\" must be a string',
                  'allowed',
                  'allowed; arguments the policy schema does not declare were not examined'
              ]) AS reason",
         )
         .await;
     for (query, member, count) in [
-        ("view=refusals&team=green", "refusals", 1),
+        ("view=refusals&team=green", "refusals", 2),
         ("team=green&reason=policy", "items", 3),
+        ("team=green&reason=unreviewed%20tool", "items", 2),
         ("team=green&reason=allowed", "items", 2),
     ] {
         let path = format!("/decisions?{query}");
@@ -1044,6 +1047,8 @@ async fn a_callers_requests_and_decisions_can_be_looked_up() {
         if member == "refusals" {
             assert_eq!(found[member][0]["reason"], "policy");
             assert_eq!(found[member][0]["count"], 3);
+            assert_eq!(found[member][1]["reason"], "unreviewed tool");
+            assert_eq!(found[member][1]["count"], 2);
         }
     }
     let trail = admin

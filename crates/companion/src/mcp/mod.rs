@@ -68,6 +68,10 @@ const SIGN_IN: &str = "Sign in with an access token.";
 /// ones, and their values, are never recorded.
 pub const UNEXAMINED: &str = "; arguments the policy schema does not declare were not examined";
 
+/// The recorded reason of a call to a tool whose definition is not approved, followed by what the
+/// policy said of the call.
+const UNAPPROVED: &str = "the current tool definition is not approved";
+
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
 /// The audit record point of whether one tool was shown in a tool list.
@@ -327,29 +331,37 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             .approved(server, &tool)
             .await
             .map_err(failed(Stage::Policy))?;
-        if !approved {
-            "the current tool definition is not approved".clone_into(&mut record.reason);
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
-        }
         let unexamined = if decision.unexamined_arguments {
             UNEXAMINED
         } else {
             ""
         };
-        match decision.verdict {
+        let refused_by_policy = || {
+            let why = decision
+                .policy_message
+                .as_ref()
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            format!("the policy does not allow the call{why}{unexamined}")
+        };
+        if !approved {
+            let policy = match &decision.verdict {
+                Verdict::Allow => format!("the policy allows the call{unexamined}"),
+                Verdict::Refuse(_) => refused_by_policy(),
+            };
+            record.reason = format!("{UNAPPROVED}; {policy}");
+            return Ok(Decided::Refuse {
+                told: REFUSED,
+                status: 403,
+            });
+        }
+        match &decision.verdict {
             Verdict::Allow => {
                 record.reason = format!("allowed{unexamined}");
                 Ok(Decided::Pass)
             }
             Verdict::Refuse(_) => {
-                let why = decision
-                    .policy_message
-                    .map(|message| format!(": {message}"))
-                    .unwrap_or_default();
-                record.reason = format!("the policy does not allow the call{why}{unexamined}");
+                record.reason = refused_by_policy();
                 Ok(Decided::Refuse {
                     told: REFUSED,
                     status: 403,
@@ -735,6 +747,8 @@ mod tests {
     #[derive(Default)]
     struct World {
         blocked: bool,
+        /// Whether every tool's definition waits for approval.
+        unapproved: bool,
         policy_fails: bool,
         /// The policy service's explanation of every answer about a call.
         policy_message: Option<String>,
@@ -767,7 +781,7 @@ mod tests {
         }
 
         async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
-            Ok(true)
+            Ok(!self.0.unapproved)
         }
     }
 
@@ -1007,6 +1021,38 @@ mod tests {
                 "allowed".to_owned(),
                 format!("{refused}{UNEXAMINED}"),
                 refused,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_audit_says_what_the_policy_said_of_a_call_to_an_unapproved_tool() {
+        let world = world(|world| {
+            world.unapproved = true;
+            world.permitted.insert("files/read".to_owned());
+            world.policy_message = Some("argument \"id\" must be a string".to_owned());
+        });
+        let hook = hook(&world);
+        for tool in ["read", "write"] {
+            let answer = hook
+                .check_request(call(tool, json!({"undeclared": "a value"})))
+                .await
+                .expect("answered");
+            assert_eq!(answer.result, Some(wire::refusal(REFUSED)));
+        }
+        let records = world.records.lock().unwrap();
+        let reasons: Vec<&str> = records
+            .iter()
+            .map(|record| record.reason.as_str())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                format!("{UNAPPROVED}; the policy allows the call{UNEXAMINED}"),
+                format!(
+                    "{UNAPPROVED}; the policy does not allow the call: argument \"id\" must be a \
+                     string{UNEXAMINED}"
+                ),
             ]
         );
     }
