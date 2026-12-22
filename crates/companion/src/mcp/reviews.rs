@@ -505,13 +505,12 @@ impl Records {
 
     /// Marks the tools among `changed`, which could not be recorded, that differ from what is
     /// recorded in more than wording: no approval of that, earlier or later, fits them. Adds to
-    /// `reworded` what is recorded of the others now and what is approved, also when the marks
-    /// cannot be written. The mark holds none of what the database may have refused, and every
-    /// instance sees it.
+    /// `now` what is recorded of each tool, with its mark, also when the marks cannot be written.
+    /// The mark holds none of what the database may have refused, and every instance sees it.
     async fn mark_not_recorded<'a>(
         &self,
         changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
-        reworded: &mut HashMap<Key<'a>, Recorded>,
+        now: &mut HashMap<Key<'a>, Recorded>,
     ) -> Result<(), Error> {
         let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
         let client = self.pool.get().await?;
@@ -541,16 +540,19 @@ impl Records {
                     comparable(&definition.text).is_ok_and(|value| recorded.same_behaviour(&value))
                 })
             });
-            match Standing::from_row(row, 5) {
-                Ok(Some(standing)) if same_behaviour => {
-                    let now = Recorded {
-                        content: row.try_get(4)?,
-                        standing,
-                        approved: row.try_get(3)?,
-                    };
-                    reworded.insert(*key, now);
-                }
-                _ => ids.push(row.try_get::<_, i64>(1)?),
+            // A standing that cannot be read must not keep the others from being marked.
+            let standing = Standing::from_row(row, 5).ok().flatten();
+            if !same_behaviour || standing.is_none() {
+                ids.push(row.try_get::<_, i64>(1)?);
+            }
+            if let Some(mut standing) = standing {
+                standing.change_not_recorded |= !same_behaviour;
+                let recorded = Recorded {
+                    content: row.try_get(4)?,
+                    standing,
+                    approved: row.try_get(3)?,
+                };
+                now.insert(*key, recorded);
             }
         }
         if ids.is_empty() {
@@ -759,8 +761,8 @@ impl Reviews for Records {
         // before the next list. When the database is down, the audit record of the list fails
         // too, and that refuses it.
         if !failed.is_empty() {
-            let mut reworded = HashMap::new();
-            if let Err(error) = self.mark_not_recorded(&failed, &mut reworded).await {
+            let mut now = HashMap::new();
+            if let Err(error) = self.mark_not_recorded(&failed, &mut now).await {
                 tracing::warn!(
                     error = %crate::db::describe_any(&error),
                     tools = failed.len(),
@@ -772,7 +774,7 @@ impl Reviews for Records {
             }
             for (key, _) in failed {
                 if let Some(recorded) = recorded.get_mut(key) {
-                    match reworded.remove(key) {
+                    match now.remove(key) {
                         Some(now) => *recorded = now,
                         None => recorded.standing.change_not_recorded = true,
                     }
