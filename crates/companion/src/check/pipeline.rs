@@ -133,6 +133,20 @@ pub struct PolicyDecision {
     /// The policies about a whole MCP server that the policy service left out of a tool call's
     /// decision, because an argument has another type than they expect.
     pub skipped_policies: Option<String>,
+    /// The policy service refused a tool call but shows the caller the tool.
+    pub tool_visible: bool,
+    /// The argument that a tool call was refused for, which the caller can correct.
+    pub wrong_argument: Option<WrongArgument>,
+}
+
+/// An argument of a tool call that a policy could not use, in the policy's words. The value the
+/// caller sent is never part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongArgument {
+    /// Such as `filter.kind`, for the field `kind` of the argument `filter`.
+    pub name: String,
+    /// What it must be, such as `a string`; `None` if the call does not have it.
+    pub expected: Option<String>,
 }
 
 impl From<Verdict> for PolicyDecision {
@@ -144,6 +158,8 @@ impl From<Verdict> for PolicyDecision {
             policy_reason: None,
             policy_message: None,
             skipped_policies: None,
+            tool_visible: false,
+            wrong_argument: None,
         }
     }
 }

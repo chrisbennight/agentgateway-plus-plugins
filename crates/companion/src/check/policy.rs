@@ -47,7 +47,8 @@
 //! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.
 //! From the answer to a call, two optional context members go to the audit log: `message`, which
 //! explains a refusal, and `skipped_policies`, the ids of policies left out of the decision because
-//! an argument has another type than they expect.
+//! an argument has another type than they expect. Two more say what a refused caller may be told:
+//! `tool_visible`, that the caller is shown the tool, and `argument`, which one to correct.
 //! Only the Cedar policy decides MCP requests: with the allow-signed-in policy every MCP question
 //! is an error, which refuses the request.
 
@@ -60,7 +61,9 @@ use serde_json::{Map, Value, json};
 use crate::Error;
 use crate::check::identity::{API_KEY_SUBJECT_PREFIX, Caller, CallerKind};
 use crate::check::input::Point;
-use crate::check::pipeline::{PolicyDecision, PolicyStage, Refusal, Target, Verdict};
+use crate::check::pipeline::{
+    PolicyDecision, PolicyStage, Refusal, Target, Verdict, WrongArgument,
+};
 use crate::config::{CedarSettings, Policy};
 
 /// The AuthZEN endpoint for one access question, under the policy service's URL.
@@ -693,6 +696,18 @@ fn decision_from(answer: EvaluationAnswer) -> Result<PolicyDecision, Error> {
             .as_array()
             .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
             .and_then(|ids| kept(&ids.join(", "))),
+        tool_visible: answer.context.tool_visible == true,
+        wrong_argument: wrong_argument(&answer.context.argument),
+    })
+}
+
+/// The argument a refusal names, or `None` if `argument` does not have the form this service knows.
+fn wrong_argument(argument: &Value) -> Option<WrongArgument> {
+    let text = |member: &str| argument[member].as_str().and_then(kept);
+    let expected = text("expected");
+    (expected.is_some() || argument["missing"] == true).then_some(WrongArgument {
+        name: text("name")?,
+        expected,
     })
 }
 
@@ -719,6 +734,10 @@ struct AnswerContext {
     message: Value,
     #[serde(default)]
     skipped_policies: Value,
+    #[serde(default)]
+    tool_visible: Value,
+    #[serde(default)]
+    argument: Value,
 }
 
 /// As much of `text` as the audit log takes: at most [`MAX_POLICY_MESSAGE_BYTES`], and nothing of a
@@ -1161,6 +1180,42 @@ mod tests {
             read(r#", "message": {"en": "No."}, "skipped_policies": true"#),
             (None, None)
         );
+    }
+
+    #[test]
+    fn what_a_refused_caller_may_be_told_is_read_only_in_the_form_this_service_knows() {
+        let read = |members: &str| {
+            let body = format!(
+                r#"{{"decision": false, "context": {{"policy_version": "v", {members}}}}}"#
+            );
+            let decision = read_decision(body.as_bytes()).expect("clear");
+            (decision.tool_visible, decision.wrong_argument)
+        };
+        let argument = |expected: Option<&str>| {
+            Some(WrongArgument {
+                name: "filter.kind".to_owned(),
+                expected: expected.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            read(
+                r#""tool_visible": true, "argument": {"name": "filter.kind", "expected": "a string"}"#
+            ),
+            (true, argument(Some("a string")))
+        );
+        assert_eq!(
+            read(r#""argument": {"name": "filter.kind", "missing": true}"#),
+            (false, argument(None))
+        );
+        // Another policy service may use the names for something else.
+        for other in [
+            r#""tool_visible": "yes", "argument": "id""#,
+            r#""tool_visible": null, "argument": null"#,
+            r#""argument": {"name": "id"}"#,
+            r#""argument": {"name": "", "expected": "a string"}"#,
+        ] {
+            assert_eq!(read(other), (false, None), "{other}");
+        }
     }
 
     #[test]

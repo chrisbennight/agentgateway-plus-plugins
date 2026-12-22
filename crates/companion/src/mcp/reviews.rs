@@ -77,6 +77,9 @@ fn hexadecimal(bytes: &[u8]) -> String {
 /// Why review keeps a tool from callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withheld {
+    /// There is no record to approve, usually because it has been in no tool list: perhaps no such
+    /// tool exists. The next list records it if it does.
+    NotRecorded,
     AwaitingReview,
     Rejected,
 }
@@ -85,7 +88,7 @@ impl Withheld {
     /// As the audit log records it.
     pub fn reason(self) -> &'static str {
         match self {
-            Self::AwaitingReview => "awaiting review",
+            Self::NotRecorded | Self::AwaitingReview => "awaiting review",
             Self::Rejected => "rejected in review",
         }
     }
@@ -291,9 +294,11 @@ impl Standing {
             ReviewMode::Off => None,
             _ if standing.is_some_and(|standing| standing.rejected) => Some(Withheld::Rejected),
             ReviewMode::Record => None,
-            ReviewMode::Require => standing
-                .is_none_or(|standing| !standing.approved && !standing.wording_only)
-                .then_some(Withheld::AwaitingReview),
+            ReviewMode::Require => match standing {
+                None => Some(Withheld::NotRecorded),
+                Some(standing) if standing.approved || standing.wording_only => None,
+                Some(_) => Some(Withheld::AwaitingReview),
+            },
         }
     }
 }
@@ -735,7 +740,7 @@ mod tests {
         };
         let (waiting, refused) = (Some(Withheld::AwaitingReview), Some(Withheld::Rejected));
         for (standing, record, require) in [
-            (None, None, waiting),
+            (None, None, Some(Withheld::NotRecorded)),
             (standing(false, false, false), None, waiting),
             (standing(false, false, true), None, None),
             (standing(true, false, false), None, None),

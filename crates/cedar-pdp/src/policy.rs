@@ -25,7 +25,9 @@
 //!
 //! A call is asked the question above first, so a tool that is not shown cannot be called. Then
 //! the loaded policies are evaluated as they were written, with the arguments as they were sent.
-//! `PolicyStore::evaluate` says what happens to a policy that cannot be evaluated with them.
+//! `PolicyStore::evaluate` says what happens to a policy that cannot be evaluated with them. A
+//! refusal says whether it was this second question that refused, so that the caller can be told
+//! about a tool it is shown and not about any other.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -43,7 +45,7 @@ use sha2::{Digest, Sha256};
 
 use crate::authzen::{Decision, Evaluation};
 use crate::mapping::{self, ACTIONS};
-use crate::tools::{self, ToolSchema};
+use crate::tools::{self, ToolSchema, WrongArgument};
 
 /// The file extension of policy files read from a policy directory.
 pub const POLICY_EXTENSION: &str = "cedar";
@@ -385,7 +387,13 @@ impl PolicyStore {
         let listed = self.evaluate(&query.request, &query.entities, &self.could_permit, true);
         match &query.call {
             Some(call) if listed.decision => {
-                self.evaluate(call, &query.entities, &self.policies, true)
+                let mut decision = self.evaluate(call, &query.entities, &self.policies, true);
+                if !decision.decision {
+                    decision
+                        .context
+                        .insert("tool_visible".to_owned(), Value::Bool(true));
+                }
+                decision
             }
             _ => listed,
         }
@@ -415,14 +423,27 @@ impl PolicyStore {
         //   says that it was skipped.
         let mut failed = BTreeMap::new();
         let mut skipped = BTreeSet::new();
+        // What the failed forbids, and the permits that name the tool, could not use.
+        let mut wrong = Vec::new();
+        let mut unmet = Vec::new();
+        let context = request.context();
         for cedar_policy::AuthorizationError::PolicyEvaluationError(error) in diagnostics.errors() {
             let id = error.policy_id();
             let policy = policies.policy(id);
-            if policy.is_some_and(|policy| policy.effect() == Effect::Permit) {
-                continue;
-            }
             let names_the_tool = policy
                 .is_none_or(|policy| !matches!(policy.action_constraint(), ActionConstraint::Any));
+            if policy.is_some_and(|policy| policy.effect() == Effect::Permit) {
+                if tool
+                    && names_the_tool
+                    && matches!(
+                        error.inner(),
+                        EvaluationError::TypeError(_) | EvaluationError::RecordAttrDoesNotExist(_)
+                    )
+                {
+                    unmet.push(error.inner());
+                }
+                continue;
+            }
             match error.inner() {
                 EvaluationError::RecordAttrDoesNotExist(_) if tool => {}
                 EvaluationError::EntityAttrDoesNotExist(_)
@@ -434,14 +455,28 @@ impl PolicyStore {
                     skipped.insert(id.to_string());
                 }
                 // A type error names only types. The text of other errors can repeat a value.
-                EvaluationError::TypeError(error) => {
-                    failed.insert(id.to_string(), error.to_string());
+                EvaluationError::TypeError(types) => {
+                    failed.insert(id.to_string(), types.to_string());
+                    wrong.push(tools::wrong_argument(error.inner(), context));
                 }
                 _ => {
+                    wrong.push(None);
                     failed.insert(id.to_string(), "it failed to evaluate".to_owned());
                 }
             }
         }
+        let argument = match response.decision() {
+            CedarDecision::Allow => the_only_one(wrong),
+            // A forbid applies, or no permit would, whatever the argument is.
+            CedarDecision::Deny if diagnostics.reason().next().is_some() || unmet.is_empty() => {
+                None
+            }
+            CedarDecision::Deny => {
+                let unmet = unmet.into_iter();
+                wrong.extend(unmet.map(|error| tools::wrong_argument(error, context)));
+                the_only_one(wrong)
+            }
+        };
         let mut decision = if let Some((id, why)) = failed.first_key_value() {
             let message = format!("policy {id} cannot be decided: {why}");
             self.decision(
@@ -468,6 +503,11 @@ impl PolicyStore {
                 "skipped_policies".to_owned(),
                 skipped.map(Value::String).collect(),
             );
+        }
+        if let Some(argument) = argument {
+            decision
+                .context
+                .insert("argument".to_owned(), argument.to_json());
         }
         decision
     }
@@ -506,6 +546,17 @@ impl PolicyStore {
             context,
         }
     }
+}
+
+/// The argument that correcting would help with, given what each policy that failed because of one
+/// could not use: only if all of them name the same one and want the same of it. A missing argument
+/// counts only when a single policy misses it.
+fn the_only_one(wrong: Vec<Option<WrongArgument>>) -> Option<WrongArgument> {
+    let alone = wrong.len() == 1;
+    let mut wrong = wrong.into_iter();
+    let first = wrong.next()??;
+    (wrong.all(|other| other.as_ref() == Some(&first)) && (alone || first.expected.is_some()))
+        .then_some(first)
 }
 
 /// A SHA-256 digest over the schema and the policy files, sorted by name. Each part is written
@@ -1441,6 +1492,184 @@ mod tests {
             r#"{PERMIT_FILES} permit (principal, action, resource is McpServer) when {{ context.input.path like "/ok*" }};"#
         ));
         assert!(tools.callable("read", json!({"path": 7})));
+    }
+
+    /// The argument the decision about a call of `get` names, given policies that name the tool.
+    fn named(policies: &str, arguments: &Value) -> Value {
+        let policies = policies
+            .replace(
+                "PERMIT",
+                r#"permit (principal, action == Action::"files/get", resource) when"#,
+            )
+            .replace(
+                "FORBID",
+                r#"forbid (principal, action == Action::"files/get", resource) when"#,
+            );
+        let mut decision = Undeclared::new(&policies).call("get", arguments.clone());
+        assert!(!decision.decision, "{policies} {arguments}");
+        assert_eq!(decision.context["tool_visible"], true);
+        decision.context.remove("argument").unwrap_or_default()
+    }
+
+    #[test]
+    fn a_refusal_names_the_argument_that_a_policy_about_the_tool_could_not_use() {
+        let wrong = |name: &str, expected: &str| json!({"name": name, "expected": expected});
+        for (condition, arguments, argument) in [
+            (
+                r#"context.input.path like "/ok*""#,
+                json!({"path": 7}),
+                wrong("path", "a string"),
+            ),
+            (
+                "context.input.id < 100",
+                json!({"id": "7"}),
+                wrong("id", "a number"),
+            ),
+            (
+                r#"5 < context.input["max-age"]"#,
+                json!({"max-age": "7"}),
+                wrong("max-age", "a number"),
+            ),
+            (
+                "context.input.dry_run",
+                json!({"dry_run": "yes"}),
+                wrong("dry_run", "true or false"),
+            ),
+            (
+                r#"context.input.filter.tags.contains("x")"#,
+                json!({"filter": {"tags": "x"}}),
+                wrong("filter.tags", "a list"),
+            ),
+            (
+                r#"context.input.filter.kind like "a*""#,
+                json!({"filter": {"kind": 3}}),
+                wrong("filter.kind", "a string"),
+            ),
+            (
+                r#"context.input.filter.kind like "a*""#,
+                json!({"filter": {}}),
+                json!({"name": "filter.kind", "missing": true}),
+            ),
+            (
+                "context.input.id == 7",
+                json!({}),
+                json!({"name": "id", "missing": true}),
+            ),
+            // The value is wrong, not its type.
+            ("context.input.id == 7", json!({"id": "7"}), Value::Null),
+            // The object is what is wrong, at whichever level.
+            (
+                r#"context.input.filter.kind like "a*""#,
+                json!({"filter": "a"}),
+                wrong("filter", "an object"),
+            ),
+            (
+                r#"context.input.a.b.c like "a*""#,
+                json!({"a": {"b": ["c"]}}),
+                wrong("a.b", "an object"),
+            ),
+            (
+                r#"context.input.a.b.c like "a*""#,
+                json!({"a": 1}),
+                wrong("a", "an object"),
+            ),
+            (
+                "context.input.a.b has c",
+                json!({"a": {"b": 1}}),
+                wrong("a.b", "an object"),
+            ),
+            // Nothing the caller sends without a declaration is an address.
+            (
+                r#"context.input.host.isInRange(ip("10.0.0.0/8"))"#,
+                json!({"host": "10.0.0.1"}),
+                Value::Null,
+            ),
+        ] {
+            assert_eq!(
+                named(&format!("PERMIT {{ {condition} }};"), &arguments),
+                argument,
+                "{condition} {arguments}"
+            );
+        }
+        // A forbid counts for another type but never for an argument that is missing.
+        let forbid = format!(r#"{PERMIT_FILES} FORBID {{ context.input.id like "SEC-*" }};"#);
+        assert_eq!(
+            named(&forbid, &json!({"id": ["SEC-1"]})),
+            wrong("id", "a string")
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_no_argument_unless_it_is_the_only_reason() {
+        let id = json!({"id": 7});
+        for (policies, arguments) in [
+            // The policies want different things.
+            (
+                r#"PERMIT { context.input.id like "a*" }; PERMIT { context.input.id.contains(1) };"#,
+                &id,
+            ),
+            (
+                r#"PERMIT { context.input.id like "a*" }; PERMIT { context.input.name like "a*" };"#,
+                &id,
+            ),
+            (
+                "PERMIT { context.input.id == 1 }; PERMIT { context.input.id == 2 };",
+                &json!({}),
+            ),
+            // The part that failed reads two arguments.
+            (
+                "PERMIT { context.input.id.contains(context.input.name) };",
+                &json!({"id": "x", "name": "x"}),
+            ),
+            // The name would read as the field `kind` of the argument `filter`.
+            (
+                r#"PERMIT { context.input["filter.kind"] like "a*" };"#,
+                &json!({"filter.kind": 7}),
+            ),
+            // Something else refuses the call too.
+            (
+                r#"PERMIT { context.input.id like "a*" }; FORBID { context.input.name == "b" };"#,
+                &json!({"id": 7, "name": "b"}),
+            ),
+            (
+                r#"PERMIT { context.input.name == "b" }; FORBID { context.input.id like "a*" };"#,
+                &id,
+            ),
+            // The policy is about the whole server, whose author may not have known this tool.
+            (
+                r#"permit (principal, action, resource == McpServer::"files")
+                when { context.input.id like "a*" };"#,
+                &id,
+            ),
+        ] {
+            assert_eq!(named(policies, arguments), Value::Null, "{policies}");
+        }
+        // Two that want the same agree.
+        let same =
+            r#"PERMIT { context.input.id like "a*" }; PERMIT { context.input.id like "b*" };"#;
+        assert_eq!(named(same, &id)["name"], "id");
+    }
+
+    #[test]
+    fn only_a_refusal_of_a_tool_the_caller_is_shown_says_that_it_is_visible() {
+        let tools = Undeclared::new(&format!(
+            r#"{PERMIT_FILES}
+            forbid (principal, action == Action::"files/delete", resource);
+            forbid (principal, action == Action::"files/get", resource) when {{ context.input.id == 1 }};"#
+        ));
+        let says = |team: &str, tool: &str, arguments: Option<Value>| {
+            let decision = ask_tool(&tools.0, team, tool, arguments);
+            (
+                decision.decision,
+                decision.context.get("tool_visible").cloned(),
+            )
+        };
+        let id = |id: u8| Some(json!({"id": id}));
+        assert_eq!(says("eng", "get", id(1)), (false, Some(json!(true))));
+        assert_eq!(says("eng", "get", id(2)), (true, None));
+        assert_eq!(says("eng", "delete", id(1)), (false, None));
+        assert_eq!(says("eng", "delete", None), (false, None));
+        assert_eq!(says("sales", "get", id(1)), (false, None));
     }
 
     #[test]

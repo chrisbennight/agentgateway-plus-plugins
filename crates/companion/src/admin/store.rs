@@ -1137,7 +1137,7 @@ pub async fn search_decisions(
         WHEN a.reason LIKE 'budget % is used up' THEN 'budget'
         WHEN a.reason IN ('the user is blocked','the team is blocked') THEN 'blocked'
         WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
-        WHEN a.reason IN ('the tool is awaiting review','the current tool definition is not approved') THEN 'unreviewed tool'
+        WHEN a.reason LIKE 'the tool is awaiting review%' OR a.reason='the current tool definition is not approved' THEN 'unreviewed tool'
         WHEN a.reason = 'the tool is rejected in review' THEN 'rejected tool'
         WHEN a.reason = 'the policy does not allow the request' THEN 'policy'
         WHEN a.reason LIKE 'the policy does not allow the call%' THEN 'policy'
@@ -1415,7 +1415,7 @@ fn review_summary(row: &tokio_postgres::Row, modes: &Modes) -> Result<Value> {
         "change": change,
         "rejected_before": state == "pending" && standing.is_some_and(|s| s.rejected),
         "withheld": match Standing::withheld(standing, mode) {
-            Some(Withheld::AwaitingReview) => json!("awaiting_review"),
+            Some(Withheld::NotRecorded | Withheld::AwaitingReview) => json!("awaiting_review"),
             Some(Withheld::Rejected) => json!("rejected"),
             None => Value::Null,
         },

@@ -1879,7 +1879,10 @@ async fn answer_requests(
     }
 }
 
-/// Leaves the caller with what they were told: that a tool call was refused, or that tools were
+/// What a person's own history says of a tool call that the policy or review refused.
+const REFUSED_CALL: &str = "This request is not allowed.";
+
+/// Leaves the caller with less than they were told: that a tool call was refused, or that tools were
 /// listed. A decision recorded after the policies were asked can say that a tool they may not use
 /// exists, and which arguments it takes. An earlier refusal, for example because the caller is
 /// blocked, is about no tool and stays, and so does a check that failed (503). Which policies were
@@ -1890,7 +1893,7 @@ fn without_hidden_tools(request: &mut Value) {
         if last["allowed"] == true {
             last["reason"] = json!("allowed");
         } else if last["status"] == 403 {
-            last["reason"] = json!(crate::mcp::REFUSED);
+            last["reason"] = json!(REFUSED_CALL);
         }
     }
     // One of the decisions about the list, each on one tool. Which one says nothing of the list.
@@ -2388,7 +2391,7 @@ mod tests {
             let shown = request["last_decision"]["reason"].take();
             (shown != reason).then_some(shown)
         };
-        let refused = Some(json!(crate::mcp::REFUSED));
+        let refused = Some(json!(REFUSED_CALL));
         assert_eq!(shown("mcp", false, 403, json!("v1")), refused);
         assert_eq!(shown("mcp", true, 200, json!("v1")), Some(json!("allowed")));
         assert_eq!(shown("gateway", false, 403, json!("v1")), None);

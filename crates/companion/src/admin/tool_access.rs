@@ -103,7 +103,7 @@ pub async fn explain(
         (None, true, Some(Withheld::Rejected)) => {
             "The policy allows it, but an admin rejected the tool in review.".to_owned()
         }
-        (None, true, Some(Withheld::AwaitingReview)) => {
+        (None, true, Some(Withheld::NotRecorded | Withheld::AwaitingReview)) => {
             "The policy allows it, but the tool waits for approval in review.".to_owned()
         }
         (None, true, None) => {

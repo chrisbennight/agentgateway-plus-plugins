@@ -582,7 +582,7 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
     let list = client.list_tools().await;
     assert!(list.error()["message"].is_string(), "{list:?}");
     let call = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
-    assert!(call.error()["message"].is_string(), "{call:?}");
+    assert_eq!(call.refusal_code(), "temporarily_unavailable");
     assert_eq!(
         tickets.tool_calls().len(),
         calls,

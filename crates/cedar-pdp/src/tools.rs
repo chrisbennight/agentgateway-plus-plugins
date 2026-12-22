@@ -11,7 +11,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use cedar_policy::{Context, PolicySet, RestrictedExpression, Schema, ValidationError};
+use cedar_policy::{
+    Context, EvalResult, EvaluationError, Policy, PolicySet, RestrictedExpression, Schema,
+    ValidationError,
+};
+use miette::Diagnostic;
 use serde_json::{Map, Number, Value, json};
 
 use crate::mapping::{INPUT, MCP_SERVER, TOOL_SEPARATOR, USER};
@@ -239,11 +243,16 @@ pub fn is_tool_name(name: &str) -> bool {
 /// Whether the validator only says that a call may lack an argument the policy reads. Such a policy
 /// is fine: it does not apply to that call.
 pub fn may_lack_argument(error: &ValidationError) -> bool {
+    // Cedar writes a name that is no plain word, such as `dry-run`, in brackets.
     matches!(
         error,
         ValidationError::UnsafeAttributeAccess(_)
             | ValidationError::UnsafeOptionalAttributeAccess(_)
-    ) && error.to_string().contains(&format!("attribute `{INPUT}."))
+    ) && [".", "["].iter().any(|next| {
+        error
+            .to_string()
+            .contains(&format!("attribute `{INPUT}{next}"))
+    })
 }
 
 /// Whether `expression`, in Cedar's JSON format, reads one argument or else another (`||`) without
@@ -267,6 +276,114 @@ pub fn may_miss_an_alternative(expression: &Value) -> bool {
         Value::Array(items) => items.iter().any(may_miss_an_alternative),
         _ => false,
     }
+}
+
+/// An argument of a call that a policy could not use, in the policy's words. The value that was
+/// sent is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrongArgument {
+    /// Such as `filter.kind`, for the field `kind` of the argument `filter`.
+    pub name: String,
+    /// What it must be, such as `a string`; `None` if the call does not have it.
+    pub expected: Option<&'static str>,
+}
+
+impl WrongArgument {
+    /// As a decision's context has it.
+    pub fn to_json(&self) -> Value {
+        match self.expected {
+            Some(expected) => json!({"name": self.name, "expected": expected}),
+            None => json!({"name": self.name, "missing": true}),
+        }
+    }
+}
+
+/// The argument in `context` that made a policy fail with `error`, a wrong type or a missing
+/// attribute. `None` if the part of the policy that Cedar points at reads more than one argument, or
+/// if what it wants cannot be said simply: then nobody should be told to correct anything.
+pub fn wrong_argument(error: &EvaluationError, context: Option<&Context>) -> Option<WrongArgument> {
+    let expected = match error {
+        EvaluationError::RecordAttrDoesNotExist(_) => None,
+        // Cedar gives the types only as text.
+        _ => Some(
+            match error
+                .to_string()
+                .strip_prefix("type error: expected ")?
+                .split_once(", got ")?
+                .0
+            {
+                "string" => "a string",
+                "long" => "a number",
+                "bool" => "true or false",
+                "set" => "a list",
+                "record" => "an object",
+                types if types.starts_with("one of [record, ") => "an object",
+                _ => return None,
+            },
+        ),
+    };
+    let label = error.labels()?.next()?;
+    let part = error.source_code()?.read_span(label.inner(), 0, 0).ok()?;
+    let part = std::str::from_utf8(part.data()).ok()?;
+    // Read as Cedar reads it, in a policy of its own: it is a piece of a policy already loaded.
+    let policy = format!("permit (principal, action, resource) when {{ {part} }};");
+    let policy = Policy::parse(None, policy).ok()?.to_json().ok()?;
+    let mut paths = BTreeSet::new();
+    argument_paths(&policy["conditions"], &mut paths);
+    let mut path = paths.pop_first()?;
+    if !paths.is_empty() {
+        return None;
+    }
+    if expected == Some("an object") {
+        // For a field of something that is no object, Cedar points at the field.
+        path.truncate(objects_until(context, &path)?);
+    }
+    // A name with a dot of its own would read as a field of another argument.
+    let clear = !path.is_empty() && path.iter().all(|name| !name.contains('.'));
+    clear.then(|| WrongArgument {
+        name: path.join("."),
+        expected,
+    })
+}
+
+/// How many names of `path` lead to the first argument that is no object, itself included.
+fn objects_until(context: Option<&Context>, path: &[String]) -> Option<usize> {
+    let mut value = context?.get(INPUT)?;
+    for (above, name) in path.iter().enumerate() {
+        let EvalResult::Record(fields) = value else {
+            return Some(above);
+        };
+        value = fields.get(name)?.clone();
+    }
+    (!matches!(value, EvalResult::Record(_))).then_some(path.len())
+}
+
+/// Adds the names of the arguments that `expression`, in Cedar's JSON format, reads, with the
+/// records they are in. A use of the arguments as a whole counts as no name.
+fn argument_paths(expression: &Value, paths: &mut BTreeSet<Vec<String>>) {
+    if let Some(path) = argument_path(expression) {
+        paths.insert(path.into_iter().map(str::to_owned).collect());
+        return;
+    }
+    match expression {
+        Value::Object(_) if expression["Var"] == "context" => {
+            paths.insert(Vec::new());
+        }
+        Value::Object(fields) => fields.values().for_each(|part| argument_paths(part, paths)),
+        Value::Array(items) => items.iter().for_each(|part| argument_paths(part, paths)),
+        _ => {}
+    }
+}
+
+/// The names in `context.input.a.b`, if `expression` has that form.
+fn argument_path(expression: &Value) -> Option<Vec<&str>> {
+    let (left, name) = (&expression["."]["left"], expression["."]["attr"].as_str()?);
+    if name == INPUT && left["Var"] == "context" {
+        return Some(Vec::new());
+    }
+    let mut path = argument_path(left)?;
+    path.push(name);
+    Some(path)
 }
 
 fn record<'a>(

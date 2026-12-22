@@ -20,18 +20,20 @@
 //!    changed behaviour (see [`reviews`]). By default a tool the policy permits is usable whether
 //!    or not anyone has reviewed it.
 //!
-//! A tool list shows the tools Cedar could permit and review does not withhold. Every refusal
-//! of a call, whether the tool is hidden, unknown, or refused for its arguments, has the same
-//! text ([`REFUSED`]), so a caller cannot tell them apart.
+//! A tool list shows the tools Cedar could permit and review does not withhold. A refusal says why
+//! and what to do next (see [`refusal`]). When the policy refuses a call, its answer also says
+//! whether the caller is shown the tool. If not, the caller is told the same as for a tool that
+//! does not exist.
 //!
 //! Every decision is written to the audit log before it is answered: one record (point `mcp`)
 //! per request, naming the server and tool of a tool call, and one record (point `mcp_list`) per
 //! tool list, counting for each server the tools offered, shown and hidden. Tool arguments and
 //! results are never logged or recorded. If identifying the caller, the policy service, or the audit
-//! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
-//! (`failClosed`) turns into a refusal.
+//! log fails, the request is refused as `temporarily_unavailable`. If the hook itself cannot be
+//! reached or is too slow, agentgateway's default failure mode (`failClosed`) refuses instead.
 
 pub mod definitions;
+pub mod refusal;
 pub mod reviews;
 pub mod wire;
 
@@ -50,10 +52,11 @@ use crate::Error;
 use crate::check::identity::{Caller, SignInRule};
 use crate::check::input::{Token, struct_to_json};
 use crate::check::pipeline::{
-    AuditRecord, AuditStage, Identified, PolicyDecision, ToolCounts, Verdict,
+    AuditRecord, AuditStage, Identified, PolicyDecision, ToolCounts, Verdict, WrongArgument,
 };
 use crate::check::policy::{ConfiguredPolicy, Listing};
 use crate::metrics::{CheckOutcome, McpListOutcome, Metrics, Point, Stage};
+use refusal::Cause;
 use reviews::{Reviewed, Withheld};
 use wire::{ExtMcp, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass};
 
@@ -71,13 +74,6 @@ pub const PREFIXED_ENTRY: &str = "namesPrefixed";
 pub const KEY_ENTRY: &str = "apiKey";
 /// The header carrying the MCP session id.
 pub const SESSION_HEADER: &str = "mcp-session-id";
-
-/// What a caller is told when a request is refused for any reason but sign-in or blocking: the
-/// same text whether the tool is hidden, unknown, or refused for its arguments.
-pub const REFUSED: &str = "This request is not allowed.";
-
-/// What a caller without a usable token is told.
-const SIGN_IN: &str = "Sign in with an access token.";
 
 /// Comes before the policies named in a call's recorded reason because they had no say in it.
 pub const SKIPPED: &str =
@@ -203,21 +199,23 @@ pub struct McpHook<S, P, A> {
 /// What the hook decided about one request.
 enum Decided {
     Pass,
-    /// Refused: what the caller is told, and the HTTP-like status recorded.
-    Refuse {
-        told: &'static str,
-        status: i16,
-    },
+    Refuse(Cause),
 }
 
 /// A step that failed, so nothing was decided.
 struct Failure {
     stage: Stage,
     error: Error,
+    /// What the caller is told.
+    cause: Cause,
 }
 
 fn failed(stage: Stage) -> impl FnOnce(Error) -> Failure {
-    move |error| Failure { stage, error }
+    move |error| Failure {
+        stage,
+        error,
+        cause: Cause::TemporarilyUnavailable,
+    }
 }
 
 impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
@@ -262,10 +260,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             Identified::Caller(caller) => caller,
             Identified::Refused(refusal) | Identified::Blocked { refusal, .. } => {
                 record.reason = refusal.reason;
-                return Ok(Decided::Refuse {
-                    told: SIGN_IN,
-                    status: 401,
-                });
+                return Ok(Decided::Refuse(Cause::CredentialNotValid));
             }
         };
         record.name_caller(&caller);
@@ -276,10 +271,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             .map_err(failed(Stage::Identity))?
         {
             record.reason = reason;
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            return Ok(Decided::Refuse(Cause::CallerBlocked));
         }
         if request
             .headers
@@ -287,10 +279,10 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             .any(|header| header.key.eq_ignore_ascii_case(SESSION_HEADER))
         {
             "MCP sessions are not supported".clone_into(&mut record.reason);
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            return Ok(Decided::Refuse(Cause::InvalidRequest(
+                "This gateway has no MCP sessions. Leave out the Mcp-Session-Id header and send \
+                 the request again.",
+            )));
         }
 
         if WITHOUT_TOOL.contains(&request.method.as_str()) {
@@ -299,25 +291,22 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
         }
         if request.method != "tools/call" {
             "no policy can permit this kind of MCP request".clone_into(&mut record.reason);
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            return Ok(Decided::Refuse(Cause::NotSupported));
         }
         let [server] = request.service_names.as_slice() else {
             "a tool call names no single server".clone_into(&mut record.reason);
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            return Ok(Decided::Refuse(Cause::InvalidRequest(
+                "The call names no single server. List the tools again and use a name from that \
+                 list.",
+            )));
         };
         let Some((tool, arguments)) = tool_call(params) else {
             "the tool call names no tool or its arguments are not an object"
                 .clone_into(&mut record.reason);
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            return Ok(Decided::Refuse(Cause::InvalidRequest(
+                "The call must name one tool, and its arguments must be a JSON object. Correct it \
+                 and send it again.",
+            )));
         };
         let decision = self
             .policy
@@ -336,11 +325,25 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
                 .policy_message
                 .map(|message| format!(": {message}"))
                 .unwrap_or_default();
-            record.reason = format!("the policy does not allow the call{why}{skipped}");
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            // What decides the caller's answer, so that the record tells which one it was.
+            let told = match &decision.wrong_argument {
+                _ if !decision.tool_visible => "; the caller is not shown the tool".to_owned(),
+                Some(WrongArgument { name, expected }) => {
+                    let expected = expected.as_deref();
+                    let wrong = expected.map(|expected| format!("must be {expected}"));
+                    format!(
+                        "; argument {name:?} {}",
+                        wrong.as_deref().unwrap_or("is missing")
+                    )
+                }
+                None => String::new(),
+            };
+            record.reason = format!("the policy does not allow the call{why}{told}{skipped}");
+            return Ok(Decided::Refuse(match decision.wrong_argument {
+                _ if !decision.tool_visible => Cause::UnknownTool,
+                Some(argument) => Cause::InvalidArgument(argument),
+                None => Cause::NotPermitted,
+            }));
         }
         // Review comes after the policy, as in a tool list, and never permits anything.
         let withheld = self
@@ -349,11 +352,12 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             .await
             .map_err(failed(Stage::Policy))?;
         if let Some(withheld) = withheld {
-            record.reason = format!("the tool is {}", withheld.reason());
-            return Ok(Decided::Refuse {
-                told: REFUSED,
-                status: 403,
-            });
+            let unrecorded = match withheld {
+                Withheld::NotRecorded => "; no definition of it is recorded",
+                Withheld::AwaitingReview | Withheld::Rejected => "",
+            };
+            record.reason = format!("the tool is {}{unrecorded}", withheld.reason());
+            return Ok(Decided::Refuse(withheld.into()));
         }
         record.reason = format!("allowed{skipped}");
         Ok(Decided::Pass)
@@ -442,14 +446,16 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
             ));
         }
         if tools.len() > self.max_tools_per_list {
-            return Err(failed(Stage::Request)(
-                format!(
+            return Err(Failure {
+                stage: Stage::Request,
+                error: format!(
                     "the tool list holds {} tools, more than mcp.max_tools_per_list allows ({})",
                     tools.len(),
                     self.max_tools_per_list
                 )
                 .into(),
-            ));
+                cause: Cause::ListTooLarge,
+            });
         }
         let asked: Vec<(String, String)> = names
             .iter()
@@ -503,7 +509,9 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
                 }
                 Some((true, Reviewed::Withheld(withheld))) => {
                     match withheld {
-                        Withheld::AwaitingReview => counts.awaiting_review += 1,
+                        Withheld::NotRecorded | Withheld::AwaitingReview => {
+                            counts.awaiting_review += 1
+                        }
                         Withheld::Rejected => counts.rejected += 1,
                     }
                     false
@@ -545,7 +553,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
 impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
     /// Refuses the answer to a request the hook could not check before it was sent (see
     /// [`ANSWER_ONLY`]), recording the refusal.
-    async fn refuse_answer(&self, response: &McpResponse) -> Result<McpResponseResult, Status> {
+    async fn refuse_answer(&self, response: &McpResponse) -> McpResponseResult {
         let started = Instant::now();
         let mut record = AuditRecord::new(SystemTime::now(), MCP_POINT, "");
         record.action = recorded_method(&response.method);
@@ -557,33 +565,33 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
         }
         record.status = 403;
         "no policy can permit this kind of MCP request".clone_into(&mut record.reason);
-        let id = crate::check::pipeline::new_request_id();
-        let written = match id {
+        let mut request_id = None;
+        let written = match crate::check::pipeline::new_request_id() {
             Ok(id) => {
+                request_id = Some(id.clone());
                 record.request_id = Some(id);
                 self.audit.record(record).await
             }
             Err(error) => Err(error),
         };
-        let outcome = match written {
-            Ok(()) => CheckOutcome::Refused,
+        let (cause, outcome) = match written {
+            Ok(()) => (Cause::NotSupported, CheckOutcome::Refused),
             Err(error) => {
                 self.metrics.count_stage_error(Stage::Audit);
                 tracing::warn!(
                     error = %crate::db::describe_any(&error),
                     "could not write the audit record of an MCP check; refusing"
                 );
-                CheckOutcome::Failed
+                // Without a record there is nothing to look up.
+                request_id = None;
+                (Cause::TemporarilyUnavailable, CheckOutcome::Failed)
             }
         };
         self.metrics
             .count_check(Point::Mcp, outcome, started.elapsed().as_secs_f64());
-        if outcome == CheckOutcome::Failed {
-            return Err(Status::unavailable("the decision could not be recorded"));
+        McpResponseResult {
+            result: Some(cause.refusal(&response.method, request_id.as_deref())),
         }
-        Ok(McpResponseResult {
-            result: Some(wire::refusal(REFUSED)),
-        })
     }
 }
 
@@ -662,59 +670,55 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
             }
             Err(error) => Err(failed(Stage::Request)(error)),
         };
-        let (answer, outcome) = match decided {
-            Ok(Decided::Pass) => {
-                record.allowed = true;
-                record.status = 200;
-                (Ok(Outcome::Pass(Pass {})), CheckOutcome::Allowed)
-            }
-            Ok(Decided::Refuse { told, status }) => {
-                record.status = status;
-                (Ok(wire::refusal(told)), CheckOutcome::Refused)
-            }
-            Err(Failure { stage, error }) => {
+        let mut request_id = record.request_id.clone();
+        let (mut decided, mut outcome) = match decided {
+            Ok(Decided::Pass) => (Decided::Pass, CheckOutcome::Allowed),
+            Ok(refused) => (refused, CheckOutcome::Refused),
+            Err(Failure {
+                stage,
+                error,
+                cause,
+            }) => {
                 self.metrics.count_stage_error(stage);
                 tracing::warn!(
                     stage = stage.name(),
                     error = %crate::db::describe_any(&error),
                     "an MCP check step failed; refusing"
                 );
-                record.status = 503;
                 record.reason = format!("the {} stage failed", stage.name());
-                (Err(()), CheckOutcome::Failed)
+                (Decided::Refuse(cause), CheckOutcome::Failed)
             }
         };
-        let outcome = match self.audit.record(record).await {
-            Ok(()) => outcome,
-            Err(error) => {
-                self.metrics.count_stage_error(Stage::Audit);
-                tracing::warn!(
-                    error = %crate::db::describe_any(&error),
-                    "could not write the audit record of an MCP check; refusing"
-                );
-                self.metrics.count_check(
-                    Point::Mcp,
-                    CheckOutcome::Failed,
-                    started.elapsed().as_secs_f64(),
-                );
-                return Err(Status::unavailable("the decision could not be recorded"));
-            }
+        (record.allowed, record.status) = match &decided {
+            Decided::Pass => (true, 200),
+            Decided::Refuse(cause) => (false, cause.status()),
         };
+        if let Err(error) = self.audit.record(record).await {
+            self.metrics.count_stage_error(Stage::Audit);
+            tracing::warn!(
+                error = %crate::db::describe_any(&error),
+                "could not write the audit record of an MCP check; refusing"
+            );
+            decided = Decided::Refuse(Cause::TemporarilyUnavailable);
+            outcome = CheckOutcome::Failed;
+            // Without a record there is nothing to look up.
+            request_id = None;
+        }
         self.metrics
             .count_check(Point::Mcp, outcome, started.elapsed().as_secs_f64());
-        match answer {
-            Ok(result) => Ok(McpRequestResult {
-                result: Some(result),
-                header_mutation: None,
-                metadata: None,
+        Ok(McpRequestResult {
+            result: Some(match decided {
+                Decided::Pass => Outcome::Pass(Pass {}),
+                Decided::Refuse(cause) => cause.refusal(&request.method, request_id.as_deref()),
             }),
-            Err(()) => Err(Status::unavailable("the request could not be decided")),
-        }
+            header_mutation: None,
+            metadata: None,
+        })
     }
 
     async fn check_response(&self, response: McpResponse) -> Result<McpResponseResult, Status> {
         if ANSWER_ONLY.contains(&response.method.as_str()) {
-            return self.refuse_answer(&response).await;
+            return Ok(self.refuse_answer(&response).await);
         }
         if response.method != "tools/list" {
             // Only tool lists are filtered; anything else was decided when it was asked for.
@@ -736,7 +740,11 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                     )?)),
                 })
             }
-            Err(Failure { stage, error }) => {
+            Err(Failure {
+                stage,
+                error,
+                cause,
+            }) => {
                 self.metrics.count_stage_error(stage);
                 self.metrics.count_check(
                     Point::Mcp,
@@ -751,24 +759,32 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                 // The refusal is recorded too, unless the audit log is what failed.
                 let mut record = AuditRecord::new(SystemTime::now(), MCP_LIST_POINT, "");
                 record.action = Some("tools/list");
-                record.request_id = crate::check::pipeline::new_request_id().ok();
+                let mut request_id = crate::check::pipeline::new_request_id().ok();
+                record.request_id.clone_from(&request_id);
                 if let Identified::Caller(caller) =
                     self.identify(response.metadata_context.as_ref())
                 {
                     record.name_caller(&caller);
                 }
-                record.status = 503;
-                record.reason = format!("the {} stage failed", stage.name());
-                if stage != Stage::Audit
-                    && let Err(error) = self.audit.record(record).await
-                {
+                record.status = cause.status();
+                record.reason = if cause == Cause::ListTooLarge {
+                    "the tool list has more tools than mcp.max_tools_per_list allows".to_owned()
+                } else {
+                    format!("the {} stage failed", stage.name())
+                };
+                if stage == Stage::Audit {
+                    request_id = None;
+                } else if let Err(error) = self.audit.record(record).await {
+                    request_id = None;
                     self.metrics.count_stage_error(Stage::Audit);
                     tracing::warn!(
                         error = %crate::db::describe_any(&error),
                         "could not record the refused MCP tool list"
                     );
                 }
-                Err(Status::unavailable("the tool list could not be filtered"))
+                Ok(McpResponseResult {
+                    result: Some(cause.refusal(&response.method, request_id.as_deref())),
+                })
             }
         }
     }
@@ -799,10 +815,12 @@ mod tests {
         /// What the policy service adds to every answer about a call.
         policy_message: Option<String>,
         skipped_policies: Option<String>,
+        /// The argument the policy service names in every answer about a call.
+        wrong_argument: Option<WrongArgument>,
         audit_fails: bool,
         /// Tool calls the policy permits, as `server/tool`, whatever the arguments.
         permitted: HashSet<String>,
-        /// Tools the policy says could be permitted, as `server/tool`.
+        /// Tools the policy shows the caller, as `server/tool`.
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
         observed: Mutex<usize>,
@@ -855,6 +873,8 @@ mod tests {
             Ok(PolicyDecision {
                 policy_message: self.0.policy_message.clone(),
                 skipped_policies: self.0.skipped_policies.clone(),
+                tool_visible: self.0.could_permit.contains(&format!("{server}/{tool}")),
+                wrong_argument: self.0.wrong_argument.clone(),
                 verdict: if allowed {
                     Verdict::Allow
                 } else {
@@ -993,6 +1013,40 @@ mod tests {
         matches!(answer.result, Some(Outcome::Pass(_)))
     }
 
+    /// The code of a refusal and its request id, which is missing if there is no audit record.
+    fn refused(result: Option<&Outcome>) -> (String, Option<String>) {
+        let Some(Outcome::Error(error)) = result else {
+            panic!("not a refusal: {result:?}")
+        };
+        let (code, text) = error.reason.split_once(": ").expect("a code");
+        let id = text
+            .rsplit_once("Request ID: ")
+            .map(|(_, id)| id.to_owned());
+        (code.to_owned(), id)
+    }
+
+    /// The code of the refusal of `request`, whose request id must be that of the record written.
+    async fn refused_as(world: &Arc<World>, request: McpRequest) -> String {
+        let answer = hook(world).check_request(request).await.expect("answered");
+        let (code, id) = refused(answer.result.as_ref());
+        let records = world.records.lock().unwrap();
+        assert!(id.is_some());
+        assert_eq!(records.last().expect("a record").request_id, id);
+        code
+    }
+
+    /// The text of the refusal of the call `request`, without the request id at its end.
+    async fn told(world: &Arc<World>, request: McpRequest) -> String {
+        let answer = hook(world).check_request(request).await.expect("answered");
+        match answer.result {
+            Some(Outcome::Error(error)) => {
+                let (text, _) = error.reason.rsplit_once(" Request ID: ").expect("an id");
+                text.to_owned()
+            }
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_tool_call_is_decided_by_the_policy_with_its_server_tool_and_arguments() {
         let world = world(|world| {
@@ -1054,37 +1108,37 @@ mod tests {
         assert_eq!(
             records[1].reason,
             format!(
-                "the policy does not allow the call: policy a cannot be decided; {SKIPPED}b, c"
+                "the policy does not allow the call: policy a cannot be decided; the caller is \
+                 not shown the tool; {SKIPPED}b, c"
             )
         );
     }
 
     #[tokio::test]
-    async fn refused_hidden_and_unknown_tools_get_the_same_answer() {
+    async fn a_tool_the_caller_cannot_see_and_one_that_does_not_exist_get_the_same_answer() {
         let world = world(|world| {
             world.could_permit.insert("files/write".to_owned());
+            // What the policy service says of a call does not show through either.
+            world.policy_message = Some("policy a cannot be decided".to_owned());
+            world.wrong_argument = Some(WrongArgument {
+                name: "id".to_owned(),
+                expected: Some("a string".to_owned()),
+            });
         });
-        let hook = hook(&world);
-        let refused = hook
-            .check_request(call("write", json!({"path": "/etc"})))
-            .await
-            .expect("answered");
-        let hidden = hook
-            .check_request(call("delete", json!({})))
-            .await
-            .expect("answered");
-        let malformed = hook
-            .check_request(call("write", json!("not an object")))
-            .await
-            .expect("answered");
-        let nul_name = hook
-            .check_request(call("wri\u{0}te", json!({})))
-            .await
-            .expect("answered");
-        assert_eq!(nul_name.result, Some(wire::refusal(REFUSED)));
-        assert_eq!(refused.result, Some(wire::refusal(REFUSED)));
-        assert_eq!(hidden, refused);
-        assert_eq!(malformed, refused);
+        let hidden = told(&world, call("delete", json!({"id": 1}))).await;
+        assert!(hidden.starts_with("unknown_tool: "), "{hidden}");
+        assert_eq!(told(&world, call("made_up", json!({}))).await, hidden);
+        assert_eq!(
+            told(&world, call("write", json!({"id": 1}))).await,
+            "invalid_argument: Argument \"id\" must be a string. Correct it and call the tool again."
+        );
+        // A malformed call is refused for its form alone, whatever tool it names.
+        let malformed = told(&world, call("write", json!("text"))).await;
+        assert!(malformed.starts_with("invalid_request: "), "{malformed}");
+        for tool in ["delete", "made_up", "wri\u{0}te"] {
+            let answer = told(&world, call(tool, json!("text"))).await;
+            assert_eq!(answer, malformed, "{tool}");
+        }
         let records = world.records.lock().unwrap().clone();
         assert!(
             records
@@ -1092,11 +1146,35 @@ mod tests {
                 .all(|record| !record.allowed && record.status == 403)
         );
         assert_eq!(
-            records[2].tool.as_deref(),
+            records[3].tool.as_deref(),
             Some("write"),
             "a call with malformed arguments still names its tool"
         );
-        assert_eq!(records[0].reason, "the policy does not allow the call");
+        assert_eq!(
+            records[2].reason,
+            "the policy does not allow the call: policy a cannot be decided; argument \"id\" must \
+             be a string"
+        );
+        assert_eq!(
+            records[0].reason,
+            "the policy does not allow the call: policy a cannot be decided; the caller is not \
+             shown the tool"
+        );
+        assert_eq!(world.asked.lock().unwrap().len(), 3, "one question a call");
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_of_a_tool_the_caller_can_see_is_not_permitted() {
+        let world = world(|world| {
+            world.could_permit.insert("files/write".to_owned());
+            world.policy_message = Some("policy a cannot be decided".to_owned());
+        });
+        let text = told(&world, call("write", json!({"path": "/etc/secret"}))).await;
+        assert!(text.starts_with("not_permitted: "), "{text}");
+        assert!(
+            !text.contains("secret") && !text.contains("policy a"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1104,13 +1182,9 @@ mod tests {
         let world = world(|world| {
             world.permitted.insert("files/read".to_owned());
         });
-        let hook = hook(&world);
         for arguments in [json!(false), json!("text"), json!([1])] {
-            let answer = hook
-                .check_request(call("read", arguments.clone()))
-                .await
-                .expect("answered");
-            assert_eq!(answer.result, Some(wire::refusal(REFUSED)), "{arguments}");
+            let code = refused_as(&world, call("read", arguments.clone())).await;
+            assert_eq!(code, "invalid_request", "{arguments}");
         }
         assert!(
             world.asked.lock().unwrap().is_empty(),
@@ -1136,10 +1210,8 @@ mod tests {
         };
         for beside_a_token in [false, true] {
             let answer = hook.check_request(with_key(beside_a_token)).await;
-            assert_eq!(
-                answer.expect("answered").result,
-                Some(wire::refusal(SIGN_IN))
-            );
+            let answer = answer.expect("answered");
+            assert_eq!(refused(answer.result.as_ref()).0, "credential_not_valid");
         }
         hook.sign_in = SignInRule::new(&SignIn {
             model_resource: Some("https://models.example".to_owned()),
@@ -1173,23 +1245,16 @@ mod tests {
     #[tokio::test]
     async fn callers_without_a_usable_token_or_blocked_are_refused_and_recorded() {
         let world = world(|_| {});
-        let anonymous_hook = hook(&world);
         let mut anonymous = call("read", json!({}));
         anonymous.metadata_context = None;
-        let answer = anonymous_hook
-            .check_request(anonymous)
-            .await
-            .expect("answered");
-        assert_eq!(answer.result, Some(wire::refusal(SIGN_IN)));
+        let code = refused_as(&world, anonymous).await;
+        assert_eq!(code, "credential_not_valid");
         let mut untyped = call("read", json!({}));
         if let Some(metadata) = untyped.metadata_context.as_mut() {
             metadata.fields.remove(TOKEN_TYPE_ENTRY);
         }
-        let answer = anonymous_hook
-            .check_request(untyped)
-            .await
-            .expect("answered");
-        assert_eq!(answer.result, Some(wire::refusal(SIGN_IN)));
+        let code = refused_as(&world, untyped).await;
+        assert_eq!(code, "credential_not_valid");
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 2);
         assert!(
@@ -1200,11 +1265,8 @@ mod tests {
         assert!(world.asked.lock().unwrap().is_empty());
 
         let world = self::world(|world| world.blocked = true);
-        let answer = hook(&world)
-            .check_request(call("read", json!({})))
-            .await
-            .expect("answered");
-        assert_eq!(answer.result, Some(wire::refusal(REFUSED)));
+        let code = refused_as(&world, call("read", json!({}))).await;
+        assert_eq!(code, "caller_blocked");
         let record = world.records.lock().unwrap()[0].clone();
         assert_eq!(record.reason, "the user is blocked");
         assert_eq!(record.user.as_deref(), Some(ALICE));
@@ -1214,16 +1276,8 @@ mod tests {
     async fn session_ids_are_always_refused() {
         let world = world(|_| {});
         let hook = hook(&world);
-        let theirs = hook
-            .check_request(request(
-                "tools/list",
-                &["files"],
-                json!({}),
-                Some("session-1"),
-            ))
-            .await
-            .expect("answered");
-        assert_eq!(theirs.result, Some(wire::refusal(REFUSED)));
+        let with_session = request("tools/list", &["files"], json!({}), Some("session-1"));
+        assert_eq!(refused_as(&world, with_session).await, "invalid_request");
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records[0].reason, "MCP sessions are not supported");
         // A refused tool call still records what it asked for.
@@ -1262,11 +1316,8 @@ mod tests {
             "tasks/get",
             "made/up",
         ] {
-            let answer = hook
-                .check_request(request(method, &["files"], json!({}), None))
-                .await
-                .expect("answered");
-            assert_eq!(answer.result, Some(wire::refusal(REFUSED)), "{method}");
+            let code = refused_as(&world, request(method, &["files"], json!({}), None)).await;
+            assert_eq!(code, "not_supported", "{method}");
         }
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 10);
@@ -1279,13 +1330,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failure_answers_with_an_error_so_the_gateway_refuses() {
+    async fn a_check_that_fails_refuses_and_says_that_a_retry_may_work() {
         let world = world(|world| world.policy_fails = true);
-        let error = hook(&world)
-            .check_request(call("read", json!({})))
-            .await
-            .expect_err("failed");
-        assert_eq!(error.code(), tonic::Code::Unavailable);
+        let code = refused_as(&world, call("read", json!({}))).await;
+        assert_eq!(code, "temporarily_unavailable");
         let record = world.records.lock().unwrap()[0].clone();
         assert_eq!(record.status, 503);
         assert!(!record.allowed);
@@ -1294,11 +1342,12 @@ mod tests {
             world.audit_fails = true;
             world.permitted.insert("files/read".to_owned());
         });
-        let error = hook(&world)
-            .check_request(call("read", json!({})))
-            .await
-            .expect_err("failed");
-        assert_eq!(error.code(), tonic::Code::Unavailable);
+        let answer = hook(&world).check_request(call("read", json!({}))).await;
+        assert_eq!(
+            refused(answer.expect("answered").result.as_ref()),
+            ("temporarily_unavailable".to_owned(), None),
+            "without a record there is no request id to look up"
+        );
         assert!(
             world.records.lock().unwrap()[0].allowed,
             "the record that failed was an allow"
@@ -1440,17 +1489,15 @@ mod tests {
             .await
             .expect("answered");
         assert_eq!(shown(&answer)["tools"], json!([]));
-        let answer = hook
-            .check_request(call("read", json!({})))
-            .await
-            .expect("answered");
-        assert_eq!(answer.result, Some(wire::refusal(REFUSED)));
+        let code = refused_as(&world, call("read", json!({}))).await;
+        assert_eq!(code, "unknown_tool", "review is not mentioned");
         assert_eq!(world.asked.lock().unwrap().len(), 1);
         let records = world.records.lock().unwrap();
         assert_eq!(counts(&records[0]), json!([["files", 1, 0, 1, 0, 0]]));
         assert_eq!(
             records[1].reason,
-            "the policy does not allow the call: policy office-hours cannot be decided"
+            "the policy does not allow the call: policy office-hours cannot be decided; the \
+             caller is not shown the tool"
         );
         assert!(records.iter().all(|record| record.policy_version.is_some()));
     }
@@ -1487,53 +1534,62 @@ mod tests {
             "a tool the policy hides is not said to be hidden by review"
         );
 
-        let answer = hook
-            .check_request(call("read", json!({})))
-            .await
-            .expect("answered");
-        assert_eq!(answer.result, Some(wire::refusal(REFUSED)));
+        let code = refused_as(&world, call("read", json!({}))).await;
+        assert_eq!(code, "awaiting_review");
         assert_eq!(
             world.records.lock().unwrap()[1].reason,
             "the tool is awaiting review"
         );
     }
 
+    /// Expects the refusal of a list as temporarily unavailable, and returns its request id.
+    async fn unavailable(world: &Arc<World>, response: McpResponse) -> Option<String> {
+        let answer = hook(world).check_response(response).await;
+        let (code, id) = refused(answer.expect("answered").result.as_ref());
+        assert_eq!(code, "temporarily_unavailable");
+        id
+    }
+
     #[tokio::test]
     async fn a_tool_list_that_cannot_be_filtered_is_refused() {
         let world = world(|world| world.policy_fails = true);
-        let error = hook(&world)
-            .check_response(list(&["files"], &["read"]))
-            .await
-            .expect_err("failed");
-        assert_eq!(error.code(), tonic::Code::Unavailable);
-        let refused = world.records.lock().unwrap().clone();
-        assert_eq!(refused.len(), 1, "the refused list is recorded");
-        assert_eq!(refused[0].point, MCP_LIST_POINT);
-        assert_eq!(refused[0].status, 503);
-        assert_eq!(refused[0].user.as_deref(), Some(ALICE));
+        let id = unavailable(&world, list(&["files"], &["read"])).await;
+        let records = world.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "the refused list is recorded");
+        assert_eq!(records[0].point, MCP_LIST_POINT);
+        assert_eq!(records[0].status, 503);
+        assert_eq!(records[0].user.as_deref(), Some(ALICE));
+        assert!(id.is_some());
+        assert_eq!(records[0].request_id, id);
         let world = self::world(|world| world.audit_fails = true);
-        assert!(
-            hook(&world)
-                .check_response(list(&["files"], &["read"]))
-                .await
-                .is_err()
-        );
+        let id = unavailable(&world, list(&["files"], &["read"])).await;
+        assert_eq!(id, None);
         let names: Vec<String> = (0..6).map(|index| format!("unknown_{index}")).collect();
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
         names.push("files_read");
         let healthy = self::world(|_| {});
-        assert!(
-            hook(&healthy)
-                .check_response(list(&["files", "docs"], &names))
-                .await
-                .is_err(),
-            "a list longer than the limit is refused"
-        );
+        let answer = hook(&healthy)
+            .check_response(list(&["files", "docs"], &names))
+            .await;
+        let (code, id) = refused(answer.expect("answered").result.as_ref());
+        assert_eq!(code, "list_too_large");
+        {
+            let records = healthy.records.lock().unwrap();
+            assert_eq!(records[0].request_id, id);
+            assert_eq!(
+                records[0].reason,
+                "the tool list has more tools than mcp.max_tools_per_list allows"
+            );
+        }
         assert_eq!(*healthy.observed.lock().unwrap(), 1);
-        assert_eq!(healthy.records.lock().unwrap().len(), 1);
+        assert_eq!(
+            healthy.records.lock().unwrap().len(),
+            1,
+            "an oversized list is refused before anything is recorded of its tools"
+        );
         let mut anonymous = list(&["files"], &["read"]);
         anonymous.metadata_context = None;
-        assert!(hook(&healthy).check_response(anonymous).await.is_err());
+        unavailable(&healthy, anonymous).await;
         // Other results pass untouched.
         let mut other = list(&["files"], &["read"]);
         other.method = "tools/call".to_owned();
@@ -1547,16 +1603,15 @@ mod tests {
         for method in ANSWER_ONLY {
             let mut answer = list(&["files"], &[]);
             answer.method = method.to_owned();
-            let refused = hook(&world).check_response(answer).await.expect("answered");
-            assert_eq!(refused.result, Some(wire::refusal(REFUSED)), "{method}");
+            let answer = hook(&world).check_response(answer).await.expect("answered");
+            let (code, id) = refused(answer.result.as_ref());
+            assert_eq!(code, "not_supported", "{method}");
+            assert_eq!(world.records.lock().unwrap().last().unwrap().request_id, id);
         }
         let failing = self::world(|world| world.audit_fails = true);
         let mut answer = list(&["files"], &[]);
         answer.method = ANSWER_ONLY[0].to_owned();
-        assert!(
-            hook(&failing).check_response(answer).await.is_err(),
-            "an unrecorded refusal answers with an error"
-        );
+        assert_eq!(unavailable(&failing, answer).await, None);
         let records = world.records.lock().unwrap().clone();
         assert_eq!(records.len(), 3);
         assert!(records.iter().all(|record| !record.allowed

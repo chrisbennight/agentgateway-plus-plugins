@@ -313,7 +313,7 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_tool_list_refused_for_a_busy_audit_log_is_logged_and_counted() {
     use companion::audit::{AuditLog, writer_pool};
-    use companion::mcp::wire::{ExtMcp, McpResponse};
+    use companion::mcp::wire::{ExtMcp, McpResponse, Outcome};
     use companion::mcp::{CLAIMS_ENTRY, McpHook, Records, TOKEN_TYPE_ENTRY};
     use envoy_types::pb::google::protobuf::value::Kind;
     use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
@@ -387,7 +387,12 @@ async fn a_tool_list_refused_for_a_busy_audit_log_is_logged_and_counted() {
     let took = started.elapsed();
     drop(guard);
     drop(busy);
-    assert!(refused.is_err(), "{refused:?}");
+    let refused = refused.expect("answered").result;
+    let Some(Outcome::Error(refused)) = refused else {
+        panic!("not refused: {refused:?}");
+    };
+    let reason = refused.reason;
+    assert!(reason.starts_with("temporarily_unavailable: "), "{reason}");
     assert!(
         took >= Duration::from_secs(1) && took < Duration::from_secs(5),
         "{took:?}"

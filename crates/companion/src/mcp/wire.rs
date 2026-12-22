@@ -120,6 +120,8 @@ pub struct AuthorizationError {
     pub mcp_error: Option<Vec<u8>>,
 }
 
+/// `AuthorizationError.Code.UNKNOWN`: the JSON-RPC error -32603, for a tool call too.
+pub const ERROR_UNKNOWN: i32 = 0;
 /// `AuthorizationError.Code.PERMISSION_DENIED`. agentgateway answers a refused tool call with a
 /// tool result marked `isError` whose text is the reason, and other refused requests with the
 /// JSON-RPC error -32001.
@@ -163,15 +165,6 @@ impl McpResponse {
 fn metadata_json(metadata: Option<&Struct>) -> Value {
     metadata.map_or(Value::Null, |metadata| {
         Value::Object(crate::check::input::struct_to_json(metadata))
-    })
-}
-
-/// A refusal answer with `reason` as its text.
-pub fn refusal(reason: &str) -> Outcome {
-    Outcome::Error(AuthorizationError {
-        code: ERROR_PERMISSION_DENIED,
-        reason: reason.to_owned(),
-        mcp_error: None,
     })
 }
 
