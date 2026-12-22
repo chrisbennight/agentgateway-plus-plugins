@@ -2275,6 +2275,10 @@
                       "require",
                       "inherit"
                     ]
+                  },
+                  "seen_mode": {
+                    "$ref": "#/components/schemas/ToolReviewMode",
+                    "description": "The mode in force when you decided. If given, the change is refused when another one applies by now."
                   }
                 }
               }
@@ -2327,6 +2331,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"

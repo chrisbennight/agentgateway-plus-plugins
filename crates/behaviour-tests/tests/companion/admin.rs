@@ -1452,6 +1452,18 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         [waiting.clone(), waiting.clone()],
         "a list that repeats a name is judged by the definition nobody approved"
     );
+    // A change made on an old view of the mode is refused, and says what applies now.
+    let stale = json!({"mode": "off", "seen_mode": "record"});
+    let conflict = admin
+        .api(
+            &token,
+            "PATCH",
+            "/tool-review-modes",
+            Some(stale),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert_eq!(conflict["error"]["current"]["mode"], "require");
     assert_eq!(set_mode(None, "inherit")["source"], "default");
     assert_eq!(list("docs", &[&changed]).await, [Reviewed::AsListed]);
 
@@ -1573,7 +1585,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
 }
 
 /// While a definition cannot be recorded, nobody loses a tool they were not refused: the list is
-/// answered, and only a server that requires approval holds the changed tool back.
+/// answered, and only a server that requires approval holds the changed tool back. The other
+/// definitions of the list are recorded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
     use companion::config::{ReviewMode, ToolReviewSettings};
@@ -1599,13 +1612,112 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
             },
             metrics: Default::default(),
         };
-        let mut value = json!({"name": "search", "description": "unstorable"});
+        let server = mode.name();
+        let mut values: Vec<Value> = (0..20)
+            .map(|n| json!({"description": if n == 13 { "unstorable" } else { "Reads" }}))
+            .collect();
+        let names: Vec<String> = (0..20).map(|n| format!("tool{n}")).collect();
+        let definitions: Vec<_> = values
+            .iter_mut()
+            .zip(&names)
+            .map(|(value, name)| Definition::new(server, name, value))
+            .collect();
+        let reviewed = records
+            .review(&definitions)
+            .await
+            .expect("the list is answered");
+        assert_eq!(reviewed, vec![expected; 20], "{mode:?}");
+        let client = database.pool.get().await.expect("connection");
+        let recorded: i64 = client
+            .query_one(
+                "SELECT count(*) FROM mcp_tool_reviews WHERE server = $1",
+                &[&server],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(recorded, 19, "{mode:?}");
+    }
+}
+
+/// One tool may have another name on another route, with or without its server's name in front.
+/// Lists from both take the same review, and once it is recorded they write nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_that_name_a_tool_differently_write_nothing() {
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews};
+
+    let database = Database::migrated().await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: Default::default(),
+        metrics: Default::default(),
+    };
+    let client = database.pool.get().await.expect("connection");
+    let mut versions = Vec::new();
+    for name in ["search", "docs_search", "search", "docs_search"] {
+        let mut value = json!({"name": name, "description": "Search"});
         let reviewed = records
             .review(&[Definition::new("docs", "search", &mut value)])
             .await
-            .expect("the list is answered");
-        assert_eq!(reviewed, [expected], "{mode:?}");
+            .expect("answered");
+        assert_eq!(reviewed, [Reviewed::AsListed]);
+        // The place of the row and the transaction that last wrote or locked it.
+        let row = client
+            .query_one(
+                "SELECT ctid::text || ' ' || xmin::text || ' ' || xmax::text
+                 FROM mcp_tool_reviews",
+                &[],
+            )
+            .await
+            .expect("one review");
+        versions.push(row.get::<_, String>(0));
     }
+    versions.dedup();
+    assert_eq!(versions.len(), 1, "{versions:?}");
+}
+
+/// A list may give several tools one name. A change of behaviour in any of them is what review
+/// shows and, where approval is required, waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
+    use companion::config::{ReviewMode, ToolReviewSettings};
+    use companion::mcp::Records;
+    use companion::mcp::reviews::{Definition, Reviewed, Reviews, Withheld};
+
+    let database = Database::migrated().await;
+    let records = Records {
+        pool: database.pool.clone(),
+        reviews: ToolReviewSettings {
+            mode: Some(ReviewMode::Require),
+            ..Default::default()
+        },
+        metrics: Default::default(),
+    };
+    let listed =
+        |text: &str, kind: &str| json!({"description": text, "inputSchema": {"type": kind}});
+    let review = async |values: &mut [Value]| {
+        let definitions: Vec<_> = values
+            .iter_mut()
+            .map(|value| Definition::new("docs", "search", value))
+            .collect();
+        records.review(&definitions).await.expect("answered")
+    };
+    review(&mut [listed("Search", "object")]).await;
+    database
+        .execute("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition")
+        .await;
+    let waits = Reviewed::Withheld(Withheld::AwaitingReview);
+    let answer = review(&mut [
+        listed("Search", "string"),
+        listed("Edited", "object"),
+        listed("Search", "object"),
+    ])
+    .await;
+    assert_eq!(answer, vec![waits; 3]);
+    let answer = review(&mut [listed("Edited", "object"), listed("Search", "object")]).await;
+    let approved = Reviewed::AsApproved(listed("Search", "object"));
+    assert_eq!(answer, vec![approved; 2]);
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin
@@ -1617,14 +1729,16 @@ async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
 
     let admin = Admin::start().await;
     let token = admin.token("ada", &["gateway-admin"]);
+    let metrics = std::sync::Arc::new(companion::metrics::Metrics::default());
     let names: Vec<String> = (0..200).map(|n| format!("tool{n}")).collect();
     let lists = (0..8).map(|list| {
         let (pool, names) = (admin.database.pool.clone(), names.clone());
+        let metrics = metrics.clone();
         tokio::spawn(async move {
             let records = Records {
                 pool,
                 reviews: Default::default(),
-                metrics: Default::default(),
+                metrics,
             };
             for round in 0..5 {
                 let mut values: Vec<Value> = names
@@ -1643,8 +1757,10 @@ async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
         })
     });
     let lists: Vec<_> = lists.collect();
+    // Approves until the lists are over and everything they recorded is approved.
     let mut approved = 0;
-    while !lists.iter().all(tokio::task::JoinHandle::is_finished) {
+    loop {
+        let over = lists.iter().all(tokio::task::JoinHandle::is_finished);
         let path = "/tool-reviews?server=docs&limit=1";
         let shown = admin.api(&token, "GET", path, None, StatusCode::OK).await;
         let body = json!({"server": "docs", "pending_set": shown["pending_set"]});
@@ -1661,7 +1777,12 @@ async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
             "{answer}"
         );
         approved += answer["approved"].as_u64().unwrap_or(0);
+        if over {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            break;
+        }
     }
+    assert!(approved > 0);
     for list in lists {
         list.await.expect("a list was answered");
     }
@@ -1679,6 +1800,16 @@ async fn tool_lists_at_the_same_time_do_not_stop_each_other() {
         .expect("statistics")
         .get(0);
     assert_eq!(deadlocks, 0, "after {approved} approvals");
+    // Every tool was recorded, and only one of the lists that arrived first added it.
+    let path = "/tool-reviews?state=approved&server=docs&limit=500";
+    let page = admin.api(&token, "GET", path, None, StatusCode::OK).await;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(names.len()));
+    let exported = metrics.encode().expect("encodes");
+    let added = exported
+        .lines()
+        .find(|line| line.contains("server=\"docs\"") && line.contains("change=\"new\""))
+        .and_then(|line| line.rsplit(' ').next());
+    assert_eq!(added, Some("200"), "{exported}");
 }
 
 /// Export and import hold to one limit, so every export can be imported again: with more

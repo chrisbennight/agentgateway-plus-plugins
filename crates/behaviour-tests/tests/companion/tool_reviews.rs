@@ -48,7 +48,8 @@ async fn set_mode(slice: &Slice, server: Option<&str>, mode: ReviewMode) {
         &settings,
         actor,
         server,
-        Some(mode)
+        Some(mode),
+        None
     ));
 }
 

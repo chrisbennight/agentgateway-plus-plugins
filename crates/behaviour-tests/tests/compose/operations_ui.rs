@@ -119,7 +119,23 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
     page.click("//dialog//option[@value='require']").await;
     page.save("Review mode changed.").await;
     page.contains("require (chosen by an admin)").await;
+    // A server has a mode of its own before it has listed any tool.
+    page.click("//main//button[text()='Set a server’s mode']")
+        .await;
+    page.type_into("//dialog//input[@name='server']", "payments")
+        .await;
+    page.click("//dialog//option[@value='off']").await;
+    page.save("Review mode changed.").await;
+    page.contains("off (chosen by an admin)").await;
     page.capture("review-modes").await;
+    // Somebody else changes the mode while the dialog is open.
+    page.click("//tr[th[text()='payments']]//button[text()='Change mode']")
+        .await;
+    stack.sql("UPDATE mcp_review_modes SET mode='require' WHERE server='payments'");
+    page.click("//dialog//option[@value='record']").await;
+    page.click("//dialog//button[@type='submit']").await;
+    page.dialog("has changed since you saw it").await;
+    page.click("//dialog//button[text()='Cancel']").await;
     page.screen(
         "change-history",
         &format!("changes?actor_kind=person&admin={}", encoded(erin)),

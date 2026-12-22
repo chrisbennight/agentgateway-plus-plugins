@@ -120,6 +120,25 @@ async fn adding_review_modes_hides_no_tool_and_keeps_every_rejection() {
             "{tool}"
         );
     }
+    // An instance of the release before may go on running for a while. It sets a changed
+    // definition to pending without knowing of the rejection, which holds all the same, until
+    // an approval, by that instance too, ends it.
+    for (change, by_default) in [
+        ("state = 'pending', fingerprint = 'c2'", rejected),
+        ("state = 'pending', fingerprint = 'c3'", rejected),
+        ("state = 'approved', last_approved = definition", None),
+        ("state = 'pending', fingerprint = 'c4'", None),
+        ("state = 'rejected'", rejected),
+        ("state = 'pending', fingerprint = 'c5'", rejected),
+    ] {
+        let update = format!("UPDATE mcp_tool_reviews SET {change} WHERE tool = 'rejected'");
+        database.execute(&update).await;
+        assert_eq!(
+            default.withheld("docs", "rejected").await.unwrap(),
+            by_default,
+            "{change}"
+        );
+    }
     // Edited text no longer blocks, once the definition is listed again.
     let listed = require
         .review(&[Definition::new("docs", "edited", &mut edited)])

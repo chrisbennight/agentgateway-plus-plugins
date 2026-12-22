@@ -51,10 +51,12 @@ fn comparable(definition: &Value, wording: Wording) -> Value {
         "name" | "icons" => None,
         "inputSchema" | "outputSchema" => Some(schema(value, wording)),
         "annotations" => match value {
+            // Annotations that say nothing that counts are as good as none.
             Value::Object(hints) => Some(collect(hints, |key, value| match key {
                 "title" => wording.keep(value),
                 _ => Some(value.clone()),
-            })),
+            }))
+            .filter(|hints| hints != &Value::Object(Map::new())),
             other => Some(other.clone()),
         },
         "execution" => Some(value.clone()),
@@ -78,15 +80,21 @@ fn schema(value: &Value, wording: Wording) -> Value {
         Value::Object(fields) => collect(fields, |key, value| match (key, value) {
             ("title" | "description" | "$comment", Value::String(_)) => wording.keep(value),
             ("examples" | "example", _) => wording.keep(value),
-            ("required" | "type", Value::Array(names)) => {
-                let mut names = names.clone();
-                names.sort_by_cached_key(Value::to_string);
-                Some(Value::Array(names))
-            }
+            ("required" | "type", Value::Array(names)) => Some(unordered(names)),
             (
                 "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas",
                 Value::Object(named),
             ) => Some(collect(named, |_, value| Some(schema(value, wording)))),
+            // What each property needs beside it: the names of others, or in `dependencies` a
+            // schema instead.
+            ("dependentRequired" | "dependencies", Value::Object(named)) => {
+                Some(collect(named, |_, value| {
+                    Some(match value {
+                        Value::Array(names) => unordered(names),
+                        other => schema(other, wording),
+                    })
+                }))
+            }
             ("enum" | "const" | "default", _) => Some(value.clone()),
             _ => Some(schema(value, wording)),
         }),
@@ -95,6 +103,12 @@ fn schema(value: &Value, wording: Wording) -> Value {
         }
         other => other.clone(),
     }
+}
+
+fn unordered(names: &[Value]) -> Value {
+    let mut names = names.to_vec();
+    names.sort_by_cached_key(Value::to_string);
+    Value::Array(names)
 }
 
 #[cfg(test)]
@@ -122,7 +136,8 @@ mod tests {
                     ]}}
                 },
                 "$defs": {"range": {"type": "string", "$comment": "Such as 1-3"}},
-                "required": ["query", "filter"]
+                "required": ["query", "filter"],
+                "dependentRequired": {"title": ["query", "filter"]}
             },
             "outputSchema": {"type": "object", "properties": {
                 "hits": {"type": "integer", "description": "How many"}
@@ -155,6 +170,10 @@ mod tests {
                 json!("What to\n find"),
             ),
             with("/inputSchema/required", json!(["filter", "query"])),
+            with(
+                "/inputSchema/dependentRequired/title",
+                json!(["filter", "query"]),
+            ),
             with(
                 "/inputSchema/properties/query/type",
                 json!(["null", "string"]),
@@ -214,6 +233,24 @@ mod tests {
     }
 
     #[test]
+    fn a_title_in_annotations_that_say_nothing_else_is_wording() {
+        let mut plain = tool();
+        plain.as_object_mut().unwrap().remove("annotations");
+        let mut titled = plain.clone();
+        titled["annotations"] = json!({"title": "Search"});
+        assert!(!same_for_review(&plain, &titled));
+        assert!(same_behaviour(&plain, &titled));
+        titled["annotations"]["readOnlyHint"] = json!(true);
+        assert!(!same_behaviour(&plain, &titled));
+        plain["annotations"] = json!({});
+        assert!(same_for_review(&plain, &{
+            let mut without = plain.clone();
+            without.as_object_mut().unwrap().remove("annotations");
+            without
+        }));
+    }
+
+    #[test]
     fn a_change_to_what_is_accepted_returned_or_promised_is_a_change_of_behaviour() {
         let mut renamed = tool();
         let properties = renamed["inputSchema"]["properties"]
@@ -232,6 +269,11 @@ mod tests {
             with("/inputSchema/properties/query/pattern", json!("a  b")),
             with("/inputSchema/properties/query/type", json!("string")),
             with("/inputSchema/required", json!(["query"])),
+            with("/inputSchema/dependentRequired/title", json!(["query"])),
+            with(
+                "/inputSchema/dependentRequired",
+                json!({"title": ["query", "filter"], "description": ["query"]}),
+            ),
             with(
                 "/inputSchema/properties/filter/properties/kind/enum",
                 json!(["guide"]),

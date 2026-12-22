@@ -589,7 +589,7 @@ mode = "record"               # optional: off, record or require
 payments = "require"
 ```
 
-A mode chosen in the dashboard, the admin API or the MCP interface comes before the one in this file, and a server's own mode comes before the deployment's. It applies to the next request at every instance, without a restart, and keeps every decision already made. Choose `inherit` to return to the file's mode.
+A mode chosen in the dashboard, the admin API or the MCP interface comes before the one in this file, and a server's own mode comes before the deployment's. You can set a server's mode before it has listed any tools. It applies to the next request at every instance, without a restart, and keeps every decision already made. Choose `inherit` to return to the file's mode.
 
 **What `record` means for safety.** With `record`, an agent can see a changed description or use a new tool before a person has looked at it. A server that turns malicious could use that to mislead a model. Security guidance such as OWASP's advises pinning, which means using only definitions someone approved. `record` is looser than that, because pinning by default stops everyone's work each time a server ships a routine release. Use `require` for servers where you want pinning, and [alert on recorded changes](#metrics) for the rest.
 
@@ -611,9 +611,9 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 
 `/changes?target_kind=mcp_tool` and `/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. Approving together records one change for each tool.
 
-**When recording fails.** A definition that cannot be recorded does not cost the caller the list. With `record`, the tool is shown as listed. With `require`, only the new or changed tools wait. The next list tries again, and the log says how many definitions were not recorded. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
+**When recording fails.** A definition that cannot be recorded does not cost the caller the list. With `record`, the tool is shown as listed. With `require`, the list leaves out that one tool. The other tools are recorded and listed as usual. The next list tries again, and the log names the tool. Calls are checked against what is recorded, so a tool approved earlier can still be called until its change is recorded. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
 
-**Limits.** Definitions are recorded when a caller lists tools, not on a schedule, so with `require` a tool must be listed once before it can be approved. If a server gives several tools the same name, they share one review. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
+**Limits.** Definitions are recorded when a caller lists tools, not on a schedule, so with `require` a tool must be listed once before it can be approved. If a server gives several tools the same name, they share one review, which shows the definition that differs most from the approved one. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
 
 **Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
 
@@ -1198,7 +1198,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Send `{"state": "rejected"}` or `{"state": "approved"}` to reverse the decision you saw. Returns 409 if the review changed or its state is another. |
 | `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
 | `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, and how many tools are pending, approved and rejected. |
-| `PATCH /tool-review-modes` | `review_tool_definitions` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. |
+| `PATCH /tool-review-modes` | `review_tool_definitions` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. Add `seen_mode`, the mode in force that you saw, to be refused with 409 if it has changed since. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |

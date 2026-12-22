@@ -14,6 +14,10 @@ CREATE TABLE mcp_review_modes (
 ALTER TABLE mcp_tool_reviews ADD COLUMN compared text;
 ALTER TABLE mcp_tool_reviews ADD COLUMN wording_only boolean NOT NULL DEFAULT false;
 
+-- A fingerprint of the current definition without its name, which counts under the same condition.
+-- Routes may list one tool under different names, and that is no change to it.
+ALTER TABLE mcp_tool_reviews ADD COLUMN content text;
+
 -- A rejected tool stays unusable when its server changes the definition: the new one is pending
 -- with this set, until an admin approves it.
 ALTER TABLE mcp_tool_reviews ADD COLUMN rejected_before boolean NOT NULL DEFAULT false;
@@ -29,6 +33,21 @@ FROM (
 ) AS decision
 WHERE review.state = 'pending' AND decision.action = 'mcp_tool.reject'
   AND review.server = decision.server AND review.tool = decision.tool;
+
+-- The database carries a rejection through later definitions itself, so it also holds while an
+-- instance of the earlier release, which does not know the column, runs beside this one. An
+-- approval by either ends it.
+CREATE FUNCTION mcp_tool_reviews_keep_rejection() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.rejected_before := NEW.state = 'pending'
+        AND (OLD.state = 'rejected' OR (OLD.state = 'pending' AND OLD.rejected_before));
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER mcp_tool_reviews_keep_rejection
+    BEFORE UPDATE OF state ON mcp_tool_reviews
+    FOR EACH ROW EXECUTE FUNCTION mcp_tool_reviews_keep_rejection();
 
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_target_kind_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_target_kind_check

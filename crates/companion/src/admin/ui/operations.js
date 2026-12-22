@@ -142,14 +142,21 @@
   });
   const reviewColumns = ['Server','Tool','Change','For callers','First seen','Definition'];
 
-  function changeMode(server,current,waiting) {
-    dialog('Change review mode',`<p>${server==null?'All servers without a mode of their own':text(server)}</p>`+
+  // `server` is null for all servers without a mode of their own, and undefined to ask for one.
+  function changeMode(modes,server,current,waiting) {
+    dialog('Change review mode',(server===undefined ?
+        field('server','Server name in agentgateway')+'<p>A mode can be set before the server has listed any tools.</p>' :
+        `<p>${server===null?'All servers without a mode of their own':text(server)}</p>`)+
       field('mode','Mode',current.mode,['off','record','require','inherit'])+
       `<ul>${Object.entries(modeNotes).map(([mode,note])=>`<li>${mode}: ${esc(note)}</li>`).join('')}
-        <li>inherit: use ${server==null?'the settings file or the default':'the mode of all servers'}.</li></ul>`+
+        <li>inherit: remove the choice made here. Then ${server===null?'the settings file or the default applies':
+          'the settings file’s mode for the server applies or, without one, the mode of all servers'}.</li></ul>`+
       (waiting ? `<p>${count(waiting)} tools are new or changed their behaviour. In the mode “require” they stop until someone approves them, so approve them first.</p>` : ''),
       'Change mode',async form=>{
-        await api('/tool-review-modes',{method:'PATCH',body:{...(server==null?{}:{server}),mode:form.get('mode')}});
+        const name = server===undefined ? form.get('server').trim() : server;
+        if (name==='') throw new Error('Name one server.');
+        const seen = server===undefined ? modes.servers.find(s=>s.server===name)||modes : current;
+        await api('/tool-review-modes',{method:'PATCH',body:{server:name,mode:form.get('mode'),seen_mode:seen.mode}});
         return 'Review mode changed.';
       });
   }
@@ -187,7 +194,7 @@
           api('/tool-reviews?'+query),api('/tool-review-modes'),state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected):null]);
         const actions = admin(me) ? ['Actions'] : [];
         const titles = {pending:'Pending definitions',approved:'Approved definitions',rejected:'Rejected tools'};
-        const html = pageHeader('Tool reviews',esc(modeNotes[modes.mode])) +
+        const html = pageHeader('Tool reviews',esc(modeNotes[modes.mode]),admin(me)?button('Set a server’s mode','mode','new'):'') +
           table('Review modes',['Server','Mode','Pending','Waiting for approval','Rejected',...actions],[
             ['All servers without their own mode',text(modes.mode)+' ('+sources[modes.source]+')','—','—','—',
               ...(admin(me)?[button('Change mode','mode','-1')]:[])],
@@ -204,9 +211,13 @@
         return {html,bind(root) {
           bindSearch(root,'reviews');
           for (const control of root.querySelectorAll('[data-mode]')) {
+            if (control.dataset.mode==='new') {
+              control.onclick = () => changeMode(modes,undefined,modes,0);
+              continue;
+            }
             const s = modes.servers[control.dataset.mode];
             const waiting = s ? s.needs_approval : modes.servers.filter(s=>s.source==='deployment').reduce((n,s)=>n+s.needs_approval,0);
-            control.onclick = () => changeMode(s?.server,s||modes,waiting);
+            control.onclick = () => changeMode(modes,s?s.server:null,s||modes,waiting);
           }
           for (const control of root.querySelectorAll('[data-bulk]'))
             control.onclick = () => approvePending(modes.servers[control.dataset.bulk].server).catch(error=>notify(error.message));
