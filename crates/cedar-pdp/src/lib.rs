@@ -4,6 +4,7 @@
 //! call and before each server attempt. See the crate README for the entity model and the
 //! AuthZEN mapping.
 
+pub mod arguments;
 pub mod authzen;
 pub mod http;
 pub mod mapping;

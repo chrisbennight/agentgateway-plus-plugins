@@ -10,7 +10,7 @@ use behaviour_tests::gateway::Gateway;
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use companion::admin::store::{Actor, decide_tool, pending_tools};
-use companion::mcp::REFUSED;
+use companion::mcp::{REFUSED, UNEXAMINED};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -168,6 +168,17 @@ impl Slice {
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token")
+    }
+
+    /// Approves every tool definition waiting for review and returns how many there were. A tool
+    /// stays hidden until its definition has been seen in a list and approved.
+    async fn approve_new_definitions(&self) -> usize {
+        let pool = &self.database.pool;
+        let reviews = pending_tools(pool, i64::MAX, 100).await.expect("pending");
+        for item in &reviews {
+            decide(pool, item["id"].as_i64().expect("review id"), true).await;
+        }
+        reviews.len()
     }
 
     /// The MCP audit records, oldest first: point, user, server, tool, allowed, reason.
@@ -409,15 +420,11 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
     assert_eq!(pending.content_text(), REFUSED);
     assert!(slice.docs.tool_calls().is_empty());
     let pool = &slice.database.pool;
-    let reviews = pending_tools(pool, i64::MAX, 10).await.expect("pending");
-    assert_eq!(reviews.len(), 4);
-    for item in reviews {
-        decide(pool, item["id"].as_i64().unwrap(), true).await;
-    }
+    assert_eq!(slice.approve_new_definitions().await, 4);
 
     // Each caller sees only the tools a policy could permit: the docs server for everyone, the
-    // tickets server for support, and never the undeclared `delete`. The close tool is shown to
-    // support although some tickets may not be closed.
+    // tickets server for support, and never `delete`, which is forbidden to all. The close tool
+    // is shown to support although some tickets may not be closed.
     let dave_list = dave.list_tools().await;
     assert_eq!(
         dave_list.tool_names(),
@@ -442,14 +449,14 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .await;
     assert_eq!(search.tool_text(), slice.docs.result_text("search"));
 
-    // A refused call, a call to a hidden tool, and a call with arguments the schema does not
-    // allow all get the same answer, and none reaches the server.
+    // A refused call, a call to a hidden tool, and a call whose declared argument has the wrong
+    // type all get the same answer, and none reaches the server.
     let before = slice.tickets.tool_calls().len();
     let refused = [
         dave.call_tool("tickets_close", json!({"id": "SEC-1"}))
             .await,
         dave.call_tool("tickets_delete", json!({"id": "T-1"})).await,
-        dave.call_tool("tickets_read", json!({"id": 7})).await,
+        dave.call_tool("tickets_close", json!({"id": 7})).await,
         alice.call_tool("tickets_read", json!({"id": "T-1"})).await,
     ];
     for answer in &refused {
@@ -616,9 +623,25 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             (Some("docs"), Some("search"), true),
             (Some("tickets"), Some("close"), false),
             (Some("tickets"), Some("delete"), false),
-            (Some("tickets"), Some("read"), false),
+            (Some("tickets"), Some("close"), false),
             (Some("tickets"), Some("read"), false),
             (Some("docs"), Some("search"), true),
+        ]
+    );
+    // The audit says which argument was wrong, and that others were not examined, without a value.
+    let reasons: Vec<&str> = records
+        .iter()
+        .filter(|row| {
+            row.action.as_deref() == Some("tools/call") && row.tool.as_deref() == Some("close")
+        })
+        .map(|row| row.reason.as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            format!("allowed{UNEXAMINED}").as_str(),
+            "the policy does not allow the call",
+            "the policy does not allow the call: argument \"id\" must be a string",
         ]
     );
     // Calls to the stored-key server are recorded under the caller who made them, though the
@@ -836,6 +859,142 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         lists_before,
         "a tool list reached a server without its check"
     );
+}
+
+/// A policy that permits a server is enough to use its tools. The example schema declares none of
+/// the docs server's tools, and of the tickets server only one argument of `close`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
+    let slice = Slice::start(Transport::Stateless).await;
+    let support = slice.token("dave", "support");
+    let platform = slice.token("alice", "ml-platform");
+    let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
+    let mut alice = McpClient::stateless(&slice.gateway, Some(&platform));
+
+    // The docs server is replaced by one that takes the arguments real servers do.
+    let open_object = json!({"type": "object", "additionalProperties": true});
+    slice.docs.set_tools(vec![
+        json!({"name": "run_operation", "description": "Runs any operation", "inputSchema": {
+            "type": "object",
+            "properties": {"operation": {"type": "string"}, "arguments": open_object},
+            "required": ["operation"],
+        }}),
+        json!({"name": "query", "description": "Queries", "inputSchema": open_object}),
+    ]);
+    dave.list_tools().await.result();
+    slice.approve_new_definitions().await;
+
+    // Whoever the policy permits the server to is shown its tools, and nobody else.
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        [
+            "docs_query",
+            "docs_run_operation",
+            "tickets_close",
+            "tickets_read"
+        ]
+    );
+    assert_eq!(
+        alice.list_tools().await.tool_names(),
+        ["docs_query", "docs_run_operation"]
+    );
+
+    // Every call arrives as it was made.
+    let calls = [
+        (
+            "run_operation",
+            json!({"operation": "get_repository", "arguments": {"owner": "o", "repo": "r"}}),
+        ),
+        (
+            "query",
+            json!({"filter": {"any": [{"price": 12.75}, {"tags": ["a", null, 3, true]}]}}),
+        ),
+        ("query", json!({"cursor": null, "limit": 10, "weight": 0.1})),
+        ("query", json!({"text": "x".repeat(700 * 1024)})),
+        ("query", json!({})),
+    ];
+    for (tool, arguments) in &calls {
+        let answer = alice
+            .call_tool(&format!("docs_{tool}"), arguments.clone())
+            .await;
+        assert_eq!(answer.tool_text(), slice.docs.result_text(tool));
+        let (reached, received) = slice.docs.tool_calls().pop().expect("a call");
+        assert_eq!(reached, *tool);
+        assert!(received == *arguments, "{tool} got other arguments");
+    }
+    // Clients may also leave empty arguments out, or send null.
+    for params in [
+        json!({"name": "docs_query"}),
+        json!({"name": "docs_query", "arguments": null}),
+    ] {
+        let answer = alice.request("tools/call", params.clone()).await;
+        assert_eq!(
+            answer.tool_text(),
+            slice.docs.result_text("query"),
+            "{params}"
+        );
+    }
+
+    // A tool with one declared argument takes others too, and the rule on that one still holds.
+    let nested = json!({"id": "T-1", "options": {"notify": [null, 1.5]}, "reason": null});
+    let closed = dave.call_tool("tickets_close", nested).await;
+    assert_eq!(closed.tool_text(), slice.tickets.result_text("close"));
+    let before = (
+        slice.docs.tool_calls().len(),
+        slice.tickets.tool_calls().len(),
+    );
+    for answer in [
+        dave.call_tool("tickets_close", json!({"id": "SEC-1", "options": {}}))
+            .await,
+        dave.call_tool("tickets_close", json!({"id": ["SEC-1"]}))
+            .await,
+        dave.call_tool("tickets_delete", json!({"id": "T-1"})).await,
+        alice.call_tool("tickets_read", json!({"id": "T-1"})).await,
+        alice.call_tool("tickets_close", json!({"id": "T-1"})).await,
+    ] {
+        assert_eq!(answer.content_text(), REFUSED);
+    }
+    assert_eq!(
+        (
+            slice.docs.tool_calls().len(),
+            slice.tickets.tool_calls().len()
+        ),
+        before,
+        "a refused call reached a server"
+    );
+
+    let records = slice.audit().await;
+    let docs_calls: Vec<&str> = records
+        .iter()
+        .filter(|row| {
+            row.action.as_deref() == Some("tools/call") && row.server.as_deref() == Some("docs")
+        })
+        .map(|row| row.reason.as_str())
+        .collect();
+    let unexamined = format!("allowed{UNEXAMINED}");
+    assert_eq!(
+        docs_calls,
+        [
+            &unexamined,
+            &unexamined,
+            &unexamined,
+            &unexamined,
+            "allowed",
+            "allowed",
+            "allowed"
+        ]
+    );
+    let client = slice.database.pool.get().await.expect("connection");
+    let named: i64 = client
+        .query_one(
+            "SELECT count(*) FROM audit_log
+             WHERE row_to_json(audit_log)::text ~ 'get_repository|owner|weight|xxxx|notify'",
+            &[],
+        )
+        .await
+        .expect("search")
+        .get(0);
+    assert_eq!(named, 0, "an undeclared argument reached the audit log");
 }
 
 /// Approves or rejects tool review `id` as the admin ada, as the admin API does.

@@ -3,11 +3,30 @@
 //! Loading is all or nothing: any read, parse, or validation problem is reported with the file,
 //! the line and column, and the policy id where known, and the service does not start.
 //!
+//! # Policies about MCP tools
+//!
+//! A tool call is about a tool and about the server it belongs to. A policy that names the entity
+//! type `McpTool` is asked about the tool; any other policy is asked about the server, as a policy
+//! that names only servers expects. The answers are combined as if they came from one policy set:
+//! any forbid refuses, and otherwise any permit permits. Two comparisons are read as covering
+//! everything below what they name, because the call is what the policy is about:
+//! `action == Action::"call_tool"` includes a tool's own action, and, in a policy that also names
+//! `McpTool`, `resource == McpServer::"x"` includes that server's tools and
+//! `resource is McpServer` is true of a tool.
+//!
+//! So a policy that permits or forbids a server or a tool covers it whether or not the schema
+//! declares an action for the tool, and goes on covering it when one is added.
+//!
+//! A tool without an action of its own is asked about without arguments. A policy that reads
+//! something such a question does not have (an argument, or an attribute of the resource) counts
+//! only as far as it applies whatever that is: a condition loses the terms that read it, so that
+//! the policy applies at most as often, and a policy with a condition left empty is left out.
+//!
 //! # Whether a tool could be permitted
 //!
-//! A caller is shown an MCP tool only if some arguments could be permitted. That question is
-//! decided with a second policy set derived from the loaded one, in which nothing depends on the
-//! arguments (the context):
+//! A caller is shown a tool that has its own action only if some arguments could be permitted.
+//! That question is decided with a second policy set derived from the loaded one, in which nothing
+//! depends on the arguments (the context):
 //!
 //! - a policy with no condition that reads the context is kept as it is;
 //! - a `permit` loses the parts of its conditions that read the context (the terms of a `when`'s
@@ -31,14 +50,15 @@ use std::path::{Path, PathBuf};
 
 use cedar_policy::{
     Authorizer, Decision as CedarDecision, Effect, EntityTypeName, Policy, PolicyId, PolicySet,
-    Schema, ValidationMode, Validator,
+    Request, Schema, ValidationMode, ValidationResult, Validator,
+    schema_str_to_json_with_resolved_types,
 };
 use miette::Diagnostic;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::authzen::{Decision, Evaluation};
-use crate::mapping::{self, ACTIONS};
+use crate::mapping::{self, ACTIONS, ToolQuestionKind, ToolSchema};
 
 /// The file extension of policy files read from a policy directory.
 pub const POLICY_EXTENSION: &str = "cedar";
@@ -50,6 +70,10 @@ pub const MAX_LISTED_POLICIES: usize = 32;
 /// The longest policy id, in bytes. With [`MAX_LISTED_POLICIES`] this keeps every decision a few
 /// kilobytes, well inside the size callers accept.
 pub const MAX_POLICY_ID_BYTES: usize = 256;
+
+/// The decision context member that says a call had arguments no policy could see, because the
+/// schema does not declare them. It never names them.
+pub const UNEXAMINED_ARGUMENTS: &str = "unexamined_arguments";
 
 /// Whether a directory entry is a policy file: its name ends in `.cedar`. The check works on the
 /// raw bytes of the name, so a file named exactly `.cedar`, or one whose name is not valid UTF-8,
@@ -142,12 +166,13 @@ pub fn read_sources(
 
 /// A validated schema and policy set, ready to answer requests.
 pub struct PolicyStore {
-    schema: Schema,
+    schema: ToolSchema,
+    /// The policies as loaded, which decide model questions.
     policies: PolicySet,
-    /// The policies that decide whether a tool could be permitted (see the module documentation).
-    could_permit: PolicySet,
-    /// The policies among them that lost terms of their conditions.
-    loosened: HashSet<PolicyId>,
+    /// The policies asked about a tool's server (see the module documentation).
+    about_servers: ToolPolicies,
+    /// The policies asked about the tool itself.
+    about_tools: ToolPolicies,
     version: String,
     authorizer: Authorizer,
     warnings: Vec<String>,
@@ -188,6 +213,11 @@ impl PolicyStore {
             .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
         warnings.extend(schema_warnings.map(|warning| describe(&schema_file, None, &warning)));
         check_schema_vocabulary(&schema, &schema_file)?;
+        let (schema_json, _) = schema_str_to_json_with_resolved_types(&schema_file.text)
+            .map_err(|error| LoadError(describe(&schema_file, None, &error)))?;
+        let as_written = schema;
+        let schema = ToolSchema::new(schema_json)
+            .map_err(|message| LoadError(format!("{}: {message}", schema_file.path)))?;
         mapping::check_schema_accepts_mapped_entities(&schema).map_err(|message| {
             LoadError(format!(
                 "{}: the schema does not accept the entities this service builds from requests: {message}",
@@ -249,34 +279,61 @@ impl PolicyStore {
                 .find(|(known, _)| known == id)
                 .map(|(_, index)| &policy_files[*index])
         };
-        let result = Validator::new(schema.clone()).validate(&policies, ValidationMode::Strict);
+        // A policy valid against the schema as written stays valid when the vocabulary for MCP
+        // tools is added to it.
+        let result = validate(&schema.schema, &policies);
+        let fails_as_written = failing(&validate(&as_written, &policies));
         for error in result.validation_errors() {
             let id = error.policy_id();
+            if !fails_as_written.contains(id) {
+                continue;
+            }
             match file_of(id) {
                 Some(file) => problems.push(describe(file, Some(id), error)),
                 None => problems.push(format!("policy {id}: {error}")),
             }
         }
-        for warning in result.validation_warnings() {
+        if !problems.is_empty() {
+            return Err(LoadError(problems.join("\n")));
+        }
+        // Warnings come from the schema in which the policy can be asked about every tool, so a
+        // policy about a whole server is not reported as one that can never apply.
+        let general = validate(&schema.general, &policies);
+        let fails_in_general = failing(&general);
+        let general = general
+            .validation_warnings()
+            .filter(|warning| !fails_in_general.contains(warning.policy_id()));
+        let other = result
+            .validation_warnings()
+            .filter(|warning| fails_in_general.contains(warning.policy_id()));
+        for warning in general.chain(other) {
             let id = warning.policy_id();
             match file_of(id) {
                 Some(file) => warnings.push(describe(file, Some(id), warning)),
                 None => warnings.push(format!("policy {id}: {warning}")),
             }
         }
-        if !problems.is_empty() {
-            return Err(LoadError(problems.join("\n")));
+
+        let (about_servers, about_tools) = tool_policies(&schema, &policies)?;
+        for policy in policies.policies() {
+            let id = policy.id();
+            if policy.effect() == Effect::Forbid
+                && (about_servers.partial.contains(id) || about_tools.partial.contains(id))
+            {
+                let place = file_of(id).map_or("", |file| file.path.as_str());
+                warnings.push(format!(
+                    "{place}: policy {id}: this forbid reads an argument or attribute that some \
+                     MCP tools do not declare; for those tools it applies only as far as it does \
+                     not depend on it"
+                ));
+            }
         }
-        let CouldPermit {
-            policies: could_permit,
-            loosened,
-        } = could_permit_policies(&policies)?;
 
         Ok(Self {
             schema,
             policies,
-            could_permit,
-            loosened,
+            about_servers,
+            about_tools,
             version,
             authorizer: Authorizer::new(),
             warnings,
@@ -306,54 +363,77 @@ impl PolicyStore {
             Ok(query) => query,
             // Only the fixed message is returned; Cedar's detail can quote request values.
             Err(error) => {
-                return self.decision(false, "unmappable_request", Vec::new(), Some(error.message));
+                let reason = if error.invalid_argument {
+                    "invalid_argument"
+                } else {
+                    "unmappable_request"
+                };
+                return self.decision(false, reason, Vec::new(), Some(error.message));
             }
         };
-        let policies = if query.could_permit {
-            &self.could_permit
-        } else {
-            &self.policies
+        let asked: Vec<(&Request, &PolicySet)> = match &query.tool {
+            None => vec![(&query.request, &self.policies)],
+            Some(tool) => vec![
+                (&query.request, self.about_servers.asked(tool.kind)),
+                (&tool.request, self.about_tools.asked(tool.kind)),
+            ],
         };
-        let response = self
-            .authorizer
-            .is_authorized(&query.request, policies, &query.entities);
-        let diagnostics = response.diagnostics();
+        // When asking whether a tool could be permitted, a policy that lost terms can fail where
+        // the policy as written would not (a term that was left out decided first); skipping it,
+        // as Cedar does, can only show a tool, never hide one a caller could call.
+        let could_permit = query
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.kind == ToolQuestionKind::CouldPermit);
+        let skipped = |id: &PolicyId| {
+            could_permit
+                && (self.about_servers.loosened.contains(id)
+                    || self.about_tools.loosened.contains(id))
+        };
+
+        // Every policy is in one of the sets, so together the answers are those of one set.
+        let (mut failed, mut forbids, mut permits) = (Vec::new(), Vec::new(), Vec::new());
+        for (request, policies) in asked {
+            let response = self
+                .authorizer
+                .is_authorized(request, policies, &query.entities);
+            let diagnostics = response.diagnostics();
+            failed.extend(
+                diagnostics
+                    .errors()
+                    .map(|error| match error {
+                        cedar_policy::AuthorizationError::PolicyEvaluationError(error) => {
+                            error.policy_id()
+                        }
+                    })
+                    .filter(|id| !skipped(id))
+                    .map(ToString::to_string),
+            );
+            match response.decision() {
+                CedarDecision::Allow => &mut permits,
+                CedarDecision::Deny => &mut forbids,
+            }
+            .extend(diagnostics.reason().map(ToString::to_string));
+        }
 
         // Cedar skips a policy that fails to evaluate and decides with the rest. That could
-        // turn a failing forbid into an allow, so any evaluation error denies the request. When
-        // asking whether a tool could be permitted, a policy that lost terms can fail where the
-        // policy as written would not (a term that was left out decided first); skipping it, as
-        // Cedar does, can only show a tool, never hide one a caller could call.
-        let mut failed: Vec<String> = diagnostics
-            .errors()
-            .map(|error| match error {
-                cedar_policy::AuthorizationError::PolicyEvaluationError(error) => {
-                    error.policy_id().clone()
-                }
-            })
-            .filter(|id| !(query.could_permit && self.loosened.contains(id)))
-            .map(|id| id.to_string())
-            .collect();
-        if !failed.is_empty() {
-            failed.sort();
-            failed.dedup();
-            return self.decision(
-                false,
-                "evaluation_error",
-                failed,
-                Some("a policy failed to evaluate".to_owned()),
-            );
+        // turn a failing forbid into an allow, so any evaluation error denies the request.
+        let mut decision = if !failed.is_empty() {
+            let message = "a policy failed to evaluate".to_owned();
+            self.decision(false, "evaluation_error", failed, Some(message))
+        } else if !forbids.is_empty() {
+            self.decision(false, "forbidden", forbids, None)
+        } else if !permits.is_empty() {
+            self.decision(true, "permitted", permits, None)
+        } else {
+            self.decision(false, "no_permitting_policy", Vec::new(), None)
+        };
+        if query.tool.is_some_and(|tool| tool.unexamined_arguments) {
+            decision
+                .context
+                .insert(UNEXAMINED_ARGUMENTS.to_owned(), Value::Bool(true));
         }
-
-        let mut determining: Vec<String> = diagnostics.reason().map(ToString::to_string).collect();
-        determining.sort();
-        match response.decision() {
-            CedarDecision::Allow => self.decision(true, "permitted", determining, None),
-            CedarDecision::Deny if determining.is_empty() => {
-                self.decision(false, "no_permitting_policy", determining, None)
-            }
-            CedarDecision::Deny => self.decision(false, "forbidden", determining, None),
-        }
+        decision
     }
 
     fn decision(
@@ -363,6 +443,8 @@ impl PolicyStore {
         mut policies: Vec<String>,
         message: Option<String>,
     ) -> Decision {
+        policies.sort();
+        policies.dedup();
         // A decision stays small however many policies matched: callers read answers with a
         // size limit, and a permit must not turn into a refusal because many policies agreed.
         let truncated = policies.len() > MAX_LISTED_POLICIES;
@@ -419,75 +501,280 @@ pub fn policy_version(schema: &SourceFile, policies: &[SourceFile]) -> String {
     version
 }
 
-/// The policies that decide whether a tool could be permitted for some arguments (see the module
+fn validate(schema: &Schema, policies: &PolicySet) -> ValidationResult {
+    Validator::new(schema.clone()).validate(policies, ValidationMode::Strict)
+}
+
+/// The policies that did not pass.
+fn failing(result: &ValidationResult) -> HashSet<PolicyId> {
+    result
+        .validation_errors()
+        .map(|error| error.policy_id().clone())
+        .collect()
+}
+
+/// The policies asked about MCP tools, for each kind of question.
+#[derive(Default)]
+struct ToolPolicies {
+    /// Decide a call of a tool with its own action.
+    calls: PolicySet,
+    /// Decide whether some call of a tool with its own action could be permitted.
+    could_permit: PolicySet,
+    /// The policies among them that lost terms of their conditions.
+    loosened: HashSet<PolicyId>,
+    /// Decide about a tool without an action of its own.
+    general: PolicySet,
+    /// The policies that count there only as far as they do not depend on what the question lacks.
+    partial: HashSet<PolicyId>,
+}
+
+impl ToolPolicies {
+    fn asked(&self, kind: ToolQuestionKind) -> &PolicySet {
+        match kind {
+            ToolQuestionKind::General => &self.general,
+            ToolQuestionKind::Call => &self.calls,
+            ToolQuestionKind::CouldPermit => &self.could_permit,
+        }
+    }
+}
+
+/// The policies asked about a tool's server and those asked about the tool itself (see the module
 /// documentation).
-fn could_permit_policies(policies: &PolicySet) -> Result<CouldPermit, LoadError> {
+fn tool_policies(
+    schema: &ToolSchema,
+    policies: &PolicySet,
+) -> Result<(ToolPolicies, ToolPolicies), LoadError> {
+    let (mut about_servers, mut about_tools) = (PolicySet::new(), PolicySet::new());
+    for policy in policies.policies() {
+        let mut json = policy_json(policy)?;
+        let names_tools = names_tools(&json);
+        let policy = if widen(&mut json, names_tools) {
+            Policy::from_json(Some(policy.id().clone()), json)
+                .map_err(|error| cannot_derive(policy.id(), &error))?
+        } else {
+            policy.clone()
+        };
+        let set = if names_tools {
+            &mut about_tools
+        } else {
+            &mut about_servers
+        };
+        let id = policy.id().clone();
+        set.add(policy)
+            .map_err(|error| cannot_derive(&id, &error))?;
+    }
+    let build = |calls: PolicySet| {
+        let (could_permit, loosened) = derive(&calls, |policy| {
+            Ok(policy_json(policy)?["conditions"]
+                .as_array()
+                .is_some_and(|conditions| conditions.iter().any(reads_context))
+                .then_some((policy.effect(), reads_context as fn(&Value) -> bool)))
+        })?;
+        let unfit = failing(&validate(&schema.general, &calls));
+        // To apply at most as often is what `derive` does to a forbid.
+        let (general, partial) = derive(&calls, |policy| {
+            Ok(unfit.contains(policy.id()).then_some((
+                Effect::Forbid,
+                reads_what_a_tool_lacks as fn(&Value) -> bool,
+            )))
+        })?;
+        Ok(ToolPolicies {
+            calls,
+            could_permit,
+            loosened,
+            general,
+            partial,
+        })
+    };
+    Ok((build(about_servers)?, build(about_tools)?))
+}
+
+fn cannot_derive(id: &PolicyId, what: &dyn fmt::Display) -> LoadError {
+    LoadError(format!(
+        "policy {id}: cannot derive the policies that decide about MCP tools: {what}"
+    ))
+}
+
+fn policy_json(policy: &Policy) -> Result<Value, LoadError> {
+    let json = policy
+        .to_json()
+        .map_err(|error| cannot_derive(policy.id(), &error))?;
+    if json["conditions"].is_array() {
+        Ok(json)
+    } else {
+        let what = "its JSON form has no conditions list";
+        Err(cannot_derive(policy.id(), &what))
+    }
+}
+
+/// How a policy's conditions change: as the conditions of a policy with this effect do (see
+/// [`without`]), leaving out the terms for which the function is true.
+type Change = (Effect, fn(&Value) -> bool);
+
+/// The policies with the conditions of some changed, and which ones were. `change` says how to
+/// change a policy, or nothing to keep it exactly as written.
+fn derive(
+    policies: &PolicySet,
+    change: impl Fn(&Policy) -> Result<Option<Change>, LoadError>,
+) -> Result<(PolicySet, HashSet<PolicyId>), LoadError> {
     let mut derived = PolicySet::new();
     let mut changed = HashSet::new();
     for policy in policies.policies() {
         let id = policy.id();
-        let internal = |what: &dyn fmt::Display| {
-            LoadError(format!(
-                "policy {id}: cannot derive the policy that decides which tools are shown: {what}"
-            ))
+        let kept = match change(policy)? {
+            None => policy.clone(),
+            Some((effect, left_out)) => {
+                changed.insert(id.clone());
+                let mut json = policy_json(policy)?;
+                if let Some(conditions) = json["conditions"].as_array_mut() {
+                    let before = conditions.len();
+                    conditions.retain_mut(|condition| without(condition, effect, left_out));
+                    // A policy that must apply at most as often cannot lose a whole condition:
+                    // the condition might not have held.
+                    if effect == Effect::Forbid && conditions.len() != before {
+                        continue;
+                    }
+                }
+                Policy::from_json(Some(id.clone()), json)
+                    .map_err(|error| cannot_derive(id, &error))?
+            }
         };
-        let mut json = policy.to_json().map_err(|error| internal(&error))?;
-        let Some(Value::Array(conditions)) = json.get_mut("conditions") else {
-            return Err(internal(&"its JSON form has no conditions list"));
-        };
-        // Decided on what the policy says, never on how its JSON form is grouped: a policy that
-        // does not read the context is kept exactly as written.
-        if !conditions.iter().any(reads_context) {
-            derived
-                .add(policy.clone())
-                .map_err(|error| internal(&error))?;
-            continue;
-        }
-        let effect = policy.effect();
-        let before = conditions.len();
-        conditions.retain_mut(|condition| without_context(condition, effect));
-        // A forbid that lost a whole condition could be avoided by some arguments.
-        if effect == Effect::Forbid && conditions.len() != before {
-            continue;
-        }
-        let changed_policy =
-            Policy::from_json(Some(id.clone()), json).map_err(|error| internal(&error))?;
         derived
-            .add(changed_policy)
-            .map_err(|error| internal(&error))?;
-        changed.insert(id.clone());
+            .add(kept)
+            .map_err(|error| cannot_derive(id, &error))?;
     }
-    Ok(CouldPermit {
-        policies: derived,
-        loosened: changed,
-    })
+    Ok((derived, changed))
 }
 
-/// The policies that decide whether a tool could be permitted, and which of them lost terms of
-/// their conditions.
-struct CouldPermit {
-    policies: PolicySet,
-    loosened: HashSet<PolicyId>,
+/// Whether a policy, in Cedar's JSON policy format, names the entity type of tools.
+fn names_tools(policy: &Value) -> bool {
+    match policy {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            (matches!(key.as_str(), "type" | "entity_type")
+                && value.as_str() == Some(mapping::MCP_TOOL))
+                || names_tools(value)
+        }),
+        Value::Array(items) => items.iter().any(names_tools),
+        _ => false,
+    }
 }
 
-/// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so it reads nothing
-/// of the context: a permit's condition so the permit applies at least as often, a forbid's so
-/// the forbid applies at most as often. A permit's `when` and a forbid's `unless` keep the terms
-/// of their top-level `&&` that do not read the context; a permit's `unless` and a forbid's
+/// Reads `action == Action::"call_tool"`, and with `servers` also `resource == McpServer::"x"`,
+/// as `in`, and with `servers` `resource is McpServer` as `resource is McpTool`, in a policy's scope
+/// and conditions. Returns whether anything changed.
+fn widen(policy: &mut Value, servers: bool) -> bool {
+    let covers_more = |variable: &str, entity: &Value| match variable {
+        "action" => *entity == json!({"type": mapping::ACTION, "id": mapping::CALL_TOOL}),
+        "resource" => servers && entity["type"] == mapping::MCP_SERVER,
+        _ => false,
+    };
+    let mut changed = false;
+    if servers && policy["resource"]["entity_type"] == mapping::MCP_SERVER {
+        policy["resource"]["entity_type"] = json!(mapping::MCP_TOOL);
+        changed = true;
+    }
+    for variable in ["action", "resource"] {
+        let scope = &mut policy[variable];
+        if scope["op"] == "==" && covers_more(variable, &scope["entity"]) {
+            scope["op"] = json!("in");
+            changed = true;
+        }
+    }
+    let conditions = &mut policy["conditions"];
+    changed |= widen_expression(conditions, &covers_more);
+    if servers {
+        changed |= servers_are_tools(conditions);
+    }
+    changed
+}
+
+/// Changes every `resource is McpServer` in an expression to `resource is McpTool`.
+fn servers_are_tools(expression: &mut Value) -> bool {
+    let mut changed = false;
+    match expression {
+        Value::Array(items) => {
+            for item in items {
+                changed |= servers_are_tools(item);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(is) = fields.get_mut("is")
+                && is["left"]["Var"] == "resource"
+                && is["entity_type"] == mapping::MCP_SERVER
+            {
+                is["entity_type"] = json!(mapping::MCP_TOOL);
+                changed = true;
+            }
+            for value in fields.values_mut() {
+                changed |= servers_are_tools(value);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn widen_expression(expression: &mut Value, covers_more: &dyn Fn(&str, &Value) -> bool) -> bool {
+    let mut changed = false;
+    match expression {
+        Value::Array(items) => {
+            for item in items {
+                changed |= widen_expression(item, covers_more);
+            }
+        }
+        Value::Object(fields) => {
+            for value in fields.values_mut() {
+                changed |= widen_expression(value, covers_more);
+            }
+            for operator in ["==", "!="] {
+                let Some(operands) = fields.get(operator) else {
+                    continue;
+                };
+                let (left, right) = (&operands["left"], &operands["right"]);
+                let matches = |variable: &Value, entity: &Value| {
+                    variable["Var"]
+                        .as_str()
+                        .is_some_and(|name| covers_more(name, &entity["Value"]["__entity"]))
+                };
+                let (variable, entity) = if matches(left, right) {
+                    (left, right)
+                } else if matches(right, left) {
+                    (right, left)
+                } else {
+                    continue;
+                };
+                let within = json!({"in": {"left": variable, "right": entity}});
+                *expression = if operator == "==" {
+                    within
+                } else {
+                    json!({"!": {"arg": within}})
+                };
+                return true;
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Changes one `when` or `unless` condition, in Cedar's JSON policy format, so that it has no
+/// term for which `left_out` is true: a permit's condition so the permit applies at least as
+/// often, a forbid's so the forbid applies at most as often. A permit's `when` and a forbid's
+/// `unless` keep the other terms of their top-level `&&`; a permit's `unless` and a forbid's
 /// `when` keep those of their top-level `||`. Returns false when nothing is left: a permit then
 /// loses the condition, and a forbid is left out.
-fn without_context(condition: &mut Value, effect: Effect) -> bool {
+fn without(condition: &mut Value, effect: Effect, left_out: fn(&Value) -> bool) -> bool {
     let operator = match (effect, condition.get("kind").and_then(Value::as_str)) {
         (Effect::Permit, Some("when")) | (Effect::Forbid, Some("unless")) => "&&",
         (Effect::Permit, Some("unless")) | (Effect::Forbid, Some("when")) => "||",
-        _ => return !reads_context(condition),
+        _ => return !left_out(condition),
     };
     let Some(body) = condition.get_mut("body") else {
-        return !reads_context(condition);
+        return !left_out(condition);
     };
     let mut parts = Vec::new();
     split(body.take(), operator, &mut parts);
-    parts.retain(|part| !reads_context(part));
+    parts.retain(|part| !left_out(part));
     let mut parts = parts.into_iter();
     let Some(first) = parts.next() else {
         return false;
@@ -528,6 +815,22 @@ fn reads_context(expression: &Value) -> bool {
     }
 }
 
+/// Whether a policy condition reads something a question about a tool without its own action
+/// lacks: the call's arguments, or an attribute of the resource, which no server or tool has.
+fn reads_what_a_tool_lacks(expression: &Value) -> bool {
+    reads_context(expression) || reads_resource_attribute(expression)
+}
+
+fn reads_resource_attribute(expression: &Value) -> bool {
+    match expression {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            (key == "." && value["left"]["Var"] == "resource") || reads_resource_attribute(value)
+        }),
+        Value::Array(items) => items.iter().any(reads_resource_attribute),
+        _ => false,
+    }
+}
+
 /// Refuses a schema that does not declare the entity types and actions the mapping produces, so
 /// a typo in the schema stops startup instead of denying every request.
 fn check_schema_vocabulary(schema: &Schema, file: &SourceFile) -> Result<(), LoadError> {
@@ -561,27 +864,6 @@ fn check_schema_vocabulary(schema: &Schema, file: &SourceFile) -> Result<(), Loa
                     format!("action {action:?} applying to principal User and resource Model")
                 }),
         );
-    }
-    // Every action on McpServer is a tool, named `<server>/<tool>`; any other name could never
-    // be asked about, so it is a mistake in the schema.
-    let misnamed: Vec<String> = mapping::tool_actions(schema)
-        .map(|action| action.id().unescaped().to_owned())
-        .filter(|name| {
-            !name
-                .split_once(mapping::TOOL_SEPARATOR)
-                .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
-        })
-        .collect();
-    if !misnamed.is_empty() {
-        return Err(LoadError(format!(
-            "{}: actions on McpServer must be named \"<server>/<tool>\": {}",
-            file.path,
-            misnamed
-                .iter()
-                .map(|name| format!("{name:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
     }
     if missing.is_empty() {
         Ok(())
@@ -1107,10 +1389,6 @@ mod tests {
         };
         let subject = json!({"type": "user", "id": "issuer|someone"});
         let files = json!({"type": "mcp_server", "id": "files"});
-        // An undeclared tool, or a declared one asked about on another server.
-        deny(json!({"subject": subject, "action": {"name": "delete"}, "resource": files}));
-        deny(json!({"subject": subject, "action": {"name": "read"},
-                    "resource": {"type": "mcp_server", "id": "other"}}));
         // A server name with the separator, an empty server or tool.
         deny(json!({"subject": subject, "action": {"name": "read"},
                     "resource": {"type": "mcp_server", "id": "files/read"}}));
@@ -1129,18 +1407,318 @@ mod tests {
                         "context": context}),
             );
         }
-        // Arguments that do not match the declared types.
-        for input in [
-            json!({}),
-            json!({"path": 1}),
-            json!({"path": "/a", "size": 1.5}),
-            json!({"path": "/a", "mode": "x"}),
-        ] {
-            deny(
-                json!({"subject": subject, "action": {"name": "read"}, "resource": files,
-                        "context": {"input": input}}),
-            );
+    }
+
+    /// Two servers: `files`, some of whose tools have declared arguments, and `new`, of which the
+    /// schema says nothing.
+    const DECLARED: &str = "entity McpServer;
+        action \"files\";
+        action \"files/read\" in [Action::\"files\"] appliesTo {
+          principal: User, resource: McpServer,
+          context: { input: { path: String, size?: Long } },
+        };
+        action \"files/plain\" appliesTo { principal: User, resource: McpServer };";
+
+    /// The vocabulary for tools, as the example schema declares it.
+    const VOCABULARY: &str = "entity McpTool in [McpServer];
+        action \"call_tool\" appliesTo { principal: User, resource: McpTool };";
+
+    fn store_with(schema: &str, policies: &str) -> PolicyStore {
+        let mut file_ = schema_file();
+        file_.text.push_str(schema);
+        PolicyStore::from_sources(file_, vec![file("tools.cedar", policies)])
+            .unwrap_or_else(|error| panic!("{schema}\n{policies}\n{error}"))
+    }
+
+    /// Asks about a tool of any server, as [`ask_tool`] does.
+    fn ask_server(
+        store: &PolicyStore,
+        team: &str,
+        (server, tool): (&str, &str),
+        arguments: Option<Value>,
+    ) -> Decision {
+        let mut body = json!({
+            "subject": {"type": "user", "id": "issuer|someone",
+                        "properties": {"team": team, "roles": []}},
+            "action": {"name": tool},
+            "resource": {"type": "mcp_server", "id": server},
+        });
+        if let Some(arguments) = arguments {
+            body["context"] = json!({"input": arguments});
         }
+        let request: crate::authzen::EvaluationRequest =
+            serde_json::from_value(body).expect("request");
+        store.decide(request.view())
+    }
+
+    /// Arguments of every kind a real tool takes.
+    fn awkward_arguments() -> [Value; 6] {
+        [
+            json!({}),
+            json!({"operation": "get", "arguments": {"owner": "o", "repo": "r"}}),
+            json!({"rows": [{"a": 1}, {"a": {"b": [null, true, "x", 2.5]}}, 7]}),
+            json!({"temperature": 0.7, "tiny": 1e-300, "huge": 1e300}),
+            json!({"cursor": null}),
+            json!({"__entity": {"type": "User", "id": "x"}, "__extn": {"fn": "ip", "arg": "?"}}),
+        ]
+    }
+
+    #[test]
+    fn a_policy_that_permits_a_server_is_enough_to_use_any_of_its_tools() {
+        // Every way of naming the server, with a schema that has never heard of MCP, one written
+        // before undeclared tools could be used, and one that declares the vocabulary.
+        for schema in ["", DECLARED, &format!("{DECLARED}\n{VOCABULARY}")] {
+            for scope in [
+                r#"action, resource in McpServer::"new""#,
+                r#"action, resource == McpServer::"new""#,
+                r#"action, resource is McpServer in McpServer::"new""#,
+                r#"action == Action::"call_tool", resource in McpServer::"new""#,
+                r#"action == Action::"call_tool", resource == McpServer::"new""#,
+                r#"action in Action::"call_tool", resource is McpTool in McpServer::"new""#,
+            ] {
+                let policy = format!(r#"permit (principal in Team::"eng", {scope});"#);
+                let store = store_with(schema, &policy);
+                assert_eq!(store.warnings(), &[] as &[String], "{policy}");
+                assert!(
+                    ask_server(&store, "eng", ("new", "run"), None).decision,
+                    "{policy}"
+                );
+                for arguments in awkward_arguments() {
+                    let decision =
+                        ask_server(&store, "eng", ("new", "run"), Some(arguments.clone()));
+                    assert!(decision.decision, "{policy} {arguments}: {decision:?}");
+                    // That nothing looked at the arguments is said, without saying which.
+                    let examined = arguments == json!({});
+                    assert_eq!(
+                        decision.context.get(UNEXAMINED_ARGUMENTS),
+                        (!examined).then_some(&json!(true))
+                    );
+                    assert!(!json!(decision.context).to_string().contains("operation"));
+                }
+                // Nobody else, and no other server.
+                for (team, server) in [("sales", "new"), ("eng", "other"), ("eng", "ne")] {
+                    for arguments in [None, Some(json!({"a": 1}))] {
+                        let decision = ask_server(&store, team, (server, "run"), arguments);
+                        assert!(!decision.decision, "{policy}");
+                        assert_eq!(reason(&decision), "no_permitting_policy");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_can_permit_or_forbid_one_tool_that_nobody_declared() {
+        let store = store_with(
+            "",
+            r#"
+            permit (principal, action, resource == McpTool::"one/read");
+            permit (principal, action, resource in McpServer::"most");
+            @id("no-delete")
+            forbid (principal, action, resource == McpTool::"most/delete");
+            @id("only-search")
+            forbid (principal, action, resource == McpServer::"docs")
+            unless { resource == McpTool::"docs/search" };
+            permit (principal, action, resource in McpServer::"docs");
+            permit (principal, action, resource in McpServer::"wiki");
+            @id("only-look")
+            forbid (principal, action, resource is McpServer in McpServer::"wiki")
+            unless { resource is McpServer && resource == McpTool::"wiki/look" };
+            "#,
+        );
+        for (tool, expected) in [
+            (("one", "read"), "permitted"),
+            (("one", "write"), "no_permitting_policy"),
+            (("most", "read"), "permitted"),
+            (("most", "delete"), "forbidden"),
+            (("docs", "search"), "permitted"),
+            (("docs", "write"), "forbidden"),
+            (("wiki", "look"), "permitted"),
+            (("wiki", "write"), "forbidden"),
+        ] {
+            for arguments in [None, Some(json!({"any": {"thing": 1.5}}))] {
+                let decision = ask_server(&store, "eng", tool, arguments);
+                assert_eq!(reason(&decision), expected, "{tool:?}");
+            }
+        }
+    }
+
+    /// Whatever a policy says about a tool before the schema declares its arguments, it says
+    /// afterwards.
+    #[test]
+    fn declaring_an_argument_changes_no_policy_about_the_tool() {
+        let policies = [
+            r#"permit (principal, action, resource in McpServer::"files");"#,
+            r#"permit (principal, action, resource == McpServer::"files");"#,
+            r#"permit (principal, action, resource == McpTool::"files/read");"#,
+            r#"permit (principal, action == Action::"call_tool", resource);"#,
+            r#"permit (principal, action == Action::"call_tool", resource in McpServer::"files");"#,
+            r#"permit (principal, action == Action::"call_tool", resource == McpServer::"files");"#,
+            r#"permit (principal, action, resource)
+               when { Action::"call_tool" == action && resource == McpTool::"files/read" };"#,
+            r#"permit (principal, action, resource)
+               when { resource == McpServer::"files" || resource == McpTool::"docs/x" };"#,
+            r#"permit (principal, action, resource) unless { action != Action::"call_tool" };"#,
+            // The same for a forbid.
+            r#"permit (principal, action, resource);
+               forbid (principal, action == Action::"call_tool", resource == McpTool::"files/read");"#,
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource == McpServer::"files");"#,
+            r#"permit (principal, action, resource);
+               forbid (principal, action, resource == McpServer::"files")
+               unless { resource == McpTool::"files/read" };"#,
+        ];
+        let tool = ("files", "read");
+        let call = Some(json!({"path": "/a", "mode": {"deep": 0.5}}));
+        for policy in policies {
+            let before = store_with("", policy);
+            let expected = ask_server(&before, "eng", tool, call.clone()).decision;
+            assert_eq!(
+                ask_server(&before, "eng", tool, None).decision,
+                expected,
+                "{policy}"
+            );
+            assert_eq!(
+                expected,
+                policy.matches("forbid").count() == 0 || policy.contains("unless { resource ==")
+            );
+            for schema in [
+                DECLARED.to_owned(),
+                format!("{DECLARED}\n{VOCABULARY}"),
+                // Declared about the tool rather than its server.
+                format!("{DECLARED}\n{VOCABULARY}")
+                    .replace("resource: McpServer,", "resource: McpTool,"),
+            ] {
+                let after = store_with(&schema, policy);
+                for arguments in [call.clone(), None] {
+                    let decision = ask_server(&after, "eng", tool, arguments);
+                    assert_eq!(decision.decision, expected, "{policy}\n{decision:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_on_a_declared_argument_ignores_the_others_and_cannot_be_got_around() {
+        let store = store_with(
+            DECLARED,
+            r#"
+            permit (principal, action, resource in McpServer::"files");
+            @id("no-secrets")
+            forbid (principal, action == Action::"files/read", resource)
+            when { context.input.path like "*secret*" };
+            @id("not-huge")
+            forbid (principal, action == Action::"files/read", resource)
+            when { context.input has size && context.input.size > 10 };
+            "#,
+        );
+        let ask = |arguments| ask_server(&store, "eng", ("files", "read"), Some(arguments));
+        let extra = json!({"nested": [{"a": null}, 1.5]});
+        let allowed = ask(json!({"path": "/a", "options": extra}));
+        assert!(allowed.decision);
+        assert_eq!(allowed.context[UNEXAMINED_ARGUMENTS], json!(true));
+        assert!(ask(json!({"path": "/a", "size": null})).decision);
+        let forbidden = ask(json!({"path": "/secret", "options": extra}));
+        assert_eq!(reason(&forbidden), "forbidden");
+        assert_eq!(forbidden.context["policies"], json!(["no-secrets"]));
+        assert_eq!(
+            reason(&ask(json!({"path": "/a", "size": 11.0}))),
+            "forbidden"
+        );
+
+        // A value the rule cannot read refuses the call, and the reason names the field.
+        for (arguments, message) in [
+            (
+                json!({"path": ["/secret"]}),
+                "argument \"path\" must be a string",
+            ),
+            (json!({"path": null}), "argument \"path\" must be a string"),
+            (
+                json!({}),
+                "argument \"path\" is missing; it must be a string",
+            ),
+            (
+                json!({"path": "/a", "size": "11"}),
+                "argument \"size\" must be a whole number",
+            ),
+        ] {
+            let decision = ask(arguments);
+            assert!(!decision.decision);
+            assert_eq!(reason(&decision), "invalid_argument");
+            assert_eq!(decision.context["message"], json!(message));
+        }
+        // A tool whose own action declares no arguments takes any.
+        for arguments in awkward_arguments() {
+            assert!(ask_server(&store, "eng", ("files", "plain"), Some(arguments)).decision);
+        }
+    }
+
+    #[test]
+    fn a_rule_that_reads_arguments_counts_for_other_tools_only_where_it_does_not_need_them() {
+        // Written when every tool of the server declared `path`.
+        let schema = DECLARED
+            .lines()
+            .filter(|line| !line.contains("files/plain"))
+            .collect::<String>();
+        let store = store_with(
+            &schema,
+            r#"
+            permit (principal in Team::"eng", action, resource == McpServer::"files");
+            @id("tmp-or-admin")
+            permit (principal, action, resource == McpServer::"files")
+            when { context.input.path like "/tmp/*" || principal in Team::"admin" };
+            @id("suspended")
+            forbid (principal, action, resource == McpServer::"files")
+            when { context.input.path like "*secret*" || principal in Team::"suspended" };
+            "#,
+        );
+        assert!(
+            store
+                .warnings()
+                .iter()
+                .any(|warning| { warning.starts_with("policies/tools.cedar: policy suspended: ") }),
+            "{:?}",
+            store.warnings()
+        );
+        for (team, expected) in [
+            ("eng", "permitted"),
+            ("admin", "permitted"),
+            ("sales", "no_permitting_policy"),
+            ("suspended", "forbidden"),
+        ] {
+            for arguments in [None, Some(json!({"path": "/tmp/a"}))] {
+                let decision = ask_server(&store, team, ("files", "new"), arguments);
+                assert_eq!(reason(&decision), expected, "{team}");
+            }
+        }
+        // For the tool that declares it, the whole rule counts.
+        let read = |team, path| {
+            let arguments = Some(json!({ "path": path }));
+            ask_server(&store, team, ("files", "read"), arguments).decision
+        };
+        assert!(read("sales", "/tmp/a"));
+        assert!(!read("sales", "/a"));
+        assert!(!read("eng", "/secret"));
+    }
+
+    #[test]
+    fn a_rule_about_models_does_not_stop_tools() {
+        // A schema and policies written for models alone, and then one line for a server.
+        let store = store_with(
+            "",
+            r#"
+            permit (principal, action, resource) when { resource.group == "general" };
+            forbid (principal, action, resource)
+            when { resource.group == "restricted" || principal in Team::"suspended" };
+            permit (principal, action, resource in McpServer::"docs");
+            "#,
+        );
+        assert!(ask(&store, "eng", &[], "chat", "m", "general", None).decision);
+        assert!(!ask(&store, "eng", &[], "chat", "m", "restricted", None).decision);
+        assert!(ask_server(&store, "eng", ("docs", "search"), Some(json!({"q": 1}))).decision);
+        let suspended = ask_server(&store, "suspended", ("docs", "search"), None);
+        assert_eq!(reason(&suspended), "forbidden");
+        assert!(!ask_server(&store, "eng", ("other", "search"), None).decision);
     }
 
     #[test]
@@ -1393,13 +1971,17 @@ mod derived_tests {
         "#
         .parse()
         .expect("policies");
-        let derived = could_permit_policies(&policies).expect("derived");
-        assert_eq!(derived.policies.policies().count(), 2);
+        let schema = "entity User in [Team] { team?: String, roles: Set<String> };
+            entity Team;";
+        let (schema, _) = schema_str_to_json_with_resolved_types(schema).expect("schema");
+        let schema = ToolSchema::new(schema).expect("completes");
+        let (derived, _) = tool_policies(&schema, &policies).expect("derived");
+        assert_eq!(derived.could_permit.policies().count(), 2);
         assert!(derived.loosened.is_empty());
         for policy in policies.policies() {
             assert_eq!(
                 derived
-                    .policies
+                    .could_permit
                     .policy(policy.id())
                     .map(ToString::to_string),
                 Some(policy.to_string())

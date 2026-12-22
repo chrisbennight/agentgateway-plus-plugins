@@ -18,13 +18,31 @@ previous one kept.
 | [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |
 | | `mcp-tickets-support` | Only the `support` team may use the tools of the MCP server `tickets`. |
+| | `mcp-tickets-no-delete` | Nobody may use, or is shown, the tool `delete` of `tickets`. |
 | | `mcp-tickets-keep-security-open` | Nobody may close a ticket whose id starts with `SEC-`; support still sees the close tool. |
 
 Anything no policy permits is denied.
 
-Each MCP tool is an action named `<server>/<tool>` in the schema, with the types of its arguments
-(see [MCP tools](../../crates/cedar-pdp/README.md#mcp-tools)); a tool the schema does not declare,
-or a call whose arguments do not match, is denied.
+## Adding an MCP server
+
+Add the server to the gateway configuration and one policy that permits it, under the same name:
+
+```cedar
+permit (principal, action, resource in McpServer::"calendar");
+```
+
+That covers every tool the server offers, now and later, with whatever arguments they take. The
+schema does not change. Narrow it as for a model, for example to `principal in Team::"support"`, or
+name one tool with `resource == McpTool::"calendar/search"`.
+
+**Advanced: a rule on an argument.** Only a policy that reads an argument needs it declared. The
+schema declares `id` of the tool `tickets/close` for the last policy above. A call may still carry
+any other argument, but one whose `id` is missing or is not text is denied. See
+[Rules on arguments](../../crates/cedar-pdp/README.md#rules-on-arguments), and
+[Upgrading](../../crates/cedar-pdp/README.md#upgrading-from-a-schema-that-declares-every-tool) if
+your schema declares every tool.
+
+## Model groups
 
 The model group is not in the token or the request: the companion service looks it up by model
 name, and uses the same group to choose the server group in the example agentgateway
@@ -44,5 +62,5 @@ version, and exits 0. CI runs it, and the test `crates/cedar-pdp/tests/examples.
 that the rules decide as the table says for the demo users. The end-to-end test
 `cedar_policies_decide_who_uses_which_model_and_server` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) checks each model decision
-again through the running Compose stack, with real Keycloak tokens; the MCP rules are checked
-only by `tests/examples.rs`.
+again through the running Compose stack, with real Keycloak tokens. The end-to-end tests in
+`companion::mcp` check the MCP rules through the gateway and the companion service.

@@ -44,6 +44,9 @@
 //! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in one batch,
 //! whether each tool could be permitted: the same questions without a context (see
 //! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.
+//! From the answer to a call, two optional context members go to the audit log: `message`, which
+//! explains a refusal, and `unexamined_arguments`, which is `true` when the call has arguments no
+//! policy saw.
 //! Only the Cedar policy decides MCP requests: with the allow-signed-in policy every MCP question
 //! is an error, which refuses the request.
 
@@ -644,6 +647,13 @@ fn decision_from(answer: EvaluationAnswer) -> Result<PolicyDecision, Error> {
         verdict,
         policy_version: Some(answer.context.policy_version),
         policy_reason: answer.context.reason,
+        policy_message: answer
+            .context
+            .message
+            .as_str()
+            .filter(|message| storable(message))
+            .map(str::to_owned),
+        unexamined_arguments: answer.context.unexamined_arguments == Value::Bool(true),
     })
 }
 
@@ -664,6 +674,12 @@ struct EvaluationAnswer {
 struct AnswerContext {
     policy_version: String,
     reason: Option<String>,
+    // AuthZEN leaves the context to each policy service, so another one may use these names for
+    // something else. That must not make its decision unreadable.
+    #[serde(default)]
+    message: Value,
+    #[serde(default)]
+    unexamined_arguments: Value,
 }
 
 /// Short non-empty text Postgres can store.
@@ -1066,6 +1082,26 @@ mod tests {
                 .list_tools(&alice(), &[("files".to_owned(), "read".to_owned())])
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn what_a_policy_service_says_about_the_arguments_is_optional() {
+        let read = |extra: &str| {
+            let body =
+                format!(r#"{{"decision": false, "context": {{"policy_version": "v1"{extra}}}}}"#);
+            let decision = read_decision(body.as_bytes()).expect("a clear decision");
+            (decision.policy_message, decision.unexamined_arguments)
+        };
+        assert_eq!(read(""), (None, false));
+        assert_eq!(
+            read(r#", "message": "argument \"id\" is missing", "unexamined_arguments": true"#),
+            (Some("argument \"id\" is missing".to_owned()), true)
+        );
+        // Another policy service may use the names for something else.
+        assert_eq!(
+            read(r#", "message": {"en": "No."}, "unexamined_arguments": ["a"]"#),
+            (None, false)
         );
     }
 

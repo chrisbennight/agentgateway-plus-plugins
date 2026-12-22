@@ -10,7 +10,8 @@
 //! 2. **Stateless requests.** The route rejects legacy transports before dispatch. The hook
 //!    also refuses any request carrying a session id.
 //! 3. **What it may do.** Cedar decides each `tools/call` with the caller, the server, the
-//!    tool, and the arguments. `server/discover` and `tools/list` reach no tool and are allowed (the tool list is
+//!    tool, and the arguments. A permit for the server or tool is enough: neither the tool nor
+//!    its arguments need to be declared to Cedar. `server/discover` and `tools/list` reach no tool and are allowed (the tool list is
 //!    filtered when it comes back). Every other request, such as reading a resource or getting a
 //!    prompt, is refused: no policy can permit it yet.
 //!
@@ -22,7 +23,8 @@
 //! Every decision is written to the audit log before it is answered: one record (point `mcp`)
 //! per request, naming the server and tool of a tool call, and one record (point `mcp_list`) per
 //! tool of a tool list, saying whether it was shown. Tool arguments and results are never logged
-//! or recorded. If identifying the caller, the policy service, or the audit
+//! or recorded: a call's record says at most which declared argument was wrong, and that others
+//! were not examined. If identifying the caller, the policy service, or the audit
 //! log fails, the hook answers with a gRPC error, which agentgateway's default failure mode
 //! (`failClosed`) turns into a refusal.
 
@@ -61,6 +63,10 @@ pub const REFUSED: &str = "This request is not allowed.";
 
 /// What a caller without a usable token is told.
 const SIGN_IN: &str = "Sign in with an access token.";
+
+/// Added to the recorded reason of a call with arguments the policy schema does not declare. Which
+/// ones, and their values, are never recorded.
+pub const UNEXAMINED: &str = "; arguments the policy schema does not declare were not examined";
 
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
@@ -328,13 +334,22 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 status: 403,
             });
         }
+        let unexamined = if decision.unexamined_arguments {
+            UNEXAMINED
+        } else {
+            ""
+        };
         match decision.verdict {
             Verdict::Allow => {
-                "allowed".clone_into(&mut record.reason);
+                record.reason = format!("allowed{unexamined}");
                 Ok(Decided::Pass)
             }
             Verdict::Refuse(_) => {
-                "the policy does not allow the call".clone_into(&mut record.reason);
+                let why = decision
+                    .policy_message
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                record.reason = format!("the policy does not allow the call{why}{unexamined}");
                 Ok(Decided::Refuse {
                     told: REFUSED,
                     status: 403,
@@ -539,16 +554,17 @@ fn storable_name(name: &str) -> bool {
 }
 
 /// The tool name and arguments of a `tools/call`'s params: the name must be text and the
-/// arguments, when present, an object.
+/// arguments, when present and not `null`, an object.
 fn tool_call(params: Option<&[u8]>) -> Option<(String, Map<String, Value>)> {
     let params: Value = serde_json::from_slice(params?).ok()?;
     let tool = params.get("name")?.as_str()?.to_owned();
     if !storable_name(&tool) {
         return None;
     }
-    // Absent arguments are none; any other value but an object, `null` included, is malformed.
+    // Clients leave out empty arguments or send `null` for them; both are none. Any other value
+    // but an object is malformed.
     let arguments = match params.get("arguments") {
-        None => Map::new(),
+        None | Some(Value::Null) => Map::new(),
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => return None,
     };
@@ -720,6 +736,8 @@ mod tests {
     struct World {
         blocked: bool,
         policy_fails: bool,
+        /// The policy service's explanation of every answer about a call.
+        policy_message: Option<String>,
         audit_fails: bool,
         /// Tool calls the policy permits, as `server/tool`, whatever the arguments.
         permitted: HashSet<String>,
@@ -771,6 +789,8 @@ mod tests {
             ));
             let allowed = self.0.permitted.contains(&format!("{server}/{tool}"));
             Ok(PolicyDecision {
+                policy_message: self.0.policy_message.clone(),
+                unexamined_arguments: arguments.contains_key("undeclared"),
                 verdict: if allowed {
                     Verdict::Allow
                 } else {
@@ -943,16 +963,52 @@ mod tests {
         assert_eq!(record.status, 200);
         assert_eq!(record.policy_reason.as_deref(), Some("permitted"));
         assert!(record.request_id.is_some());
-        // A call without arguments is asked about with empty ones.
-        hook.check_request(request(
-            "tools/call",
-            &["files"],
+        // A call without arguments, or with null ones, is asked about with empty ones.
+        for params in [
             json!({"name": "read"}),
-            None,
-        ))
-        .await
-        .expect("answered");
-        assert!(world.asked.lock().unwrap()[1].2.is_empty());
+            json!({"name": "read", "arguments": null}),
+        ] {
+            let answer = hook
+                .check_request(request("tools/call", &["files"], params, None))
+                .await
+                .expect("answered");
+            assert!(passed(&answer));
+            assert!(world.asked.lock().unwrap().last().unwrap().2.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audit_says_which_argument_is_wrong_and_that_some_were_not_examined() {
+        let world = world(|world| {
+            world.permitted.insert("files/read".to_owned());
+            world.policy_message = Some("argument \"id\" must be a string".to_owned());
+        });
+        let hook = hook(&world);
+        for tool in ["read", "write"] {
+            for arguments in [json!({"undeclared": "a value"}), json!({"id": 1})] {
+                hook.check_request(call(tool, arguments))
+                    .await
+                    .expect("answered");
+            }
+        }
+        let reasons: Vec<String> = world
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| record.reason.clone())
+            .collect();
+        let refused =
+            "the policy does not allow the call: argument \"id\" must be a string".to_owned();
+        assert_eq!(
+            reasons,
+            [
+                format!("allowed{UNEXAMINED}"),
+                "allowed".to_owned(),
+                format!("{refused}{UNEXAMINED}"),
+                refused,
+            ]
+        );
     }
 
     #[tokio::test]
@@ -973,11 +1029,6 @@ mod tests {
             .check_request(call("write", json!("not an object")))
             .await
             .expect("answered");
-        let null_arguments = hook
-            .check_request(call("write", Value::Null))
-            .await
-            .expect("answered");
-        assert_eq!(null_arguments.result, Some(wire::refusal(REFUSED)));
         let nul_name = hook
             .check_request(call("wri\u{0}te", json!({})))
             .await
@@ -1006,7 +1057,7 @@ mod tests {
             world.permitted.insert("files/read".to_owned());
         });
         let hook = hook(&world);
-        for arguments in [Value::Null, json!("text"), json!([1])] {
+        for arguments in [json!(false), json!("text"), json!([1])] {
             let answer = hook
                 .check_request(call("read", arguments.clone()))
                 .await

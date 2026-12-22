@@ -128,6 +128,11 @@ pub struct PolicyDecision {
     pub policy_version: Option<String>,
     /// The policy service's reason, such as `permitted` or `no_permitting_policy`.
     pub policy_reason: Option<String>,
+    /// The policy service's explanation, such as which argument of a tool call cannot be used.
+    pub policy_message: Option<String>,
+    /// The policy service says a tool call has arguments that no policy saw, because the policy
+    /// schema does not declare them.
+    pub unexamined_arguments: bool,
 }
 
 impl From<Verdict> for PolicyDecision {
@@ -137,6 +142,8 @@ impl From<Verdict> for PolicyDecision {
             verdict,
             policy_version: None,
             policy_reason: None,
+            policy_message: None,
+            unexamined_arguments: false,
         }
     }
 }
@@ -654,9 +661,9 @@ mod tests {
             _target: &Target<'_>,
         ) -> Result<PolicyDecision, Error> {
             Ok(PolicyDecision {
-                verdict: self.verdict()?,
                 policy_version: Some("sha256:test".to_owned()),
                 policy_reason: Some(self.name.to_owned()),
+                ..self.verdict()?.into()
             })
         }
     }

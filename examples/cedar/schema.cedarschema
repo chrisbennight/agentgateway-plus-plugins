@@ -26,33 +26,23 @@ action chat, responses, speech, realtime, transcribe, generate_image, edit_image
   resource: Model,
 };
 
-// An MCP server behind the gateway, named as the gateway configuration names its target.
+// An MCP server behind the gateway, named as the gateway configuration names its target, and the
+// tools it offers, named "<server>/<tool>". Nothing more is needed to use a tool: a policy that
+// permits a server or a tool is enough, and no server or tool is listed here.
 entity McpServer;
+entity McpTool in [McpServer];
 
-// Each tool is an action named "<server>/<tool>", applying to McpServer, whose context holds the
-// call's arguments as `input` with the types the tool's input schema gives them. A tool not
-// declared here is always refused, and so is a call whose arguments do not match: an argument not
-// listed, a value of another type, or a number with a fraction. Cedar's MCP schema generator
-// (cedar-policy/cedar-for-agents) can write the `input` types from a server's tool list.
-//
-// An action with no `appliesTo` groups tools, so a policy can name all of a server's tools at
-// once (`action in Action::"tickets"`).
-action "docs", "tickets";
-
-action "docs/search" in [Action::"docs"] appliesTo {
+action "call_tool" appliesTo {
   principal: User,
-  resource: McpServer,
-  context: { input: { query: String } },
+  resource: McpTool,
 };
 
-action "tickets/read" in [Action::"tickets"] appliesTo {
+// Only for a policy that reads a call's arguments: an action for that one tool, declaring the
+// arguments the policy reads and no others. The rest of a call's arguments are not looked at.
+// Here, mcp.cedar reads which ticket is being closed. Declare an argument with "?" (`id?: String`)
+// unless the tool itself requires it, because a call without a required one is refused.
+action "tickets/close" in [Action::"call_tool"] appliesTo {
   principal: User,
-  resource: McpServer,
+  resource: McpTool,
   context: { input: { id: String } },
-};
-
-action "tickets/close" in [Action::"tickets"] appliesTo {
-  principal: User,
-  resource: McpServer,
-  context: { input: { id: String, reason?: String } },
 };
