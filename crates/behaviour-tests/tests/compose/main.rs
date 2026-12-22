@@ -511,6 +511,15 @@ impl Drop for Stack {
     }
 }
 
+/// Runs a Docker command, which has to succeed.
+fn docker(args: &[&str]) {
+    let output = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker runs");
+    assert!(output.status.success(), "{args:?}: {}", shown(&output));
+}
+
 /// A finished command's exit status and output, for a failing test's message.
 fn shown(output: &Output) -> String {
     format!(

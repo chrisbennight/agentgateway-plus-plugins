@@ -212,6 +212,10 @@ impl PolicyStage for ConfiguredPolicy {
 /// such an object, or a body larger than 64 KiB is an error, which the pipeline turns into a 503
 /// refusal: a request is never allowed because the policy service could not be asked.
 ///
+/// The name in the settings may stand for several copies of the service. A connection goes to one
+/// that accepts it, and a question whose connection breaks before the answer is asked once more,
+/// all within the time limit. So one copy can stop without a refusal.
+///
 /// The service is reached over plain HTTP, with no proxy and without following redirects, so it
 /// must be on a private network, as the policy service itself requires.
 #[derive(Clone, Debug)]
@@ -350,18 +354,37 @@ impl CedarAuthzen {
     }
 
     /// Posts `request` to `endpoint` and returns the body of a 200 answer of at most `limit`
-    /// bytes.
+    /// bytes. If the connection fails, it does so once more: a question changes nothing, so it is
+    /// safe to repeat, and another copy of the service may answer.
     async fn post(
         &self,
         endpoint: reqwest::Url,
         request: &Value,
         limit: usize,
     ) -> Result<Vec<u8>, Error> {
+        let request = serde_json::to_vec(request)?;
+        match self
+            .post_once(endpoint.clone(), request.clone(), limit)
+            .await
+        {
+            Err(error) if error.is::<reqwest::Error>() => {
+                self.post_once(endpoint, request, limit).await
+            }
+            answered => answered,
+        }
+    }
+
+    async fn post_once(
+        &self,
+        endpoint: reqwest::Url,
+        request: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut response = self
             .client
             .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(request)?)
+            .body(request)
             .send()
             .await?;
         let status = response.status();
@@ -1280,6 +1303,49 @@ mod tests {
                 started.elapsed() < Duration::from_millis(350),
                 "an answer is waited for at most the time limit"
             );
+        }
+    }
+
+    /// As when one of two copies stops with a question on its way, before or during its answer.
+    #[tokio::test]
+    async fn a_question_whose_connection_breaks_is_asked_once_more() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ALLOW}",
+            ALLOW.len()
+        );
+        // Nothing of the answer arrives, or its headers and the start of its body.
+        for received in [0, answer.len() - 20] {
+            for answers_then in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let address = listener.local_addr().expect("address");
+                let second = if answers_then { answer.len() } else { received };
+                let serve = async {
+                    for sent in [received, second] {
+                        let (mut connection, _) = listener.accept().await.expect("a connection");
+                        let mut question = Vec::new();
+                        let complete = |question: &[u8]| {
+                            let text = String::from_utf8_lossy(question);
+                            text.split_once("\r\n\r\n").is_some_and(|(_, body)| {
+                                serde_json::from_str::<Value>(body).is_ok()
+                            })
+                        };
+                        while !complete(&question) {
+                            connection
+                                .read_buf(&mut question)
+                                .await
+                                .expect("a question");
+                        }
+                        let sent = &answer.as_bytes()[..sent];
+                        connection.write_all(sent).await.expect("an answer");
+                    }
+                };
+                let stage = stage(address);
+                let (decision, ()) = tokio::join!(ask(&stage, "/v1/chat/completions"), serve);
+                assert_eq!(decision.is_ok(), answers_then, "{received} {decision:?}");
+            }
         }
     }
 

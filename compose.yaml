@@ -10,7 +10,8 @@
 #
 # What runs, in start order:
 #   volume-setup          prepares the stack's volumes (see the service); runs once and exits
-#   postgres, cedar-pdp   the companion service's database and the Cedar policy service
+#   postgres, cedar-pdp   the companion service's database and two copies of the Cedar policy
+#                         service, so one can stop while the other answers
 #   companion-1, companion-2
 #                         two instances of the companion service (crates/companion), once both
 #                         are healthy, so one can restart or be upgraded while the other answers;
@@ -88,8 +89,14 @@ services:
 
   # After editing the schema or policy files, `docker compose kill --signal SIGHUP cedar-pdp`
   # puts them in use without a restart; a set that fails its checks is refused and the old one kept (see
-  # crates/cedar-pdp/README.md).
+  # crates/cedar-pdp/README.md). The signal reaches both copies.
+  #
+  # Two copies run, because every request is refused while no copy can answer. The name `cedar-pdp`
+  # stands for the running ones, and the companion service asks the other copy when one does not
+  # answer. Both read the same files, so this is no protection against a mistake in a policy.
   cedar-pdp:
+    deploy:
+      replicas: 2
     image: agw-plus-cedar-pdp:local
     pull_policy: build
     build:
