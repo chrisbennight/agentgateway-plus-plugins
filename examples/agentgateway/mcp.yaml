@@ -29,6 +29,9 @@ routes:
       resourceMetadata:
         resource: &resource https://mcp.example.test/mcp
         mcp_protocol_version: "2026-07-28"
+        # What clients ask for when they sign in. Without a list, some ask for every scope the
+        # provider advertises, and the provider may refuse. Add any scope your tokens need.
+        scopes_supported: [openid]
       # The audiences a token may name; it needs one of them. If your provider puts another
       # identifier in its tokens, such as a client ID, add it here and to `mcp_audiences` of the
       # issuer in companion.toml.

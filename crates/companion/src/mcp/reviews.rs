@@ -16,7 +16,15 @@ pub struct Definition<'a> {
 impl<'a> Definition<'a> {
     pub fn new(server: &'a str, tool: &'a str, value: &mut Value) -> Self {
         value.sort_all_objects();
+        // A route with several servers puts the server's name before the tool's, and a route with
+        // one server does not. Both list the same tool, so it is reviewed under one name.
+        let listed = value
+            .get_mut("name")
+            .map(|name| std::mem::replace(name, Value::String(format!("{server}_{tool}"))));
         let text = value.to_string();
+        if let Some(listed) = listed {
+            value["name"] = listed;
+        }
         let fingerprint = Sha256::digest(text.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -124,6 +132,15 @@ mod tests {
             first,
             Definition::new("docs", "read", &mut reordered).fingerprint
         );
+        // The same tool on a route with several servers, whose names get a prefix.
+        let mut prefixed = value.clone();
+        prefixed["name"] = json!("docs_read");
+        assert_eq!(
+            first,
+            Definition::new("docs", "read", &mut prefixed).fingerprint
+        );
+        assert_eq!(prefixed["name"], "docs_read");
+        assert_eq!(value["name"], "read");
         for field in [
             "description",
             "inputSchema",

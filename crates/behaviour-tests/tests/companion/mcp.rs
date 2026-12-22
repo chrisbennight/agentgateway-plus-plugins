@@ -7,7 +7,7 @@ mod tls;
 
 use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
-use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
+use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, REGISTERED_CLIENT_ID, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use companion::admin::store::{Actor, Records, decide_tool, pending_tools, set_blocked};
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
@@ -351,13 +351,6 @@ async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
     claims["scope"] = json!("openid tools");
     let token = slice.issuer.mint(Some("JWT"), &claims).expect("token");
 
-    let mut refused = McpClient::stateless(&slice.gateway, Some(&id_token));
-    let answer = refused
-        .call_tool("tickets_read", json!({"id": "T-1"}))
-        .await;
-    assert_eq!(answer.result()["isError"], true);
-    assert!(slice.tickets.requests().is_empty());
-
     let mut client = McpClient::stateless(&slice.gateway, Some(&token));
     slice.approve_all(&mut client).await;
     assert_eq!(
@@ -366,6 +359,15 @@ async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
     );
     let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+
+    // The same call without the scope is refused.
+    let calls = slice.tickets.tool_calls().len();
+    let mut refused = McpClient::stateless(&slice.gateway, Some(&id_token));
+    let answer = refused
+        .call_tool("tickets_read", json!({"id": "T-1"}))
+        .await;
+    assert_eq!(answer.result()["isError"], true);
+    assert_eq!(slice.tickets.tool_calls().len(), calls);
 
     // The same token at a model gateway that uses the same companion service.
     let models = Gateway::start(json!({
@@ -532,11 +534,17 @@ async fn api_keys_use_tools_under_their_own_identity() {
     );
     let support = slice.token("dave", "support");
     let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
+    // Tools reviewed on the route for keys are the same tools here, under longer names.
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["tickets_close", "tickets_read"]
+    );
     slice.approve_all(&mut dave).await;
     assert_eq!(
         dave.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"]
     );
+    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
     let logs = slice.gateway.logs_now().await;
     assert!(
         [&team_key, &named_key, &other_key]
@@ -624,6 +632,10 @@ async fn only_the_sign_in_addresses_answer_without_a_token() {
     let (status, metadata) = ask("GET", SIGN_IN_PATH.to_owned()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(metadata.expect("JSON")["issuer"], slice.issuer.issuer());
+    // A registration goes on to the issuer, which decides about it.
+    let (status, client) = ask("POST", format!("{SIGN_IN_PATH}/client-registration")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(client.expect("JSON")["client_id"], REGISTERED_CLIENT_ID);
 
     let open = [
         ("GET", METADATA_PATH.to_owned()),
@@ -794,6 +806,8 @@ async fn only_stateless_requests_reach_servers() {
         metadata["authorization_servers"],
         json!([slice.issuer.issuer()])
     );
+    // Without this list, the official client asks for every scope the provider advertises.
+    assert_eq!(metadata["scopes_supported"], json!(["openid"]));
     let mut legacy = McpClient::new(gateway, Some(&token));
     let init = legacy.initialize().await;
     assert!(init.status.is_client_error());
