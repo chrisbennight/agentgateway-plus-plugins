@@ -14,6 +14,15 @@ permit (
   resource == McpServer::"tickets"
 );
 
+// An API key is in its team, so the policy above also permits the keys of support. This one permits
+// a single key: the one named "ticket-digest" of the reports team may read tickets.
+@id("mcp-tickets-read-ticket-digest")
+permit (
+  principal == User::"key:reports#ticket-digest",
+  action == Action::"tickets/read",
+  resource == McpServer::"tickets"
+);
+
 // Security tickets (ids starting "SEC-") are never closed through the gateway, whoever asks. The
 // condition reads the call's arguments, so support still sees the close tool in its tool list.
 @id("mcp-tickets-keep-security-open")

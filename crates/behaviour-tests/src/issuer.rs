@@ -10,7 +10,8 @@
 //!
 //! It describes itself with authorization server metadata (RFC 8414) at [`METADATA_PATH`],
 //! naming only what it really serves: its key set, its token endpoint, and the token exchange
-//! grant. It has no authorization endpoint, so it cannot sign a person in.
+//! grant. It has no authorization endpoint, so it cannot sign a person in. It accepts any client
+//! registration at [`REGISTRATION_PATH`].
 //!
 //! The signing keys are generated fresh in memory for each issuer and never written anywhere.
 
@@ -41,6 +42,13 @@ pub const TOKEN_PATH: &str = "/token";
 /// The path at which the issuer publishes its authorization server metadata (RFC 8414), which an
 /// MCP client reads after finding the issuer in a resource's protected resource metadata.
 pub const METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
+
+/// The path to which agentgateway passes client registrations (RFC 7591) unless it is told of
+/// another provider.
+pub const REGISTRATION_PATH: &str = "/clients-registrations/openid-connect";
+
+/// The client ID every registration gets.
+pub const REGISTERED_CLIENT_ID: &str = "registered-by-issuer";
 
 /// The `grant_type` value of an RFC 8693 token exchange request.
 pub const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -150,6 +158,7 @@ impl TokenIssuer {
                     .route(JWKS_PATH, get(serve_key_set))
                     .route(TOKEN_PATH, post(exchange_token))
                     .route(METADATA_PATH, get(serve_metadata))
+                    .route(REGISTRATION_PATH, post(register_client))
                     .with_state(state);
                 // The server only stops when the test drops it, so a serve error means the
                 // gateway cannot fetch keys and the test reports that.
@@ -349,6 +358,12 @@ async fn serve_metadata(State(endpoint): State<EndpointState>) -> Response {
         "response_types_supported": [],
     }))
     .into_response()
+}
+
+/// Accepts any client registration.
+async fn register_client() -> Response {
+    let client = json!({"client_id": REGISTERED_CLIENT_ID});
+    (StatusCode::CREATED, Json(client)).into_response()
 }
 
 /// Serves the published keys. The `Cache-Control` header asks clients to fetch the key set again

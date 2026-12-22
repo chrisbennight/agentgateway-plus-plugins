@@ -140,6 +140,17 @@ async fn example_tool_rules_decide_as_documented() {
     assert!(tool(&dave, "tickets", "read", Some(json!({"id": "T-1"}))).await);
     assert!(!tool(&alice, "tickets", "read", Some(json!({"id": "T-1"}))).await);
     assert!(!tool(&alice, "tickets", "read", None).await);
+    // An API key is in its team, and one key can be permitted by itself.
+    let key = |team: &str, name: &str| {
+        json!({"type": "user", "id": format!("key:{team}#{name}"),
+               "properties": {"team": team, "roles": []}})
+    };
+    let ticket = || Some(json!({"id": "T-1"}));
+    assert!(tool(&key("support", "bot"), "tickets", "read", ticket()).await);
+    let digest = key("reports", "ticket-digest");
+    assert!(tool(&digest, "tickets", "read", ticket()).await);
+    assert!(!tool(&digest, "tickets", "close", ticket()).await);
+    assert!(!tool(&key("reports", "other"), "tickets", "read", ticket()).await);
     // Security tickets are never closed, but support is still shown the close tool.
     assert!(
         tool(
