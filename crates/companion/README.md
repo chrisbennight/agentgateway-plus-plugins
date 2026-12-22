@@ -570,8 +570,8 @@ The service answers agentgateway's `ExtMcp` hook on the check address. Use the r
 
 - **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
 - **Discovery and tool lists.** After sign-in, `initialize`, `server/discover` and `tools/list` can run. The companion does not see `server/discover` on paths where [the gateway answers it itself](../../examples/agentgateway/README.md#a-server-that-answers-404). With multiple servers, tool names use the server name and an underscore as a prefix. The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
-- **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. Hidden, unknown, and refused tools all return `This request is not allowed.` If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
-- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. The reason of a refused call names a policy that could not be decided, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the companion cannot answer, the default `failClosed` setting refuses the request with JSON-RPC error -32603.
+- **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. A refused caller is told [why and what to do next](#why-an-mcp-request-was-refused). If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per listed tool, omitting arguments and results. The reason of a refused call names a policy that could not be decided and an argument that could not be used, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the policy service, the database or the audit log fails, the companion refuses the request as `temporarily_unavailable`. If the companion itself cannot be reached or takes longer than the processor's `requestTimeout`, the default `failClosed` setting refuses it with JSON-RPC error -32603, `guardrail check failed`.
 
 One processor checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
 
@@ -600,6 +600,38 @@ mcpGuardrails:
 
 The tested configuration is in
 [`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
+
+### Why an MCP request was refused
+
+The caller is usually a model, which cannot read the audit log. So a refusal starts with a code, says what to do next, and ends with a request ID:
+
+```text
+invalid_argument: Argument "id" must be a string. Correct it and call the tool again. Request ID: 0123456789abcdef0123456789abcdef
+```
+
+A program can rely on the codes. These are all of them, with their texts:
+
+| Code | Text | When |
+|---|---|---|
+| `unknown_tool` | You have no tool with this name. List the tools again and use a name from that list. | The policy does not show the caller this tool, whether or not it exists. |
+| `invalid_argument` | Argument "id" must be a string. Correct it and call the tool again. | A policy that names the tool cannot compare the argument, because it has another type. |
+| `invalid_argument` | Argument "id" is missing. Add it and call the tool again. | A `permit` that names the tool needs the argument. |
+| `not_permitted` | Policy does not permit this call. Do not repeat it unchanged. If you need it, ask an administrator. | The caller is shown the tool, and the policy refuses this call of it. |
+| `awaiting_review` | This tool is not approved yet, or it does not exist. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
+| `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
+| `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
+| `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway accepted the credential and the companion does not, for example because of the token's type. |
+| `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer, or a tool list is over a [limit](#limits-for-mcp). |
+| `invalid_request` | Says what is wrong with the request. | For example, the arguments are not a JSON object, or the request has a session ID. |
+| `not_supported` | This gateway serves tools only. Do not retry. | A method that no policy can permit. The example gateway answers these itself, so clients rarely see this code. |
+
+An argument is named only when it is the one reason: no other policy refuses the call, and the policies that cannot use an argument all want the same of the same one. A missing argument is named only if a single `permit` misses it. Otherwise the caller reads `not_permitted`, as it does when a value is wrong: with `context.input.id == 7`, the text `"7"` is another value and no error.
+
+**How it arrives.** A refused `tools/call` is a tool result with `isError: true`, which client libraries hand to the program for the model to read. Any other refused method gets a JSON-RPC error whose `data` also holds `code` and `requestId`: -32603 for `temporarily_unavailable`, and -32001 for the rest. A missing or invalid token gets HTTP 401 from the gateway itself, so that clients start sign-in.
+
+**Finding a refusal.** Look up the request ID on the dashboard, in the [admin interface](#the-admin-interface) or through the [MCP interface](#agents-and-the-mcp-interface). The record can say more than the caller learned, such as which policy could not be decided. If the audit log could not be written, there is no record and the text has no request ID.
+
+**What a caller cannot learn.** The text never holds the value of an argument, a policy, or anything about another caller. A tool the policy hides and a tool that does not exist get the same answer, and review is mentioned only to callers whom the policy permits the call. One difference remains where a policy permits a whole server except some tools. Any other name goes to the server, which answers for itself, so `unknown_tool` there means that a policy refuses the name. It does not say whether the tool exists. The gateway does not refuse names it has not seen in a list, because that would lock permitted callers out of new tools.
 
 ### Limits for MCP
 

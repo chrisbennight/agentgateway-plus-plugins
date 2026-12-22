@@ -104,7 +104,7 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
     // server is left in the list.
     let calls = slice.tickets.tool_calls().len();
     let refused = dave.call_tool("tickets_delete", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED, "{case} {version}");
+    assert_eq!(refused.refusal_code(), "unknown_tool", "{case} {version}");
     assert_eq!(slice.tickets.tool_calls().len(), calls, "{case} {version}");
     assert_eq!(
         read(&mut dave).await.tool_text(),
@@ -494,7 +494,7 @@ async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
         assert!(!list.body.contains("tickets"), "{}", list.body);
     }
     let refused = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "unknown_tool");
     // agentgateway greets the server before it asks about an older client's call, so the answer
     // is about the greeting. It holds only the server name the caller sent.
     let greeted = read(&mut client(&slice, Some(&token), OLDER_VERSIONS[0])).await;
@@ -582,17 +582,25 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
         for version in VERSIONS {
             let mut dave = client(&slice, Some(&token), version);
             let list = dave.list_tools().await;
-            assert_eq!(
-                list.error()["message"],
-                "guardrail check failed",
-                "{broken} {version}"
-            );
             let call = read(&mut dave).await;
-            assert_eq!(
-                call.error()["message"],
-                "guardrail check failed",
-                "{broken} {version}"
-            );
+            let listing = list.error()["message"].as_str().expect("a message");
+            assert_eq!(list.error()["code"], -32603, "{broken} {version}");
+            if broken == "companion" {
+                for answer in [&list, &call] {
+                    let message = &answer.error()["message"];
+                    assert_eq!(message, "guardrail check failed", "{version}");
+                }
+                continue;
+            }
+            // The companion says that a retry may work, and gives a request id where there is a
+            // record to find with it.
+            assert_eq!(call.result()["isError"], true, "{broken} {version}");
+            for text in [listing, &call.content_text()] {
+                let unavailable = text.starts_with("temporarily_unavailable: ");
+                assert!(unavailable, "{broken} {version}: {text}");
+                let recorded = text.contains("Request ID: ");
+                assert_eq!(recorded, broken == "policy service", "{text}");
+            }
         }
         assert_eq!(reached().0, before.0, "{broken}");
         if broken == "companion" {

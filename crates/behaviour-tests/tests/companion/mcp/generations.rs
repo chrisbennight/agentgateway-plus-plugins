@@ -82,7 +82,7 @@ async fn assert_works(slice: &Slice, version: &'static str) {
 
     let calls = slice.tickets.tool_calls().len();
     let refused = alice.call_tool("tickets_read", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "unknown_tool");
     assert_eq!(slice.tickets.tool_calls().len(), calls);
 }
 
@@ -323,7 +323,7 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     let mut alice = at_second(&slice.token("alice", "ml-platform"));
     assert!(alice.list_tools().await.tool_names().is_empty());
     let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "unknown_tool");
     assert_eq!(slice.tickets.tool_calls().len(), 1);
     // An API key works here too, and a wrong one is refused by the gateway.
     let with_key = |key: &str| {

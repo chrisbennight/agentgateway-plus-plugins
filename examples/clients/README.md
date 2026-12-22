@@ -36,6 +36,21 @@ resource=https://mcp.example.test/mcp
 
 Include any scopes your issuer requires, and send the resulting access token as a bearer token to the MCP URL. Both clients need the same gateway audience. If your issuer cannot issue the MCP URL as an audience, or a program has only an API key, see [Credentials for MCP](../agentgateway/README.md#credentials-for-mcp).
 
+### When a tool call is refused
+
+A refused call is an ordinary tool result marked `isError`. The official libraries return it to your program instead of raising an exception, so pass its text to the model: it says what to do next. A program can act on the code at the start and give the request ID at the end to an administrator.
+
+```python
+result = await session.call_tool("tickets_close", {"id": 7, "reason": "done"})
+if result.is_error:  # isError before version 2 of the library
+    text = result.content[0].text
+    # invalid_argument: Argument "id" must be a string. Correct it and call the tool again. Request ID: ...
+    if text.startswith("temporarily_unavailable:"):
+        ...  # wait a few seconds and try again
+```
+
+A tool's own errors arrive the same way, without these codes. See [all codes](../../crates/companion/README.md#why-an-mcp-request-was-refused).
+
 ## Compose demo shortcut
 
 **Not for production.** These scripts sign in with the published demo passwords of

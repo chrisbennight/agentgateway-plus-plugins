@@ -203,7 +203,8 @@ To change model access, edit the [Cedar policies or schema](../examples/cedar/RE
 `docker compose kill --signal SIGHUP cedar-pdp`, which reaches both copies of the policy service.
 If validation fails, the service keeps the previous policies. Each copy logs whether it took the
 new ones: `docker compose logs --tail 2 cedar-pdp` shows both, and after a successful change both
-name the same `policy_version`.
+name the same `policy_version`. The copies reload separately, so for a moment one can still decide
+with the old rules while the other uses the new ones.
 
 ## Restarting the policy service
 

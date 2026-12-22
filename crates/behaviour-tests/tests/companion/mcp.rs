@@ -6,6 +6,7 @@
 mod failures;
 mod generations;
 mod official_libraries;
+mod refusals;
 mod tls;
 
 use behaviour_tests::address_from_gateway;
@@ -18,7 +19,7 @@ use companion::admin::store::{
 };
 use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::config::ToolReviewSettings;
-use companion::mcp::{REFUSED, SKIPPED};
+use companion::mcp::SKIPPED;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -504,7 +505,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let read = bot.call_tool("read", json!({"id": "T-1"})).await;
     assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     let refused = bot.call_tool("close", json!({"id": "SEC-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "not_permitted");
 
     // The policy that names one key permits that key, and not another of its team.
     let mut digest = slice.with_key(&named_key, None);
@@ -514,7 +515,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let mut other = slice.with_key(&other_key, None);
     assert!(other.list_tools().await.tool_names().is_empty());
     let refused = other.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "unknown_tool");
 
     // A key beside a person's token: the key is the caller, and the token goes nowhere.
     let token = slice.token("dave", "ml-platform");
@@ -572,7 +573,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let id = "key:support#ticket-bot";
     slice.set_blocked(Records::Users, id, true).await;
     let blocked = bot.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(blocked.result()["isError"], true);
+    assert_eq!(blocked.refusal_code(), "caller_blocked");
     assert_eq!(slice.tickets.tool_calls().len(), calls);
     digest
         .call_tool("read", json!({"id": "T-1"}))
@@ -584,7 +585,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
         .tool_text();
     slice.set_blocked(Records::Teams, "reports", true).await;
     let blocked = digest.call_tool("read", json!({"id": "T-1"})).await;
-    assert_eq!(blocked.result()["isError"], true);
+    assert_eq!(blocked.refusal_code(), "caller_blocked");
 
     // A key that is not listed is refused, and a client without a credential still gets the
     // standard answer that starts sign-in.
@@ -940,8 +941,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         .await;
     assert_eq!(search.tool_text(), slice.docs.result_text("search"));
 
-    // A refused call, a call to a hidden tool, and a call whose argument the policy for that tool
-    // cannot compare all get the same answer, and none reaches the server.
+    // No refused call reaches the server.
     let before = slice.tickets.tool_calls().len();
     let refused = [
         dave.call_tool("tickets_close", json!({"id": "SEC-1", "reason": "done"}))
@@ -951,11 +951,15 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             .await,
         alice.call_tool("tickets_read", json!({"id": "T-1"})).await,
     ];
-    for answer in &refused {
-        assert_eq!(answer.result()["isError"], true, "{answer:?}");
-        assert_eq!(answer.content_text(), REFUSED);
-        assert_eq!(answer.result(), refused[0].result());
-    }
+    assert_eq!(
+        refused.each_ref().map(|answer| answer.refusal_code()),
+        [
+            "not_permitted",
+            "unknown_tool",
+            "invalid_argument",
+            "unknown_tool"
+        ]
+    );
     assert_eq!(slice.tickets.tool_calls().len(), before);
 
     // A different caller can use the same tool on the next request.
@@ -1352,7 +1356,7 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     );
     assert_eq!(alice.list_tools().await.tool_names(), docs_tools);
     let hidden = alice.call_tool("tickets_export", json!({})).await;
-    assert_eq!(hidden.content_text(), REFUSED);
+    assert_eq!(hidden.refusal_code(), "unknown_tool");
     assert!(slice.tickets.tool_calls().is_empty());
 
     // Every call arrives as it was made.
@@ -1406,7 +1410,7 @@ async fn a_permit_for_a_server_is_enough_to_use_tools_nobody_declared() {
     let count = slice.docs.tool_calls().len();
     let secret = json!({"filter": {"path": "/secret/a"}, "limit": 1});
     let refused = alice.call_tool("docs_query", secret).await;
-    assert_eq!(refused.content_text(), REFUSED);
+    assert_eq!(refused.refusal_code(), "not_permitted");
     assert_eq!(slice.docs.tool_calls().len(), count);
     let answer = alice
         .call_tool("docs_query", json!({"filter": {"path": ["/a"]}}))

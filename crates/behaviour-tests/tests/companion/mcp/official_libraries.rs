@@ -115,7 +115,15 @@ async fn assert_clients_see(
 ) {
     let token = slice.token("dave", "support");
     for (kind, version) in expected {
-        let seen = run_client(slice, &token, kind, false).await;
+        let mut seen = run_client(slice, &token, kind, false).await;
+        // What the library hands the program for a refused call holds the reason.
+        let refusal = seen["hidden"]["text"].take();
+        assert!(
+            refusal.as_str().is_some_and(|text| {
+                text.starts_with("unknown_tool: ") && text.contains(" Request ID: ")
+            }),
+            "the {kind} client: {refusal}"
+        );
         assert_eq!(
             seen,
             json!({
@@ -126,7 +134,7 @@ async fn assert_clients_see(
                 "resources": [],
                 "search": search,
                 "read": {"text": slice.tickets.result_text("read"), "refused": false},
-                "hidden": {"text": REFUSED, "refused": true},
+                "hidden": {"text": null, "refused": true},
             }),
             "the {kind} client"
         );

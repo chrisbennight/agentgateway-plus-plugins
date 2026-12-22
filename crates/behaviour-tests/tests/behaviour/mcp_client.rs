@@ -113,6 +113,24 @@ impl Answer {
             .to_owned()
     }
 
+    /// The text of a tool call the gateway refused, and the request id at its end, failing the test
+    /// unless the client got it as a tool result, which is what reaches the model.
+    pub fn refusal(&self) -> (String, String) {
+        assert_eq!(self.result()["isError"], true, "{self:?}");
+        let text = self.content_text();
+        let (text, id) = text
+            .rsplit_once(" Request ID: ")
+            .unwrap_or_else(|| panic!("no request id in {text}"));
+        (text.to_owned(), id.to_owned())
+    }
+
+    /// The code of a tool call the gateway refused.
+    pub fn refusal_code(&self) -> String {
+        let (text, _) = self.refusal();
+        let (code, _) = text.split_once(": ").expect("a code");
+        code.to_owned()
+    }
+
     /// The names of the tools in a `tools/list` result, sorted.
     pub fn tool_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.result()["tools"]
