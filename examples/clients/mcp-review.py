@@ -5,20 +5,33 @@ import argparse
 import http.client
 import json
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True, help="Use an HTTPS origin or a loopback HTTP origin.")
     commands = parser.add_subparsers(required=True, dest="command")
-    commands.add_parser("pending", help="List pending tool reviews, newest first").add_argument("--before", type=int)
-    for command, summary in [
-        ("compare", "Compare the current tool definition with the last approved version"),
-        ("approve", "Approve this pending tool definition"),
-        ("reject", "Reject this pending tool definition"),
-    ]:
-        commands.add_parser(command, help=summary).add_argument("id", type=int)
+    for state in ("pending", "rejected"):
+        listing = commands.add_parser(state, help=f"List {state} tools, newest first")
+        listing.add_argument("--server", help="Only the tools of this MCP server")
+        listing.add_argument("--before", type=int)
+    commands.add_parser(
+        "compare", help="Compare the current tool definition with the last approved version"
+    ).add_argument("id", type=int)
+    for command in ("approve", "reject"):
+        decision = commands.add_parser(command, help=f"{command.capitalize()} a pending tool definition")
+        decision.add_argument("id", type=int)
+        decision.add_argument("--version", type=int,
+                              help="Reverse an earlier decision, shown with this version")
+    everything = commands.add_parser("approve-all", help="Approve every pending definition of one server")
+    everything.add_argument("server")
+    everything.add_argument("pending_set", help="The pending_set that `pending --server` printed")
+    commands.add_parser("modes", help="Show the review modes and what each server has recorded")
+    mode = commands.add_parser("mode", help="Change a review mode")
+    mode.add_argument("mode", choices=["off", "record", "require", "inherit"])
+    mode.add_argument("version", help="The version that `modes` printed")
+    mode.add_argument("--server", help="Change one server, not all servers without their own mode")
     args = parser.parse_args()
     origin = urlsplit(args.url)
     if (not origin.hostname or origin.username is not None or origin.query
@@ -33,22 +46,43 @@ def main():
 
     path = "/api/v1/tool-reviews"
     method = "GET"
-    if args.command == "pending":
-        if args.before is not None:
-            path += f"?before={args.before}"
+    body = None
+    if args.command in ("pending", "rejected"):
+        # Pending is the default, and an earlier release refuses to be asked for a state.
+        state = None if args.command == "pending" else args.command
+        query = {"state": state, "server": args.server, "before": args.before}
+        path += "?" + urlencode({name: value for name, value in query.items() if value is not None})
+    elif args.command == "approve-all":
+        method = "POST"
+        path += "/approve-pending"
+        body = {"server": args.server, "pending_set": args.pending_set}
+    elif args.command in ("modes", "mode"):
+        path = "/api/v1/tool-review-modes"
+        if args.command == "mode":
+            method = "PATCH"
+            body = {"server": args.server, "mode": args.mode, "version": args.version}
     else:
         path += f"/{args.id}"
         if args.command in ("approve", "reject"):
             method = "POST"
             path += "/" + args.command
+            body = {} if args.version is None else {"version": args.version}
     if sys.stdin.isatty():
         parser.error("Pipe the admin API token to standard input.")
     token = sys.stdin.readline().strip()
     if not token or not token.isascii() or not token.isprintable():
         parser.error("Pipe the admin API token to standard input.")
+
     try:
-        connection.request(method, path, headers={"Authorization": "Bearer " + token})
+        headers = {"Authorization": "Bearer " + token}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
+        if response.status == 409 and args.command == "mode":
+            sys.exit("Nothing changed: the modes are not as you saw them. Run `modes` again.")
+        if response.status == 409:
+            sys.exit("Nothing changed: the review is not as you saw it. List it again.")
         if response.status != 200:
             sys.exit(f"The admin API request failed. HTTP {response.status}")
         print(json.dumps(json.load(response), indent=2, ensure_ascii=True))

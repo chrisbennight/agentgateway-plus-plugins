@@ -453,6 +453,103 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     );
     assert!(!is_error, "{approved}");
     assert_eq!(approved["status"], "approved");
+    // It decides tool definitions one at a time and together, and reverses a decision. That needs
+    // one permission, which does not reach the review modes: they have their own.
+    pair.database
+        .execute("UPDATE agents SET permission_sets = '{read, review_tool_definitions}'")
+        .await;
+    pair.database
+        .execute(
+            "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition)
+             SELECT 'docs', 'tool' || n, 'print', '{}' FROM generate_series(1, 3) AS n",
+        )
+        .await;
+    let (_, shown) = outcome(
+        &first
+            .call_tool("list_tool_reviews", json!({"server": "docs"}))
+            .await,
+    );
+    let id = &shown["items"][0]["id"];
+    for (tool, arguments, state) in [
+        ("reject_tool_review", json!({"id": id}), "rejected"),
+        (
+            "approve_tool_review",
+            json!({"id": id, "body": {"version": 2}}),
+            "approved",
+        ),
+    ] {
+        let (is_error, decided) = outcome(&second.call_tool(tool, arguments).await);
+        assert!(!is_error, "{decided}");
+        assert_eq!(decided["state"], state);
+    }
+    let stale = json!({"body": {"server": "docs", "pending_set": shown["pending_set"]}});
+    refused(
+        &mut first,
+        "approve_pending_tool_reviews",
+        stale,
+        "conflict",
+    )
+    .await;
+    let (_, shown) = outcome(
+        &first
+            .call_tool("list_tool_reviews", json!({"server": "docs"}))
+            .await,
+    );
+    let (is_error, decided) = outcome(
+        &first
+            .call_tool(
+                "approve_pending_tool_reviews",
+                json!({"body": {"server": "docs", "pending_set": shown["pending_set"]}}),
+            )
+            .await,
+    );
+    assert!(!is_error, "{decided}");
+    assert_eq!(decided["approved"], 2);
+    let message = refused(
+        &mut first,
+        "change_tool_review_mode",
+        json!({"body": {"mode": "off", "version": "any"}}),
+        "forbidden",
+    )
+    .await;
+    assert!(message.contains("manage_tool_review_modes"), "{message}");
+    pair.database
+        .execute(&format!(
+            "UPDATE agents SET permission_sets = '{{{}}}'",
+            every.join(",")
+        ))
+        .await;
+    let mut change = json!({"body": {"server": "docs", "mode": "require"}});
+    let message = refused(
+        &mut second,
+        "change_tool_review_mode",
+        change.clone(),
+        "invalid",
+    )
+    .await;
+    assert!(message.contains("show_tool_review_modes"), "{message}");
+    let (_, modes) = outcome(&second.call_tool("show_tool_review_modes", json!({})).await);
+    change["body"]["version"] = modes["version"].clone();
+    let (is_error, mode) = outcome(&second.call_tool("change_tool_review_mode", change).await);
+    assert!(!is_error, "{mode}");
+    let (_, modes) = outcome(&first.call_tool("show_tool_review_modes", json!({})).await);
+    assert_eq!(modes["servers"][0]["mode"], "require");
+    let (status, changes) = pair
+        .send(
+            0,
+            &admin,
+            "GET",
+            &format!(
+                "/changes?action=mcp_tool.approve&admin={}",
+                agent_id.replace('#', "%23")
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    assert_eq!(changes["items"].as_array().map(Vec::len), Some(3));
+    assert_eq!(changes["items"][0]["actor_kind"], "agent");
     let (is_error, route) = outcome(
         &first
             .call_tool(

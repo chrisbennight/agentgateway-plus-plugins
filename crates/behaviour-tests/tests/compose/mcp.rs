@@ -7,7 +7,6 @@ use behaviour_tests::{
     gateway::Gateway,
     mcp_server::{McpServer, Transport},
 };
-use companion::admin::store::{Actor, decide_tool, pending_tools};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -170,7 +169,7 @@ async fn grants(stack: &Stack, provider: &IdentityProvider) -> [String; 2] {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs a local provider with Docker Compose"]
-async fn human_and_service_grants_reach_the_same_approved_tool() {
+async fn human_and_service_grants_reach_the_same_tool() {
     let mut stack = Stack::new("mcp-sign-in");
     if use_navikt() {
         stack.compose_ok(&["up", "--wait", "--wait-timeout", "600", "oauth"]);
@@ -263,13 +262,6 @@ async fn human_and_service_grants_reach_the_same_approved_tool() {
     )
     .await
     .expect("checked gateway");
-    let mut reader = McpClient::stateless(&gateway, Some(&tokens[0]));
-    assert!(reader.list_tools().await.tool_names().is_empty());
-    let pending = pending_tools(&database.pool, i64::MAX, 10)
-        .await
-        .expect("pending tools");
-    assert_eq!(pending.len(), 1);
-    decide(&database.pool, pending[0]["id"].as_i64().unwrap(), true).await;
     for token in &tokens {
         let mut client = McpClient::stateless(&gateway, Some(token));
         assert_eq!(client.list_tools().await.tool_names(), ["read"]);
@@ -289,19 +281,4 @@ async fn human_and_service_grants_reach_the_same_approved_tool() {
         .expect("task")
         .expect("companion stops");
     policy.stop().await;
-}
-
-/// Approves or rejects tool review `id` as the admin ada, as the admin API does.
-async fn decide(pool: &deadpool_postgres::Pool, id: i64, approve: bool) {
-    let mut client = pool.get().await.expect("connection");
-    let transaction = client.transaction().await.expect("transaction");
-    decide_tool(
-        &transaction,
-        &Actor::person("https://issuer#ada"),
-        id,
-        approve,
-    )
-    .await
-    .expect("decided");
-    transaction.commit().await.expect("committed");
 }

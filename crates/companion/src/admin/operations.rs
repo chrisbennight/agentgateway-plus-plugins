@@ -98,6 +98,9 @@ pub enum Permission {
     BlockCallers,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
+    /// Change the review modes of MCP tool definitions. Apart from the decisions about single
+    /// tools, because a mode can switch review off for every server.
+    ManageToolReviewModes,
     /// Add and remove role mappings: which identity-provider claims grant which role.
     ManageRoleMappings,
     /// Change the permission sets granted to agents.
@@ -118,7 +121,7 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Read,
         Self::ReadAccess,
         Self::ReadHealth,
@@ -131,6 +134,7 @@ impl Permission {
         Self::ApprovePrices,
         Self::BlockCallers,
         Self::ReviewToolDefinitions,
+        Self::ManageToolReviewModes,
         Self::ManageRoleMappings,
         Self::ManageAgents,
         Self::SetPrices,
@@ -142,7 +146,7 @@ impl Permission {
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 17] = [
+    pub const AGENT_SETS: [Self; 18] = [
         Self::Read,
         Self::ReadAccess,
         Self::ReadHealth,
@@ -155,6 +159,7 @@ impl Permission {
         Self::ApprovePrices,
         Self::BlockCallers,
         Self::ReviewToolDefinitions,
+        Self::ManageToolReviewModes,
         Self::SetPrices,
         Self::ReadSpending,
         Self::ReadPrices,
@@ -181,6 +186,7 @@ impl Permission {
             Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
             Self::ReviewToolDefinitions => "review_tool_definitions",
+            Self::ManageToolReviewModes => "manage_tool_review_modes",
             Self::ManageRoleMappings => "manage_role_mappings",
             Self::ManageAgents => "manage_agents",
             Self::SetPrices => "set_prices",
