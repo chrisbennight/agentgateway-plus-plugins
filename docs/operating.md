@@ -75,7 +75,7 @@ A failed server is left out of tool lists, and people see only that its tools ar
 - **Why:** agentgateway logs a warning for each list, such as `upstream 'docs' failed during fanout, skipping: http upstream error: http request failed with code: 401 Unauthorized`. The companion logs a warning when a server goes missing and a message when it is back.
 - **Which server broke off a call:** a caller who sees "upstream stream failed" is not told the server. agentgateway's log line for that request names it as `mcp.target`, with the reason in `mcp.error.message`.
 
-The first of these Prometheus rules alerts when lists in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail:
+The first of these Prometheus rules alerts when a list in the last ten minutes lacked a server and none had its tools. The second alerts when whole lists fail:
 
 ```yaml
 groups:
@@ -83,7 +83,7 @@ groups:
   rules:
   - alert: McpServerMissing
     expr: |-
-      sum by (server) (increase(companion_mcp_server_lists_total{outcome="missing"}[10m])) > 0
+      time() - max by (server) (companion_mcp_server_last_missing_timestamp) < 600
       and on (server)
       time() - max by (server) (companion_mcp_server_last_listed_timestamp) > 600
     annotations:
@@ -94,7 +94,7 @@ groups:
       summary: "MCP tool lists fail for every server"
 ```
 
-Keep the two times in `McpServerMissing` equal (`10m` and `600`), or it can alert for a server that is already back. It also names a server that has no tools at all.
+Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all.
 
 `McpToolListsFail` means that no server answered, or that one server started its answer and then went silent, which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent). When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
 

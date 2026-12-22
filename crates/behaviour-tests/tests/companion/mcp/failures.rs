@@ -214,8 +214,8 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
     assert_tools_named_correctly(&slice).await;
 }
 
-/// A server that never answers delays a list by less time than clients wait, even when the
-/// healthy server beside it is slow.
+/// A server that never answers delays connecting and a list by less time than clients wait, even
+/// when the healthy server beside it is slow, and the healthy server's tools can be called.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
     let slice = approved_slice().await;
@@ -224,17 +224,22 @@ async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
         .tickets
         .fail(Some(Failure::Slow(Duration::from_secs(5))));
     let token = slice.token("dave", "support");
-    let list = async |version: &'static str| {
-        let list = patient_client(&slice, &token, version).list_tools().await;
+    let connect_list_and_call = async |version: &'static str| {
+        let mut dave = patient_client(&slice, &token, version);
+        connect(&mut dave, version).await.result();
+        let list = dave.list_tools().await;
         assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version}");
         assert_eq!(missing(&list), json!(["docs"]), "{version}");
+        assert_eq!(
+            read(&mut dave).await.tool_text(),
+            slice.tickets.result_text("read"),
+            "{version}"
+        );
     };
-    let older = async {
-        let mut dave = patient_client(&slice, &token, OLDER_VERSIONS[0]);
-        connect(&mut dave, OLDER_VERSIONS[0]).await.result();
-        list(OLDER_VERSIONS[0]).await;
-    };
-    tokio::join!(list(STATELESS_VERSION), older);
+    tokio::join!(
+        connect_list_and_call(STATELESS_VERSION),
+        connect_list_and_call(OLDER_VERSIONS[0])
+    );
 }
 
 /// A server that starts an answer and then sends nothing is the one failure that takes the whole
@@ -423,16 +428,17 @@ async fn metrics_and_logs_name_the_missing_server_and_since_when() {
         )
         .await
     };
-    let last = async |slice: &Slice, server: &str| {
+    let last = async |slice: &Slice, server: &str, what: &str| {
         metric(
             slice,
-            "companion_mcp_server_last_listed_timestamp",
+            &format!("companion_mcp_server_last_{what}_timestamp"),
             &[&format!("server=\"{server}\"")],
         )
         .await
     };
     assert_eq!(count(&slice, "docs", "missing").await, 0.0);
-    let seen = last(&slice, "docs").await;
+    assert_eq!(last(&slice, "docs", "missing").await, 0.0);
+    let seen = last(&slice, "docs", "listed").await;
     assert!(seen > 0.0, "the time docs was last listed");
     slice.docs.stop().await;
     // The times are in seconds.
@@ -442,8 +448,9 @@ async fn metrics_and_logs_name_the_missing_server_and_since_when() {
         .await;
     assert_eq!(count(&slice, "docs", "missing").await, 1.0);
     assert_eq!(count(&slice, "tickets", "missing").await, 0.0);
-    assert_eq!(last(&slice, "docs").await, seen);
-    assert!(last(&slice, "tickets").await > seen);
+    assert_eq!(last(&slice, "docs", "listed").await, seen);
+    assert!(last(&slice, "docs", "missing").await > seen);
+    assert!(last(&slice, "tickets", "listed").await > seen);
     let logs = slice.gateway.logs_now().await;
     assert!(
         logs.contains("upstream 'docs' failed during fanout, skipping"),

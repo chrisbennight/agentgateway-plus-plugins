@@ -1550,6 +1550,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 | `companion_price_source_last_success_timestamp` | `source` | When each active [trusted price source](#trusted-price-sources) last read its list and applied it with every served route listed, in seconds since 1970 (zero until it first does), as the database records it, so every instance shows the same. |
 | `companion_mcp_server_lists_total` | `server`, `outcome` (`listed`, `missing`) | MCP tool lists, by server and whether the server's tools were in agentgateway's list. A server that fails, or has no tools, is `missing`. |
 | `companion_mcp_server_last_listed_timestamp` | `server` | When a list last had tools of each MCP server, in seconds since 1970 (zero if none has since this instance started). |
+| `companion_mcp_server_last_missing_timestamp` | `server` | When a list last lacked the tools of each MCP server, in seconds since 1970 (zero if none has since this instance started). |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
 In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and

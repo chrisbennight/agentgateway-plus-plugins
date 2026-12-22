@@ -232,6 +232,7 @@ pub struct Metrics {
     pub price_source_last_success: Family<SourceLabels, Gauge>,
     pub mcp_server_lists: Family<McpListLabels, Counter>,
     pub mcp_server_last_listed: Family<McpServerLabels, Gauge>,
+    pub mcp_server_last_missing: Family<McpServerLabels, Gauge>,
     /// How the last tool list went for each server, to notice changes.
     mcp_server_state: Mutex<HashMap<String, McpListOutcome>>,
 }
@@ -392,6 +393,13 @@ impl Default for Metrics {
              none has since this instance started",
             mcp_server_last_listed.clone(),
         );
+        let mcp_server_last_missing = Family::<McpServerLabels, Gauge>::default();
+        registry.register(
+            "mcp_server_last_missing_timestamp",
+            "When a tool list last lacked the tools of each MCP server, in seconds since 1970, or \
+             0 if none has since this instance started",
+            mcp_server_last_missing.clone(),
+        );
         Self {
             registry,
             checks,
@@ -416,6 +424,7 @@ impl Default for Metrics {
             price_source_last_success,
             mcp_server_lists,
             mcp_server_last_listed,
+            mcp_server_last_missing,
             mcp_server_state: Mutex::default(),
         }
     }
@@ -441,8 +450,8 @@ impl Metrics {
     /// Records whether a tool list had tools of `server`. Returns whether this differs from the
     /// list before. A server is taken to be there until a list lacks it.
     pub fn count_mcp_list(&self, server: &str, outcome: McpListOutcome, now: SystemTime) -> bool {
-        // Both counts exist from the first list on, so that Prometheus sees the first miss as an
-        // increase.
+        // Both counts exist from the first list on, so that a server's first miss after that
+        // shows as an increase.
         for counted in [McpListOutcome::Listed, McpListOutcome::Missing] {
             self.mcp_server_lists
                 .get_or_create(&McpListLabels {
@@ -454,13 +463,18 @@ impl Metrics {
         let labels = McpServerLabels {
             server: server.to_owned(),
         };
-        // Creating the series on its own shows 0 for a server that no list has had yet.
-        let last_listed = self.mcp_server_last_listed.get_or_create(&labels);
-        if outcome == McpListOutcome::Listed {
-            let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            last_listed.set(i64::try_from(seconds).unwrap_or(i64::MAX));
+        let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+        for (last, about) in [
+            (&self.mcp_server_last_listed, McpListOutcome::Listed),
+            (&self.mcp_server_last_missing, McpListOutcome::Missing),
+        ] {
+            // Creating the series on its own shows 0 for what has not happened yet.
+            let last = last.get_or_create(&labels);
+            if about == outcome {
+                last.set(seconds);
+            }
         }
-        drop(last_listed);
         self.mcp_server_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -604,6 +618,8 @@ mod tests {
             "companion_mcp_server_lists_total{server=\"docs\",outcome=\"missing\"} 2",
             "companion_mcp_server_last_listed_timestamp{server=\"docs\"} 100",
             "companion_mcp_server_last_listed_timestamp{server=\"never\"} 0",
+            "companion_mcp_server_last_missing_timestamp{server=\"docs\"} 300",
+            "companion_mcp_server_last_missing_timestamp{server=\"never\"} 300",
         ] {
             assert!(text.contains(line), "{line} is not in {text}");
         }
