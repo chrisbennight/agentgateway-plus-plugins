@@ -238,8 +238,8 @@ gateways:
         # depends on it: never set a failure mode that allows requests.
         failureMode: deny
         # The check waits for the audit log's write to the database, so the time allowed must
-        # outlast a brief slowdown there: a caller refused for lack of time gets the same 403 as
-        # one refused by a policy.
+        # outlast a brief slowdown there: a caller refused for lack of time gets a 403, as if a
+        # policy had refused, and clients do not try again after that.
         policies: &check-timeout
           http:
             requestTimeout: 2s

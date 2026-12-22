@@ -251,7 +251,7 @@ fn checked_model(check: &CheckRequest) -> Option<String> {
     metadata["model"].as_str().map(str::to_owned)
 }
 
-/// An `extAuthz` policy calling `authz` with the deployment's timeout, the static `context`, and
+/// An `extAuthz` policy calling `authz` with these tests' timeout, the static `context`, and
 /// the requested model computed by the CEL expression `model`.
 fn check_policy(authz: &ExtAuthzServer, context: Value, model: &str) -> Value {
     check_policy_at(&authz.address_from_gateway(), context, model)

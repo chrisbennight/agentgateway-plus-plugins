@@ -208,6 +208,11 @@ Postgres's `max_connections` (100 by default, 3 of them reserved for superusers)
 for administration and migrations. The example with `pool_size = 16` needs 34 per instance
 or 40 with live voice enabled.
 
+When all of a pool's connections are in use, a request waits up to 1 second for one, and is then
+refused with 503. A check can wait more than once: for the caller's record, the budgets and the
+audit record. If that takes longer in all than the gateway allows a check, the gateway refuses
+the request itself, with 403.
+
 ## Stopping
 
 On SIGTERM or Ctrl-C the service stops accepting connections on all its ports, lets the calls

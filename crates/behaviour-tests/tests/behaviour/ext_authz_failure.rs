@@ -35,7 +35,7 @@ enum Level {
     Backend,
 }
 
-/// An `extAuthz` policy calling `address` over gRPC with the deployment's timeout and the default
+/// An `extAuthz` policy calling `address` over gRPC with these tests' timeout and the default
 /// failure mode.
 fn ext_authz(address: &str) -> Value {
     json!({
