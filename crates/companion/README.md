@@ -615,7 +615,7 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 
 **Limits.** Definitions are recorded when a caller lists tools, not on a schedule, so with `require` a tool must be listed once before it can be approved. If a server gives several tools the same name, they share one review, which shows the definition that differs most from the approved one. The companion does not judge whether a definition is malicious, inspect tool results, or check the code a server runs.
 
-**Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
+**Upgrading from a release without modes.** Earlier releases hid every tool until its exact definition was approved. After the upgrade the default is `record`: tools that were pending become usable by callers the policy permits, and approved tools keep working. A tool whose last decision was a rejection stays unusable. If its server changed the tool after that, the rejection is found in the change history, so reject the tool again if you have deleted that record. Until each server is listed again, the dashboard may count a pending change of wording as one that needs approval; calls are not affected. To keep strict review, add `mode = "require"` as above just before you start the rolling upgrade. An instance of the earlier release keeps running with that file but cannot restart with it. Check your policies first if you relied on review to hide tools, because review was never meant to decide who may use one.
 
 ## Budgets
 
@@ -1151,7 +1151,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   `read_spending` over its teams only. Every human role holds `read_identity`. The developer also holds
   `read_own_usage`. The admin role holds every permission (`read`, `read_access`, `read_health`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
-  `set_prices`, `block_callers`, `review_tool_definitions`,
+  `set_prices`, `block_callers`, `review_tool_definitions`, `manage_tool_review_modes`,
   `manage_role_mappings`, `manage_agents`, and the read permissions above).
 - **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
   marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
@@ -1198,7 +1198,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Send `{"state": "rejected"}` or `{"state": "approved"}` to reverse the decision you saw. Returns 409 if the review changed or its state is another. |
 | `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
 | `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, and how many tools are pending, approved and rejected. |
-| `PATCH /tool-review-modes` | `review_tool_definitions` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. Add `seen`, the mode in force and its source as `GET` showed them, such as `{"mode": "record", "source": "default"}`, to be refused with 409 if either has changed since. |
+| `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. Add `seen`, the mode in force and its source as `GET` showed them, such as `{"mode": "record", "source": "default"}`, to be refused with 409 if either has changed since. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
 | `PATCH /model-groups/{name}` | `manage_models` | Change a group's description: `{"version": 1, "description": "..."}`. |
@@ -1509,7 +1509,8 @@ and HTTP API access. The setting grants no permissions.
 | `remove_models` | Remove provider routes and model groups | No |
 | `approve_models` | Approve models so they are served, and disable them | No |
 | `set_prices` | Save a route's price directly, without a proposal, as people with the permission do | No |
-| `review_tool_definitions` | Approve or reject MCP tool definitions, and change the review modes | No |
+| `review_tool_definitions` | Approve or reject MCP tool definitions | No |
+| `manage_tool_review_modes` | Change the review modes of MCP tool definitions, which can switch review off for every server | No |
 
 A platform admin may grant an agent any of these sets; a name outside them in an agent's row
 grants nothing. Only two permissions are never available to agents: changing role mappings

@@ -1750,6 +1750,9 @@ pub async fn set_review_mode(
     }
     choose_mode(transaction, server, mode).await?;
     let after = current_mode(transaction, settings, server).await?;
+    if after == before {
+        return Ok(after);
+    }
     record_change(
         transaction,
         actor,

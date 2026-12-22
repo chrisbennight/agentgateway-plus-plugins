@@ -453,8 +453,11 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     );
     assert!(!is_error, "{approved}");
     assert_eq!(approved["status"], "approved");
-    // It decides tool definitions one at a time and together, reverses a decision, and changes
-    // the review mode.
+    // It decides tool definitions one at a time and together, and reverses a decision. That needs
+    // one permission, which does not reach the review modes: they have their own.
+    pair.database
+        .execute("UPDATE agents SET permission_sets = '{read, review_tool_definitions}'")
+        .await;
     pair.database
         .execute(
             "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition)
@@ -502,6 +505,20 @@ async fn agents_get_only_the_tools_their_permission_sets_allow() {
     );
     assert!(!is_error, "{decided}");
     assert_eq!(decided["approved"], 2);
+    let message = refused(
+        &mut first,
+        "change_tool_review_mode",
+        json!({"body": {"mode": "off"}}),
+        "forbidden",
+    )
+    .await;
+    assert!(message.contains("manage_tool_review_modes"), "{message}");
+    pair.database
+        .execute(&format!(
+            "UPDATE agents SET permission_sets = '{{{}}}'",
+            every.join(",")
+        ))
+        .await;
     let (is_error, mode) = outcome(
         &second
             .call_tool(

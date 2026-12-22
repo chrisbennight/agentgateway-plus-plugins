@@ -405,7 +405,7 @@ do, with the same permissions, refusals and history.
   | Manage models | Propose models, change groups | No |
   | Approve prices | Approve or reject others' price proposals | No |
   | Block callers | Block and unblock users and teams | No |
-  | Any other permission (approve models, set prices directly, approve MCP tool definitions, ...) | As for people | No |
+  | Any other permission (approve models, set prices directly, approve MCP tool definitions, change review modes, ...) | As for people | No |
   | Never available to agents | Change role mappings or agent permissions | — |
 
   A platform admin may grant an agent any permission but those two, so work an agent is trusted

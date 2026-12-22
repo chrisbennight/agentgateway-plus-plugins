@@ -2235,7 +2235,7 @@
       "patch": {
         "summary": "Change a tool review mode",
         "operationId": "change_tool_review_mode",
-        "x-permission": "review_tool_definitions",
+        "x-permission": "manage_tool_review_modes",
         "security": [
           {
             "bearer": []
@@ -4179,6 +4179,7 @@
                         "approve_prices",
                         "block_callers",
                         "review_tool_definitions",
+                        "manage_tool_review_modes",
                         "set_prices",
                         "read_spending",
                         "read_prices",

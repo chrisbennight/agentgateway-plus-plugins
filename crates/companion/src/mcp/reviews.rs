@@ -600,17 +600,24 @@ impl Reviews for Records {
                 }
             }
         }
+        // The approved definition is handed out once for each name: a repeat of the name would be
+        // an exact copy, and a list of many short repeats would take a great deal of memory.
+        let mut handed_out = BTreeSet::new();
         tools
             .iter()
             .map(|definition| {
                 let mode = modes[definition.server];
-                let recorded = recorded.get(&(definition.server, definition.tool));
+                let key = (definition.server, definition.tool);
+                let recorded = recorded.get(&key);
                 let standing = recorded.map(|recorded| recorded.standing);
                 if let Some(withheld) = Standing::withheld(standing, mode) {
                     return Ok(Reviewed::Withheld(withheld));
                 }
                 Ok(
                     match recorded.and_then(|recorded| recorded.approved.as_ref()) {
+                        Some(_) if mode == ReviewMode::Require && !handed_out.insert(key) => {
+                            Reviewed::Withheld(Withheld::AwaitingReview)
+                        }
                         Some(approved) if mode == ReviewMode::Require => {
                             Reviewed::AsApproved(serde_json::from_str(approved)?)
                         }

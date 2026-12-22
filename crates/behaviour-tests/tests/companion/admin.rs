@@ -1529,6 +1529,8 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     assert_eq!(withheld().await, None);
     set_mode(Some("docs"), "inherit");
     assert_eq!(withheld().await, Some(Withheld::Rejected));
+    // Choosing what already applies changes nothing and is not recorded.
+    set_mode(Some("docs"), "inherit");
 
     // Each decision is recorded under its own review, with who made it and no definition.
     let changes = admin
@@ -1764,10 +1766,11 @@ async fn a_repeated_name_does_not_hide_a_change_of_behaviour() {
         listed("Search", "object"),
     ])
     .await;
-    assert_eq!(answer, vec![waits; 3]);
+    assert_eq!(answer, vec![waits.clone(); 3]);
     let answer = review(&mut [listed("Edited", "object"), listed("Search", "object")]).await;
     let approved = Reviewed::AsApproved(listed("Search", "object"));
-    assert_eq!(answer, vec![approved; 2]);
+    // Callers see the approved definition once, not a copy for every repeat.
+    assert_eq!(answer, vec![approved, waits]);
 }
 
 /// Lists that arrive together, with the same tools in different orders and versions while an admin

@@ -339,7 +339,7 @@ pub const OPERATIONS: &[Operation] = &[
         name: "change_tool_review_mode",
         method: "PATCH",
         path: "/tool-review-modes",
-        permission: Permission::ReviewToolDefinitions,
+        permission: Permission::ManageToolReviewModes,
         team_scoped: false,
         handler: |method| on(method, change_review_mode),
     },
