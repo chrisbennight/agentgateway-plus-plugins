@@ -1123,7 +1123,9 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 3. **A release whose migration changes or removes something says "stop all instances" in its
    release notes**, and is upgraded that way.
 
-During a roll both versions read the same settings file, so it must be one both accept.
+During a roll both versions read the same settings file, so it must be one both accept. The one
+exception is `mode = "require"` for [tool reviews](#review-mcp-tool-definitions): to keep strict
+review, add it before the roll that brings review modes, or pending tools become usable.
 
 The first move from a single `companion` service to two instances changes agentgateway's
 configuration too: run `docker compose up --detach --wait --remove-orphans`, then
