@@ -4,6 +4,7 @@
 //! Tools also stay usable while either copy of the policy service is stopped. There the companion
 //! and what it needs run in Compose.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -374,7 +375,7 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
         .expect("tickets");
     let server = tls::Listener::start(tickets.port()).await;
     let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
-    let gateway = checked_gateway(&issuer.issuer(), &jwks, &check, &server).await;
+    let gateway = Arc::new(checked_gateway(&issuer.issuer(), &jwks, &check, &server).await);
     let mut claims = issuer.standard_claims("dave");
     claims["aud"] = json!(RESOURCE);
     claims["team"] = json!("support");
@@ -385,33 +386,32 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
     client.list_tools().await;
     stack.sql("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition");
 
-    let running = AtomicBool::new(true);
-    let expected = tickets.result_text("read");
-    let using = || use_tools(&gateway, &token, &expected, &running);
-    let stopping = async {
-        // One copy finishes what it is doing, and the other is cut off.
-        for (copy, how) in copies.lines().zip(["stop", "kill"]) {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            tokio::task::block_in_place(|| docker(&[how, copy]));
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            tokio::task::block_in_place(|| {
-                docker(&["start", copy]);
-                stack.compose_ok(&[&up[..], &["--no-recreate", "--no-deps", "cedar-pdp"]].concat());
-            });
-        }
-        running.store(false, Ordering::Relaxed);
-    };
-    let (first, second, ()) = tokio::join!(using(), using(), stopping);
-    assert!(
-        first > 50 && second > 50,
-        "too little use: {first}, {second}"
-    );
+    // The clients run in tasks of their own, so they go on while a Docker command runs here.
+    let running = Arc::new(AtomicBool::new(true));
+    let mut using = JoinSet::new();
+    for _ in 0..2 {
+        let (gateway, running) = (gateway.clone(), running.clone());
+        let (token, expected) = (token.clone(), tickets.result_text("read"));
+        using.spawn(async move { use_tools(&gateway, &token, &expected, &running).await });
+    }
+    // One copy finishes what it is doing, and the other is cut off.
+    for (copy, how) in copies.lines().zip(["stop", "kill"]) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        docker(&[how, copy]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        docker(&["start", copy]);
+        stack.compose_ok(&[&up[..], &["--no-recreate", "--no-deps", "cedar-pdp"]].concat());
+    }
+    running.store(false, Ordering::Relaxed);
+    let rounds = using.join_all().await;
+    assert!(rounds.iter().all(|rounds| *rounds > 50), "{rounds:?}");
 
     stack.compose_ok(&["stop", "cedar-pdp"]);
     let calls = tickets.tool_calls().len();
     let list = client.list_tools().await;
     assert!(list.error()["message"].is_string(), "{list:?}");
-    client.call_tool("read", json!({"id": "T-1"})).await;
+    let call = client.call_tool("read", json!({"id": "T-1"})).await;
+    assert!(call.error()["message"].is_string(), "{call:?}");
     assert_eq!(
         tickets.tool_calls().len(),
         calls,

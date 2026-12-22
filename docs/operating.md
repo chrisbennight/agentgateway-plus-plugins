@@ -149,12 +149,12 @@ If validation fails, the service keeps the previous policies.
 
 The stack runs two copies of the Cedar policy service. Either can stop without a refused request;
 while both are down, every request is refused. `docker compose restart cedar-pdp` restarts both
-together, so restart one container at a time and wait until it is healthy:
+together. So first make sure that both are healthy, then restart one container at a time:
 
 ```sh
-for copy in $(docker compose ps --quiet cedar-pdp); do
-  docker restart "$copy"
-  docker compose up --detach --wait --no-deps --no-recreate cedar-pdp || break
+both_healthy() { docker compose up --detach --wait --no-deps --no-recreate cedar-pdp; }
+both_healthy && for copy in $(docker compose ps --quiet cedar-pdp); do
+  docker restart "$copy" && both_healthy || break
 done
 ```
 

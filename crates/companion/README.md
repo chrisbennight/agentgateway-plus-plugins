@@ -379,7 +379,8 @@ HTTP, without a proxy or redirects. Each audit record stores the policy service'
 Every request is refused while the policy service cannot answer, so run two copies of it under
 one host name, as [`compose.yaml`](../../compose.yaml) does with `replicas: 2`. The policy step
 connects to a copy that accepts the connection. When a connection breaks before the answer
-arrives, it asks the question once more, within the same `timeout_ms`.
+arrives, it asks the question once more on a new connection, within the same `timeout_ms`, and
+logs a warning.
 
 | What happens | Result |
 |---|---|

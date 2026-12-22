@@ -57,13 +57,13 @@ async fn unreachable_policy() -> ConfiguredPolicy {
         .expect("bind");
     let address = listener.local_addr().expect("address");
     drop(listener);
-    ConfiguredPolicy::Cedar(
+    ConfiguredPolicy::Cedar(Box::new(
         CedarAuthzen::new(&CedarSettings {
             url: format!("http://{address}"),
             timeout_ms: 150,
         })
         .expect("policy"),
-    )
+    ))
 }
 
 fn status(answer: &ListAnswer) -> u16 {
