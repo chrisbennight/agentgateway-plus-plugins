@@ -382,6 +382,20 @@ failure of the policy step, which refuses the request with 503. The service is c
 HTTP, without a proxy or redirects. Each audit record stores the policy service's
 `policy_version` and `reason` (empty when it was not asked).
 
+Every request is refused while the policy service cannot answer, so run two copies of it under
+one host name, as [`compose.yaml`](../../compose.yaml) does with `replicas: 2`. The policy step
+connects to a copy that accepts the connection. When a connection breaks before the answer
+arrives, it asks the question once more on a new connection, within the same `timeout_ms`, and
+logs a warning.
+
+| What happens | Result |
+|---|---|
+| Either copy stops, crashes or restarts | Tool lists, tool calls and model requests keep working. |
+| Both copies are down | Every request that needs a decision is refused: model requests with 503, tool lists and calls with a JSON-RPC error. |
+| A copy accepts connections but does not answer | Questions sent to it are refused after `timeout_ms`; the other copy is not asked. |
+| A policy has a mistake | Both copies read the same files, so both apply it. |
+| The machine or its Docker service stops | Both copies stop with it. |
+
 ### The audit writer
 
 Checks queue their records; writer tasks each take everything queued (up to 2,000 records) and

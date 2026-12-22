@@ -129,14 +129,14 @@ pub struct Listing {
 #[derive(Clone, Debug)]
 pub enum ConfiguredPolicy {
     AllowSignedIn(AllowSignedIn),
-    Cedar(CedarAuthzen),
+    Cedar(Box<CedarAuthzen>),
 }
 
 impl ConfiguredPolicy {
     pub fn new(settings: &Policy) -> Result<Self, Error> {
         Ok(match settings {
             Policy::AllowSignedIn {} => Self::AllowSignedIn(AllowSignedIn),
-            Policy::Cedar(settings) => Self::Cedar(CedarAuthzen::new(settings)?),
+            Policy::Cedar(settings) => Self::Cedar(Box::new(CedarAuthzen::new(settings)?)),
         })
     }
 
@@ -212,11 +212,18 @@ impl PolicyStage for ConfiguredPolicy {
 /// such an object, or a body larger than 64 KiB is an error, which the pipeline turns into a 503
 /// refusal: a request is never allowed because the policy service could not be asked.
 ///
+/// The name in the settings may stand for several copies of the service. A connection goes to one
+/// that accepts it, and a question whose connection breaks before the answer is asked once more on
+/// a new connection, all within the time limit. So one copy can stop without a refusal.
+///
 /// The service is reached over plain HTTP, with no proxy and without following redirects, so it
 /// must be on a private network, as the policy service itself requires.
 #[derive(Clone, Debug)]
 pub struct CedarAuthzen {
     client: reqwest::Client,
+    /// Keeps no connection open. Asks again after a broken connection, because the other open
+    /// connections of `client` may lead to the same stopped copy.
+    fresh: reqwest::Client,
     endpoint: reqwest::Url,
     batch_endpoint: reqwest::Url,
     timeout: Duration,
@@ -227,15 +234,17 @@ impl CedarAuthzen {
         let endpoint = settings.url()?.join(EVALUATION_PATH)?;
         let batch_endpoint = settings.url()?.join(EVALUATIONS_PATH)?;
         let timeout = Duration::from_millis(settings.timeout_ms);
-        let client = reqwest::Client::builder()
-            // The policy service is on the private network; a proxy named in the environment
-            // must not see or answer access questions.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout)
-            .build()?;
+        let builder = || {
+            reqwest::Client::builder()
+                // The policy service is on the private network; a proxy named in the environment
+                // must not see or answer access questions.
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(timeout)
+        };
         Ok(Self {
-            client,
+            client: builder().build()?,
+            fresh: builder().pool_max_idle_per_host(0).build()?,
             endpoint,
             batch_endpoint,
             timeout,
@@ -350,18 +359,37 @@ impl CedarAuthzen {
     }
 
     /// Posts `request` to `endpoint` and returns the body of a 200 answer of at most `limit`
-    /// bytes.
+    /// bytes. If the connection fails, it does so once more on a new one: a question changes
+    /// nothing, so it is safe to repeat, and another copy of the service may answer.
     async fn post(
         &self,
         endpoint: reqwest::Url,
         request: &Value,
         limit: usize,
     ) -> Result<Vec<u8>, Error> {
-        let mut response = self
-            .client
+        let request = serde_json::to_vec(request)?;
+        match Self::post_once(&self.client, endpoint.clone(), request.clone(), limit).await {
+            Err(error) if error.is::<reqwest::Error>() => {
+                tracing::warn!(
+                    error = %crate::db::describe_any(&error),
+                    "the connection to the policy service failed; asking once more"
+                );
+                Self::post_once(&self.fresh, endpoint, request, limit).await
+            }
+            answered => answered,
+        }
+    }
+
+    async fn post_once(
+        client: &reqwest::Client,
+        endpoint: reqwest::Url,
+        request: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut response = client
             .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(request)?)
+            .body(request)
             .send()
             .await?;
         let status = response.status();
@@ -843,7 +871,7 @@ mod tests {
             .to_owned(),
         )
         .await;
-        let listing = ConfiguredPolicy::Cedar(stage(service.address))
+        let listing = ConfiguredPolicy::Cedar(Box::new(stage(service.address)))
             .list(&alice(), &models())
             .await
             .expect("answered");
@@ -1280,6 +1308,100 @@ mod tests {
                 started.elapsed() < Duration::from_millis(350),
                 "an answer is waited for at most the time limit"
             );
+        }
+    }
+
+    /// Reads one question to its end. `None` if the connection closes instead.
+    async fn read_question(connection: &mut tokio::net::TcpStream) -> Option<()> {
+        use tokio::io::AsyncReadExt;
+        let mut question = Vec::new();
+        loop {
+            if connection.read_buf(&mut question).await.ok()? == 0 {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&question);
+            if let Some((_, body)) = text.split_once("\r\n\r\n")
+                && serde_json::from_str::<Value>(body).is_ok()
+            {
+                return Some(());
+            }
+        }
+    }
+
+    /// A stopped copy may leave several open connections behind. The second attempt uses none of
+    /// them.
+    #[tokio::test]
+    async fn the_second_attempt_does_not_use_another_open_connection() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let stage = stage(listener.local_addr().expect("address"));
+        // The first two connections open together, answer one question each, and break at the next.
+        let both_open = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let server = tokio::spawn(async move {
+            let mut accepted = 0;
+            loop {
+                let (mut connection, _) = listener.accept().await.expect("a connection");
+                accepted += 1;
+                let number = accepted;
+                let both_open = both_open.clone();
+                tokio::spawn(async move {
+                    read_question(&mut connection).await.expect("a question");
+                    if number <= 2 {
+                        both_open.wait().await;
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{ALLOW}",
+                        ALLOW.len()
+                    );
+                    connection
+                        .write_all(answer.as_bytes())
+                        .await
+                        .expect("an answer");
+                    read_question(&mut connection).await;
+                });
+            }
+        });
+        let path = "/v1/chat/completions";
+        let (first, second) = tokio::join!(ask(&stage, path), ask(&stage, path));
+        assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+        let third = ask(&stage, path).await;
+        assert!(third.is_ok(), "{third:?}");
+        server.abort();
+    }
+
+    /// As when one of two copies stops with a question on its way, before or during its answer.
+    #[tokio::test]
+    async fn a_question_whose_connection_breaks_is_asked_once_more() {
+        use tokio::io::AsyncWriteExt;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ALLOW}",
+            ALLOW.len()
+        );
+        // Nothing of the answer arrives, or its headers and the start of its body.
+        for received in [0, answer.len() - 20] {
+            for answers_then in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let address = listener.local_addr().expect("address");
+                let second = if answers_then { answer.len() } else { received };
+                let serve = async {
+                    for sent in [received, second] {
+                        let (mut connection, _) = listener.accept().await.expect("a connection");
+                        read_question(&mut connection).await.expect("a question");
+                        let sent = &answer.as_bytes()[..sent];
+                        connection.write_all(sent).await.expect("an answer");
+                    }
+                };
+                let stage = stage(address);
+                let both = async { tokio::join!(ask(&stage, "/v1/chat/completions"), serve) };
+                let (decision, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+                    .await
+                    .expect("the question is asked twice");
+                assert_eq!(decision.is_ok(), answers_then, "{received} {decision:?}");
+            }
         }
     }
 
