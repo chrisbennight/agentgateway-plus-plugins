@@ -4,11 +4,15 @@
 //! from a request, so the number of series stays fixed. The one exception is spending: the
 //! spending and token counters are labelled with the user, team, organization, and model each
 //! charge was recorded under, as the audit log names them (a verified identity and a configured
-//! model), so they have one series for each combination that has spent money. The count of tool
-//! definitions to review is labelled with the configured name of the MCP server. The count of
-//! unpriced usage is labelled with the usage kind and the reason, both fixed words.
+//! model), so they have one series for each combination that has spent money. The MCP server
+//! metrics and the count of tool definitions to review are labelled with the server names in
+//! agentgateway's configuration. The count of unpriced usage is labelled with the usage kind and
+//! the reason, both fixed words.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder};
 use prometheus_client::metrics::counter::Counter;
@@ -115,6 +119,7 @@ label_values! {
     }
     AuditOutcome { Written => "written", Failed => "failed" }
     TokenKind { Input => "input", Output => "output" }
+    McpListOutcome { Listed => "listed", Missing => "missing" }
 }
 
 /// Whose spending, on which model. A value that is not known (an API key has no user) is empty.
@@ -153,6 +158,25 @@ pub struct CounterLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct SourceLabels {
     pub source: String,
+}
+
+/// An MCP server, by its name in agentgateway's configuration.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct McpServerLabels {
+    pub server: String,
+}
+
+/// Whether a tool list had tools of the server.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum McpListOutcome {
+    Listed,
+    Missing,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct McpListLabels {
+    pub server: String,
+    pub outcome: McpListOutcome,
 }
 
 /// A usage kind that could not be priced, and why.
@@ -225,6 +249,11 @@ pub struct Metrics {
     pub reconciliation_failures: Counter,
     pub reconciliation_skipped: Counter,
     pub price_source_last_success: Family<SourceLabels, Gauge>,
+    pub mcp_server_lists: Family<McpListLabels, Counter>,
+    pub mcp_server_last_listed: Family<McpServerLabels, Gauge>,
+    pub mcp_server_last_missing: Family<McpServerLabels, Gauge>,
+    /// How the last tool list went for each server, to notice changes.
+    mcp_server_state: Mutex<HashMap<String, McpListOutcome>>,
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
@@ -376,6 +405,27 @@ impl Default for Metrics {
              1970, as the database records it for every instance",
             price_source_last_success.clone(),
         );
+        let mcp_server_lists = Family::<McpListLabels, Counter>::default();
+        registry.register(
+            "mcp_server_lists",
+            "Tool lists from agentgateway, by MCP server and whether the server's tools were in \
+             the list or missing",
+            mcp_server_lists.clone(),
+        );
+        let mcp_server_last_listed = Family::<McpServerLabels, Gauge>::default();
+        registry.register(
+            "mcp_server_last_listed_timestamp",
+            "When a tool list last had tools of each MCP server, in seconds since 1970, or 0 if \
+             none has since this instance started",
+            mcp_server_last_listed.clone(),
+        );
+        let mcp_server_last_missing = Family::<McpServerLabels, Gauge>::default();
+        registry.register(
+            "mcp_server_last_missing_timestamp",
+            "When a tool list last lacked the tools of each MCP server, in seconds since 1970, or \
+             0 if none has since this instance started",
+            mcp_server_last_missing.clone(),
+        );
         Self {
             registry,
             checks,
@@ -399,6 +449,10 @@ impl Default for Metrics {
             reconciliation_failures,
             reconciliation_skipped,
             price_source_last_success,
+            mcp_server_lists,
+            mcp_server_last_listed,
+            mcp_server_last_missing,
+            mcp_server_state: Mutex::default(),
         }
     }
 }
@@ -418,6 +472,42 @@ impl Metrics {
         self.check_seconds
             .get_or_create(&PointLabels { point })
             .observe(seconds);
+    }
+
+    /// Records whether a tool list had tools of `server`. Returns whether this differs from the
+    /// list before. A server is taken to be there until a list lacks it.
+    pub fn count_mcp_list(&self, server: &str, outcome: McpListOutcome, now: SystemTime) -> bool {
+        // Both counts exist from the first list on, so that a server's first miss after that
+        // shows as an increase.
+        for counted in [McpListOutcome::Listed, McpListOutcome::Missing] {
+            self.mcp_server_lists
+                .get_or_create(&McpListLabels {
+                    server: server.to_owned(),
+                    outcome: counted,
+                })
+                .inc_by(u64::from(counted == outcome));
+        }
+        let labels = McpServerLabels {
+            server: server.to_owned(),
+        };
+        let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+        for (last, about) in [
+            (&self.mcp_server_last_listed, McpListOutcome::Listed),
+            (&self.mcp_server_last_missing, McpListOutcome::Missing),
+        ] {
+            // Creating the series on its own shows 0 for what has not happened yet.
+            let last = last.get_or_create(&labels);
+            if about == outcome {
+                last.set(seconds);
+            }
+        }
+        self.mcp_server_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(server.to_owned(), outcome)
+            .unwrap_or(McpListOutcome::Listed)
+            != outcome
     }
 
     pub fn count_stage_error(&self, stage: Stage) {
@@ -542,6 +632,34 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_server_missing_from_tool_lists_keeps_the_time_it_was_last_listed() {
+        let metrics = Metrics::default();
+        let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        assert!(!metrics.count_mcp_list("docs", McpListOutcome::Listed, at(100)));
+        assert!(
+            metrics
+                .encode()
+                .expect("encodes")
+                .contains("{server=\"docs\",outcome=\"missing\"} 0")
+        );
+        assert!(metrics.count_mcp_list("docs", McpListOutcome::Missing, at(200)));
+        assert!(!metrics.count_mcp_list("docs", McpListOutcome::Missing, at(300)));
+        assert!(metrics.count_mcp_list("never", McpListOutcome::Missing, at(300)));
+        let text = metrics.encode().expect("encodes");
+        for line in [
+            "companion_mcp_server_lists_total{server=\"docs\",outcome=\"listed\"} 1",
+            "companion_mcp_server_lists_total{server=\"docs\",outcome=\"missing\"} 2",
+            "companion_mcp_server_last_listed_timestamp{server=\"docs\"} 100",
+            "companion_mcp_server_last_listed_timestamp{server=\"never\"} 0",
+            "companion_mcp_server_last_missing_timestamp{server=\"docs\"} 300",
+            "companion_mcp_server_last_missing_timestamp{server=\"never\"} 300",
+        ] {
+            assert!(text.contains(line), "{line} is not in {text}");
+        }
+        assert!(metrics.count_mcp_list("docs", McpListOutcome::Listed, at(400)));
     }
 
     #[test]

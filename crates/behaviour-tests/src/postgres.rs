@@ -87,6 +87,17 @@ impl Postgres {
         self.wait_until_ready().await
     }
 
+    /// Kills the server, so nothing answers on its address any more.
+    pub async fn stop(&self) -> Result<()> {
+        run_docker(
+            ["kill", "--signal", "KILL", &self.name]
+                .map(str::to_owned)
+                .to_vec(),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn start_with(publish: Publish) -> Result<Self> {
         let mut postgres = Self {
             name: format!("{}-postgres", unique_name()),

@@ -3,6 +3,7 @@
 //! answering the `mcpGuardrails` processor, and the Cedar policy service loaded with the example
 //! policies (`examples/cedar`), whose `docs` and `tickets` servers these fakes stand in for.
 
+mod failures;
 mod generations;
 mod official_libraries;
 mod tls;
@@ -41,7 +42,9 @@ const SECRET_ARGUMENT: &str = "argument-that-must-not-be-logged";
 /// Everything the test runs.
 pub(crate) struct Slice {
     pub(crate) database: Database,
-    _policy: PolicyService,
+    policy: PolicyService,
+    /// Where the companion service serves its metrics.
+    companion_http: std::net::SocketAddr,
     stop_companion: Option<oneshot::Sender<()>>,
     companion: Option<JoinHandle<Result<(), companion::Error>>>,
     issuer: TokenIssuer,
@@ -229,7 +232,8 @@ impl Slice {
         .expect("gateway");
         Self {
             database,
-            _policy: policy,
+            policy,
+            companion_http: started.http,
             stop_companion: Some(stop_companion),
             companion: Some(started.finished),
             issuer,

@@ -49,7 +49,7 @@ use crate::check::identity::{Caller, SignInRule};
 use crate::check::input::{Token, struct_to_json};
 use crate::check::pipeline::{AuditRecord, AuditStage, Identified, PolicyDecision, Verdict};
 use crate::check::policy::{ConfiguredPolicy, Listing};
-use crate::metrics::{CheckOutcome, Metrics, Point, Stage};
+use crate::metrics::{CheckOutcome, McpListOutcome, Metrics, Point, Stage};
 use reviews::Reviewed;
 use wire::{ExtMcp, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass};
 
@@ -359,6 +359,36 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         }
     }
 
+    /// Records which servers a tool list has tools of. agentgateway leaves out a server that
+    /// fails without telling the caller, so this is where an operator can see it.
+    fn note_servers(
+        &self,
+        servers: &[String],
+        names: &[Option<(String, String)>],
+        now: SystemTime,
+    ) {
+        for server in servers {
+            let listed = names.iter().flatten().any(|(name, _)| name == server);
+            let outcome = if listed {
+                McpListOutcome::Listed
+            } else {
+                McpListOutcome::Missing
+            };
+            if !self.metrics.count_mcp_list(server, outcome, now) {
+                continue;
+            }
+            if listed {
+                tracing::info!(server, "this MCP server's tools are in the tool list again");
+            } else {
+                tracing::warn!(
+                    server,
+                    "a tool list has no tools of this MCP server; agentgateway's log gives the \
+                     reason if the server failed"
+                );
+            }
+        }
+    }
+
     /// Filters a tool list, writing one record per tool. Returns the result to send instead.
     async fn filter_tools(
         &self,
@@ -402,6 +432,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
+        self.note_servers(&response.service_names, &names, now);
         let definitions: Vec<_> = names
             .iter()
             .zip(tools.iter_mut())

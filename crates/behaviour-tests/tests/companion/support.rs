@@ -56,6 +56,11 @@ impl Database {
             .expect("Postgres restarts");
     }
 
+    /// Stops the database server, so every query fails.
+    pub async fn stop(&self) {
+        self.postgres.stop().await.expect("Postgres stops");
+    }
+
     async fn on(postgres: Postgres) -> Self {
         let url = postgres.url_from_host().expect("published");
         let pool = companion::db::pool(url.parse().expect("url"), 16).expect("pool");
