@@ -161,35 +161,26 @@
         return 'Review mode changed.';
       });
   }
-  // `shown` is the page of pending reviews the admin has been reading.
+  // Approves the reviews that `shown` names: those pending when the page was loaded. A definition
+  // that arrived or was replaced since is not among what the admin could see.
   async function approvePending(server,shown) {
     const tools = [];
-    let before, set, attempts = 5;
+    let before;
     do {
       const page = await api('/tool-reviews?'+new URLSearchParams({server,limit:500,...(before?{before}:{})}));
-      // A set that changes between pages is read again from the start.
-      if (set && page.pending_set !== set) {
-        if (!--attempts) throw new Error('The pending definitions keep changing. Try again.');
-        tools.length = 0;
-        before = set = undefined;
-        continue;
+      if (page.pending_set !== shown) {
+        refresh();
+        notify('The pending definitions changed since this page showed them. Here is what is pending now.');
+        return;
       }
-      set = page.pending_set;
       tools.push(...page.items);
       before = page.next_before;
-    } while (before || !set);
-    // The dialog names the tools only, so it must not cover a definition that arrived since.
-    const read = shown.items.filter(r=>r.server===server);
-    if ((shown.pending_set && shown.pending_set!==set) || read.some(r=>!tools.some(t=>t.id===r.id))) {
-      refresh();
-      notify('The pending definitions changed since this page showed them. Here is what is pending now.');
-      return;
-    }
+    } while (before);
     dialog('Approve all pending definitions',`<p>${text(server)}: ${count(tools.length)} tools</p>
       <ul>${tools.map(r=>`<li>${text(r.tool)}: ${text(changes[r.change])}${r.rejected_before?', rejected earlier':''}</li>`).join('')}</ul>
       <p>Nothing is approved if any of them changes first.</p>`,
       'Approve all',async ()=>{
-        const answer = await api('/tool-reviews/approve-pending',{method:'POST',body:{server,pending_set:set}});
+        const answer = await api('/tool-reviews/approve-pending',{method:'POST',body:{server,pending_set:shown}});
         return count(answer.approved)+' definitions approved.';
       });
   }
@@ -199,8 +190,10 @@
       if (!parts[0]) {
         const state = query.get('state') || 'pending';
         const rejected = new URLSearchParams({state:'rejected',...(query.get('server')?{server:query.get('server')}:{})});
-        const [page,modes,refused] = await Promise.all([
-          api('/tool-reviews?'+query),api('/tool-review-modes'),state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected):null]);
+        // Read first: what is pending then is what "Approve all pending" may cover, so nothing newer
+        // than the definitions below.
+        const modes = await api('/tool-review-modes');
+        const [page,refused] = await Promise.all([api('/tool-reviews?'+query),state==='pending'&&!query.has('before')?api('/tool-reviews?'+rejected):null]);
         const actions = admin(me) ? ['Actions'] : [];
         const titles = {pending:'Pending definitions',approved:'Approved definitions',rejected:'Rejected tools'};
         const html = pageHeader('Tool reviews',esc(modeNotes[modes.mode]),admin(me)?button('Set a server’s mode','mode','new'):'') +
@@ -229,7 +222,10 @@
             control.onclick = () => changeMode(modes,s?s.server:null,s||modes,waiting);
           }
           for (const control of root.querySelectorAll('[data-bulk]'))
-            control.onclick = () => approvePending(modes.servers[control.dataset.bulk].server,state==='pending'?page:{items:[]}).catch(error=>notify(error.message));
+            control.onclick = () => {
+              const s = modes.servers[control.dataset.bulk];
+              approvePending(s.server,s.pending_set).catch(error=>notify(error.message));
+            };
         }};
       }
       const path = '/tool-reviews/'+encodeURIComponent(parts[0]);

@@ -1650,9 +1650,10 @@ pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<
             "SELECT server, count(*) FILTER (WHERE state = 'pending'),
                  count(*) FILTER (WHERE state = 'approved'),
                  count(*) FILTER (WHERE rejected),
-                 count(*) FILTER (WHERE state = 'pending' AND NOT rejected AND NOT wording)
+                 count(*) FILTER (WHERE state = 'pending' AND NOT rejected AND NOT wording),
+                 coalesce(array_agg(id ORDER BY id) FILTER (WHERE state = 'pending'), '{}')
              FROM (
-                 SELECT server, state,
+                 SELECT id, server, state,
                      state = 'rejected' OR (state = 'pending' AND rejected_before) AS rejected,
                      wording_only AND compared IS NOT DISTINCT FROM fingerprint AS wording
                  FROM mcp_tool_reviews
@@ -1661,8 +1662,10 @@ pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<
             &[],
         )
         .await?;
-    let mut servers: BTreeMap<&str, [i64; 4]> =
-        modes.servers().map(|server| (server, [0; 4])).collect();
+    let mut servers: BTreeMap<&str, ([i64; 4], Vec<i64>)> = modes
+        .servers()
+        .map(|server| (server, Default::default()))
+        .collect();
     for row in &rows {
         let counts = [
             row.try_get(1)?,
@@ -1670,17 +1673,18 @@ pub async fn review_modes(pool: &Pool, settings: &ToolReviewSettings) -> Result<
             row.try_get(3)?,
             row.try_get(4)?,
         ];
-        servers.insert(row.try_get(0)?, counts);
+        servers.insert(row.try_get(0)?, (counts, row.try_get(5)?));
     }
     let servers: Vec<Value> = servers
         .into_iter()
-        .map(|(server, [pending, approved, rejected, waiting])| {
+        .map(|(server, ([pending, approved, rejected, waiting], ids))| {
             let own = modes.own(server);
             json!({
                 "server": server,
                 "mode": modes.of(server).name(),
                 "source": own.map_or("deployment", |(_, source)| source.name()),
                 "pending": pending,
+                "pending_set": pending_set(&ids),
                 "approved": approved,
                 "rejected": rejected,
                 "needs_approval": waiting,

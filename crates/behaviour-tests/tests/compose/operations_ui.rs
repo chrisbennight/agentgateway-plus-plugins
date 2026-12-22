@@ -120,32 +120,48 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
         "Tool reviews",
     )
     .await;
-    // The dialog opens only for the definitions the page showed, with and without a filter.
+    // The dialog opens only for what was pending when the page was loaded, whichever server and
+    // state its list is filtered by.
     let changed =
         "The pending definitions changed since this page showed them. Here is what is pending now.";
-    stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool2'");
-    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
+    let button = "//tr[th[text()='tickets']]//button[text()='Approve all pending']";
+    for (name, route, change) in [
+        (
+            "tickets",
+            "reviews?server=tickets",
+            "UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool2'",
+        ),
+        (
+            "all",
+            "reviews",
+            "INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition)
+             VALUES ('tickets','tool4','print','{}')",
+        ),
+        (
+            "rejected",
+            "reviews?state=rejected",
+            "DELETE FROM mcp_tool_reviews WHERE server='tickets' AND tool='tool4'",
+        ),
+    ] {
+        page.screen(&format!("pending-of-{name}"), route, "Tool reviews")
+            .await;
+        page.contains("tickets").await;
+        stack.sql(change);
+        page.click(button).await;
+        page.notice(changed).await;
+    }
+    page.screen("other-server", "reviews?server=docs", "Tool reviews")
         .await;
-    page.notice(changed).await;
-    page.screen("all-tool-reviews", "reviews", "Tool reviews")
-        .await;
-    stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool3'");
-    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
-        .await;
-    page.notice(changed).await;
-    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
-        .await;
+    page.click(button).await;
     page.dialog("tickets: 3 tools").await;
     page.capture("approve-all").await;
     stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool1'");
     page.click("//dialog//button[@type='submit']").await;
     page.dialog("have changed since they were shown").await;
     page.click("//dialog//button[text()='Cancel']").await;
-    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
-        .await;
+    page.click(button).await;
     page.notice(changed).await;
-    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
-        .await;
+    page.click(button).await;
     page.dialog("tickets: 3 tools").await;
     page.save("3 definitions approved.").await;
     page.contains("No pending definitions").await;

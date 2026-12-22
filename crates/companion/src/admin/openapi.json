@@ -2180,6 +2180,7 @@
                           "mode",
                           "source",
                           "pending",
+                          "pending_set",
                           "approved",
                           "rejected",
                           "needs_approval"
@@ -2201,6 +2202,10 @@
                           },
                           "pending": {
                             "type": "integer"
+                          },
+                          "pending_set": {
+                            "type": "string",
+                            "description": "Names the server's pending reviews at this moment, as in list_tool_reviews."
                           },
                           "approved": {
                             "type": "integer"

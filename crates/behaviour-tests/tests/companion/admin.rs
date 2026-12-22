@@ -1484,11 +1484,12 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
     set_mode(Some("tickets"), "require");
     assert_eq!(list("tickets", &tools).await, vec![waiting.clone(); 3]);
     let modes = cli(&["modes"]);
+    let set = cli(&["pending", "--server", "tickets"])["pending_set"].clone();
     assert_eq!(modes["mode"], "record");
     assert_eq!(
         modes["servers"][1],
         json!({"server": "tickets", "mode": "require", "source": "admin", "pending": 3,
-               "approved": 0, "rejected": 0, "needs_approval": 3})
+               "pending_set": set, "approved": 0, "rejected": 0, "needs_approval": 3})
     );
 
     // One action approves the whole pending set, but only the set that was shown.

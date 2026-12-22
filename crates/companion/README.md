@@ -1203,7 +1203,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending version. Send `{"state": "rejected"}` or `{"state": "approved"}` to reverse the decision you saw. Returns 409 if the review changed or its state is another. |
 | `POST /tool-reviews/approve-pending` | `review_tool_definitions` | Approves everything pending for a server: `{"server": "docs", "pending_set": "..."}`. Returns 409, and changes nothing, if the pending definitions are not the ones shown. |
-| `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, and how many tools are pending, approved and rejected. |
+| `GET /tool-review-modes` | `read` | The deployment's review mode, each server's, where each comes from, how many tools are pending, approved and rejected, and the `pending_set` of each server. |
 | `PATCH /tool-review-modes` | `manage_tool_review_modes` | Changes a mode: `{"mode": "require"}` for the deployment, with `"server": "docs"` for one server. `inherit` returns to the settings file's. Add `seen`, the mode in force and its source as `GET` showed them, such as `{"mode": "record", "source": "default"}`, to be refused with 409 if either has changed since. |
 | `GET /model-groups` | `read` | Every model group, with its description and version. |
 | `POST /model-groups` | `manage_models` | Add a group: `{"name": "group-b", "description": "..."}`. It also needs its route in agentgateway's configuration. |
