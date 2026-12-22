@@ -559,7 +559,7 @@ pub async fn start_with_indexes(
 }
 
 /// How long a stop waits for the calls in progress to finish. Checks take at most the gateway's
-/// 600 ms timeout and exports a few seconds, so this is ample, and below the 30 seconds container
+/// 2 second timeout and exports a few seconds, so this is ample, and below the 30 seconds container
 /// platforms commonly allow before killing a process.
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 

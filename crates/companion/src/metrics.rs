@@ -209,9 +209,10 @@ pub struct Metrics {
 }
 
 /// Bucket bounds for check and batch durations, in seconds: from half a millisecond up to the
-/// gateway's 600 ms check timeout and beyond.
-const DURATION_BUCKETS: [f64; 14] = [
+/// gateway's 2 second check timeout.
+const DURATION_BUCKETS: [f64; 15] = [
     0.000_5, 0.001, 0.002, 0.003, 0.005, 0.007_5, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+    2.0,
 ];
 
 fn duration_histogram() -> Histogram {

@@ -1478,8 +1478,67 @@ fn summary(records: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
+/// Makes every audit write for checks at `point` (`gateway` or `server`) take `seconds` longer.
+fn slow_down_audit(stack: &Stack, point: &str, seconds: f64) {
+    stack.sql(&format!(
+        "CREATE TRIGGER slow_{point} BEFORE INSERT ON audit_log FOR EACH ROW \
+         WHEN (NEW.point = '{point}') EXECUTE FUNCTION slow_audit_write('{seconds}')"
+    ));
+}
+
+/// Checks wait for their audit record, so a slow database makes them slow. With the example's
+/// time limits, a write of half a second in both checks of a request does not get a permitted
+/// caller refused. A write that hangs does, in either check, after the 2 seconds a check has:
+/// the 403 is agentgateway's own, as the companion would answer 503 once Postgres stops the
+/// write, a second later.
+async fn slow_audit_writes(stack: &Stack, gateway: &str, token: &str) {
+    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
+    let send = async || {
+        let started = std::time::Instant::now();
+        let (status, answer) = post(gateway, "/v1/chat/completions", token, chat.clone()).await;
+        (status, answer, started.elapsed())
+    };
+    stack.sql(
+        "CREATE FUNCTION slow_audit_write() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(TG_ARGV[0]::float8); RETURN NEW; END $$",
+    );
+
+    for point in ["gateway", "server"] {
+        slow_down_audit(stack, point, 0.5);
+    }
+    let cutoff = last_audit_id(stack);
+    let (status, answer, took) = send().await;
+    assert_eq!(status, StatusCode::OK, "after {took:?}: {answer}");
+    assert!(took >= Duration::from_secs(1), "two slow writes: {took:?}");
+    assert_eq!(
+        summary(&audit_since(stack, cutoff)),
+        [
+            "gateway - ml-platform general-chat t 200 permitted",
+            "server general-primary ml-platform general-chat t 200 permitted",
+        ],
+        "both checks are recorded"
+    );
+    stack.sql("DROP TRIGGER slow_gateway ON audit_log; DROP TRIGGER slow_server ON audit_log");
+
+    for point in ["gateway", "server"] {
+        slow_down_audit(stack, point, 30.0);
+        let (status, answer, took) = send().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{point}: {answer}");
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(4)).contains(&took),
+            "the hanging {point} check was refused after {took:?}"
+        );
+        // Waits for the write in progress, which Postgres stops after its own limit.
+        stack.sql(&format!("DROP TRIGGER slow_{point} ON audit_log"));
+    }
+    let (status, answer, _) = send().await;
+    assert_eq!(status, StatusCode::OK, "answered again: {answer}");
+}
+
 /// Cedar decides who may use which model and which server through the running stack.
 ///
+/// - while each audit write takes half a second, permitted requests are still answered; while one
+///   hangs, the request is refused once the example's 2 seconds for a check have passed;
 /// - with the example policies, every decision they make: dave (support) may chat and embed but
 ///   is refused the KServe model with 403 at the gateway check, before any server; bob
 ///   (ml-platform) may use the premium model and carol (support, a researcher) is refused it;
@@ -1642,6 +1701,8 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
             .collect();
         assert_eq!(models, expected, "{who} lists the models");
     }
+
+    slow_audit_writes(&stack, &gateway, &alice).await;
 
     // A changed policy file, put in use without touching agentgateway. The reload takes effect
     // once the policy service has handled the signal, so the test waits for dave's chat to be
