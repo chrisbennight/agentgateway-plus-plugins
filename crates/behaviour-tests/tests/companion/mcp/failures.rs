@@ -608,13 +608,20 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
             // The other checks record or decide a list once the servers have answered.
             assert_eq!(reached().1, before.1);
         }
-        // The alerts go by these outcomes. Only the policy service is asked after the servers.
+        // The alerts go by these outcomes. Only the policy service is asked after the servers. The
+        // other failures stop an older client's list at the gateway's own `initialize`, which
+        // agentgateway counts instead of the list, so the companion's own count has to show them.
         let expected = if broken == "policy service" {
-            "protocol_error"
+            ("protocol_error", 2.0)
         } else {
-            "gateway_error"
+            ("gateway_error", 1.0)
         };
-        assert_eq!(failed_lists(&slice).await, [(expected, 2.0)], "{broken}");
+        assert_eq!(failed_lists(&slice).await, [expected], "{broken}");
+        if broken != "companion" {
+            let failed = ["point=\"mcp\"", "outcome=\"failed\""];
+            let failed = metric(&slice, "companion_checks_total", &failed).await;
+            assert!(failed >= 4.0, "{broken}: {failed}");
+        }
     }
     // A list for a caller who may not use the gateway counts like one that could not be checked.
     let slice = listed_slice().await;

@@ -49,7 +49,7 @@ if result.is_error:  # isError before version 2 of the library
         ...  # wait a few seconds and try again
 ```
 
-A tool's own errors arrive the same way, without these codes. See [all codes](../../crates/companion/README.md#why-an-mcp-request-was-refused).
+A tool's own errors arrive the same way, after the tool has run, and nothing stops a tool from using the same words. So repeat a call by program only if doing it twice is harmless. See [all codes](../../crates/companion/README.md#why-an-mcp-request-was-refused).
 
 ## Compose demo shortcut
 

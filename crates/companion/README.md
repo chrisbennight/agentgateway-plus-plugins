@@ -1667,9 +1667,9 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`). |
+| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`), or a tool list is over `mcp.max_tools_per_list`. |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
-| `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable. |
+| `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable, and tool lists over `mcp.max_tools_per_list`. |
 | `companion_mcp_tool_changes_total` | `server`, `change` (`new`, `wording`, `behaviour`) | New and changed MCP tool definitions recorded for review. |
 | `companion_audit_records_total` | `outcome` (`written`, `failed`) | Audit records. |
 | `companion_audit_insert_statements_total` | | Insert statements for audit batches, including those that split a refused batch. |
