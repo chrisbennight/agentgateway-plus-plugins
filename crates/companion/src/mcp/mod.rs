@@ -31,12 +31,11 @@ pub mod wire;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use deadpool_postgres::Pool;
 use envoy_types::pb::google::protobuf::Struct;
 use envoy_types::pb::google::protobuf::value::Kind;
-use futures_util::future::try_join_all;
 use serde_json::{Map, Value};
 use tonic::Status;
 
@@ -65,15 +64,6 @@ pub const REFUSED: &str = "This request is not allowed.";
 
 /// What a caller without a usable token is told.
 const SIGN_IN: &str = "Sign in with an access token.";
-
-/// The entry of a tool list's `_meta` that names the servers whose tools are missing from it.
-/// It holds only servers with an approved tool that the caller could be permitted to call.
-pub const MISSING_SERVERS: &str = "io.github.chrisbennight.agentgateway-plus/missingServers";
-
-/// The longest that finding out the names for [`MISSING_SERVERS`] may take. The example gives a
-/// tool list 300 ms for all its checks. Past that the caller loses every tool, so the names have
-/// to give up well before.
-const NAMING_LIMIT: Duration = Duration::from_millis(100);
 
 /// The audit record point of a request the hook decided.
 pub const MCP_POINT: &str = "mcp";
@@ -361,21 +351,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
     }
 
     /// Records which servers a tool list has tools of. agentgateway leaves out a server that
-    /// fails without telling the caller, so this is where an operator can see it. Returns the
-    /// servers without tools.
+    /// fails without telling the caller, so this is where an operator can see it.
     fn note_servers(
         &self,
         servers: &[String],
         names: &[Option<(String, String)>],
         now: SystemTime,
-    ) -> Vec<String> {
-        let mut missing = Vec::new();
+    ) {
         for server in servers {
             let listed = names.iter().flatten().any(|(name, _)| name == server);
             let outcome = if listed {
                 McpListOutcome::Listed
             } else {
-                missing.push(server.clone());
                 McpListOutcome::Missing
             };
             if !self.metrics.count_mcp_list(server, outcome, now) {
@@ -391,42 +378,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 );
             }
         }
-        missing
-    }
-
-    /// The servers of `missing` that the caller may be told about: those with an approved tool
-    /// that the policy could permit. This is a help to the caller and not a check, so when it
-    /// cannot be found out within [`NAMING_LIMIT`], the list is answered without the names.
-    async fn may_be_named(&self, caller: &Caller, missing: &[String]) -> Vec<String> {
-        if missing.is_empty() {
-            return Vec::new();
-        }
-        let named = async {
-            let known = self.standing.known(missing).await?;
-            let batches = known
-                .chunks(crate::check::policy::MAX_TOOLS)
-                .map(|batch| self.policy.list_tools(caller, batch));
-            let answers = try_join_all(batches).await?;
-            let allowed = answers.iter().flat_map(|answer| &answer.allowed);
-            let mut named: Vec<String> = known
-                .iter()
-                .zip(allowed)
-                .filter(|(_, allowed)| **allowed)
-                .map(|((server, _), _)| server.clone())
-                .collect();
-            named.dedup();
-            Ok::<_, Error>(named)
-        };
-        let named = tokio::time::timeout(NAMING_LIMIT, named)
-            .await
-            .unwrap_or_else(|_| Err(format!("no answer within {NAMING_LIMIT:?}").into()));
-        named.unwrap_or_else(|error| {
-            tracing::warn!(
-                error = %crate::db::describe_any(&error),
-                "could not find out which missing MCP servers the caller may be told about"
-            );
-            Vec::new()
-        })
     }
 
     /// Filters a tool list, writing one record per tool. Returns the result to send instead.
@@ -472,7 +423,7 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                     .and_then(|name| server_and_tool(name, &response.service_names))
             })
             .collect();
-        let missing = self.note_servers(&response.service_names, &names, now);
+        self.note_servers(&response.service_names, &names, now);
         let definitions: Vec<_> = names
             .iter()
             .zip(tools.iter_mut())
@@ -492,13 +443,11 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
             ));
         }
         let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
-        // Both at once, so that naming missing servers can hold up the list by no more than
-        // `NAMING_LIMIT`.
-        let (listing, told) = tokio::join!(
-            self.policy.list_tools(&caller, &asked),
-            self.may_be_named(&caller, &missing)
-        );
-        let listing = listing.map_err(failed(Stage::Policy))?;
+        let listing = self
+            .policy
+            .list_tools(&caller, &asked)
+            .await
+            .map_err(failed(Stage::Policy))?;
         if listing.allowed.len() != asked.len() {
             return Err(failed(Stage::Policy)(
                 "the policy answered for another number of tools".into(),
@@ -558,15 +507,6 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         }
         let mut kept = keep.into_iter();
         tools.retain(|_| kept.next().unwrap_or(false));
-        if !told.is_empty()
-            && let Some(fields) = result.as_object_mut()
-            && let Some(meta) = fields
-                .entry("_meta")
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-        {
-            meta.insert(MISSING_SERVERS.to_owned(), told.into());
-        }
         // Every record is written, in one statement, before the list is answered.
         self.audit
             .record_together(&records)
@@ -806,7 +746,6 @@ mod tests {
 
     use super::*;
     use crate::check::pipeline::Refusal;
-    use crate::check::policy::MAX_TOOLS;
     use crate::config::SignIn;
 
     const ALICE: &str = "https://issuer.example#alice";
@@ -826,10 +765,6 @@ mod tests {
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
         observed: Mutex<usize>,
-        /// The approved tools, or none if they cannot be read.
-        known: Option<Vec<(String, String)>>,
-        /// Reading the approved tools never finishes.
-        known_hangs: bool,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -853,17 +788,6 @@ mod tests {
 
         async fn approved(&self, _: &str, _: &str) -> Result<bool, Error> {
             Ok(true)
-        }
-
-        async fn known(&self, servers: &[String]) -> Result<Vec<(String, String)>, Error> {
-            if self.0.known_hangs {
-                std::future::pending::<()>().await;
-            }
-            let known = self.0.known.clone().ok_or("the database is down")?;
-            Ok(known
-                .into_iter()
-                .filter(|(server, _)| servers.contains(server))
-                .collect())
         }
     }
 
@@ -910,7 +834,6 @@ mod tests {
             if self.0.policy_fails {
                 return Err("the policy service is down".into());
             }
-            assert!(tools.len() <= MAX_TOOLS, "more than one batch");
             let allowed: Vec<bool> = tools
                 .iter()
                 .map(|(server, tool)| self.0.could_permit.contains(&format!("{server}/{tool}")))
@@ -1411,92 +1334,6 @@ mod tests {
             shown(&answer)["tools"],
             json!([{"name": "read", "inputSchema": {"type": "object"}}])
         );
-    }
-
-    #[tokio::test]
-    async fn a_tool_list_names_the_missing_servers_the_caller_may_use() {
-        let world = world(|world| {
-            for tool in ["files/read", "down/read", "down/write"] {
-                world.could_permit.insert(tool.to_owned());
-            }
-            let known = ["down", "secret"]
-                .map(|server| ["read", "write"].map(|tool| (server.to_owned(), tool.to_owned())));
-            world.known = Some(known.concat());
-        });
-        let hook = hook(&world);
-        // The caller may use `down` and not `secret`, so only the first is named.
-        for (servers, tool, missing) in [
-            (&["files", "down", "secret"][..], "files_read", Some("down")),
-            (&["files", "secret"], "files_read", None),
-            (&["files"], "read", None),
-        ] {
-            let answer = hook
-                .check_response(list(servers, &[tool]))
-                .await
-                .expect("answered");
-            let result = shown(&answer);
-            let expected = missing.map_or(Value::Null, |server| json!([server]));
-            assert_eq!(result["_meta"][MISSING_SERVERS], expected, "{servers:?}");
-            assert_eq!(result["tools"][0]["name"], tool);
-        }
-        // The missing servers' tools were not listed, so they are not recorded as listed.
-        let records = world.records.lock().unwrap();
-        assert!(
-            records
-                .iter()
-                .all(|r| r.server_label.as_deref() == Some("files"))
-        );
-    }
-
-    /// Naming a missing server takes no room from the listed tools and has no limit of its own.
-    #[tokio::test]
-    async fn a_missing_server_is_named_beside_a_list_of_any_size() {
-        let world = world(|world| {
-            world.could_permit.insert("down/last".to_owned());
-            let hidden = (0..2 * MAX_TOOLS).map(|index| format!("hidden{index}"));
-            let tools = hidden.chain(["last".to_owned()]);
-            world.known = Some(tools.map(|tool| ("down".to_owned(), tool)).collect());
-        });
-        let names: Vec<String> = (0..MAX_TOOLS).map(|n| format!("files_{n}")).collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let answer = hook(&world)
-            .check_response(list(&["files", "down"], &names))
-            .await
-            .expect("answered");
-        assert_eq!(shown(&answer)["_meta"][MISSING_SERVERS], json!(["down"]));
-    }
-
-    /// Only the names are lost when they cannot be found out.
-    #[tokio::test]
-    async fn a_list_is_answered_without_the_names_of_missing_servers_if_need_be() {
-        let world = world(|world| {
-            world.could_permit.insert("files/read".to_owned());
-            world.known = None;
-        });
-        let answer = hook(&world)
-            .check_response(list(&["files", "down"], &["files_read"]))
-            .await
-            .expect("answered");
-        assert_eq!(shown(&answer)["tools"][0]["name"], "files_read");
-        assert_eq!(shown(&answer)["_meta"], Value::Null);
-    }
-
-    /// A slow lookup costs the caller the names, and not the list.
-    #[tokio::test]
-    async fn a_list_does_not_wait_for_a_lookup_of_missing_servers_that_hangs() {
-        let world = world(|world| {
-            world.could_permit.insert("files/read".to_owned());
-            world.known_hangs = true;
-        });
-        let hook = hook(&world);
-        let answer = hook.check_response(list(&["files", "down"], &["files_read"]));
-        // Well within the time that the example gives this check.
-        let answer = tokio::time::timeout(Duration::from_secs(1), answer)
-            .await
-            .expect("the list does not wait for the names")
-            .expect("answered");
-        assert_eq!(shown(&answer)["tools"][0]["name"], "files_read");
-        assert_eq!(shown(&answer)["_meta"], Value::Null);
     }
 
     #[tokio::test]

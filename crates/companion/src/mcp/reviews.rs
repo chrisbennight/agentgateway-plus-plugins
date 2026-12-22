@@ -59,11 +59,6 @@ pub trait Reviews: Send + Sync {
         server: &str,
         tool: &str,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
-    /// The approved tools of `servers` as `(server, tool)`, server by server.
-    fn known(
-        &self,
-        servers: &[String],
-    ) -> impl Future<Output = Result<Vec<(String, String)>, Error>> + Send;
 }
 
 fn renamed_fingerprints<'a>(tools: &'a [Definition<'_>]) -> Vec<&'a str> {
@@ -147,23 +142,6 @@ impl Reviews for Records {
             )
             .await?
             .try_get(0)?)
-    }
-
-    async fn known(&self, servers: &[String]) -> Result<Vec<(String, String)>, Error> {
-        let rows = self
-            .pool
-            .get()
-            .await?
-            .query(
-                "SELECT server, tool FROM mcp_tool_reviews
-                 WHERE server = ANY($1) AND state = 'approved'
-                 ORDER BY server, tool",
-                &[&servers],
-            )
-            .await?;
-        rows.iter()
-            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-            .collect()
     }
 }
 

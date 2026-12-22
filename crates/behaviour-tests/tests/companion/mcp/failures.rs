@@ -5,7 +5,6 @@
 use std::time::{Duration, Instant};
 
 use behaviour_tests::mcp_server::{EXPLANATION, Failure};
-use companion::mcp::MISSING_SERVERS;
 
 use super::generations::{
     OLDER_VERSIONS, client, connect, docs_without_a_credential, routes_from_readme,
@@ -47,11 +46,6 @@ fn patient_client<'a>(slice: &'a Slice, token: &str, version: &'static str) -> M
     }
 }
 
-/// The servers a tool list says are missing from it.
-fn missing(list: &Answer) -> Value {
-    list.result()["_meta"][MISSING_SERVERS].clone()
-}
-
 async fn gateway_metrics(slice: &Slice) -> String {
     reqwest::get(slice.gateway.stats_url("/metrics"))
         .await
@@ -88,8 +82,8 @@ pub(super) fn assert_names(server: &str, answer: &Answer, version: &str, case: &
     assert_eq!(complete, version == STATELESS_VERSION, "{case}");
 }
 
-/// With docs failing, a client connects, sees and uses the tickets server, and is told which
-/// server is missing.
+/// With docs failing, a client connects, sees and uses the tickets server. The list does not say
+/// that docs is missing: operators see that, and callers do not.
 async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str, case: &str) {
     let mut dave = client(slice, Some(token), version);
     if (version, case) == (STATELESS_VERSION, "404") {
@@ -102,7 +96,11 @@ async fn assert_tickets_usable(slice: &Slice, token: &str, version: &'static str
     }
     let list = dave.list_tools().await;
     assert_eq!(list.tool_names(), TICKETS_TOOLS, "{case} {version}");
-    assert_eq!(missing(&list), json!(["docs"]), "{case} {version}");
+    assert!(
+        !list.body.contains("docs"),
+        "{case} {version}: {}",
+        list.body
+    );
     // The tool that Dave may not use is still known as the tickets server's, although only one
     // server is left in the list.
     let calls = slice.tickets.tool_calls().len();
@@ -207,7 +205,6 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
             let mut dave = client(&slice, Some(&token), version);
             let list = dave.list_tools().await;
             assert_eq!(list.tool_names(), ALL_TOOLS, "after {case} {version}");
-            assert_eq!(missing(&list), Value::Null, "after {case} {version}");
             assert_eq!(
                 search(&mut dave).await.tool_text(),
                 slice.docs.result_text("search")
@@ -232,7 +229,6 @@ async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
         connect(&mut dave, version).await.result();
         let list = dave.list_tools().await;
         assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version}");
-        assert_eq!(missing(&list), json!(["docs"]), "{version}");
         assert_eq!(
             read(&mut dave).await.tool_text(),
             slice.tickets.result_text("read"),
@@ -429,8 +425,8 @@ async fn a_server_can_tell_a_newer_client_what_is_wrong_with_a_call() {
     }
 }
 
-/// A failed server changes nothing for a caller who may not use it. Alice is not told that
-/// tickets is missing, and her calls to it are refused as before.
+/// A failed server changes nothing for a caller who may not use it. Alice does not see the name
+/// of tickets in a list, and her calls to it are refused as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
     let slice = approved_slice().await;
@@ -441,7 +437,6 @@ async fn a_caller_is_not_told_about_a_failed_server_they_may_not_use() {
     for version in VERSIONS {
         let list = client(&slice, Some(&token), version).list_tools().await;
         assert_eq!(list.tool_names(), ["docs_search"]);
-        assert_eq!(missing(&list), Value::Null);
         assert!(!list.body.contains("tickets"), "{}", list.body);
     }
     let refused = read(&mut client(&slice, Some(&token), STATELESS_VERSION)).await;
@@ -606,7 +601,6 @@ async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer(
         let others = async {
             let list = new_client().list_tools().await;
             assert_eq!(list.tool_names(), ALL_TOOLS, "{version}");
-            assert_eq!(missing(&list), Value::Null, "{version}");
             let answer = read(&mut new_client()).await;
             assert_eq!(answer.tool_text(), slice.tickets.result_text("read"));
             Instant::now()
@@ -774,7 +768,6 @@ async fn a_server_that_answers_404_does_not_stop_clients_where_the_gateway_answe
                     assert_eq!(connected.result(), &own_discovery_answer(), "{case}");
                     let list = caller.list_tools().await;
                     assert_eq!(list.tool_names(), TICKETS_TOOLS, "{case}");
-                    assert_eq!(missing(&list), json!(["docs"]), "{case}");
                     assert_eq!(
                         read(&mut caller).await.tool_text(),
                         slice.tickets.result_text("read"),
