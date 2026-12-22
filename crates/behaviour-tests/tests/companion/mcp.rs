@@ -6,16 +6,19 @@
 mod tls;
 
 use behaviour_tests::address_from_gateway;
-use behaviour_tests::gateway::Gateway;
+use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
-use companion::admin::store::{Actor, decide_tool, pending_tools};
+use companion::admin::store::{Actor, Records, decide_tool, pending_tools, set_blocked};
+use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK};
 use companion::mcp::REFUSED;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::first_slice::check_policy;
+use crate::gateway::sha256_reference;
 use crate::mcp_client::{GATEWAY_MCP_PATH, METADATA_PATH, McpClient, PROTOCOL_VERSION};
 use crate::policy::PolicyService;
 use crate::support::{Database, config_with_policy, wait_until_ready};
@@ -41,6 +44,32 @@ struct Slice {
     /// The stored key the tickets server is sent.
     tickets_key: String,
     gateway: Gateway,
+    /// The companion's check and HTTP ports, for a second gateway.
+    checks_port: u16,
+    http_port: u16,
+}
+
+/// What a test changes in the example configuration, as an operator would. By default nothing.
+#[derive(Default)]
+struct Setup {
+    /// Lines added under `[sign_in]` of the companion's settings.
+    sign_in: &'static str,
+    /// Lines added to the issuer under `[[sign_in.issuers]]`.
+    issuer: &'static str,
+    /// Text of `mcp.yaml` and what replaces it. Each must be in the file.
+    gateway: Vec<(&'static str, String)>,
+}
+
+/// The empty list of API keys in the example gateway configuration.
+const NO_KEYS: &str = "keys: []";
+
+/// The gateway's list of `keys`, each a key with its metadata.
+fn keys(keys: &[(&str, Value)]) -> String {
+    let entries: Vec<Value> = keys
+        .iter()
+        .map(|(key, metadata)| json!({"keyHash": sha256_reference(key), "metadata": metadata}))
+        .collect();
+    format!("keys: {}", json!(entries))
 }
 
 /// The audience docs' exchanged tokens are issued for.
@@ -74,7 +103,11 @@ impl Drop for Slice {
 
 impl Slice {
     async fn start(docs_transport: Transport) -> Self {
-        let database = Database::empty().await;
+        Self::start_with(docs_transport, Setup::default()).await
+    }
+
+    async fn start_with(docs_transport: Transport, setup: Setup) -> Self {
+        let database = Database::migrated_with_models(&[("general", "general-chat")]).await;
         let policy = PolicyService::start().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
         let sign_in = format!(
@@ -86,8 +119,10 @@ impl Slice {
             [sign_in]
             model_resource = "{MODEL_RESOURCE}"
             mcp_resource = "{RESOURCE}"
+            {}
             [[sign_in.issuers]]
             issuer = "{}"
+            {}
             [admin]
             resource = "{ADMIN_RESOURCE}"
             listen = "127.0.0.1:0"
@@ -97,7 +132,9 @@ impl Slice {
             allow_insecure_http_for_demo = true
             "#,
             policy.address,
+            setup.sign_in,
             issuer.issuer(),
+            setup.issuer,
             issuer.issuer(),
             issuer.port()
         );
@@ -124,7 +161,12 @@ impl Slice {
         let check = address_from_gateway(started.checks.port());
         let jwks = json!({"keys": [issuer.current_public_key()]}).to_string();
         // Only the local issuer uses cleartext. The external target keeps HTTPS.
-        let config = include_str!("../../../../examples/agentgateway/mcp.yaml")
+        let mut example = include_str!("../../../../examples/agentgateway/mcp.yaml").to_owned();
+        for (old, new) in &setup.gateway {
+            assert!(example.contains(old), "the example has no {old}");
+            example = example.replace(old, new);
+        }
+        let config = example
             .replace(
                 "url: https://identity.example.test/jwks",
                 "file: /etc/agentgateway/jwks.json",
@@ -157,6 +199,8 @@ impl Slice {
             _tls: tls,
             tickets_key,
             gateway,
+            checks_port: started.checks.port(),
+            http_port: started.http.port(),
         }
     }
 
@@ -168,6 +212,37 @@ impl Slice {
         self.issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token")
+    }
+
+    /// A 2026-07-28 client that sends `key`, and `token` beside it if given.
+    fn with_key(&self, key: &str, token: Option<&str>) -> McpClient<'_> {
+        let mut client = McpClient::stateless(&self.gateway, token);
+        client.api_key = Some(key.to_owned());
+        client
+    }
+
+    /// Lists the tools as `client`, then approves every tool waiting for review.
+    async fn approve_all(&self, client: &mut McpClient<'_>) {
+        client.list_tools().await;
+        let pool = &self.database.pool;
+        for item in pending_tools(pool, i64::MAX, 10).await.expect("pending") {
+            decide(pool, item["id"].as_i64().unwrap(), true).await;
+        }
+    }
+
+    /// Blocks or unblocks a user or team, as an admin would.
+    async fn set_blocked(&self, records: Records, id: &str, blocked: bool) {
+        let mut client = self.database.pool.get().await.expect("connection");
+        let transaction = client.transaction().await.expect("transaction");
+        // Each change raises the version by one, from one.
+        let version = 1 + i64::from(!blocked);
+        let actor = Actor::person("https://issuer#ada");
+        assert!(
+            set_blocked(&transaction, &actor, records, id, blocked, version)
+                .await
+                .expect("the record exists")
+        );
+        transaction.commit().await.expect("committed");
     }
 
     /// The MCP audit records, oldest first: point, user, server, tool, allowed, reason.
@@ -211,7 +286,7 @@ struct AuditRow {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
+async fn mcp_accepts_a_token_that_names_it_and_refuses_one_that_names_only_another_api() {
     let slice = Slice::start(Transport::Stateless).await;
     for api in [MODEL_RESOURCE, ADMIN_RESOURCE] {
         let mut claims = slice.issuer.standard_claims("dave");
@@ -222,6 +297,7 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token");
         let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+        let before = (slice.docs.requests().len(), slice.tickets.requests().len());
         let answer = client.list_tools().await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
         assert!(
@@ -229,25 +305,473 @@ async fn mcp_sign_in_refuses_other_api_audiences_before_dispatch() {
                 |value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\""))
             )
         );
+        assert_eq!(
+            (slice.docs.requests().len(), slice.tickets.requests().len()),
+            before
+        );
 
-        // A gateway audience match alone is insufficient if the token also names another API.
+        // Tokens with several audiences are normal. One that names MCP is for MCP.
         claims["aud"] = json!([RESOURCE, api]);
         let token = slice
             .issuer
             .mint(Some(ACCESS_TOKEN_TYPE), &claims)
             .expect("token");
         let mut client = McpClient::stateless(&slice.gateway, Some(&token));
-        let answer = client.request("server/discover", json!({})).await;
-        assert_eq!(answer.error()["code"], -32001);
+        slice.approve_all(&mut client).await;
+        let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
+        assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
     }
-    let records = slice.audit().await;
-    assert_eq!(records.len(), 2);
-    assert!(
-        records.iter().all(|row| !row.allowed
-            && row.reason == "the token audience is not valid for the MCP gateway")
-    );
-    assert!(slice.docs.requests().is_empty());
+}
+
+/// One client ID as the audience of every token, as some providers issue them. Listed for both
+/// APIs, it works for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_id_listed_for_models_and_mcp_works_for_both() {
+    const CLIENT_ID: &str = "one-client-id";
+    let slice = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            issuer: r#"token_types = ["JWT"]
+            audiences = ["one-client-id"]
+            mcp_audiences = ["one-client-id"]
+            mcp_required_claims = { scope = "tools" }"#,
+            gateway: vec![(
+                "audiences: [*resource]",
+                format!("audiences: [*resource, {CLIENT_ID}]"),
+            )],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut claims = slice.issuer.standard_claims("dave");
+    claims["team"] = json!("support");
+    claims["aud"] = json!(CLIENT_ID);
+    // This issuer's ID tokens have the same audience and type. Only the scope tells them apart.
+    let id_token = slice.issuer.mint(Some("JWT"), &claims).expect("token");
+    claims["scope"] = json!("openid tools");
+    let token = slice.issuer.mint(Some("JWT"), &claims).expect("token");
+
+    let mut refused = McpClient::stateless(&slice.gateway, Some(&id_token));
+    let answer = refused
+        .call_tool("tickets_read", json!({"id": "T-1"}))
+        .await;
+    assert_eq!(answer.result()["isError"], true);
     assert!(slice.tickets.requests().is_empty());
+
+    let mut client = McpClient::stateless(&slice.gateway, Some(&token));
+    slice.approve_all(&mut client).await;
+    assert_eq!(
+        client.list_tools().await.tool_names(),
+        ["docs_search", "tickets_close", "tickets_read"]
+    );
+    let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+
+    // The same token at a model gateway that uses the same companion service.
+    let models = Gateway::start(json!({
+        "gateways": {"default": {
+            "port": LISTENER_PORT,
+            "jwtAuth": {
+                "mode": "optional",
+                "issuer": slice.issuer.issuer(),
+                "audiences": [MODEL_RESOURCE, CLIENT_ID],
+                "jwks": {"url": slice.issuer.jwks_url_from_gateway()},
+            },
+            "extAuthz": check_policy(
+                &address_from_gateway(slice.checks_port),
+                json!({CHECK_CONTEXT: GATEWAY_CHECK}),
+                "json(request.body).model",
+            ),
+        }},
+        "routes": [{
+            "name": "models",
+            "matches": [{"path": {"exact": "/v1/models"}}],
+            "backends": [{"host": address_from_gateway(slice.http_port)}],
+        }],
+    }))
+    .await
+    .expect("model gateway");
+    let answer = models
+        .client()
+        .get(models.url("/v1/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("models");
+    assert_eq!(answer.status(), StatusCode::OK);
+    let list: Value = answer.json().await.expect("JSON");
+    assert_eq!(list["data"][0]["id"], "general-chat", "{list}");
+}
+
+/// The example works with keys added in both places, by team and by the key's own name, with the
+/// same policy, blocking, and audit rules as for people.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_use_tools_under_their_own_identity() {
+    let [team_key, named_key, other_key, unknown_key] = [(); 4].map(|()| random_hex());
+    let slice = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            sign_in: "mcp_api_keys = true",
+            gateway: vec![(
+                NO_KEYS,
+                keys(&[
+                    (&team_key, json!({"team": "support", "name": "ticket-bot"})),
+                    (
+                        &named_key,
+                        json!({"team": "reports", "name": "ticket-digest"}),
+                    ),
+                    (&other_key, json!({"team": "reports", "name": "other"})),
+                ]),
+            )],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut bot = slice.with_key(&team_key, None);
+    slice.approve_all(&mut bot).await;
+
+    // The team's policy. The docs server needs a user's token, so keys are not offered it.
+    // With one server for keys, its tools have no prefix.
+    assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
+    let read = bot.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+    let refused = bot.call_tool("close", json!({"id": "SEC-1"})).await;
+    assert_eq!(refused.content_text(), REFUSED);
+
+    // The policy that names one key permits that key, and not another of its team.
+    let mut digest = slice.with_key(&named_key, None);
+    assert_eq!(digest.list_tools().await.tool_names(), ["read"]);
+    let read = digest.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+    let mut other = slice.with_key(&other_key, None);
+    assert!(other.list_tools().await.tool_names().is_empty());
+    let refused = other.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(refused.content_text(), REFUSED);
+
+    // A key beside a person's token: the key is the caller, and the token goes nowhere.
+    let token = slice.token("dave", "ml-platform");
+    let mut both = slice.with_key(&team_key, Some(&token));
+    let read = both.call_tool("read", json!({"id": "T-2"})).await;
+    assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+
+    // The server got its stored key every time, and neither credential of the caller.
+    let requests = slice.tickets.requests();
+    assert!(!requests.is_empty());
+    let stored = format!("Bearer {}", slice.tickets_key);
+    for request in requests {
+        let authorization: Vec<_> = request.headers.get_all("authorization").iter().collect();
+        assert!(
+            authorization.len() == 1 && authorization[0] == stored.as_str(),
+            "tickets did not get exactly its stored key"
+        );
+        assert!(!request.headers.contains_key(API_KEY_HEADER));
+        let sent = format!(
+            "{:?} {:?} {}",
+            request.headers,
+            request.query,
+            String::from_utf8_lossy(&request.body)
+        );
+        for secret in [&team_key, &named_key, &other_key, &token] {
+            assert!(
+                !sent.contains(secret.as_str()),
+                "a caller's credential was sent on"
+            );
+        }
+    }
+
+    // Every call is recorded under the key that made it.
+    let calls: Vec<(Option<String>, bool)> = slice
+        .audit()
+        .await
+        .into_iter()
+        .filter(|row| row.action.as_deref() == Some("tools/call"))
+        .map(|row| (row.user, row.allowed))
+        .collect();
+    let by = |key: &str, allowed| (Some(key.to_owned()), allowed);
+    assert_eq!(
+        calls,
+        [
+            by("key:support#ticket-bot", true),
+            by("key:support#ticket-bot", false),
+            by("key:reports#ticket-digest", true),
+            by("key:reports#other", false),
+            by("key:support#ticket-bot", true),
+        ]
+    );
+
+    // Blocking one key stops that key, and blocking a team stops all of its keys.
+    let calls = slice.tickets.tool_calls().len();
+    let id = "key:support#ticket-bot";
+    slice.set_blocked(Records::Users, id, true).await;
+    let blocked = bot.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(blocked.result()["isError"], true);
+    assert_eq!(slice.tickets.tool_calls().len(), calls);
+    digest
+        .call_tool("read", json!({"id": "T-1"}))
+        .await
+        .tool_text();
+    slice.set_blocked(Records::Users, id, false).await;
+    bot.call_tool("read", json!({"id": "T-1"}))
+        .await
+        .tool_text();
+    slice.set_blocked(Records::Teams, "reports", true).await;
+    let blocked = digest.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(blocked.result()["isError"], true);
+
+    // A key that is not listed is refused, and a client without a credential still gets the
+    // standard answer that starts sign-in.
+    let mut unknown = slice.with_key(&unknown_key, None);
+    assert_eq!(unknown.list_tools().await.status, StatusCode::UNAUTHORIZED);
+    let mut anonymous = McpClient::stateless(&slice.gateway, None);
+    let answer = anonymous.list_tools().await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        answer
+            .header("www-authenticate")
+            .is_some_and(|value| value.contains(&format!("resource_metadata=\"{METADATA_URL}\"")))
+    );
+    let support = slice.token("dave", "support");
+    let mut dave = McpClient::stateless(&slice.gateway, Some(&support));
+    slice.approve_all(&mut dave).await;
+    assert_eq!(
+        dave.list_tools().await.tool_names(),
+        ["docs_search", "tickets_close", "tickets_read"]
+    );
+    let logs = slice.gateway.logs_now().await;
+    assert!(
+        [&team_key, &named_key, &other_key]
+            .iter()
+            .all(|key| !logs.contains(key.as_str())),
+        "a key reached the gateway's log"
+    );
+}
+
+/// A key works only when it is on in both places: as shipped, the gateway lists none, and a key
+/// it does list is refused until the companion's setting turns keys on.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_keys_are_off_until_both_places_turn_them_on() {
+    let key = random_hex();
+    let shipped = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            sign_in: "mcp_api_keys = true",
+            ..Setup::default()
+        },
+    );
+    let listed = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            gateway: vec![(
+                NO_KEYS,
+                keys(&[(&key, json!({"team": "support", "name": "ticket-bot"}))]),
+            )],
+            ..Setup::default()
+        },
+    );
+    let (shipped, listed) = tokio::join!(shipped, listed);
+    let answer = shipped
+        .with_key(&key, None)
+        .call_tool("tickets_read", json!({"id": "T-1"}))
+        .await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    let answer = listed
+        .with_key(&key, None)
+        .call_tool("tickets_read", json!({"id": "T-1"}))
+        .await;
+    assert_eq!(answer.result()["isError"], true);
+    let records = listed.audit().await;
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].allowed);
+    assert_eq!(
+        records[0].reason,
+        "API keys are not turned on for MCP (sign_in.mcp_api_keys)"
+    );
+    for slice in [&shipped, &listed] {
+        assert!(slice.docs.requests().is_empty() && slice.tickets.requests().is_empty());
+        // People sign in as before.
+        let token = slice.token("dave", "support");
+        let mut dave = McpClient::stateless(&slice.gateway, Some(&token));
+        slice.approve_all(&mut dave).await;
+        assert_eq!(
+            dave.list_tools().await.tool_names(),
+            ["docs_search", "tickets_close", "tickets_read"]
+        );
+    }
+}
+
+/// The address of the authorization server metadata that the gateway serves for sign-in.
+const SIGN_IN_PATH: &str = "/.well-known/oauth-authorization-server/mcp";
+
+/// Sign-in needs four addresses that answer without a token, besides the resource metadata.
+/// Nothing else does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_sign_in_addresses_answer_without_a_token() {
+    let slice = Slice::start(Transport::Stateless).await;
+    let gateway = &slice.gateway;
+    let ask = |method: &str, path: String| {
+        let method = Method::from_bytes(method.as_bytes()).expect("method");
+        async move {
+            let answer = gateway
+                .client()
+                .request(method, gateway.url(&path))
+                .json(&json!({"redirect_uris": ["http://127.0.0.1/callback"]}))
+                .send()
+                .await
+                .expect("answered");
+            (answer.status(), answer.json::<Value>().await.ok())
+        }
+    };
+    let (status, metadata) = ask("GET", SIGN_IN_PATH.to_owned()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metadata.expect("JSON")["issuer"], slice.issuer.issuer());
+
+    let open = [
+        ("GET", METADATA_PATH.to_owned()),
+        ("GET", SIGN_IN_PATH.to_owned()),
+        ("GET", format!("{SIGN_IN_PATH}/authorize")),
+        ("POST", format!("{SIGN_IN_PATH}/token")),
+        ("POST", format!("{SIGN_IN_PATH}/client-registration")),
+    ];
+    // The resource metadata answers any method alike, with the same public text.
+    let mut paths: Vec<String> = open[1..].iter().map(|(_, path)| path.clone()).collect();
+    paths.extend(
+        [
+            GATEWAY_MCP_PATH,
+            "/",
+            "/mcp/client-registration",
+            "/client-registration",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp/",
+            "/.well-known/oauth-authorization-server/mcp/other",
+            "/.well-known/oauth-authorization-server/mcp/x/client-registration",
+            "/.well-known/oauth-authorization-server/other/client-registration",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp/client-registration",
+            "/.well-known/openid-configuration",
+        ]
+        .map(str::to_owned),
+    );
+    for path in paths {
+        for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
+            let (status, _) = ask(method, path.clone()).await;
+            if open.contains(&(method, path.clone())) {
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                continue;
+            }
+            assert!(
+                [
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::FORBIDDEN,
+                    StatusCode::NOT_FOUND
+                ]
+                .contains(&status),
+                "{method} {path} answered {status}"
+            );
+        }
+    }
+    assert!(slice.docs.requests().is_empty() && slice.tickets.requests().is_empty());
+}
+
+/// With `clientId`, the gateway gives every client the ID registered with the provider, so a
+/// client that knows only the MCP address can find where and how to sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_finds_sign_in_from_the_mcp_address_alone() {
+    let slice = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            gateway: vec![(
+                "      mode: strict\n      issuer:",
+                "      mode: strict\n      clientId: registered-id\n      issuer:".to_owned(),
+            )],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let gateway = &slice.gateway;
+    let get = |path: String| async move {
+        let answer = gateway.client().get(gateway.url(&path)).send().await;
+        let answer = answer.expect("answered");
+        assert_eq!(answer.status(), StatusCode::OK, "{path}");
+        answer.json::<Value>().await.expect("JSON")
+    };
+    // The client follows each answer to the next address.
+    let path_of = |url: &Value| {
+        reqwest::Url::parse(url.as_str().expect("a URL"))
+            .expect("a URL")
+            .path()
+            .to_owned()
+    };
+    let resource = get(METADATA_PATH.to_owned()).await;
+    assert_eq!(resource["resource"], RESOURCE);
+    let server_path = path_of(&resource["authorization_servers"][0]);
+    let server = get(format!(
+        "/.well-known/oauth-authorization-server{server_path}"
+    ))
+    .await;
+    assert_eq!(
+        server["token_endpoint"],
+        format!("{}/token", slice.issuer.issuer())
+    );
+    let registered: Value = gateway
+        .client()
+        .post(gateway.url(&path_of(&server["registration_endpoint"])))
+        .json(&json!({"redirect_uris": ["http://127.0.0.1/callback"]}))
+        .send()
+        .await
+        .expect("answered")
+        .json()
+        .await
+        .expect("JSON");
+    assert_eq!(registered["client_id"], "registered-id");
+}
+
+/// Microsoft Entra ID needs the gateway to take a parameter off sign-in requests, on addresses
+/// of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_needs_the_gateway_for_sign_in_gets_its_requests() {
+    const TENANT: &str = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555";
+    let slice = Slice::start_with(
+        Transport::Stateless,
+        Setup {
+            gateway: vec![(
+                "      mode: strict\n      issuer: https://identity.example.test",
+                format!(
+                    "      mode: strict\n      provider: {{entra: {{}}}}\n      \
+                     clientId: registered-id\n      issuer: {TENANT}/v2.0"
+                ),
+            )],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let answer = client
+        .get(slice.gateway.url(&format!(
+            "{SIGN_IN_PATH}/authorize?client_id=registered-id&state=s\
+             &resource=https%3A%2F%2Fmcp.example.test%2Fmcp"
+        )))
+        .send()
+        .await
+        .expect("answered");
+    assert!(answer.status().is_redirection(), "{}", answer.status());
+    let location = answer.headers()["location"].to_str().expect("text");
+    assert!(location.starts_with(TENANT), "{location}");
+    assert!(location.contains("state=s") && !location.contains("resource="));
+    // The test gateway cannot reach the provider, so this shows only that the request gets as
+    // far as being sent on, and is not refused for having no token.
+    let answer = client
+        .post(slice.gateway.url(&format!("{SIGN_IN_PATH}/token")))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=authorization_code&code=c")
+        .send()
+        .await
+        .expect("answered");
+    assert!(answer.status().is_server_error(), "{}", answer.status());
 }
 
 #[tokio::test(flavor = "multi_thread")]

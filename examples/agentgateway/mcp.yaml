@@ -9,10 +9,18 @@ gateways:
   default:
     port: 3000
 routes:
+# People and programs that sign in with the identity provider and send an access token.
 - name: tools
   matches:
   - path: {exact: /mcp}
   - path: {exact: /.well-known/oauth-protected-resource/mcp}
+  # Sign-in through this gateway, for providers set with `provider` or `clientId` below. Like the
+  # address above, these four answer without a token, as sign-in must. The last one passes a
+  # registration to the issuer; remove it here if clients should not register themselves.
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp}, method: GET}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/authorize}, method: GET}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/token}, method: POST}
+  - {path: {exact: /.well-known/oauth-authorization-server/mcp/client-registration}, method: POST}
   policies:
     mcpAuthentication:
       mode: strict
@@ -21,8 +29,11 @@ routes:
       resourceMetadata:
         resource: &resource https://mcp.example.test/mcp
         mcp_protocol_version: "2026-07-28"
+      # The audiences a token may name; it needs one of them. If your provider puts another
+      # identifier in its tokens, such as a client ID, add it here and to `mcp_audiences` of the
+      # issuer in companion.toml.
       audiences: [*resource]
-    authorization:
+    authorization: &transport
       rules:
       - allow: |-
           (request.method == 'GET' && request.path == '/.well-known/oauth-protected-resource/mcp') ||
@@ -31,13 +42,14 @@ routes:
            !('mcp-session-id' in request.headers) &&
            json(request.body).method in ['server/discover', 'tools/list', 'tools/call'] &&
            has(json(request.body).id))
-    mcpGuardrails:
+    mcpGuardrails: &checks
       processors:
       - kind: remote
         host: companion:9000
         methods: {server/discover: request, tools/list: full, tools/call: request}
         metadata:
           claims: jwt
+          apiKey: apiKey
           tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
         policies:
           http: {requestTimeout: 300ms}
@@ -55,8 +67,37 @@ routes:
               policies: {backendTLS: {}}
               subjectToken: {source: {expression: jwt.rawToken.unredacted()}}
               audiences: [docs-audience]
-      - name: tickets
+      - &tickets
+        name: tickets
         mcp: {host: https://tickets.example.test/mcp}
         policies:
           backendTLS: {root: /etc/agentgateway/tickets.crt}
           backendAuth: {key: {file: /etc/agentgateway/tickets.key}}
+# Callers that send an API key in `x-api-key`. No key works until you add one to `keys` here and set
+# `mcp_api_keys = true` under [sign_in] in companion.toml.
+- name: tools-api-key
+  matches:
+  - path: {exact: /mcp}
+    headers: [{name: x-api-key, value: {regex: ".*"}}]
+  policies:
+    apiKey:
+      mode: strict
+      location: {header: {name: x-api-key}}
+      # One entry for each key. Policies can permit the team, or this key alone as
+      # `key:<team>#<name>`. The README shows how to make the hash.
+      #   - keyHash: sha256:<digest of the key>
+      #     metadata: {team: support, name: ticket-bot}
+      keys: []
+    # A token sent beside a key is not used, and must not reach a server.
+    requestHeaderModifier: {remove: [authorization]}
+    authorization: *transport
+    mcpGuardrails: *checks
+  backends:
+  - mcp:
+      statefulMode: stateless
+      # The servers that keys can use: mark an entry above with `&name` and list it here as
+      # `*name`. Any server with a stored credential, or none, can be here. Only servers with token
+      # exchange, such as docs, cannot: that needs a user's token.
+      # With one server in the list, its tools have no prefix: `read`, not `tickets_read`.
+      targets:
+      - *tickets
