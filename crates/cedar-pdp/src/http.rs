@@ -85,7 +85,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(METADATA_PATH, get(metadata))
         .route(HEALTH_PATH, get(health))
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
-        .layer(middleware::from_fn(request_id_and_log))
+        .layer(middleware::from_fn_with_state(
+            state.max_body_bytes,
+            request_id_and_log,
+        ))
         .with_state(state)
 }
 
@@ -212,12 +215,27 @@ fn log_decision(allowed: bool, context: &serde_json::Map<String, serde_json::Val
 /// Copies `X-Request-ID` from the request to the response, as the specification requires, and
 /// logs one line per request. The log names only this service's own routes and never the request
 /// ID or any other text the caller chose.
-async fn request_id_and_log(request: Request, next: Next) -> Response {
+async fn request_id_and_log(
+    State(max_body_bytes): State<usize>,
+    request: Request,
+    next: Next,
+) -> Response {
     let started = Instant::now();
     let method = known_method(request.method());
     let route = known_route(request.uri().path());
     let request_id: Option<HeaderValue> = request.headers().get(&REQUEST_ID).cloned();
+    let size: Option<u64> = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse().ok());
     let mut response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        tracing::warn!(
+            limit = max_body_bytes,
+            size,
+            "a request is over --max-request-bytes; refusing it"
+        );
+    }
     let status = response.status().as_u16();
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     if let Some(value) = request_id {

@@ -204,11 +204,11 @@ pub struct AuditRecord {
     pub recorded_at: SystemTime,
     pub request_id: Option<String>,
     /// `gateway`, `server`, or `list` (the model list's decision); for MCP, `mcp` (a request the
-    /// MCP hook decided) or `mcp_list` (whether a tool was shown in a tool list).
+    /// MCP hook decided) or `mcp_list` (which tools a tool list showed).
     pub point: &'static str,
     /// The model server about to be tried, or the MCP server a request goes to.
     pub server_label: Option<String>,
-    /// The MCP tool called or listed, as its server names it.
+    /// The MCP tool called, as its server names it.
     pub tool: Option<String>,
     pub input_characters: Option<i64>,
     pub image_count: Option<i64>,
@@ -238,6 +238,24 @@ pub struct AuditRecord {
     /// The budgets the budget stage read, when it ran: the budgets a charge for the request
     /// goes to.
     pub budget_ids: Option<Vec<i64>>,
+    /// What became of the tools of an MCP tool list, for each server it came from.
+    pub tool_counts: Option<Vec<ToolCounts>>,
+}
+
+/// How many tools one MCP server offered in a tool list, and what became of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ToolCounts {
+    /// `None` counts the tools whose name names no server of the list. Nobody can call those.
+    pub server: Option<String>,
+    /// All of them, with those that nobody can call because their name is empty, too long or holds
+    /// a zero character. No other number counts those.
+    pub offered: u64,
+    pub shown: u64,
+    pub hidden_by_policy: u64,
+    /// Permitted by policy, but waiting for approval.
+    pub awaiting_review: u64,
+    /// Permitted by policy, but rejected in review.
+    pub rejected: u64,
 }
 
 impl AuditRecord {
@@ -268,6 +286,7 @@ impl AuditRecord {
             policy_version: None,
             policy_reason: None,
             budget_ids: None,
+            tool_counts: None,
         }
     }
 

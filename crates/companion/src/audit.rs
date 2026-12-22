@@ -353,6 +353,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
     let mut roles = Vec::with_capacity(batch.len());
     let mut budget_ids = Vec::with_capacity(batch.len());
     let mut tools = Vec::with_capacity(batch.len());
+    let mut tool_counts = Vec::with_capacity(batch.len());
     for record in batch {
         tools.push(record.tool.as_deref());
         recorded_at.push(record.recorded_at);
@@ -376,11 +377,18 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
         policy_versions.push(record.policy_version.as_deref());
         policy_reasons.push(record.policy_reason.as_deref());
         actions.push(record.action);
-        // Each record's roles go as one JSON text, because an array of arrays cannot be
-        // unnested one record at a time.
+        // Each record's roles and tool counts go as one JSON text, because an array of arrays
+        // cannot be unnested one record at a time.
         roles.push(
             record
                 .roles
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        );
+        tool_counts.push(
+            record
+                .tool_counts
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
@@ -399,22 +407,23 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                  (recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                   org_id, model, model_group, allowed, status, reason, policy_version,
                   policy_reason, action, roles, budget_ids, tool, input_characters, image_size,
-                  image_quality, image_count, service_tier)
+                  image_quality, image_count, service_tier, tool_counts)
              SELECT recorded_at, request_id, point, server_label, caller_kind, user_id, team_id,
                     org_id, model, model_group, allowed, status, reason, policy_version,
                     policy_reason, action, roles::jsonb, budget_ids::bigint[],
-                    tool, input_characters, image_size, image_quality, image_count, service_tier
+                    tool, input_characters, image_size, image_quality, image_count, service_tier,
+                    tool_counts::jsonb
              FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[],
                          $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
                          $10::text[], $11::bool[], $12::int2[], $13::text[],
                          $14::text[], $15::text[], $16::text[], $17::text[],
                          $18::text[], $19::text[], $20::bigint[], $21::text[], $22::text[],
-                         $23::bigint[], $24::text[])
+                         $23::bigint[], $24::text[], $25::text[])
                   AS batch (recorded_at, request_id, point, server_label, caller_kind, user_id,
                             team_id, org_id, model, model_group, allowed, status, reason,
                             policy_version, policy_reason, action, roles,
                             budget_ids, tool, input_characters, image_size, image_quality, image_count,
-                            service_tier)",
+                            service_tier, tool_counts)",
         )
         .await?;
     client
@@ -445,6 +454,7 @@ async fn insert(pool: &Pool, batch: &[AuditRecord]) -> Result<(), Error> {
                 &image_qualities,
                 &image_counts,
                 &service_tiers,
+                &tool_counts,
             ],
         )
         .await?;

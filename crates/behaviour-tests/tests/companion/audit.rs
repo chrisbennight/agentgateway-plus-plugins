@@ -35,6 +35,7 @@ fn record(index: usize) -> AuditRecord {
         policy_version: Some("sha256:0123".to_owned()),
         policy_reason: Some("permitted".to_owned()),
         budget_ids: Some(vec![3, 5]),
+        tool_counts: None,
     }
 }
 
