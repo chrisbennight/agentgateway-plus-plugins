@@ -1860,14 +1860,16 @@ async fn answer_requests(
 /// Leaves the caller with what they were told: that a tool call was refused, or that tools were
 /// listed. A decision recorded after the policies were asked can say that a tool they may not use
 /// exists, and which arguments it takes. An earlier refusal, for example because the caller is
-/// blocked, is about no tool and stays.
+/// blocked, is about no tool and stays, and so does a check that failed (503). Which policies were
+/// skipped for a permitted call is for the operator, not for the caller.
 fn without_hidden_tools(request: &mut Value) {
     let last = &mut request["last_decision"];
-    if last["point"] == crate::mcp::MCP_POINT
-        && last["allowed"] == false
-        && !last["policy_version"].is_null()
-    {
-        last["reason"] = json!(crate::mcp::REFUSED);
+    if last["point"] == crate::mcp::MCP_POINT && !last["policy_version"].is_null() {
+        if last["allowed"] == true {
+            last["reason"] = json!("allowed");
+        } else if last["status"] == 403 {
+            last["reason"] = json!(crate::mcp::REFUSED);
+        }
     }
     // One of the decisions about the list, each on one tool. Which one says nothing of the list.
     if last["point"] == crate::mcp::MCP_LIST_POINT && last["status"] == 200 {
@@ -2336,21 +2338,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn callers_do_not_see_why_a_tool_call_was_refused() {
-        let replaced = |point: &str, allowed: bool, policy_version: Value| {
+    fn callers_do_not_see_what_the_policies_said_of_a_tool_call() {
+        let shown = |point: &str, allowed: bool, status: u16, policy_version: Value| {
             let reason = "the policy does not allow the call: policy a cannot be decided";
             let mut request = json!({"last_decision": {
-                "point": point, "allowed": allowed, "tool": "close", "reason": reason,
-                "policy_version": policy_version,
+                "point": point, "allowed": allowed, "status": status, "tool": "close",
+                "reason": reason, "policy_version": policy_version,
             }});
             without_hidden_tools(&mut request);
-            request["last_decision"]["reason"] != reason
+            let shown = request["last_decision"]["reason"].take();
+            (shown != reason).then_some(shown)
         };
-        assert!(replaced("mcp", false, json!("v1")));
-        assert!(!replaced("mcp", true, json!("v1")));
-        assert!(!replaced("gateway", false, json!("v1")));
+        let refused = Some(json!(crate::mcp::REFUSED));
+        assert_eq!(shown("mcp", false, 403, json!("v1")), refused);
+        assert_eq!(shown("mcp", true, 200, json!("v1")), Some(json!("allowed")));
+        assert_eq!(shown("gateway", false, 403, json!("v1")), None);
         // Refused before any policy was asked, for example because the caller is blocked.
-        assert!(!replaced("mcp", false, Value::Null));
+        assert_eq!(shown("mcp", false, 403, Value::Null), None);
+        // The policy answered, and then the tool's review could not be looked up.
+        assert_eq!(shown("mcp", false, 503, json!("v1")), None);
         // A request without a decision stays as it is.
         let mut request = json!({"last_decision": null});
         without_hidden_tools(&mut request);

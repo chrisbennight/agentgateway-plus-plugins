@@ -40,8 +40,9 @@ policy id:
 - a policy that fails Cedar's validator in strict mode against the schema. MCP tools and their
   arguments are the exception: they need no declaration (see [MCP tools](#mcp-tools)). A policy for
   every `resource` may read an attribute that only models have; for tools it then does not apply.
-  Behind `context.input has x && ...` a misspelled user attribute may not be found at startup; a
-  `forbid` with one then refuses the calls that carry `x`, and the audit log names the policy;
+  Behind `context.input has x && ...` a misspelled user attribute may not be found at startup. A
+  `forbid` with one then refuses the calls that carry `x`, and the audit log names the policy. A
+  `permit` with one permits nothing, so tools that only it permits are not listed;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
   `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
@@ -214,9 +215,10 @@ The subject is mapped as above.
 **How values are read.** Objects, arrays, texts, and true or false keep their type, at any depth. An
 argument that is `null` counts as not given. Cedar compares only whole numbers, so a number with a
 fraction counts as the next whole number up. So `> 100` and `<= 100` are exact, while `>= 100`,
-`< 100` and `== 100` take 99.5 for 100. A sum adds the numbers after this rounding. A number too
-large for Cedar counts as its largest, 9223372036854775807. Nothing in the arguments is taken for a
-Cedar entity or function.
+`< 100` and `== 100` take 99.5 for 100. A sum adds the numbers after this rounding, so 50.5 and 49.5
+count as 101: a limit on the sum can refuse a little too early, and a `permit` that asks for a minimum
+can permit a little too early. A number too large for Cedar counts as its largest,
+9223372036854775807. Nothing in the arguments is taken for a Cedar entity or function.
 
 **Which tools are listed.** A question with no `input` (no `context`, or an empty one) asks whether
 the tool could be permitted for some arguments, which is what a client needs to show a caller only the
@@ -311,6 +313,12 @@ action "tickets/close" in [Action::"tickets"] appliesTo {
 
 Cedar's generator can write these from a server's tool list.
 
+Cedar checks a policy about a whole server against every declared tool, also those of other servers.
+If one of them declares an argument with another type than the policy expects, for example `id` as a
+text where a policy for another server says `context.input.id > 100`, the policy does not load, and the
+error names it. Then leave that argument out of the declaration, or name the tools in the policy's
+action.
+
 #### Upgrading from 1.1 or earlier
 
 Existing schemas and policies load as before, and calls that were permitted still are. Earlier
@@ -328,6 +336,8 @@ versions refused every tool, argument and type that the schema does not declare.
 - `null` counts as an argument that was not given, and fractions are accepted.
 - An argument declared as an entity type is read as the plain object that was sent, so a policy can no
   longer compare it with an entity.
+- The [example policies](../../examples/cedar/policies/mcp.cedar) now require a reason for closing a
+  ticket. If you use them as they are and do not want that, remove `mcp-tickets-close-with-reason`.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:
