@@ -179,14 +179,14 @@ impl Database {
             Duration::from_secs(30),
             Duration::from_millis(100),
             || async {
-                let client = self.pool.get().await.ok()?;
+                let client = self.pool.get().await.expect("connection");
                 let recorded: i64 = client
                     .query_one(
                         "SELECT count(*) FROM schema_migrations WHERE version = ANY($1)",
                         &[&versions],
                     )
                     .await
-                    .ok()?
+                    .expect("recorded indexes")
                     .get(0);
                 (usize::try_from(recorded) == Ok(versions.len())).then_some(())
             },
