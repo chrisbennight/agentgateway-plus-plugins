@@ -28,5 +28,6 @@ mod registry;
 mod role_mappings;
 mod spending;
 mod support;
+mod tool_reviews;
 mod upgrade;
 mod usage_charges;

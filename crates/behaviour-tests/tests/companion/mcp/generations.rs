@@ -66,9 +66,6 @@ async fn assert_works(slice: &Slice, version: &'static str) {
             "{user}'s {action} was not recorded"
         );
     }
-    // The first list asks for the tools to be reviewed.
-    dave.list_tools().await;
-    slice.approve_all().await;
     assert_eq!(
         dave.list_tools().await.tool_names(),
         ["docs_search", "tickets_close", "tickets_read"],
@@ -166,9 +163,9 @@ async fn an_older_server_is_served_with_a_newer_one() {
             .enumerate()
             .map(|(index, request)| (format!("docs-session-{}", index + 1), caller(request)))
             .collect();
-        // Dave lists twice, Alice once, and only Dave calls the docs server.
+        // Each lists once, and only Dave calls the docs server.
         for (method, people) in [
-            ("tools/list", vec!["dave", "dave", "alice"]),
+            ("tools/list", vec!["dave", "alice"]),
             ("tools/call", vec!["dave"]),
         ] {
             let mut callers = Vec::new();
@@ -194,8 +191,6 @@ async fn servers_without_a_common_version_are_not_served_together() {
     let token = slice.token("dave", "support");
     let mut older = client(&slice, Some(&token), OLDER_VERSIONS[0]);
     connect(&mut older, OLDER_VERSIONS[0]).await.result();
-    older.list_tools().await;
-    slice.approve_all().await;
     assert_eq!(older.list_tools().await.tool_names(), ["docs_search"]);
     let mut newer = client(&slice, Some(&token), STATELESS_VERSION);
     assert_eq!(
@@ -317,9 +312,6 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     };
     let mut dave = at_second(&token);
     let mut main = client(&slice, Some(&token), OLDER_VERSIONS[0]);
-    dave.list_tools().await;
-    main.list_tools().await;
-    slice.approve_all().await;
     assert_eq!(dave.list_tools().await.tool_names(), ["close", "read"]);
     assert_eq!(main.list_tools().await.tool_names(), ["search"]);
     let read = dave.call_tool("read", json!({"id": "T-1"})).await;
@@ -361,8 +353,6 @@ async fn a_stopped_server_does_not_stop_the_others_or_the_checks() {
     for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
         let mut dave = client(&slice, Some(&token), version);
         connect(&mut dave, version).await.result();
-        dave.list_tools().await;
-        slice.approve_all().await;
         assert_eq!(
             dave.list_tools().await.tool_names(),
             ["tickets_close", "tickets_read"],
@@ -395,8 +385,6 @@ async fn progress_reaches_the_caller_while_the_tool_runs() {
     let token = slice.token("dave", "support");
     for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
         let mut dave = client(&slice, Some(&token), version);
-        dave.list_tools().await;
-        slice.approve_all().await;
         assert_progress_arrives(&slice, &mut dave, "tickets_read", version).await;
     }
 }
@@ -448,7 +436,6 @@ async fn api_keys_work_for_clients_of_both_generations() {
         };
         let mut bot = with_key(&key, None);
         connect(&mut bot, version).await.result();
-        slice.list_and_approve(&mut bot).await;
         assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
         for mut bot in [bot, with_key(&key, Some(&token))] {
             let read = bot.call_tool("read", json!({"id": "T-1"})).await;

@@ -1610,6 +1610,11 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
     );
     let unclear = "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\
                    Content-Length: 20\\r\\nConnection: close\\r\\n\\r\\n{\\\"decision\\\":\\\"maybe\\\"}";
+    // It reads the whole request first: an HTTP client takes an answer that arrives before it has
+    // sent its request for an error.
+    let answer = "while read -r name value; do case $$name in \
+                  [Cc]ontent-[Ll]ength:) length=$${value%?};; ?) break;; esac; done; \
+                  head -c $$length > /dev/null; printf \\\"$$0\\\"";
     let override_text = format!(
         "services:\n\
          \x20 mock-model:\n\
@@ -1626,7 +1631,7 @@ async fn cedar_policies_decide_who_uses_which_model_and_server() {
          \x20 unclear-policy-service:\n\
          \x20   image: {busybox}\n\
          \x20   profiles: [unclear-policy-service]\n\
-         \x20   command: [\"nc\", \"-lk\", \"-p\", \"8180\", \"-e\", \"printf\", \"{unclear}\"]\n\
+         \x20   command: [\"nc\", \"-lk\", \"-p\", \"8180\", \"-e\", \"sh\", \"-c\", \"{answer}\", \"{unclear}\"]\n\
          \x20   networks:\n\
          \x20     companion-private:\n\
          \x20       aliases: [cedar-pdp]\n",

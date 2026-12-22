@@ -15,7 +15,6 @@ use behaviour_tests::{
     issuer::{ACCESS_TOKEN_TYPE, TokenIssuer},
     mcp_server::{McpServer, Transport},
 };
-use companion::admin::store::{Actor, decide_tool, pending_tools};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -181,7 +180,7 @@ async fn grants(stack: &Stack, provider: &IdentityProvider) -> [String; 2] {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs a local provider with Docker Compose"]
-async fn human_and_service_grants_reach_the_same_approved_tool() {
+async fn human_and_service_grants_reach_the_same_tool() {
     let mut stack = Stack::new("mcp-sign-in");
     if use_navikt() {
         stack.compose_ok(&["up", "--wait", "--wait-timeout", "600", "oauth"]);
@@ -253,13 +252,6 @@ async fn human_and_service_grants_reach_the_same_approved_tool() {
     // The provider's public keys come from discovery and the gateway checks the signature on
     // each call.
     let gateway = checked_gateway(provider.issuer(), &jwks, &check, &server).await;
-    let mut reader = McpClient::stateless(&gateway, Some(&tokens[0]));
-    assert!(reader.list_tools().await.tool_names().is_empty());
-    let pending = pending_tools(&database.pool, i64::MAX, 10)
-        .await
-        .expect("pending tools");
-    assert_eq!(pending.len(), 1);
-    decide(&database.pool, pending[0]["id"].as_i64().unwrap(), true).await;
     for token in &tokens {
         let mut client = McpClient::stateless(&gateway, Some(token));
         assert_eq!(client.list_tools().await.tool_names(), ["read"]);
@@ -382,9 +374,6 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
     let token = issuer
         .mint(Some(ACCESS_TOKEN_TYPE), &claims)
         .expect("token");
-    let mut client = McpClient::stateless(&gateway, Some(&token));
-    client.list_tools().await;
-    stack.sql("UPDATE mcp_tool_reviews SET state = 'approved', last_approved = definition");
 
     // The clients run in tasks of their own, so they go on while a Docker command runs here.
     let running = Arc::new(AtomicBool::new(true));
@@ -408,6 +397,7 @@ async fn tools_stay_usable_while_either_policy_service_copy_is_stopped() {
 
     stack.compose_ok(&["stop", "cedar-pdp"]);
     let calls = tickets.tool_calls().len();
+    let mut client = McpClient::stateless(&gateway, Some(&token));
     let list = client.list_tools().await;
     assert!(list.error()["message"].is_string(), "{list:?}");
     let call = client.call_tool("read", json!({"id": "T-1"})).await;
@@ -437,19 +427,4 @@ async fn relay(address: String) -> (String, JoinSet<()>) {
         }
     });
     (address_from_gateway(port), tasks)
-}
-
-/// Approves or rejects tool review `id` as the admin ada, as the admin API does.
-async fn decide(pool: &deadpool_postgres::Pool, id: i64, approve: bool) {
-    let mut client = pool.get().await.expect("connection");
-    let transaction = client.transaction().await.expect("transaction");
-    decide_tool(
-        &transaction,
-        &Actor::person("https://issuer#ada"),
-        id,
-        approve,
-    )
-    .await
-    .expect("decided");
-    transaction.commit().await.expect("committed");
 }

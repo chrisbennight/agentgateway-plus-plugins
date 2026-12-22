@@ -51,6 +51,8 @@ pub struct Config {
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
+    #[serde(default)]
+    pub mcp: McpSettings,
     /// Removed: prices come only from agentgateway's `modelCatalog`. Accepted and ignored for one
     /// release, so instances of the previous release, which still read it, keep their prices
     /// while every instance is upgraded in turn (see [`Config::ignored_sections`]).
@@ -718,6 +720,55 @@ impl CedarSettings {
     }
 }
 
+/// The MCP servers behind the gateway.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpSettings {
+    #[serde(default)]
+    pub tool_reviews: ToolReviewSettings,
+}
+
+/// How strictly tool definitions are reviewed (see [`crate::mcp::reviews`]). An admin can choose
+/// other modes while the service runs; those are kept in the database and come before these.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolReviewSettings {
+    /// The mode of every server without one of its own: `record` when left out.
+    pub mode: Option<ReviewMode>,
+    /// The modes of single servers, by the target name agentgateway gives them.
+    #[serde(default)]
+    pub servers: BTreeMap<String, ReviewMode>,
+}
+
+/// What review does with a new or changed tool definition.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewMode {
+    /// Definitions are not recorded, and no decision applies.
+    Off,
+    /// Definitions are recorded for review and stay usable unless a person rejects them.
+    #[default]
+    Record,
+    /// New tools and changed behaviour wait for approval.
+    Require,
+}
+
+impl ReviewMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Record => "record",
+            Self::Require => "require",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::Off, Self::Record, Self::Require]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Log {
@@ -1194,6 +1245,25 @@ mod tests {
             config.sign_in.admin_claims.is_empty(),
             "no claim grants admin rights by default"
         );
+    }
+
+    #[test]
+    fn tool_definitions_are_recorded_unless_a_mode_says_otherwise() {
+        let reviews = |settings: &str| {
+            Config::parse(&format!("{MINIMAL}\n{settings}")).map(|config| config.mcp.tool_reviews)
+        };
+        assert_eq!(
+            reviews("").expect("valid").mode.unwrap_or_default(),
+            ReviewMode::Record
+        );
+        let chosen = reviews(
+            "[mcp.tool_reviews]\nmode = \"off\"\n\
+             [mcp.tool_reviews.servers]\npayments = \"require\"",
+        )
+        .expect("valid");
+        assert_eq!(chosen.mode, Some(ReviewMode::Off));
+        assert_eq!(chosen.servers["payments"], ReviewMode::Require);
+        assert!(reviews("[mcp.tool_reviews]\nmode = \"strict\"").is_err());
     }
 
     #[test]

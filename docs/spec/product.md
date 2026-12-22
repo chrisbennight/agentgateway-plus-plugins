@@ -93,7 +93,8 @@ after sign-in.
 - **PA-8** See price changes that trusted upstream sources applied automatically, and sources
   that failed to update.
 - **PA-9** Review a new or changed MCP tool definition against the last approved one and approve
-  or reject it.
+  or reject it, approve everything pending for a server at once, and choose how strictly review
+  applies.
 - **PA-10** Search the audit log by caller, team, model, outcome, refusal reason and time range,
   and open one request's full decision trail.
 - **PA-11** See who changed what (budgets, prices, models, blocks, reviews, roles, permissions)
@@ -340,14 +341,28 @@ answered, and records that cannot be edited or deleted for six months.
 
 ### 3.7 MCP tool reviews
 
-The review rules are kept: a new or changed tool definition stays hidden until an admin approves
-that exact definition.
+New and changed tool definitions are recorded for review. A review mode, for the whole deployment
+and for each server, says what happens meanwhile. The default keeps them usable, so that adding a
+server or a routine server release stops nobody's work; in exchange, a changed description can
+reach agents before a person sees it. Policy still decides who may use a tool: review never
+grants access.
 
 - **MCP-1** A queue of pending reviews with server, tool name and when it was first seen.
 - **MCP-2** A side-by-side comparison of the new definition and the last approved one, shown as
   untrusted text (never run or rendered as markup).
 - **MCP-3** Approve or reject from the comparison; a decision on a review that changed meanwhile
-  is refused with the current state shown.
+  is refused with the current state shown. A decision can be reversed.
+- **MCP-4** Three review modes. `off`: definitions are not recorded. `record` (the default):
+  definitions are recorded and stay usable. `require`: a new tool, or a change to a tool's schemas
+  or stated behaviour, needs approval first; a change to descriptive text alone does not stop
+  calls, and callers see the last approved text until it is reviewed; whitespace in text, key
+  order and icons need no review.
+- **MCP-5** A rejected tool stays unusable in every mode except `off`, also when its server changes
+  the definition, until an admin approves it. Rejected tools are listed.
+- **MCP-6** One action approves everything pending for a server, refused if the pending set changed
+  since it was shown.
+- **MCP-7** Changing a mode takes effect without a restart, loses no earlier decision, and is
+  recorded with who made it.
 
 ### 3.8 Administration history
 
@@ -390,7 +405,7 @@ do, with the same permissions, refusals and history.
   | Manage models | Propose models, change groups | No |
   | Approve prices | Approve or reject others' price proposals | No |
   | Block callers | Block and unblock users and teams | No |
-  | Any other permission (approve models, set prices directly, approve MCP tool definitions, ...) | As for people | No |
+  | Any other permission (approve models, set prices directly, approve MCP tool definitions, change review modes, ...) | As for people | No |
   | Never available to agents | Change role mappings or agent permissions | — |
 
   A platform admin may grant an agent any permission but those two, so work an agent is trusted
@@ -416,7 +431,7 @@ Screens and the tasks each serves.
 | **Price sources** | Each trusted list, the routes it covers, when it last ran, what it changed, and failures. | PA-8 |
 | **Unpriced usage** | Unpriced-usage events by route and usage kind, with a link to add the price. | PA-5 |
 | **Audit log** | Search decisions with filters; one request's full trail; refusals grouped by reason. | PA-10, TL-3, DV-3 |
-| **Tool reviews** | Pending MCP tool reviews and the comparison view. | PA-9 |
+| **Tool reviews** | Review modes; pending and rejected MCP tools; the comparison view; bulk approval. | PA-9 |
 | **Change history** | Every change by people, agents and sources, with before and after values. | PA-11, AG-3 |
 | **Access** | Role mappings from identity-provider claims, and agent permission sets. | SGN-4, AGT-4 |
 | **My usage** | For the signed-in person: allowed models with prices, own spending, budgets left, own recent requests and refusals. | DV-1, DV-2, DV-3 |
