@@ -62,4 +62,10 @@ def sign_in(url, user):
 
 
 if __name__ == "__main__":
-    urllib.request.urlopen(sign_in(sys.argv[1], os.environ["DEMO_USER"]), timeout=30).read()
+    try:
+        back = sign_in(sys.argv[1], os.environ["DEMO_USER"])
+    except SystemExit as failed:
+        # The client waits until it hears something, so tell it.
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(sys.argv[1]).query)
+        back = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({"error": str(failed)})
+    urllib.request.urlopen(back, timeout=30).read()

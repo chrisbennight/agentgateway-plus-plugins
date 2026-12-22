@@ -360,7 +360,10 @@ jobs:
           cosign verify "$image" \
             --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-      # The test below checks that the demo runs the image verified above.
+      - name: Check that the demo runs the verified image
+        run: |
+          images="$(docker compose --env-file .env.example --profile mcp config --images | grep '^ghcr.io/agentgateway/' | sort -u)"
+          test "$images" = "$(cat deploy/agentgateway.image)"
       # Runs the commands of examples/mcp/README.md as a newcomer would, before anything else that
       # starts containers, so the time in the job summary includes every download and build. The
       # test below covers signing in, which needs a browser.
@@ -376,7 +379,7 @@ jobs:
           # The note the memory server keeps, and an order that MongoDB's nested filter finds.
           grep --quiet '^demo-memory_read_graph: ' "$RUNNER_TEMP/mcp-guide.txt"
           grep --quiet 'likes tea' "$RUNNER_TEMP/mcp-guide.txt"
-          grep --quiet '^demo-mongodb_find: .*resulted in 2 documents' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet '^demo-mongodb_find: .*resulted in 3 documents' "$RUNNER_TEMP/mcp-guide.txt"
           grep --quiet 'Oslo' "$RUNNER_TEMP/mcp-guide.txt"
           # A version, or the Terraform server's own error when the public registry is down.
           grep --quiet --extended-regexp \

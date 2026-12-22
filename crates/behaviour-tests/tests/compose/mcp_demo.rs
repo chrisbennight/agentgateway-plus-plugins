@@ -177,8 +177,9 @@ impl Session {
         assert!(text.contains("likes tea"), "{}: {text}", self.name);
     }
 
-    /// Two of the four demo orders match. The filter is an open-ended argument, here with
-    /// nesting, a decimal, a list of mixed types and a null.
+    /// The filter is an open-ended argument, here with nesting, a decimal, a list of mixed types and
+    /// a null. The stool would match if the decimal were rounded, and the shelf only matches the
+    /// null.
     fn uses_mongodb(&mut self, connection: Option<&str>) {
         let mut arguments = json!({
             "database": "shop",
@@ -196,6 +197,8 @@ impl Session {
         for (item, matches) in [
             ("desk", true),
             ("chair", true),
+            ("shelf", true),
+            ("stool", false),
             ("lamp", false),
             ("tent", false),
         ] {

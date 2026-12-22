@@ -55,6 +55,10 @@ jobs:
           cosign verify "$image" \
             --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - name: Check that the demo runs the verified image
+        run: |
+          images="$(docker compose --env-file .env.example --profile mcp config --images | grep '^ghcr.io/agentgateway/' | sort -u)"
+          test "$images" = "$(cat deploy/agentgateway.image)"
       - run: cp .env.example .env
       - run: docker compose --profile mcp up --wait
       - run: npm ci --no-audit --no-fund

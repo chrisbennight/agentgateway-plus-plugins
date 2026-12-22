@@ -205,6 +205,10 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
 - While a server answers 404, as a proxy does for a stopped app, clients that speak only MCP
   2026-07-28 [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404). Where
   every server supports that version, a setting prevents this.
+- When a server cannot be reached, a call to it by a client on a version from 2025
+  [is not in the audit log](examples/agentgateway/README.md#which-clients-and-servers-work). No tool
+  ran, and the caller gets an error. agentgateway's own log has the attempt.
+- An error does not name the server when the server breaks off an answer that it sends as a stream.
 - Callers are not told when a failed server is missing from their list. Administrators see it in
   [metrics and alerts](docs/operating.md#mcp-servers-that-fail).
 - Cancelling a call does not stop the tool, because notifications are not passed on.

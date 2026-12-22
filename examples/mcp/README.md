@@ -61,7 +61,7 @@ python3 -m venv .venv
 .venv/bin/python examples/mcp/connect.py
 ```
 
-Your browser opens Keycloak. Sign in as `dave`. The program then prints, among other results, two open orders found with a nested MongoDB filter. Run it again and sign in as `bob` (choose a private window, or Keycloak remembers `dave`), and the database is not in the list.
+Your browser opens Keycloak. Sign in as `dave`. The program then prints, among other results, three open orders found with a nested MongoDB filter. Run it again and sign in as `bob` (choose a private window, or Keycloak remembers `dave`), and the database is not in the list.
 
 With the API key, no browser is needed:
 
@@ -182,4 +182,4 @@ A server of your own that runs in Docker needs to be on the network `tools-priva
 - **Notes and orders are temporary.** They are gone when their containers are removed.
 - **Large numbers of tools.** Many models choose worse from hundreds of tools. Give each team only the servers it needs.
 
-To stop everything and delete its data: `docker compose --profile mcp down --volumes`.
+To stop everything and delete its data: `docker compose --profile mcp down --volumes`. This also stops the model gateway and deletes its budgets and audit log, because both are one stack, also when you started it from another copy of this repository. To keep that data, leave out `--volumes`.

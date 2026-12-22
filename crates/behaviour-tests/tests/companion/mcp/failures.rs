@@ -31,13 +31,14 @@ async fn searches(slice: &Slice) -> (usize, usize) {
     (recorded.count(), slice.docs.tool_calls().len())
 }
 
-/// The gateway's own log lines about calls of the docs server, once there are `count` of them.
-async fn logged_docs_calls(slice: &Slice, count: usize) -> Vec<String> {
+/// The gateway's own log lines about the calls that found the docs server stopped, once there are
+/// `count` of them.
+async fn logged_failed_calls(slice: &Slice, count: usize) -> Vec<String> {
     let find = async || {
         let log = slice.gateway.logs_now().await;
-        let calls = log
-            .lines()
-            .filter(|line| line.contains("mcp.method.name=tools/call") && line.contains("docs"));
+        let calls = log.lines().filter(|line| {
+            line.contains("route=default/tool-calls ") && line.contains("Connection refused")
+        });
         calls.map(str::to_owned).collect::<Vec<_>>()
     };
     let enough = poll_until(
@@ -45,10 +46,7 @@ async fn logged_docs_calls(slice: &Slice, count: usize) -> Vec<String> {
         Duration::from_millis(200),
         async || Some(find().await).filter(|lines| lines.len() >= count),
     );
-    match enough.await {
-        Some(lines) => lines,
-        None => panic!("{:?}", slice.gateway.logs_now().await),
-    }
+    enough.await.expect("the gateway logs every failed call")
 }
 
 /// A slice whose tools have been listed once, as a client does first. Nobody has reviewed them.
@@ -232,19 +230,20 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         }
         assert_tools_named_correctly(&slice.audit().await[recorded..]);
         if case == "stopped" {
-            // The gateway's log has the call of either client, with its user, server and tool.
-            let logged = logged_docs_calls(&slice, VERSIONS.len()).await;
-            assert_eq!(logged.len(), VERSIONS.len(), "{logged:#?}");
-            for part in [
-                "jwt.sub=dave-stopped",
-                "mcp.target=docs",
-                "gen_ai.tool.name=search",
-            ] {
-                assert!(
-                    logged.iter().all(|line| line.contains(part)),
-                    "{part}: {logged:#?}"
-                );
+            // The gateway's log has both calls with their user. It names the server and the tool
+            // only for the current client; for the older one it has just the failed greeting.
+            let logged = logged_failed_calls(&slice, VERSIONS.len()).await;
+            let [current, older] = logged.as_slice() else {
+                panic!("{logged:#?}");
+            };
+            let user = "jwt.sub=dave-stopped";
+            for part in [user, "mcp.target=docs", "gen_ai.tool.name=search"] {
+                assert!(current.contains(part), "{part}: {current}");
             }
+            for part in [user, "mcp.method.name=initialize"] {
+                assert!(older.contains(part), "{part}: {older}");
+            }
+            assert!(!older.contains("docs"), "{older}");
         }
         // The next request finds the server again. Nothing is restarted but the server itself.
         slice.docs.fail(None);
@@ -263,18 +262,14 @@ async fn a_failed_server_is_named_and_the_others_keep_working_until_it_recovers(
         }
     }
     // For a client of an older version, the gateway greets the server before it asks the companion.
-    // The greeting fails, so the call is neither decided nor recorded, and no tool call gets to the
-    // server. Any call that does get there is recorded.
-    let unrecorded: Vec<_> = calls
-        .iter()
-        .filter(|(_, _, recorded, reached)| recorded < reached)
-        .collect();
-    assert!(unrecorded.is_empty(), "{unrecorded:?}");
+    // When the greeting fails, the call is neither decided nor recorded, and it never gets to the
+    // server. Only the server that breaks off answers the greeting. Every call that gets to a
+    // server is recorded.
     for (case, version, recorded, reached) in &calls {
-        let older = *version != STATELESS_VERSION;
-        let expected = if older { 0 } else { 1 };
+        let greeted = *version == STATELESS_VERSION || *case == "broken off";
+        let expected = usize::from(greeted);
         assert_eq!(*recorded, expected, "{case} {version}: {calls:#?}");
-        assert!(!older || *reached == 0, "{case} {version}: {calls:#?}");
+        assert!(reached <= recorded, "{case} {version}: {calls:#?}");
     }
 }
 
