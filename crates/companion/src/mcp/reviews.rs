@@ -59,11 +59,10 @@ pub trait Reviews: Send + Sync {
         server: &str,
         tool: &str,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
-    /// The approved tools of `servers` as `(server, tool)`, at most `limit`.
+    /// The approved tools of `servers` as `(server, tool)`, server by server.
     fn known(
         &self,
         servers: &[String],
-        limit: usize,
     ) -> impl Future<Output = Result<Vec<(String, String)>, Error>> + Send;
 }
 
@@ -150,11 +149,7 @@ impl Reviews for Records {
             .try_get(0)?)
     }
 
-    async fn known(
-        &self,
-        servers: &[String],
-        limit: usize,
-    ) -> Result<Vec<(String, String)>, Error> {
+    async fn known(&self, servers: &[String]) -> Result<Vec<(String, String)>, Error> {
         let rows = self
             .pool
             .get()
@@ -162,8 +157,8 @@ impl Reviews for Records {
             .query(
                 "SELECT server, tool FROM mcp_tool_reviews
                  WHERE server = ANY($1) AND state = 'approved'
-                 ORDER BY server, tool LIMIT $2",
-                &[&servers, &i64::try_from(limit)?],
+                 ORDER BY server, tool",
+                &[&servers],
             )
             .await?;
         rows.iter()

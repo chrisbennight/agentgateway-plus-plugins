@@ -36,6 +36,7 @@ use std::time::{Instant, SystemTime};
 use deadpool_postgres::Pool;
 use envoy_types::pb::google::protobuf::Struct;
 use envoy_types::pb::google::protobuf::value::Kind;
+use futures_util::future::try_join_all;
 use serde_json::{Map, Value};
 use tonic::Status;
 
@@ -388,6 +389,38 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
         missing
     }
 
+    /// The servers of `missing` that the caller may be told about: those with an approved tool
+    /// that the policy could permit. This is a help to the caller and not a check, so when it
+    /// cannot be found out, the list is answered without the names.
+    async fn may_be_named(&self, caller: &Caller, missing: &[String]) -> Vec<String> {
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let named = async {
+            let known = self.standing.known(missing).await?;
+            let batches = known
+                .chunks(crate::check::policy::MAX_TOOLS)
+                .map(|batch| self.policy.list_tools(caller, batch));
+            let answers = try_join_all(batches).await?;
+            let allowed = answers.iter().flat_map(|answer| &answer.allowed);
+            let mut named: Vec<String> = known
+                .iter()
+                .zip(allowed)
+                .filter(|(_, allowed)| **allowed)
+                .map(|((server, _), _)| server.clone())
+                .collect();
+            named.dedup();
+            Ok::<_, Error>(named)
+        };
+        named.await.unwrap_or_else(|error| {
+            tracing::warn!(
+                error = %crate::db::describe_any(&error),
+                "could not find out which missing MCP servers the caller may be told about"
+            );
+            Vec::new()
+        })
+    }
+
     /// Filters a tool list, writing one record per tool. Returns the result to send instead.
     async fn filter_tools(
         &self,
@@ -450,35 +483,18 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 "the tool list holds more tools than the hook decides at once".into(),
             ));
         }
-        let mut asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
-        let listed = asked.len();
-        // The policy also says which of the missing servers the caller may be told about.
-        if !missing.is_empty() {
-            let room = crate::check::policy::MAX_TOOLS - tools.len();
-            asked.extend(
-                self.standing
-                    .known(&missing, room)
-                    .await
-                    .map_err(failed(Stage::Policy))?,
-            );
-        }
-        let listing = self
-            .policy
-            .list_tools(&caller, &asked)
-            .await
-            .map_err(failed(Stage::Policy))?;
+        let asked: Vec<(String, String)> = names.iter().flatten().cloned().collect();
+        // Both at once, so that naming missing servers does not make the list slower.
+        let (listing, told) = tokio::join!(
+            self.policy.list_tools(&caller, &asked),
+            self.may_be_named(&caller, &missing)
+        );
+        let listing = listing.map_err(failed(Stage::Policy))?;
         if listing.allowed.len() != asked.len() {
             return Err(failed(Stage::Policy)(
                 "the policy answered for another number of tools".into(),
             ));
         }
-        let mut told: Vec<&str> = asked[listed..]
-            .iter()
-            .zip(&listing.allowed[listed..])
-            .filter(|(_, allowed)| **allowed)
-            .map(|((server, _), _)| server.as_str())
-            .collect();
-        told.dedup();
         let approved = self
             .standing
             .visible(&definitions)
@@ -781,6 +797,7 @@ mod tests {
 
     use super::*;
     use crate::check::pipeline::Refusal;
+    use crate::check::policy::MAX_TOOLS;
     use crate::config::SignIn;
 
     const ALICE: &str = "https://issuer.example#alice";
@@ -800,6 +817,8 @@ mod tests {
         could_permit: HashSet<String>,
         records: Mutex<Vec<AuditRecord>>,
         observed: Mutex<usize>,
+        /// The approved tools, or none if they cannot be read.
+        known: Option<Vec<(String, String)>>,
         asked: Mutex<Vec<Asked>>,
     }
 
@@ -825,14 +844,11 @@ mod tests {
             Ok(true)
         }
 
-        async fn known(
-            &self,
-            servers: &[String],
-            _limit: usize,
-        ) -> Result<Vec<(String, String)>, Error> {
-            Ok(servers
-                .iter()
-                .flat_map(|server| ["read", "write"].map(|tool| (server.clone(), tool.to_owned())))
+        async fn known(&self, servers: &[String]) -> Result<Vec<(String, String)>, Error> {
+            let known = self.0.known.clone().ok_or("the database is down")?;
+            Ok(known
+                .into_iter()
+                .filter(|(server, _)| servers.contains(server))
                 .collect())
         }
     }
@@ -880,6 +896,7 @@ mod tests {
             if self.0.policy_fails {
                 return Err("the policy service is down".into());
             }
+            assert!(tools.len() <= MAX_TOOLS, "more than one batch");
             let allowed: Vec<bool> = tools
                 .iter()
                 .map(|(server, tool)| self.0.could_permit.contains(&format!("{server}/{tool}")))
@@ -1388,6 +1405,9 @@ mod tests {
             for tool in ["files/read", "down/read", "down/write"] {
                 world.could_permit.insert(tool.to_owned());
             }
+            let known = ["down", "secret"]
+                .map(|server| ["read", "write"].map(|tool| (server.to_owned(), tool.to_owned())));
+            world.known = Some(known.concat());
         });
         let hook = hook(&world);
         // The caller may use `down` and not `secret`, so only the first is named.
@@ -1412,6 +1432,39 @@ mod tests {
                 .iter()
                 .all(|r| r.server_label.as_deref() == Some("files"))
         );
+    }
+
+    /// Naming a missing server takes no room from the listed tools and has no limit of its own.
+    #[tokio::test]
+    async fn a_missing_server_is_named_beside_a_list_of_any_size() {
+        let world = world(|world| {
+            world.could_permit.insert("down/last".to_owned());
+            let hidden = (0..2 * MAX_TOOLS).map(|index| format!("hidden{index}"));
+            let tools = hidden.chain(["last".to_owned()]);
+            world.known = Some(tools.map(|tool| ("down".to_owned(), tool)).collect());
+        });
+        let names: Vec<String> = (0..MAX_TOOLS).map(|n| format!("files_{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let answer = hook(&world)
+            .check_response(list(&["files", "down"], &names))
+            .await
+            .expect("answered");
+        assert_eq!(shown(&answer)["_meta"][MISSING_SERVERS], json!(["down"]));
+    }
+
+    /// Only the names are lost when they cannot be found out.
+    #[tokio::test]
+    async fn a_list_is_answered_without_the_names_of_missing_servers_if_need_be() {
+        let world = world(|world| {
+            world.could_permit.insert("files/read".to_owned());
+            world.known = None;
+        });
+        let answer = hook(&world)
+            .check_response(list(&["files", "down"], &["files_read"]))
+            .await
+            .expect("answered");
+        assert_eq!(shown(&answer)["tools"][0]["name"], "files_read");
+        assert_eq!(shown(&answer)["_meta"], Value::Null);
     }
 
     #[tokio::test]
