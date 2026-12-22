@@ -4,11 +4,18 @@ Start a gateway with three real MCP servers behind it, connect your agent, and w
 
 **Not for production.** The passwords and the API key are published here, and all traffic is plain HTTP. The addresses are reachable only from your own computer.
 
-You need Docker with Docker Compose, and Python 3.10 or later for the first client below.
+You need Git, Docker with Docker Compose, and Python 3.10 or later for the first client below.
 
 ## 1. Start it
 
-From the repository root:
+Releases up to v1.1.0 do not contain this demo, so get the current state of the project:
+
+```sh
+git clone https://github.com/chrisbennight/agentgateway-plus-plugins.git
+cd agentgateway-plus-plugins
+```
+
+Then start it:
 
 ```sh
 test -e .env || cp .env.example .env
@@ -107,7 +114,7 @@ Any client that supports Streamable HTTP works if it can sign in with a client I
 
 ## 3. See what happened
 
-Every call is recorded with the person or key that made it, and so is every refusal. What was asked and answered is not recorded.
+Every call that reaches a server is recorded with the person or key that made it, and so is every call that a policy refuses. What was asked and answered is not recorded.
 
 ```sh
 docker compose exec postgres psql -U companion -d companion -c "
@@ -171,7 +178,7 @@ A server of your own that runs in Docker needs to be on the network `tools-priva
 
 - **Two sign-in realms.** People sign in for tools at the Keycloak realm `agw-plus-tools`, which programs on your computer can reach, and for models at `agw-plus`. So `dave` has two user IDs here, with the same team in both. A real deployment has one identity provider and one ID for each person.
 - **After you recreate Keycloak,** it has new signing keys. The tools gateway restarts with it. The model gateway notices within 15 minutes, or at once with `docker compose restart agentgateway`.
-- **Other ports.** Set `AGW_PLUS_MCP_PORT` and `AGW_PLUS_KEYCLOAK_PORT` in `.env`, and change the same two ports in `mcp_resource` and in the issuer `agw-plus-tools` in [companion.toml](../companion/companion.toml).
+- **Other ports.** Set `AGW_PLUS_MCP_PORT` and `AGW_PLUS_KEYCLOAK_PORT` in `.env`, and change the same two ports in `mcp_resource` and in the issuer `agw-plus-tools` in [companion.toml](../companion/companion.toml). If the demo is already running, start it again with `--force-recreate` added to the command.
 - **Notes and orders are temporary.** They are gone when their containers are removed.
 - **Large numbers of tools.** Many models choose worse from hundreds of tools. Give each team only the servers it needs.
 

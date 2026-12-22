@@ -10,6 +10,9 @@ on:
       - ".github/workflows/mcp-clients.yml"
       - "crates/behaviour-tests/mcp-demo/**"
       - "examples/mcp/**"
+      - "examples/cedar/policies/mcp-demo.cedar"
+      - "examples/companion/companion.toml"
+      - "examples/keycloak/agw-plus-tools-realm.json"
       - "compose.yaml"
   schedule:
     # Mondays at 07:43 UTC.

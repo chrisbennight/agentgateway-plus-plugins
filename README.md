@@ -180,8 +180,9 @@ its one address.
 - **Keep your client and your servers.** Clients and servers on MCP 2026-07-28 and on the versions
   from 2025 share the address. People sign in with your identity provider, and programs can use an
   API key.
-- **See only your own tools.** A list holds what the caller may use. Every call and refusal is
-  recorded with the person or key that made it, without arguments or results.
+- **See only your own tools.** A list holds what the caller may use. Every call that reaches a
+  server, and every call that a policy refuses, is recorded with the person or key that made it,
+  without arguments or results.
 - **Keep working when a server fails.** It is left out, the others stay, and it is back when it
   recovers. An error names the server.
 - **Add a server** with one gateway entry and one policy. When a server's release changes a tool,
@@ -201,6 +202,9 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
 - A server that starts its answer to a tool list and then goes silent
   [makes that list fail for everyone](examples/agentgateway/README.md#a-server-that-goes-silent)
   until it recovers. There is a setup that prevents this for a server that tends to hang.
+- While a server answers 404, as a proxy does for a stopped app, clients that speak only MCP
+  2026-07-28 [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404). Where
+  every server supports that version, a setting prevents this.
 - Callers are not told when a failed server is missing from their list. Administrators see it in
   [metrics and alerts](docs/operating.md#mcp-servers-that-fail).
 - Cancelling a call does not stop the tool, because notifications are not passed on.
