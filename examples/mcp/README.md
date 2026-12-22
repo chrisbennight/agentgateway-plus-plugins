@@ -15,7 +15,7 @@ cp .env.example .env
 docker compose --profile mcp up --wait
 ```
 
-The first start downloads and builds several images and takes a few minutes. The command returns when everything is ready.
+The first start downloads and builds several images and can take five to ten minutes. The command returns when everything is ready.
 
 | Server | What it does | Contacts the internet |
 |---|---|---|
@@ -89,7 +89,9 @@ http_headers = { "x-api-key" = "agw-plus-demo-tools-key" }
 
 ### What was tried
 
-Claude Code 2.1.354 and Codex 0.179.0 connected to this demo and listed its tools, both by signing in and with the key. Neither was seen calling a tool, because that needs a paid model. The automated tests call tools on every server with the official Python library, for current and older protocol versions.
+- **The official Python library,** in a current and an older generation, calls tools on every server in the automated tests of every change.
+- **Claude Code and Codex** are checked [each week and when this demo changes](../../.github/workflows/mcp-clients.yml), in the versions in [package.json](../../crates/behaviour-tests/mcp-demo/agents/package.json). Both connect and list the tools, by signing in and with the key, and see a server added as in step 4. Codex also calls the database tool, started by a program and not by a model.
+- **Not tried:** a model choosing and calling a tool in either of them, because that needs a paid account.
 
 ### Other clients
 

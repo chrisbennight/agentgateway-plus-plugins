@@ -113,7 +113,7 @@ async def main():
                 continue
             result = await client.call_tool(name, arguments)
             text = " ".join(part.text for part in result.content if part.type == "text")
-            print(f"\n{name}: {'error: ' if result.is_error else ''}{text[:600]}")
+            print(f"\n{name}: {'error: ' if result.is_error else ''}{text[:1500]}")
 
 
 if __name__ == "__main__":

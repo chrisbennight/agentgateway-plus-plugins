@@ -541,6 +541,16 @@ cargo test -p behaviour-tests --locked --test compose -- --include-ignored --tes
     --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
 ```
 
+Claude Code and Codex are checked with the MCP demo by a workflow of their own,
+[`mcp-clients.yml`](../../.github/workflows/mcp-clients.yml), because it depends on their downloads
+and on a public server. It needs no account. To run it by hand, start the demo as
+[its guide](../../examples/mcp/README.md) says, and then:
+
+```sh
+npm ci --prefix crates/behaviour-tests/mcp-demo/agents
+python3 crates/behaviour-tests/mcp-demo/agents/check.py
+```
+
 The key rotation test waits up to half an hour for the gateway to fetch Keycloak's keys again, so
 that job skips it, and the weekly workflow
 [`key-rotation.yml`](../../.github/workflows/key-rotation.yml) runs it on its own (it can also be

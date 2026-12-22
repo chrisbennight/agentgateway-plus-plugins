@@ -1,0 +1,9 @@
+{
+  "name": "mcp-demo-agents",
+  "description": "The agent clients that .github/workflows/mcp-clients.yml connects to the MCP demo.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.348",
+    "@openai/codex": "0.177.4"
+  }
+}

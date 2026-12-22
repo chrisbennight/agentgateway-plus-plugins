@@ -354,9 +354,11 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --quiet "$(grep --only-matching --max-count=1 'mcp==[0-9.]*' examples/mcp/README.md)"
           .venv/bin/python examples/mcp/connect.py --key agw-plus-demo-tools-key | tee "$RUNNER_TEMP/mcp-guide.txt"
-          # A result of the memory server, and an order that MongoDB's nested filter finds.
-          grep --quiet '^memory_read_graph: .*likes tea' "$RUNNER_TEMP/mcp-guide.txt"
-          grep --quiet '^mongodb_find: .*Oslo' "$RUNNER_TEMP/mcp-guide.txt"
+          # The note the memory server keeps, and an order that MongoDB's nested filter finds.
+          grep --quiet '^memory_read_graph: ' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet 'likes tea' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet '^mongodb_find: .*resulted in 2 documents' "$RUNNER_TEMP/mcp-guide.txt"
+          grep --quiet 'Oslo' "$RUNNER_TEMP/mcp-guide.txt"
           # The public registry may be down, so any answer from the Terraform server counts.
           grep --quiet '^terraform_get_latest_provider_version: ' "$RUNNER_TEMP/mcp-guide.txt"
         shell: bash

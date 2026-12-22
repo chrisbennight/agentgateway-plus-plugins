@@ -3,7 +3,8 @@
 
 The client under test starts it as its browser, through the BROWSER variable, with the address to
 open. It opens Keycloak's sign-in page, sends the form with the demo user in DEMO_USER, and
-follows the redirects back to the client. client.py beside this file calls it directly. The published demo password comes from the realm file.
+follows the redirects back to the client. client.py and agents/check.py call sign_in() directly.
+The published demo password comes from the realm file.
 """
 
 import html

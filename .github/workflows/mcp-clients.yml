@@ -1,0 +1,49 @@
+name: Agent clients with the MCP demo
+
+# Connects the pinned Claude Code and Codex to the MCP demo as examples/mcp/README.md describes, and
+# adds the public server of its section "Add a server". Neither client needs an account for this.
+# It depends on downloads and a server on the internet that this project does not control, so it is
+# not part of CI, and a failure does not by itself mean that a change is wrong.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/mcp-clients.yml"
+      - "crates/behaviour-tests/mcp-demo/**"
+      - "examples/mcp/**"
+      - "compose.yaml"
+  schedule:
+    # Mondays at 07:43 UTC.
+    - cron: "43 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-clients-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clients:
+    name: Claude Code and Codex with the MCP demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cp .env.example .env
+      - run: docker compose --profile mcp up --wait
+      - run: npm ci --no-audit --no-fund
+        working-directory: crates/behaviour-tests/mcp-demo/agents
+      - name: Connect both clients, by signing in and with the key
+        run: python3 crates/behaviour-tests/mcp-demo/agents/check.py | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Add the server of the guide
+        run: crates/behaviour-tests/mcp-demo/agents/add-guide-server.sh
+      - name: Connect both clients again
+        run: python3 crates/behaviour-tests/mcp-demo/agents/check.py learn_microsoft_docs_search | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Show the logs
+        if: always()
+        run: docker compose --profile mcp logs --no-color --tail 200
