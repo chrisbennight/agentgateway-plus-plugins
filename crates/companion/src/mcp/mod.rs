@@ -332,11 +332,13 @@ impl<S: Standing, P: ToolPolicy, A: McpAudit> McpHook<S, P, A> {
                 .policy_message
                 .map(|message| format!(": {message}"))
                 .unwrap_or_default();
-            let argument = match &decision.wrong_argument {
+            // What decides the caller's answer, so that the record tells which one it was.
+            let told = match &decision.wrong_argument {
+                _ if !decision.tool_visible => "; the caller is not shown the tool".to_owned(),
                 Some(argument) => format!("; it could not use argument {:?}", argument.name),
                 None => String::new(),
             };
-            record.reason = format!("the policy does not allow the call{why}{argument}{skipped}");
+            record.reason = format!("the policy does not allow the call{why}{told}{skipped}");
             return Ok(Decided::Refuse(match decision.wrong_argument {
                 _ if !decision.tool_visible => Cause::UnknownTool,
                 Some(argument) => Cause::InvalidArgument(argument),
@@ -1088,7 +1090,8 @@ mod tests {
         assert_eq!(
             records[1].reason,
             format!(
-                "the policy does not allow the call: policy a cannot be decided; {SKIPPED}b, c"
+                "the policy does not allow the call: policy a cannot be decided; the caller is \
+                 not shown the tool; {SKIPPED}b, c"
             )
         );
     }
@@ -1133,6 +1136,11 @@ mod tests {
             records[2].reason,
             "the policy does not allow the call: policy a cannot be decided; it could not use \
              argument \"id\""
+        );
+        assert_eq!(
+            records[0].reason,
+            "the policy does not allow the call: policy a cannot be decided; the caller is not \
+             shown the tool"
         );
         assert_eq!(world.asked.lock().unwrap().len(), 3, "one question a call");
     }
@@ -1451,7 +1459,8 @@ mod tests {
                 (false, "hidden from the tool list"),
                 (
                     false,
-                    "the policy does not allow the call: policy office-hours cannot be decided"
+                    "the policy does not allow the call: policy office-hours cannot be decided; \
+                     the caller is not shown the tool"
                 ),
             ]
         );

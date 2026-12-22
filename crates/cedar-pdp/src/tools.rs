@@ -334,10 +334,13 @@ pub fn wrong_argument(error: &EvaluationError) -> Option<WrongArgument> {
 }
 
 /// Adds the names of the arguments that `expression`, in Cedar's JSON format, reads, with the
-/// records they are in. A use of the arguments as a whole counts as the empty name.
+/// records they are in. The empty name stands for what cannot be named, such as a use of the
+/// arguments as a whole.
 fn argument_paths(expression: &Value, paths: &mut BTreeSet<String>) {
     if let Some(path) = argument_path(expression) {
-        paths.insert(path.join("."));
+        // A name with a dot of its own would read as a field of another argument.
+        let clear = path.iter().all(|name| !name.contains('.'));
+        paths.insert(if clear { path.join(".") } else { String::new() });
         return;
     }
     match expression {

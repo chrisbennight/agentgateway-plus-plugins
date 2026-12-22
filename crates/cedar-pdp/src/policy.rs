@@ -1604,6 +1604,16 @@ mod tests {
                 "PERMIT { context.input.id.contains(context.input.name) };",
                 &json!({"id": "x", "name": "x"}),
             ),
+            // Cedar does not say which of several names is no object.
+            (
+                r#"PERMIT { context.input.filter.kind like "a*" };"#,
+                &json!({"filter": "x"}),
+            ),
+            // The name would read as the field `kind` of the argument `filter`.
+            (
+                r#"PERMIT { context.input["filter.kind"] like "a*" };"#,
+                &json!({"filter.kind": 7}),
+            ),
             // Something else refuses the call too.
             (
                 r#"PERMIT { context.input.id like "a*" }; FORBID { context.input.name == "b" };"#,

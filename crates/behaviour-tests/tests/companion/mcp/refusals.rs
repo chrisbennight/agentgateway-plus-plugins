@@ -54,9 +54,16 @@ async fn a_refused_caller_is_told_why_and_what_to_do_next() {
         let security = dave.call_tool("tickets_close", security).await;
         let says = ["Do not repeat it unchanged"];
         assert_refused(&slice, &security, "not_permitted", &says).await;
+        // agentgateway answers this one itself, before it asks the companion, and its error code
+        // depends on the protocol version.
         let malformed = json!({"name": "tickets_close", "arguments": "T-1"});
         let malformed = dave.request("tools/call", malformed).await;
-        assert_refused(&slice, &malformed, "invalid_request", &["JSON object"]).await;
+        let code = if version == STATELESS_VERSION {
+            -32602
+        } else {
+            -32603
+        };
+        assert_eq!(malformed.error()["code"], code);
 
         let mut stranger = generations::client(&slice, Some(&id_token), version);
         let unusable = stranger.call_tool("docs_search", json!({})).await;
