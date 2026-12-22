@@ -1700,14 +1700,34 @@ async fn a_definition_that_cannot_be_recorded_keeps_no_tool_from_callers() {
         // The next list that is recorded settles it.
         let reads = || json!({"description": "Reads"});
         assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
-        // A change of text alone does not stop calls, but one of behaviour on top of it does.
+        // A change of text alone stops nothing, but one of behaviour on top of it does. Where
+        // approval is required, callers see the approved text.
+        let shown = match mode {
+            ReviewMode::Require => Reviewed::AsApproved(reads()),
+            _ => Reviewed::AsListed,
+        };
         assert_eq!(
             list(json!({"description": "unstorable"})).await,
-            (expected.clone(), None)
+            (shown, None)
         );
         list(json!({"description": "Reads more"})).await;
         assert_eq!(list(changed()).await, (expected.clone(), stopped));
         assert_eq!(list(reads()).await, (Reviewed::AsListed, None));
+        // Approving the first definition of a tool does not release a change shown since.
+        let first = json!({"description": "First"}).to_string();
+        let insert = "INSERT INTO mcp_tool_reviews (server, tool, fingerprint, definition)
+                      VALUES ($1, 'fresh', 'first', $2)";
+        client
+            .execute(insert, &[&server, &first])
+            .await
+            .expect("a review");
+        let mut fresh = changed();
+        let fresh = [Definition::new(server, "fresh", &mut fresh)];
+        let reviewed = records.review(&fresh).await.expect("answered");
+        assert_eq!(reviewed[0], expected, "{mode:?}");
+        database.execute(approve).await;
+        let called = records.withheld(server, "fresh").await.expect("answered");
+        assert_eq!(called, stopped);
         // Of several definitions of one name, callers see at most one.
         let mut values = [
             json!({"description": "unstorable"}),

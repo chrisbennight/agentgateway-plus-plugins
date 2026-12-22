@@ -479,47 +479,54 @@ impl Records {
             .collect()
     }
 
-    /// Marks the approved tools among `changed`, which could not be recorded, that now differ from
-    /// what was approved in more than wording. The mark is small and holds none of what the
-    /// database may have refused, and every instance sees it. A tool another transaction holds is
-    /// left alone, so the list waits for nothing.
-    async fn mark_not_recorded(
-        client: &mut deadpool_postgres::Client,
-        changed: &[(Key<'_>, Vec<&Definition<'_>>)],
-    ) -> Result<(), Error> {
-        let listed: HashMap<Key<'_>, &Vec<&Definition<'_>>> =
-            changed.iter().map(|(key, listed)| (*key, listed)).collect();
-        let (servers, tools): (Vec<&str>, Vec<&str>) = listed.keys().copied().unzip();
-        let transaction = client.transaction().await?;
-        let rows = transaction
+    /// Marks the tools among `changed`, which could not be recorded, that differ from what is
+    /// recorded in more than wording: no approval of that, earlier or later, fits them. Returns
+    /// the approved definitions of the others. The mark holds none of what the database may have
+    /// refused, and every instance sees it.
+    async fn mark_not_recorded<'a>(
+        client: &impl GenericClient,
+        changed: &[&(Key<'a>, Vec<&Definition<'_>>)],
+    ) -> Result<HashMap<Key<'a>, String>, Error> {
+        let (servers, tools): (Vec<&str>, Vec<&str>) = changed.iter().map(|(key, _)| *key).unzip();
+        let rows = client
             .query(
-                "SELECT server, tool, last_approved, id FROM mcp_tool_reviews
-                 JOIN unnest($1::text[], $2::text[]) AS asked(server, tool) USING (server, tool)
-                 WHERE last_approved IS NOT NULL AND NOT change_not_recorded
-                 FOR UPDATE OF mcp_tool_reviews SKIP LOCKED",
+                "SELECT asked.position, id, definition, last_approved
+                 FROM unnest($1::text[], $2::text[])
+                     WITH ORDINALITY AS asked(server, tool, position)
+                 JOIN mcp_tool_reviews USING (server, tool)",
                 &[&servers, &tools],
             )
             .await?;
-        let mut ids: Vec<i64> = Vec::new();
+        let (mut ids, mut reworded) = (Vec::new(), HashMap::new());
         for row in &rows {
-            let key: Key<'_> = (row.try_get(0)?, row.try_get(1)?);
-            let approved = comparable(row.try_get(2)?)?;
-            let listed = listed.get(&key).ok_or("a review for a tool not listed")?;
+            let position = usize::try_from(row.try_get::<_, i64>(0)?)?;
+            let (key, listed) = position
+                .checked_sub(1)
+                .and_then(|index| changed.get(index))
+                .ok_or("a review for a tool not asked about")?;
+            let recorded = comparable(row.try_get(2)?)?;
             // A definition that cannot be compared may differ in anything.
-            if listed.iter().any(|definition| {
-                !comparable(&definition.text).is_ok_and(|value| approved.same_behaviour(&value))
+            if listed.iter().all(|definition| {
+                comparable(&definition.text).is_ok_and(|value| recorded.same_behaviour(&value))
             }) {
-                ids.push(row.try_get(3)?);
+                if let Some(approved) = row.try_get(3)? {
+                    reworded.insert(*key, approved);
+                }
+            } else {
+                ids.push(row.try_get::<_, i64>(1)?);
             }
         }
-        transaction
+        // The id changes with the definition, so one recorded meanwhile gets no mark. Rows are
+        // locked in the order every change of several locks them.
+        client
             .execute(
-                "UPDATE mcp_tool_reviews SET change_not_recorded = true WHERE id = ANY($1)",
+                "UPDATE mcp_tool_reviews SET change_not_recorded = true WHERE id IN (
+                     SELECT id FROM mcp_tool_reviews WHERE id = ANY($1)
+                     ORDER BY server, tool FOR UPDATE)",
                 &[&ids],
             )
             .await?;
-        transaction.commit().await?;
-        Ok(())
+        Ok(reworded)
     }
 }
 
@@ -679,8 +686,9 @@ impl Reviews for Records {
                     to_record.extend([second, first]);
                 }
                 // Failing to record a definition is no reason to refuse the list: nobody has
-                // rejected the tool. Where approval is required, the list leaves it out until it
-                // can be compared, and the next list tries again. When the database is down, the
+                // rejected the tool. Where approval is required, a change of wording shows
+                // callers the approved definition, as when it is recorded, and any other keeps
+                // the tool from them until a list is recorded. When the database is down, the
                 // audit record of the list fails too, and that refuses it.
                 Err(error) => {
                     tracing::warn!(
@@ -691,29 +699,33 @@ impl Reviews for Records {
                         "could not record MCP tool definitions for review; the next tool list \
                          tries again"
                     );
-                    for (key, _) in part {
-                        if let Some(recorded) = recorded.get_mut(key) {
-                            recorded.standing.approved = false;
-                            recorded.standing.wording_only = false;
-                        }
-                    }
-                    // A call knows only what is recorded.
                     let part: Vec<_> = part
                         .iter()
                         .filter(|((server, _), _)| modes[server] == ReviewMode::Require)
-                        .cloned()
                         .collect();
-                    if !part.is_empty()
-                        && let Err(error) = Self::mark_not_recorded(&mut client, &part).await
-                    {
-                        tracing::warn!(
-                            error = %crate::db::describe_any(&error),
-                            tools = part.len(),
-                            server = part[0].0.0,
-                            tool = part[0].0.1,
-                            "could not stop calls to MCP tools whose changes are not recorded; \
-                             tools approved before can be called until the next tool list"
-                        );
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let mut reworded = match Self::mark_not_recorded(&**client, &part).await {
+                        Ok(reworded) => reworded,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %crate::db::describe_any(&error),
+                                tools = part.len(),
+                                server = part[0].0.0,
+                                tool = part[0].0.1,
+                                "could not stop calls to MCP tools whose changes are not \
+                                 recorded; tools approved before can be called until the next \
+                                 tool list"
+                            );
+                            HashMap::new()
+                        }
+                    };
+                    for (key, _) in part {
+                        if let Some(recorded) = recorded.get_mut(key) {
+                            recorded.approved = reworded.remove(key);
+                            recorded.standing.change_not_recorded |= recorded.approved.is_none();
+                        }
                     }
                 }
             }
