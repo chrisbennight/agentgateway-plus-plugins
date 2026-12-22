@@ -250,6 +250,45 @@ async fn adding_review_modes_waits_for_a_change_without_holding_up_requests() {
     assert!(upgrade.await.unwrap().applied.contains(&35));
 }
 
+/// While the upgrade to one audit record for each tool list waits for a long report to end, the
+/// running instances go on writing audit records.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_tool_counts_waits_for_a_report_without_holding_up_requests() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 36);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    let mut reporting = database.pool.get().await.unwrap();
+    let report = reporting.transaction().await.unwrap();
+    report
+        .batch_execute("SELECT count(*) FROM audit_log")
+        .await
+        .unwrap();
+    let upgrade =
+        tokio::spawn(async move { migrations::apply(&mut client, MIGRATIONS).await.unwrap() });
+    // A request that waits for longer than this is refused.
+    let writer = database.pool.get().await.unwrap();
+    writer
+        .batch_execute("SET lock_timeout = '300ms'")
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        writer
+            .batch_execute(
+                "INSERT INTO audit_log (recorded_at, point, allowed, status, reason)
+                 VALUES (now(), 'mcp', true, 200, 'allowed')",
+            )
+            .await
+            .expect("requests are recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!upgrade.is_finished());
+    report.commit().await.unwrap();
+    assert!(upgrade.await.unwrap().applied.contains(&36));
+}
+
 async fn table_count(database: &Database) -> i64 {
     let client = database.pool.get().await.expect("connection");
     client

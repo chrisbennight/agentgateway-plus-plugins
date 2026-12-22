@@ -214,6 +214,7 @@ pub async fn start_with_indexes(
                 prices: prices.clone(),
                 models: models.clone(),
                 tool_reviews: config.mcp.tool_reviews.clone(),
+                policy: ConfiguredPolicy::new(&config.policy)?,
             };
             Some(tokio::spawn(
                 axum::serve(listener, crate::admin::router(state))

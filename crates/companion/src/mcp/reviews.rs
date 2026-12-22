@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 
+use deadpool_postgres::Pool;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{GenericClient, Row};
@@ -629,27 +630,37 @@ impl Reviews for Records {
     }
 
     async fn withheld(&self, server: &str, tool: &str) -> Result<Option<Withheld>, Error> {
-        let client = self.pool.get().await?;
-        let modes = Modes::read(&**client, &self.reviews, Some(&[server])).await?;
-        let mode = modes.of(server);
-        if mode == ReviewMode::Off {
-            return Ok(None);
-        }
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT {} FROM mcp_tool_reviews WHERE server = $1 AND tool = $2",
-                    Standing::COLUMNS
-                ),
-                &[&server, &tool],
-            )
-            .await?;
-        let standing = match &row {
-            Some(row) => Standing::from_row(row, 0)?,
-            None => None,
-        };
-        Ok(Standing::withheld(standing, mode))
+        withheld(&self.pool, &self.reviews, server, tool).await
     }
+}
+
+/// Why review keeps `tool` from callers now, if it does (see [`Reviews::withheld`]).
+pub async fn withheld(
+    pool: &Pool,
+    settings: &ToolReviewSettings,
+    server: &str,
+    tool: &str,
+) -> Result<Option<Withheld>, Error> {
+    let client = pool.get().await?;
+    let modes = Modes::read(&**client, settings, Some(&[server])).await?;
+    let mode = modes.of(server);
+    if mode == ReviewMode::Off {
+        return Ok(None);
+    }
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {} FROM mcp_tool_reviews WHERE server = $1 AND tool = $2",
+                Standing::COLUMNS
+            ),
+            &[&server, &tool],
+        )
+        .await?;
+    let standing = match &row {
+        Some(row) => Standing::from_row(row, 0)?,
+        None => None,
+    };
+    Ok(Standing::withheld(standing, mode))
 }
 
 #[cfg(test)]

@@ -338,6 +338,8 @@ answered, and records that cannot be edited or deleted for six months.
   unreviewed tool, blocked) and shows counts over time.
 - **AUD-4** An unpriced-usage view lists unpriced-usage events by route and usage kind, with
   counts over time and a link to add the missing price.
+- **AUD-5** A tool list is one record, with the numbers of tools shown and hidden for each server.
+  A page and the API explain why a caller does or does not see a certain tool.
 
 ### 3.7 MCP tool reviews
 
@@ -431,6 +433,7 @@ Screens and the tasks each serves.
 | **Price sources** | Each trusted list, the routes it covers, when it last ran, what it changed, and failures. | PA-8 |
 | **Unpriced usage** | Unpriced-usage events by route and usage kind, with a link to add the price. | PA-5 |
 | **Audit log** | Search decisions with filters; one request's full trail; refusals grouped by reason. | PA-10, TL-3, DV-3 |
+| **Tool access** | Why a caller sees or does not see one MCP tool. | AUD-5 |
 | **Tool reviews** | Review modes; pending and rejected MCP tools; the comparison view; bulk approval. | PA-9 |
 | **Change history** | Every change by people, agents and sources, with before and after values. | PA-11, AG-3 |
 | **Access** | Role mappings from identity-provider claims, and agent permission sets. | SGN-4, AGT-4 |
