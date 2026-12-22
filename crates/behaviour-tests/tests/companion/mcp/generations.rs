@@ -220,19 +220,19 @@ fn route_from_readme() -> &'static str {
 /// and token, and the same checks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
-    // Stands in for the README's `notes`. Its target takes the name of the docs server, which the
-    // example policies know, and the main address keeps only the tickets server.
-    let current = McpServer::with_transport("docs", &["search"], Transport::Stateless)
+    // Stands in for the README's `notes`. Its target takes the name of the tickets server, which
+    // the example policies allow only to support, and the main address keeps only the docs server.
+    let current = McpServer::with_transport("tickets", &["read"], Transport::Stateless)
         .await
         .expect("current server");
     let route = route_from_readme()
         .replace("http://notes:8080/mcp", &current.url_from_gateway())
-        .replace("- name: notes", "- name: docs")
+        .replace("- name: notes", "- name: tickets")
         .replace("notes.key", TICKETS_KEY_FILE);
-    let slice = Slice::start_with(Transport::Dual, Transport::Legacy, |config| {
-        let (before, rest) = config.split_once("      - name: docs").expect("docs");
-        let (_, tickets) = rest.split_once("      - name: tickets").expect("tickets");
-        format!("{before}      - name: tickets{tickets}- name: current-tools\n{route}")
+    let slice = Slice::start_with(Transport::Legacy, Transport::Dual, |config| {
+        let (before, rest) = config.split_once("      - name: tickets").expect("tickets");
+        let (_, calls) = rest.split_once("- name: tool-calls").expect("calls");
+        format!("{before}- name: tool-calls{calls}- name: current-tools\n{route}")
     })
     .await;
     let gateway = &slice.gateway;
@@ -263,17 +263,22 @@ async fn a_second_path_serves_the_servers_that_speak_only_the_newest_version() {
     assert_eq!(metadata["resource"], RESOURCE);
 
     let token = slice.token("dave", "support");
-    let mut second = McpClient::at(gateway.client().clone(), address, Some(&token)).newest();
+    let at_second = |token: &str| {
+        McpClient::at(gateway.client().clone(), address.clone(), Some(token)).newest()
+    };
+    let mut dave = at_second(&token);
     let mut main = client(&slice, Some(&token), OLDER_VERSIONS[0]);
-    second.list_tools().await;
+    dave.list_tools().await;
     main.list_tools().await;
     slice.approve_all().await;
-    assert_eq!(second.list_tools().await.tool_names(), ["search"]);
-    assert_eq!(main.list_tools().await.tool_names(), ["close", "read"]);
-    let search = second.call_tool("search", json!({"query": "x"})).await;
-    assert_eq!(search.tool_text(), current.result_text("search"));
-    // A call the policies refuse, because its arguments do not fit, is refused here too.
-    let refused = second.call_tool("search", json!({"other": 1})).await;
+    assert_eq!(dave.list_tools().await.tool_names(), ["read"]);
+    assert_eq!(main.list_tools().await.tool_names(), ["search"]);
+    let read = dave.call_tool("read", json!({"id": "T-1"})).await;
+    assert_eq!(read.tool_text(), current.result_text("read"));
+    // Alice may not use this server, here as on the main address.
+    let mut alice = at_second(&slice.token("alice", "ml-platform"));
+    assert!(alice.list_tools().await.tool_names().is_empty());
+    let refused = alice.call_tool("read", json!({"id": "T-1"})).await;
     assert_eq!(refused.content_text(), REFUSED);
     assert_eq!(current.tool_calls().len(), 1);
 }
