@@ -1170,6 +1170,9 @@ During a roll both versions read the same settings file, so it must be one both 
 exception is `mode = "require"` for [tool reviews](#review-mcp-tool-definitions): to keep strict
 review, add it before the roll that brings review modes, or pending tools become usable.
 
+Upgrade from 1.1 or earlier while nobody is reading admin reports. Otherwise MCP requests, and under
+heavy load model requests too, can be refused until the report ends, after 10 seconds at most.
+
 The first move from a single `companion` service to two instances changes agentgateway's
 configuration too: run `docker compose up --detach --wait --remove-orphans`, then
 `docker compose up --detach --wait --no-deps --force-recreate agentgateway`.
