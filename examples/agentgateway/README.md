@@ -257,7 +257,7 @@ Where the gateway answers itself:
 
 ### A server that goes silent
 
-agentgateway has no limit for one server's silence, only for the whole list. A server that starts an answer and then sends nothing therefore takes everyone's tool list with it until it recovers or is removed. Servers built with version 1 of the official Python and TypeScript libraries start every answer before the work is done, so they fail this way when a list hangs. Servers built with version 2 do so at most for clients of older versions.
+agentgateway has no limit for one server's silence, only for the whole list. A server that starts an answer and then sends nothing therefore takes everyone's tool list with it until it recovers or is removed. If it does this in its answer to the handshake (`initialize` or `server/discover`), nobody can connect on that route: each attempt fails after 20 seconds, like the list. This is less likely, because the official libraries answer the handshake without waiting for the server's own code. Servers built with version 1 of the official Python and TypeScript libraries start every answer before the work is done, so they fail this way when a list hangs. Servers built with version 2 do so at most for clients of older versions.
 
 [Operating the MCP gateway](../../docs/operating.md#mcp-servers-that-fail) describes how to find the server. To stop one that tends to hang from affecting the others, send its requests through routes of its own, on a listener that only agentgateway itself can reach. A silent server then only delays the list, like one that never answers. For the `docs` server of the example, add this at the end of `gateways`:
 

@@ -241,74 +241,123 @@ async fn a_hung_server_delays_a_list_and_does_not_fail_it() {
     );
 }
 
+/// How long a server that has started its answer may be silent on the routes for lists:
+/// `responseIdleTimeout` in the example.
+const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Sends one request as a client of `version` that waits as long as the official ones, and checks
+/// that the gateway ends it at [`SILENCE_LIMIT`] without an answer. agentgateway closes the
+/// connection, which clients report as a failed request.
+async fn assert_fails_at_silence_limit(
+    slice: &Slice,
+    token: &str,
+    version: &str,
+    method: &str,
+    mut params: Value,
+) {
+    let mut request = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CLIENTS_WAIT)
+        .build()
+        .expect("a client")
+        .post(slice.gateway.url(GATEWAY_MCP_PATH))
+        .bearer_auth(token)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", version);
+    if version == STATELESS_VERSION {
+        request = request.header("mcp-method", method);
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientInfo": {"name": "behaviour-tests", "version": "1.0.0"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+    }
+    let message = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let started = Instant::now();
+    let answer = async { request.json(&message).send().await?.text().await }.await;
+    let waited = started.elapsed();
+    let error = answer.expect_err("a server is silent, so there is no answer");
+    assert!(
+        !error.is_timeout(),
+        "{method} {version}: the gateway ends the request, not the client"
+    );
+    assert!(
+        (SILENCE_LIMIT..SILENCE_LIMIT + Duration::from_secs(5)).contains(&waited),
+        "{method} {version}: {waited:?}"
+    );
+}
+
+/// What the gateway's metrics show while a request waits for docs or tickets: the server's position
+/// under `targets`, counted from 0.
+const WAITS_FOR_DOCS: &str =
+    "agentgateway_requests_active{backend=\"/mcp//gateway/default/default/tools/backend0/0\"} 1";
+const WAITS_FOR_TICKETS: &str =
+    "agentgateway_requests_active{backend=\"/mcp//gateway/default/default/tools/backend0/1\"} 1";
+
+/// The servers the gateway waits for ten seconds from now, from its metrics, in order.
+async fn waited_for(slice: &Slice) -> Vec<String> {
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let mut lines: Vec<String> = gateway_metrics(slice)
+        .await
+        .lines()
+        .filter(|line| line.contains("requests_active") && line.contains("/tools/backend0/"))
+        .filter(|line| line.ends_with("} 1"))
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// A server that goes silent in its answer to a handshake keeps clients from connecting, like one
+/// that goes silent in a list: agentgateway waits for every server to choose a version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_goes_silent_in_the_handshake_fails_connecting_in_the_documented_time() {
+    let slice = approved_slice().await;
+    let token = slice.token("dave", "support");
+    slice.docs.fail(Some(Failure::GoesSilentIn("initialize")));
+    slice
+        .tickets
+        .fail(Some(Failure::GoesSilentIn("server/discover")));
+    let older = json!({
+        "protocolVersion": OLDER_VERSIONS[0],
+        "capabilities": {},
+        "clientInfo": {"name": "behaviour-tests", "version": "1.0.0"},
+    });
+    let ((), (), waiting) = tokio::join!(
+        assert_fails_at_silence_limit(&slice, &token, OLDER_VERSIONS[0], "initialize", older),
+        assert_fails_at_silence_limit(
+            &slice,
+            &token,
+            STATELESS_VERSION,
+            "server/discover",
+            json!({})
+        ),
+        waited_for(&slice),
+    );
+    assert_eq!(waiting, [WAITS_FOR_DOCS, WAITS_FOR_TICKETS]);
+    slice.docs.fail(None);
+    slice.tickets.fail(None);
+    for version in VERSIONS {
+        connect(&mut client(&slice, Some(&token), version), version)
+            .await
+            .result();
+    }
+}
+
 /// A server that starts its answer to a list and then sends nothing is the one failure that takes
 /// the whole list with it, for both generations. It ends within the documented time, calls to the
 /// other servers keep working, and lists return when the server recovers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_goes_silent_fails_lists_but_not_calls_to_others() {
-    /// `responseIdleTimeout` in the example.
-    const SILENCE_LIMIT: Duration = Duration::from_secs(20);
     let slice = approved_slice().await;
     let token = slice.token("dave", "support");
     slice.docs.fail(Some(Failure::GoesSilentIn("tools/list")));
     for version in VERSIONS {
         let asked = slice.docs.requests_for("tools/list").len();
-        let mut params = json!({});
-        let mut request = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(CLIENTS_WAIT)
-            .build()
-            .expect("a client")
-            .post(slice.gateway.url(GATEWAY_MCP_PATH))
-            .bearer_auth(&token)
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", version);
-        if version == STATELESS_VERSION {
-            request = request.header("mcp-method", "tools/list");
-            params = json!({"_meta": {
-                "io.modelcontextprotocol/protocolVersion": version,
-                "io.modelcontextprotocol/clientInfo": {"name": "behaviour-tests", "version": "1.0.0"},
-                "io.modelcontextprotocol/clientCapabilities": {},
-            }});
-        }
-        let request = request
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}));
-        // agentgateway closes the connection, which the clients report as a failed list.
-        let started = Instant::now();
-        let failed = async {
-            let answer = request.send().await?.text().await;
-            answer.map(|body| panic!("{version}: the list was answered: {body}"))
-        };
-        // While the list waits, the gateway's metrics show the position of the server it waits
-        // for, counted from 0. Docs is the first target.
-        let positions = async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let text = gateway_metrics(&slice).await;
-            text.lines()
-                .filter(|line| {
-                    line.contains("requests_active") && line.contains("/tools/backend0/")
-                })
-                .filter(|line| line.ends_with("} 1"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        let (list, waiting): (Result<(), reqwest::Error>, _) = tokio::join!(failed, positions);
-        let waited = started.elapsed();
-        assert!(
-            list.is_err_and(|error| !error.is_timeout()),
-            "{version}: the gateway ends the list, not the client"
-        );
-        assert!(
-            (SILENCE_LIMIT..SILENCE_LIMIT + Duration::from_secs(5)).contains(&waited),
-            "{version}: {waited:?}"
-        );
-        assert_eq!(
-            waiting,
-            [
-                "agentgateway_requests_active{backend=\"/mcp//gateway/default/default/tools/backend0/0\"} 1"
-            ],
-            "{version}"
-        );
+        let failed =
+            assert_fails_at_silence_limit(&slice, &token, version, "tools/list", json!({}));
+        let ((), waiting) = tokio::join!(failed, waited_for(&slice));
+        assert_eq!(waiting, [WAITS_FOR_DOCS], "{version}");
         // The server went silent in the list itself, not in a handshake before it.
         assert_eq!(
             slice.docs.requests_for("tools/list").len(),
