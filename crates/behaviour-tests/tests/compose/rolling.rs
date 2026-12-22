@@ -16,6 +16,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::json;
 
+use crate::slow_writes::Watch;
 use crate::{
     API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
     provider, write_config,
@@ -111,7 +112,7 @@ impl Traffic {
 }
 
 /// The time of day, in UTC, as the services' logs write it, to match a refusal with them.
-fn now() -> String {
+pub fn now() -> String {
     let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970");
@@ -276,6 +277,7 @@ async fn a_rolling_restart_refuses_no_request() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("restart");
     let (gateway, key) = start(&mut stack);
+    let _watch = Watch::start(&stack);
     let traffic = Traffic::start(&gateway, &key);
     tokio::time::sleep(Duration::from_secs(5)).await;
     for instance in COMPANIONS {
