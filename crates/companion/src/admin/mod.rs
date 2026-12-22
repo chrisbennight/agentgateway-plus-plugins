@@ -2181,8 +2181,6 @@ async fn import(
 mod tests {
     use super::*;
 
-    /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
-    /// the service grants, so schema-checking clients can grant every one.
     #[test]
     fn callers_do_not_see_why_a_tool_call_was_refused() {
         let seen = |point: &str, allowed: bool, tool: Value| {
@@ -2203,6 +2201,8 @@ mod tests {
         assert_eq!(request, json!({"last_decision": null}));
     }
 
+    /// The permission sets the OpenAPI document lets an admin grant an agent are exactly those
+    /// the service grants, so schema-checking clients can grant every one.
     #[test]
     fn the_openapi_document_offers_every_agent_permission_set() {
         let document: Value = serde_json::from_str(OPENAPI).expect("the document is JSON");
