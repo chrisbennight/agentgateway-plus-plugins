@@ -17,7 +17,7 @@ use cedar_policy::{Policy, PolicySet, Schema, ValidationMode, Validator};
 use serde_json::{Value, json};
 
 use crate::arguments::{Declarations, Fields};
-use crate::mapping::{MCP_SERVER, MCP_TOOL, TOOL_SEPARATOR, ToolSchema};
+use crate::mapping::{MCP_SERVER, TOOL_SEPARATOR, ToolSchema};
 
 /// An argument that a policy cannot read for a tool.
 #[derive(Debug)]
@@ -71,7 +71,7 @@ pub fn find(schema: &ToolSchema, policy: &Policy) -> Option<Undecided> {
     // that never applies only after its comparisons are decided. They are the same for all tools of
     // a server that the policy does not name.
     let mut named = Vec::new();
-    tools_named(&policy.to_json().ok()?, &mut named);
+    tools_named(&policy.to_json().ok()?, &schema.tool_type, &mut named);
     let alike = |tool: &str| {
         if named.iter().any(|named| named == tool) {
             tool.to_owned()
@@ -82,7 +82,14 @@ pub fn find(schema: &ToolSchema, policy: &Policy) -> Option<Undecided> {
     let decided: BTreeMap<String, Option<Policy>> = declared
         .keys()
         .map(|tool| alike(tool))
-        .map(|tools| (tools.clone(), about(policy, &tools)))
+        .map(|tools| {
+            let asked = Asked {
+                tools: &tools,
+                tool_type: &schema.tool_type,
+            };
+            let policy = asked.about(policy);
+            (tools, policy)
+        })
         .collect();
     let fails = |tools: &Declarations| {
         decided.iter().any(|(of, policy)| {
@@ -149,90 +156,101 @@ fn server_of(tool: &str) -> &str {
 }
 
 /// Adds the names of the tools that a policy names as entities.
-fn tools_named(expression: &Value, named: &mut Vec<String>) {
-    if expression["type"] == MCP_TOOL
+fn tools_named(expression: &Value, tool_type: &str, named: &mut Vec<String>) {
+    if expression["type"] == tool_type
         && let Some(tool) = expression["id"].as_str()
     {
         named.push(tool.to_owned());
     }
     match expression {
-        Value::Array(items) => items.iter().for_each(|item| tools_named(item, named)),
-        Value::Object(fields) => fields.values().for_each(|field| tools_named(field, named)),
-        _ => {}
-    }
-}
-
-/// The policy with each comparison of `resource` with servers and tools decided, or nothing if it
-/// never applies. `tools` is a tool that the policy names, or a server for its other tools.
-fn about(policy: &Policy, tools: &str) -> Option<Policy> {
-    let mut json = policy.to_json().ok()?;
-    let scope = &json["resource"];
-    let named = match scope["op"].as_str() {
-        Some("is") => &scope["in"]["entity"],
-        _ => &scope["entity"],
-    };
-    if covers(named, tools) == Some(false) {
-        return None;
-    }
-    decide(&mut json["conditions"], tools);
-    Policy::from_json(Some(policy.id().clone()), json).ok()
-}
-
-/// Whether these tools (see [`about`]), or their server, are this entity or in it; nothing if it is
-/// neither a server nor a tool.
-fn covers(entity: &Value, tools: &str) -> Option<bool> {
-    let id = entity["id"].as_str()?;
-    if entity["type"] == MCP_SERVER {
-        Some(
-            id == tools
-                .split_once(TOOL_SEPARATOR)
-                .map_or(tools, |(server, _)| server),
-        )
-    } else {
-        (entity["type"] == MCP_TOOL).then_some(id == tools)
-    }
-}
-
-/// Replaces comparisons of `resource` with servers and tools by their result.
-fn decide(expression: &mut Value, tools: &str) {
-    if let Some(decided) = decided(expression, tools) {
-        *expression = json!({"Value": decided});
-        return;
-    }
-    match expression {
-        Value::Array(items) => items.iter_mut().for_each(|item| decide(item, tools)),
-        Value::Object(fields) => fields.values_mut().for_each(|field| decide(field, tools)),
-        _ => {}
-    }
-}
-
-fn decided(expression: &Value, tools: &str) -> Option<bool> {
-    let resource = json!({"Var": "resource"});
-    let (operator, sides) = ["==", "!=", "in", "contains", "is"]
-        .into_iter()
-        .find_map(|operator| Some((operator, expression.get(operator)?)))?;
-    let named = if operator == "is" {
-        sides.get("in").filter(|_| sides["left"] == resource)?
-    } else if sides["left"] == resource {
-        &sides["right"]
-    } else if sides["right"] == resource && operator != "in" {
-        &sides["left"]
-    } else {
-        return None;
-    };
-    let covered: Vec<Option<bool>> = match named["Set"].as_array() {
-        Some(members) => members
+        Value::Array(items) => items
             .iter()
-            .map(|member| covers(&member["Value"]["__entity"], tools))
-            .collect(),
-        None => vec![covers(&named["Value"]["__entity"], tools)],
-    };
-    if covered.iter().all(|covered| *covered == Some(false)) {
-        Some(operator == "!=")
-    } else if covered.contains(&Some(true)) && operator != "is" {
-        Some(operator != "!=")
-    } else {
-        None
+            .for_each(|item| tools_named(item, tool_type, named)),
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|field| tools_named(field, tool_type, named)),
+        _ => {}
+    }
+}
+
+/// Declared tools for which a policy's comparisons all come out the same.
+struct Asked<'a> {
+    /// A tool that the policy names, or a server for its other tools.
+    tools: &'a str,
+    /// The entity type of tools.
+    tool_type: &'a str,
+}
+
+impl Asked<'_> {
+    /// The policy with each comparison of `resource` with servers and tools decided, or nothing if it
+    /// never applies.
+    fn about(&self, policy: &Policy) -> Option<Policy> {
+        let mut json = policy.to_json().ok()?;
+        let scope = &json["resource"];
+        let named = match scope["op"].as_str() {
+            Some("is") => &scope["in"]["entity"],
+            _ => &scope["entity"],
+        };
+        if self.covers(named) == Some(false) {
+            return None;
+        }
+        self.decide(&mut json["conditions"]);
+        Policy::from_json(Some(policy.id().clone()), json).ok()
+    }
+
+    /// Whether these tools, or their server, are this entity or in it; nothing if it is
+    /// neither a server nor a tool.
+    fn covers(&self, entity: &Value) -> Option<bool> {
+        let id = entity["id"].as_str()?;
+        if entity["type"] == MCP_SERVER {
+            let server = self.tools.split_once(TOOL_SEPARATOR);
+            Some(id == server.map_or(self.tools, |(server, _)| server))
+        } else {
+            (entity["type"] == self.tool_type).then_some(id == self.tools)
+        }
+    }
+
+    /// Replaces comparisons of `resource` with servers and tools by their result.
+    fn decide(&self, expression: &mut Value) {
+        if let Some(decided) = self.decided(expression) {
+            *expression = json!({"Value": decided});
+            return;
+        }
+        match expression {
+            Value::Array(items) => items.iter_mut().for_each(|item| self.decide(item)),
+            Value::Object(fields) => fields.values_mut().for_each(|field| self.decide(field)),
+            _ => {}
+        }
+    }
+
+    fn decided(&self, expression: &Value) -> Option<bool> {
+        let resource = json!({"Var": "resource"});
+        let (operator, sides) = ["==", "!=", "in", "contains", "is"]
+            .into_iter()
+            .find_map(|operator| Some((operator, expression.get(operator)?)))?;
+        let named = if operator == "is" {
+            sides.get("in").filter(|_| sides["left"] == resource)?
+        } else if sides["left"] == resource {
+            &sides["right"]
+        } else if sides["right"] == resource && operator != "in" {
+            &sides["left"]
+        } else {
+            return None;
+        };
+        let covered: Vec<Option<bool>> = match named["Set"].as_array() {
+            Some(members) => members
+                .iter()
+                .map(|member| self.covers(&member["Value"]["__entity"]))
+                .collect(),
+            None => vec![self.covers(&named["Value"]["__entity"])],
+        };
+        if covered.iter().all(|covered| *covered == Some(false)) {
+            Some(operator == "!=")
+        } else if covered.contains(&Some(true)) && operator != "is" {
+            Some(operator != "!=")
+        } else {
+            None
+        }
     }
 }
 
@@ -249,7 +267,10 @@ pub fn advice(
 ) -> Option<String> {
     let mut json = policy.to_json().ok()?;
     let scope = &json["resource"];
-    if scope["op"] == "==" && scope["entity"]["type"] == MCP_TOOL && json["action"]["op"] == "All" {
+    if scope["op"] == "=="
+        && scope["entity"]["type"] == *schema.tool_type
+        && json["action"]["op"] == "All"
+    {
         // Without an action, Cedar checks the rule against every tool.
         let action = json!({"type": "Action", "id": scope["entity"]["id"]});
         let instead = format!("write `action == Action::{}` instead", action["id"]);

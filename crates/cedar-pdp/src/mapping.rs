@@ -333,7 +333,7 @@ fn tool_query(
 
     let name = format!("{server}{TOOL_SEPARATOR}{tool}");
     let server_uid = uid(MCP_SERVER, server);
-    let tool_uid = uid(MCP_TOOL, &name);
+    let tool_uid = uid(&tools.tool_type, &name);
     entities.push(Entity::new_no_attrs(server_uid.clone(), HashSet::new()));
     entities.push(Entity::new_no_attrs(
         tool_uid.clone(),
@@ -401,9 +401,10 @@ fn tool_query(
 /// action `call_tool`, added where the schema does not declare them, and every tool's own action
 /// a member of `call_tool` that applies to the tool and to its server.
 ///
-/// A schema may already have an action `call_tool` that is not about MCP tools, such as a group of
-/// its own. Policies that name it must go on meaning what they did, so it is left alone and the
-/// action of calling any tool gets another name.
+/// A schema may already use one of these names for something else: an action `call_tool` that is not
+/// about MCP tools, such as a group of its own, or an entity type `McpTool` that no tool here could
+/// be. Policies that name it must go on meaning what they did, so it is left alone and the action of
+/// calling any tool, or the type of the tools, gets another name.
 #[derive(Debug)]
 pub struct ToolSchema {
     pub schema: Schema,
@@ -419,6 +420,9 @@ pub struct ToolSchema {
     /// The name of the action of calling any tool: [`CALL_TOOL`], unless the schema uses that name
     /// for something else.
     pub call_tool: String,
+    /// The entity type of MCP tools: [`MCP_TOOL`], unless the schema uses that name for something
+    /// else.
+    pub tool_type: String,
     /// A server the schema accepts, for the startup check.
     example_server: String,
 }
@@ -426,6 +430,10 @@ pub struct ToolSchema {
 impl ToolSchema {
     /// Completes `schema`, in Cedar's JSON format with every type name resolved.
     pub fn new(mut schema: Value) -> Result<Self, String> {
+        let mut tool_type = MCP_TOOL.to_owned();
+        while has_another_use(&schema[""], &tool_type) {
+            tool_type.insert_str(0, "Any");
+        }
         let namespace = &mut schema[""];
         let entity_types = object(&mut namespace["entityTypes"])?;
         let server = entity_types.entry(MCP_SERVER).or_insert_with(|| json!({}));
@@ -433,32 +441,15 @@ impl ToolSchema {
         let listed_servers = server["enum"].as_array().cloned();
         let example_server = server["enum"][0].as_str().unwrap_or("example-server");
         let example_server = example_server.to_owned();
-        let tool = entity_types.entry(MCP_TOOL).or_insert_with(|| json!({}));
-        let needs_attributes = tool["shape"]["attributes"]
-            .as_object()
-            .is_some_and(|attributes| {
-                attributes
-                    .values()
-                    .any(|attribute| attribute["required"] != false)
-            });
-        if tool.get("enum").is_some() || needs_attributes {
-            return Err(format!(
-                "this service uses the entity type {MCP_TOOL} for MCP tools, so the schema's own \
-                 {MCP_TOOL} cannot have a required attribute or a fixed list of names; rename that \
-                 type in the schema and in the policies"
-            ));
-        }
+        let tool = entity_types
+            .entry(tool_type.clone())
+            .or_insert_with(|| json!({}));
         add(&mut tool["memberOfTypes"], json!(MCP_SERVER))?;
 
         let actions = object(&mut namespace["actions"])?;
-        let applies = |action: &Value, list: &str, kind: &str| {
-            action["appliesTo"][list]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|known| known == kind))
-        };
         let about_tools = |action: &Value| {
             applies(action, "resourceTypes", MCP_SERVER)
-                || applies(action, "resourceTypes", MCP_TOOL)
+                || applies(action, "resourceTypes", &tool_type)
         };
         let mut call_tool = CALL_TOOL.to_owned();
         while actions
@@ -475,7 +466,7 @@ impl ToolSchema {
             {
                 continue;
             }
-            for kind in [MCP_SERVER, MCP_TOOL] {
+            for kind in [MCP_SERVER, &tool_type] {
                 add(&mut action["appliesTo"]["resourceTypes"], json!(kind))?;
             }
             add(
@@ -487,7 +478,7 @@ impl ToolSchema {
         let general_action = actions
             .entry(call_tool.clone())
             .or_insert_with(|| json!({}));
-        for (list, kind) in [("principalTypes", USER), ("resourceTypes", MCP_TOOL)] {
+        for (list, kind) in [("principalTypes", USER), ("resourceTypes", &tool_type)] {
             add(&mut general_action["appliesTo"][list], json!(kind))?;
         }
 
@@ -495,16 +486,12 @@ impl ToolSchema {
         // about, so it is a mistake in the schema.
         let misnamed: Vec<String> = tools
             .iter()
-            .filter(|name| {
-                !name
-                    .split_once(TOOL_SEPARATOR)
-                    .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
-            })
+            .filter(|name| !names_a_tool(name))
             .map(|name| format!("{name:?}"))
             .collect();
         if !misnamed.is_empty() {
             return Err(format!(
-                "actions on McpServer or McpTool must be named \"<server>/<tool>\": {}",
+                "actions on {MCP_SERVER} or {tool_type} must be named \"<server>/<tool>\": {}",
                 misnamed.join(", ")
             ));
         }
@@ -549,6 +536,7 @@ impl ToolSchema {
             asked_json,
             arguments,
             call_tool,
+            tool_type,
             example_server,
         })
     }
@@ -565,6 +553,46 @@ impl ToolSchema {
         }
         parse(schema)
     }
+}
+
+fn applies(action: &Value, list: &str, kind: &str) -> bool {
+    action["appliesTo"][list]
+        .as_array()
+        .is_some_and(|kinds| kinds.iter().any(|known| known == kind))
+}
+
+/// Whether this is the name of a tool's own action, `<server>/<tool>`.
+fn names_a_tool(action: &str) -> bool {
+    action
+        .split_once(TOOL_SEPARATOR)
+        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
+/// Whether the schema has an entity type of this name that is not for MCP tools: one that needs
+/// what a tool does not have, or that no tool is in a server by and that has actions of another kind.
+fn has_another_use(namespace: &Value, name: &str) -> bool {
+    let kind = &namespace["entityTypes"][name];
+    if kind.is_null() {
+        return false;
+    }
+    let attributes = kind["shape"]["attributes"].as_object();
+    let needs_attributes = attributes.is_some_and(|attributes| {
+        attributes
+            .values()
+            .any(|attribute| attribute["required"] != false)
+    });
+    let in_a_server = kind["memberOfTypes"]
+        .as_array()
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind == MCP_SERVER));
+    let other_actions = || {
+        let actions = namespace["actions"].as_object();
+        actions.into_iter().flatten().any(|(action, declaration)| {
+            applies(declaration, "resourceTypes", name)
+                && action != CALL_TOOL
+                && !names_a_tool(action)
+        })
+    };
+    kind.get("enum").is_some() || needs_attributes || !in_a_server && other_actions()
 }
 
 fn parse(schema: Value) -> Result<Schema, String> {

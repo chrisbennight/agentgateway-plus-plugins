@@ -189,7 +189,9 @@ vocabulary once for all servers and tools, as below; the service adds what a sch
 a schema written before it existed needs no change. If a schema already uses the name `call_tool`
 for something that does not apply to `McpServer` or `McpTool`, such as a group of its own, that
 action keeps its meaning. The general action is then `any_call_tool`, and the service logs a
-warning saying so.
+warning saying so. In the same way, tools have the type `AnyMcpTool` if the schema has an entity type
+`McpTool` that no tool could be: one with a required attribute or a fixed list of names, or one that
+is not `in [McpServer]` and has actions not named `<server>/<tool>`.
 
 ```cedarschema
 entity McpServer;
@@ -271,10 +273,11 @@ warning that names the policy is logged when it loads:
   test has an `if` with yet another in its test**, where one of the parts reads an argument. The
   whole of it counts only for tools that declare the argument, so a `forbid` like that may not stop a
   caller from using the others. Join the parts with `&&` and `||` instead, or write two rules.
-- **A comparison of `action` with `Action::"call_tool"` or, in a policy that also names `McpTool`, of
-  `resource` with a server, written in another way than with `==`, `!=`, `in`, or
-  `[...].contains(action)`**, such as `[action].contains(...)` or `containsAny`. It does not cover a
-  tool with an action of its own, or a server's tools.
+- **A comparison of `action` with `Action::"call_tool"`, or of `resource` with a server in a policy
+  that also names `McpTool`, that is the wrong way round or goes through an `if`**, such as
+  `Action::"call_tool" in action` or `(if ... then Action::"call_tool" else ...) == action`. It does
+  not cover a tool with an action of its own, or a server's tools. `==`, `!=`, `action in ...`, and
+  lists with `contains` and `containsAny` are followed.
 
 A warning also names each `forbid` that reads an argument some tool may lack.
 
@@ -310,8 +313,8 @@ context with anything else is denied.
 #### Upgrading from a schema that declares every tool
 
 Earlier versions refused a tool the schema did not declare, and a call with an argument it did not
-list. Existing schemas and policies still load and permit what they did, with one exception, below,
-and those refusals are gone. Check three things:
+list. Existing schemas and policies still load and permit what they did, and those refusals are
+gone. Check two things:
 
 - **A policy that names a group of tools does not cover new ones.** The earlier examples permitted
   a server through such a group. Change one line per server, and the tool declarations can go,
@@ -339,10 +342,6 @@ and those refusals are gone. Check three things:
 - **A policy that already permitted a whole server, or everything, now permits every tool it
   offers**, including any that were hidden only because nobody had declared them. To keep one
   back, forbid it by name with `resource == McpTool::"<server>/<tool>"`, or keep permitting a group.
-
-- **The exception: a schema with an entity type `McpTool` of its own no longer loads if that type
-  has a required attribute or a fixed list of names.** The service now uses that name for MCP tools,
-  and the error at startup says to rename the type.
 
 [`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
 model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:

@@ -15,7 +15,7 @@
 //! `Action::"call_tool"` and, in a policy that also names `McpTool`, with a server are changed when
 //! the policies load: `==` becomes `in`, `!=` becomes not `in`, `[..].contains(resource)` becomes
 //! `resource in [..]`, and `resource is McpServer` becomes `is McpTool`. A policy
-//! that compares them in another way, such as `[action].contains(..)`, is named in a warning.
+//! that compares them in another way, such as `Action::"call_tool" in action`, is named in a warning.
 //!
 //! So a policy that permits or forbids a server or a tool covers it whether or not the schema
 //! declares an action for the tool, and goes on covering it when one is added.
@@ -379,11 +379,20 @@ impl PolicyStore {
 
         if schema.call_tool != mapping::CALL_TOOL {
             warnings.push(format!(
-                "{}: the action \"{}\" does not apply to McpTool, so a policy that names it covers \
+                "{}: the action \"{}\" is not about MCP tools, so a policy that names it covers \
                  only its members; the action of calling any MCP tool is \"{}\"",
                 schema_file.path,
                 mapping::CALL_TOOL,
                 schema.call_tool
+            ));
+        }
+        if schema.tool_type != mapping::MCP_TOOL {
+            warnings.push(format!(
+                "{}: the entity type {} is not for MCP tools, so a policy that names it does not \
+                 cover them; the type of MCP tools is {}",
+                schema_file.path,
+                mapping::MCP_TOOL,
+                schema.tool_type
             ));
         }
         let (about_servers, about_tools) = tool_policies(&schema, &policies)?;
@@ -689,13 +698,13 @@ fn tool_policies(
             set.add(policy).map_err(|error| cannot_derive(id, &error))
         };
         let mut json = policy_json(policy)?;
-        let names_tools = names_tools(&json);
+        let names_tools = names_tools(&json, &schema.tool_type);
         let about = if names_tools {
             &mut about_tools
         } else {
             &mut about_servers
         };
-        let covered = cover_members(&mut json, &schema.call_tool, names_tools);
+        let covered = cover_members(&mut json, schema, names_tools);
         if covered.names_only {
             about.names_only.insert(id.clone());
         }
@@ -737,14 +746,13 @@ fn policy_json(policy: &Policy) -> Result<Value, LoadError> {
 }
 
 /// Whether a policy, in Cedar's JSON policy format, names the entity type of tools.
-fn names_tools(policy: &Value) -> bool {
+fn names_tools(policy: &Value, tool_type: &str) -> bool {
     match policy {
         Value::Object(fields) => fields.iter().any(|(key, value)| {
-            (matches!(key.as_str(), "type" | "entity_type")
-                && value.as_str() == Some(mapping::MCP_TOOL))
-                || names_tools(value)
+            (matches!(key.as_str(), "type" | "entity_type") && value.as_str() == Some(tool_type))
+                || names_tools(value, tool_type)
         }),
-        Value::Array(items) => items.iter().any(names_tools),
+        Value::Array(items) => items.iter().any(|item| names_tools(item, tool_type)),
         _ => false,
     }
 }
@@ -759,15 +767,15 @@ struct Covered {
 
 /// Makes a policy's comparisons with `Action::"call_tool"` (by the name the schema gives it) and,
 /// with `servers`, with a server cover what belongs to them (see the module documentation).
-fn cover_members(policy: &mut Value, call_tool: &str, servers: bool) -> Covered {
+fn cover_members(policy: &mut Value, schema: &ToolSchema, servers: bool) -> Covered {
     let covers = |variable: &str, entity: &Value| match variable {
-        "action" => *entity == json!({"type": mapping::ACTION, "id": call_tool}),
+        "action" => *entity == json!({"type": mapping::ACTION, "id": schema.call_tool}),
         "resource" => servers && entity["type"] == mapping::MCP_SERVER,
         _ => false,
     };
     let mut covered = Covered::default();
     if servers && policy["resource"]["entity_type"] == mapping::MCP_SERVER {
-        policy["resource"]["entity_type"] = json!(mapping::MCP_TOOL);
+        policy["resource"]["entity_type"] = json!(schema.tool_type);
         covered.changed = true;
     }
     for variable in ["action", "resource"] {
@@ -777,7 +785,8 @@ fn cover_members(policy: &mut Value, call_tool: &str, servers: bool) -> Covered 
             covered.changed = true;
         }
     }
-    cover_in(&mut policy["conditions"], servers, &covers, &mut covered);
+    let tool_type = servers.then_some(schema.tool_type.as_str());
+    cover_in(&mut policy["conditions"], tool_type, &covers, &mut covered);
     covered
 }
 
@@ -786,29 +795,35 @@ fn cover_members(policy: &mut Value, call_tool: &str, servers: bool) -> Covered 
 /// entities in the list that cover more, and `resource is McpServer` becomes `resource is McpTool`.
 fn cover_in(
     expression: &mut Value,
-    servers: bool,
+    tool_type: Option<&str>,
     covers: &dyn Fn(&str, &Value) -> bool,
     covered: &mut Covered,
 ) {
     match expression {
         Value::Array(items) => {
             for item in items {
-                cover_in(item, servers, covers, covered);
+                cover_in(item, tool_type, covers, covered);
             }
         }
         Value::Object(fields) => {
             for value in fields.values_mut() {
-                cover_in(value, servers, covers, covered);
+                cover_in(value, tool_type, covers, covered);
             }
         }
         _ => return,
     }
-    if servers
+    if let Some(simpler) = without_variables_in_lists(expression) {
+        *expression = simpler;
+        covered.changed = true;
+        cover_in(expression, tool_type, covers, covered);
+        return;
+    }
+    if let Some(tool_type) = tool_type
         && let Some(is) = expression.get_mut("is")
         && is["left"]["Var"] == "resource"
         && is["entity_type"] == mapping::MCP_SERVER
     {
-        is["entity_type"] = json!(mapping::MCP_TOOL);
+        is["entity_type"] = json!(tool_type);
         covered.changed = true;
         return;
     }
@@ -859,6 +874,60 @@ fn cover_in(
         covered.names_only |= names_member(&sides["right"], &sides["left"], &covers)
             || either_way && names_member(&sides["left"], &sides["right"], &covers);
     }
+}
+
+/// A comparison of two lists, or of a list with an entity, in which `action` or `resource` is a
+/// member of a list, in terms of comparisons of that variable: `[action].contains(x)` is
+/// `action == x`, and `[action].containsAny([x, y])` is `[x, y].contains(action)`. The members it
+/// stands beside are compared as before.
+fn without_variables_in_lists(expression: &Value) -> Option<Value> {
+    let is_variable =
+        |member: &Value| matches!(member["Var"].as_str(), Some("action" | "resource"));
+    let either = |left: Value, right: Value| json!({"||": {"left": left, "right": right}});
+    // The first variable in a list, and the list without it.
+    let taken = |list: &Value| {
+        let members = list["Set"].as_array()?;
+        let variable = members.iter().find(|member| is_variable(member))?;
+        let others: Vec<&Value> = members
+            .iter()
+            .filter(|member| *member != variable)
+            .collect();
+        Some((
+            variable.clone(),
+            (!others.is_empty()).then(|| json!({"Set": others})),
+        ))
+    };
+    if let Some(sides) = expression.get("contains") {
+        let (list, item) = (&sides["left"], &sides["right"]);
+        let (variable, others) = taken(list)?;
+        let same = json!({"==": {"left": variable, "right": item}});
+        return Some(match others {
+            Some(others) => either(same, json!({"contains": {"left": others, "right": item}})),
+            None => same,
+        });
+    }
+    if let Some(sides) = expression.get("containsAny") {
+        let (left, right) = (&sides["left"], &sides["right"]);
+        let ((variable, others), other_list) = match (taken(left), taken(right)) {
+            (Some(found), _) if right["Set"].is_array() => (found, right),
+            (_, Some(found)) if left["Set"].is_array() => (found, left),
+            _ => return None,
+        };
+        let contained = json!({"contains": {"left": other_list, "right": variable}});
+        return Some(match others {
+            Some(others) => either(
+                contained,
+                json!({"containsAny": {"left": others, "right": other_list}}),
+            ),
+            None => contained,
+        });
+    }
+    let sides = expression.get("containsAll")?;
+    let [item] = sides["right"]["Set"].as_array()?.as_slice() else {
+        return None;
+    };
+    let variables = sides["left"]["Set"].as_array()?.iter().any(is_variable) || is_variable(item);
+    variables.then(|| json!({"contains": {"left": sides["left"], "right": item}}))
 }
 
 /// `==` with an entity that covers more, as `in`.
@@ -1798,24 +1867,48 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_with_another_use_for_the_name_mcp_tool_is_told_to_rename_it() {
-        let load = |declaration: &str| {
-            let mut schema = schema_file();
-            schema.text.push_str(declaration);
-            PolicyStore::from_sources(schema, fixture_files())
-        };
-        for declaration in [
-            "entity McpTool { owner: String };",
-            r#"entity McpTool enum ["hammer", "saw"];"#,
+    fn a_schema_with_another_use_for_the_name_mcp_tool_keeps_it() {
+        for (declaration, another_use) in [
+            ("entity McpTool { owner: String };", true),
+            (r#"entity McpTool enum ["hammer", "saw"];"#, true),
+            (
+                r#"entity McpTool;
+                   action "borrow" appliesTo { principal: User, resource: McpTool };"#,
+                true,
+            ),
+            ("entity McpTool;", false),
+            ("entity McpTool { owner?: String };", false),
         ] {
-            let error = load(declaration).expect_err(declaration);
-            assert!(
-                error.0.contains("schema's own McpTool") && error.0.contains("rename that type"),
-                "{error}"
+            let name = if another_use { "AnyMcpTool" } else { "McpTool" };
+            let store = store_with(
+                &format!(
+                    r#"entity McpServer; {declaration}
+                       action "files/read" appliesTo {{ principal: User, resource: McpServer,
+                         context: {{ input: {{ path: String }} }} }};"#
+                ),
+                &format!(
+                    r#"permit (principal, action, resource in McpServer::"files");
+                       forbid (principal, action, resource == McpTool::"hammer");
+                       forbid (principal, action, resource == {name}::"files/delete");
+                       forbid (principal, action == Action::"files/read", resource)
+                       when {{ context.input.path like "*secret*" }};"#
+                ),
             );
-        }
-        for declaration in ["entity McpTool;", "entity McpTool { owner?: String };"] {
-            load(declaration).expect(declaration);
+            let named = store
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("the type of MCP tools is AnyMcpTool"));
+            assert_eq!(named, another_use, "{declaration}");
+            for (tool, path, expected) in [
+                ("read", "/a", true),
+                ("read", "/secret", false),
+                ("new", "/secret", true),
+                ("delete", "/a", false),
+            ] {
+                let arguments = Some(json!({"path": path}));
+                let decision = ask_server(&store, "eng", ("files", tool), arguments);
+                assert_eq!(decision.decision, expected, "{declaration} {tool} {path}");
+            }
         }
     }
 
@@ -2317,10 +2410,9 @@ mod tests {
     #[test]
     fn a_policy_in_a_form_that_is_not_followed_is_named_in_a_warning() {
         for condition in [
-            r#"[action].contains(Action::"call_tool")"#,
-            r#"[Action::"call_tool", Action::"list"].containsAny([action])"#,
             r#"Action::"call_tool" in action"#,
-            r#"resource is McpServer && [resource].contains(McpServer::"files")
+            r#"(if principal in Team::"eng" then Action::"call_tool" else Action::"list") == action"#,
+            r#"resource is McpServer && McpServer::"files" in resource
                && resource != McpTool::"files/x""#,
         ] {
             let store = store_with(
@@ -3324,7 +3416,37 @@ mod tests {
         ),
     ];
 
-    const ON_THE_TOOL: [Leaf; 11] = [
+    const ON_THE_TOOL: [Leaf; 17] = [
+        (
+            r#"[action].contains(Action::"call_tool")"#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (
+            r#"[Action::"list", Action::"call_tool"].containsAny([action])"#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (
+            r#"[action, Action::"files/read"].containsAny([Action::"list", Action::"files/read"])"#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (
+            r#"[action].containsAny([Action::"list", Action::"files/read"])"#,
+            |_| true,
+            |_| Some(false),
+        ),
+        (
+            r#"[Action::"list", Action::"call_tool"].containsAll([action])"#,
+            |_| true,
+            |_| Some(true),
+        ),
+        (
+            r#"[resource].containsAny([McpServer::"docs", McpServer::"files"])"#,
+            |_| true,
+            |_| Some(true),
+        ),
         (r#"action == Action::"call_tool""#, |_| true, |_| Some(true)),
         (
             r#"Action::"call_tool" != action"#,
