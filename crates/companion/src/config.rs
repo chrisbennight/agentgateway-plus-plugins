@@ -83,6 +83,9 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettings {
+    /// Restrict the admin MCP endpoint to tokens mapped to the agent role.
+    #[serde(default)]
+    pub mcp_agents_only: bool,
     /// The public URL of the admin API.
     pub resource: String,
     /// Where the admin interface listens. On this machine only by default.

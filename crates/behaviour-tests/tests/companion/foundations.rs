@@ -86,10 +86,16 @@ pub(crate) struct Pair {
 
 impl Pair {
     pub(crate) async fn start() -> Self {
+        Self::configure_first(|_| {}).await
+    }
+
+    pub(crate) async fn configure_first(configure: impl FnOnce(&mut Config)) -> Self {
         let database = Database::migrated().await;
         let issuer = TokenIssuer::start().await.expect("issuer");
         let settings = || config_with(&database.url, &admin_settings(&issuer));
-        let first = Instance::start(settings(), &[]).await;
+        let mut first_settings = settings();
+        configure(&mut first_settings);
+        let first = Instance::start(first_settings, &[]).await;
         let second = Instance::start(settings(), &[]).await;
         Self {
             database,
