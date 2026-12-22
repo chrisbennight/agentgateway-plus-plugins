@@ -120,6 +120,18 @@ pub(crate) async fn operations(page: &Browser, stack: &Stack, erin: &str) {
         "Tool reviews",
     )
     .await;
+    // The dialog opens only for the definitions the page showed, with and without a filter.
+    let changed = "The pending definitions changed since this page showed them.";
+    stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool2'");
+    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
+        .await;
+    page.contains(changed).await;
+    page.screen("all-tool-reviews", "reviews", "Tool reviews")
+        .await;
+    stack.sql("UPDATE mcp_tool_reviews SET id=DEFAULT WHERE server='tickets' AND tool='tool3'");
+    page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
+        .await;
+    page.contains(changed).await;
     page.click("//tr[th[text()='tickets']]//button[text()='Approve all pending']")
         .await;
     page.dialog("tickets: 3 tools").await;

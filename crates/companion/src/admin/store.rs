@@ -1551,7 +1551,8 @@ async fn decide(
                      last_approved = CASE WHEN $2 = 'approved' THEN definition
                                           ELSE last_approved END
                  WHERE id = ANY($1) AND state = $3
-                 RETURNING {}",
+                 RETURNING {}, (SELECT before.rejected_before FROM mcp_tool_reviews AS before
+                                WHERE before.id = mcp_tool_reviews.id)",
                 review_columns()
             ),
             &[&ids, &state.name(), &seen.name()],
@@ -1561,13 +1562,15 @@ async fn decide(
     for row in &rows {
         let after = review_summary(row, &modes)?;
         let id = row.try_get::<_, i64>(0)?.to_string();
-        let recorded = |state: ReviewState| {
+        let rejected_before: bool = row.try_get(7 + Standing::WIDTH)?;
+        let recorded = |state: ReviewState, rejected_before: bool| {
             json!({
                 "id": after["id"],
                 "server": after["server"],
                 "tool": after["tool"],
                 "fingerprint": after["fingerprint"],
                 "state": state.name(),
+                "rejected_before": rejected_before,
                 "first_seen_at": after["first_seen_at"],
             })
         };
@@ -1576,8 +1579,8 @@ async fn decide(
             actor,
             action,
             ("mcp_tool", &id),
-            Some(&recorded(seen)),
-            Some(&recorded(state)),
+            Some(&recorded(seen, rejected_before)),
+            Some(&recorded(state, false)),
         )
         .await?;
         decided.push(after);

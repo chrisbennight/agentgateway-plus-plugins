@@ -161,7 +161,8 @@
         return 'Review mode changed.';
       });
   }
-  async function approvePending(server) {
+  // `shown` is the page of pending reviews the admin has been reading.
+  async function approvePending(server,shown) {
     const tools = [];
     let before, set, attempts = 5;
     do {
@@ -177,6 +178,13 @@
       tools.push(...page.items);
       before = page.next_before;
     } while (before || !set);
+    // The dialog names the tools only, so it must not cover a definition that arrived since.
+    const read = shown.items.filter(r=>r.server===server);
+    if ((shown.pending_set && shown.pending_set!==set) || read.some(r=>!tools.some(t=>t.id===r.id))) {
+      refresh();
+      notify('The pending definitions changed since this page showed them. Here is what is pending now.');
+      return;
+    }
     dialog('Approve all pending definitions',`<p>${text(server)}: ${count(tools.length)} tools</p>
       <ul>${tools.map(r=>`<li>${text(r.tool)}: ${text(changes[r.change])}${r.rejected_before?', rejected earlier':''}</li>`).join('')}</ul>
       <p>Nothing is approved if any of them changes first.</p>`,
@@ -221,7 +229,7 @@
             control.onclick = () => changeMode(modes,s?s.server:null,s||modes,waiting);
           }
           for (const control of root.querySelectorAll('[data-bulk]'))
-            control.onclick = () => approvePending(modes.servers[control.dataset.bulk].server).catch(error=>notify(error.message));
+            control.onclick = () => approvePending(modes.servers[control.dataset.bulk].server,state==='pending'?page:{items:[]}).catch(error=>notify(error.message));
         }};
       }
       const path = '/tool-reviews/'+encodeURIComponent(parts[0]);

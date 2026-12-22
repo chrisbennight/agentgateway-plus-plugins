@@ -1565,6 +1565,12 @@ async fn an_admin_reviews_tool_definitions_and_chooses_how_strictly() {
         items[9]["after"]["fingerprint"],
         pending["items"][0]["fingerprint"]
     );
+    // An approval that ends a rejection carried over to a later definition says so.
+    assert_eq!(items[7]["target_id"], again);
+    assert_eq!(items[7]["before"]["state"], "pending");
+    assert_eq!(items[7]["before"]["rejected_before"], true);
+    assert_eq!(items[7]["after"]["rejected_before"], false);
+    assert_eq!(items[9]["before"]["rejected_before"], false);
     assert!(!changes.to_string().contains("description"));
     let changes = admin
         .api(
