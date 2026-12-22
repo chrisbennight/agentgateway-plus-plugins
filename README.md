@@ -196,8 +196,9 @@ and shows how to connect the official Python library, Claude Code and Codex. It 
 - Tools only. Prompts and resources are not served.
 - No sessions. A server that must remember something between two calls does not work, and neither
   does the retired HTTP+SSE transport.
-- A server that supports only MCP 2026-07-28 and one that supports only older versions
-  [cannot both be fully served on one address](examples/agentgateway/README.md#which-clients-and-servers-work).
+- Servers that have no MCP version in common, such as one that supports only 2026-07-28 and one that
+  supports only older versions,
+  [cannot all be fully served on one address](examples/agentgateway/README.md#which-clients-and-servers-work).
   Give one of them a path of its own.
 - A server that starts its answer to a tool list and then goes silent
   [makes that list fail for everyone](examples/agentgateway/README.md#a-server-that-goes-silent)

@@ -1,10 +1,12 @@
 name: CI
 
-# Every pull request runs the checks, and so does every merge to main.
+# Every commit of a pull request runs the checks, and so does every merge to main. For a branch
+# without a pull request, start them by hand from the Actions tab.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

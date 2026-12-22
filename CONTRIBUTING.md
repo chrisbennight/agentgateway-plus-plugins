@@ -21,7 +21,8 @@ You need:
 
 ## Run the checks
 
-These are the same checks CI runs on every pull request:
+These are the same checks CI runs on every pull request. For a branch without one, start the CI
+workflow by hand from the Actions tab:
 
 ```sh
 cargo fmt --all --check

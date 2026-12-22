@@ -66,7 +66,7 @@ def browser_sign_in(url, client_id):
             answer.update({name: values[0] for name, values in parse_qs(urlparse(self.path).query).items()})
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"You are signed in. You can close this page.")
+            self.wfile.write(b"You can close this page. The terminal shows whether you are signed in.")
 
         def log_message(self, *_):
             pass
