@@ -419,8 +419,10 @@ pub(super) fn with_routes_of_its_own(config: &str) -> String {
 }
 
 /// With routes of its own, a server that goes silent or lists a tool that breaks the protocol
-/// costs callers only its own tools. While it works, nothing differs for callers or the server:
-/// it gets the caller's exchanged token, also when it needs a session, and progress arrives.
+/// costs callers only its own tools, and administrators see which server it is. While it works,
+/// nothing differs for callers, the audit log or the server: tools keep their names, each request
+/// is checked and recorded once, the server gets the caller's exchanged token, also when it needs
+/// a session, and progress arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_troublesome_server_with_routes_of_its_own_costs_only_its_own_tools() {
     // Clients of 2026-07-28 do not see a server that knows only older versions, on any route.
@@ -430,12 +432,35 @@ async fn a_troublesome_server_with_routes_of_its_own_costs_only_its_own_tools() 
     ] {
         let slice = Slice::start_with(docs, Transport::Dual, with_routes_of_its_own).await;
         let token = slice.token("dave", "support");
+        // Callers reach the server only through the checks, never at the address of its own routes.
+        let direct = reqwest::Client::new()
+            .post(slice.gateway.url("/docs"))
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(direct.status(), StatusCode::NOT_FOUND);
+        assert!(slice.docs.requests().is_empty());
         for &version in versions {
             let mut dave = patient_client(&slice, &token, version);
             connect(&mut dave, version).await.result();
-            assert_eq!(dave.list_tools().await.tool_names(), ALL_TOOLS, "{version}");
-            let found = search(&mut dave).await;
-            assert_eq!(found.tool_text(), slice.docs.result_text("search"));
+            for events in [false, true] {
+                slice.docs.answer_in_events(events);
+                let recorded = slice.audit().await.len();
+                assert_eq!(dave.list_tools().await.tool_names(), ALL_TOOLS, "{version}");
+                let found = search(&mut dave).await;
+                assert_eq!(found.tool_text(), slice.docs.result_text("search"));
+                let records = slice.audit().await.split_off(recorded);
+                let lists: Vec<_> = records.iter().filter(|r| r.point == "mcp_list").collect();
+                assert_eq!(lists.len(), 1, "{version}: {records:?}");
+                let servers = lists[0].tool_counts.as_array().expect("counts");
+                assert!(servers.contains(&counts("docs", [1, 1, 0])), "{servers:?}");
+                let calls: Vec<_> = records.iter().filter(|r| r.tool.is_some()).collect();
+                assert_eq!(calls.len(), 1, "{version}: {records:?}");
+                assert_eq!(calls[0].server.as_deref(), Some("docs"));
+                assert_eq!(calls[0].tool.as_deref(), Some("search"));
+            }
             for request in slice.docs.requests() {
                 let received = request.header("authorization").expect("a token");
                 let received = received.trim_start_matches("Bearer ");
@@ -449,8 +474,17 @@ async fn a_troublesome_server_with_routes_of_its_own_costs_only_its_own_tools() 
             slice
                 .docs
                 .set_tools(vec![search_tool.clone(), json!({"name": "broken"})]);
-            let list = dave.list_tools().await;
-            assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version}");
+            for events in [true, false] {
+                slice.docs.answer_in_events(events);
+                let missing = async || {
+                    let labels = ["server=\"docs\"", "outcome=\"missing\""];
+                    metric(&slice, "companion_mcp_server_lists_total", &labels).await
+                };
+                let before = missing().await;
+                let list = dave.list_tools().await;
+                assert_eq!(list.tool_names(), TICKETS_TOOLS, "{version} {events}");
+                assert!(missing().await > before, "{version} {events}");
+            }
             let found = search(&mut dave).await;
             assert_eq!(found.tool_text(), slice.docs.result_text("search"));
             slice.docs.set_tools(vec![search_tool]);
