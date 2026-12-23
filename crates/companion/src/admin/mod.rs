@@ -1460,6 +1460,15 @@ fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Response> {
             "the request body is too large",
         ));
     }
+    // What a change names is kept for good, in its record and in the change history, so no field
+    // of any body may hold a key's secret. The refusal does not repeat it.
+    if std::str::from_utf8(bytes).is_ok_and(crate::keys::holds_secret) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "the request body must not hold an API key's secret",
+        ));
+    }
     serde_json::from_slice(bytes).map_err(|error| {
         // The parser's message can quote the body; only its category and place are shown.
         let category = match error.classify() {
