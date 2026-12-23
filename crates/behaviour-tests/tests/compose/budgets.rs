@@ -221,15 +221,19 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     let gateway_config = write_config(&stack.project, "gateway", &example);
     stack.gateway_config = Some(gateway_config);
 
-    // The example companion settings with this test's budgets in place of the example's.
+    // The example companion settings with this test's budgets in place of the example's, and the
+    // admin interface that follows them, through which the keys are created.
     let settings = crate::provider::companion_config();
-    let (before, _) = settings
+    let (before, rest) = settings
         .split_once("[budgets]")
         .expect("the example settings have a budget section");
+    let (_, admin) = rest
+        .split_once("\n[admin]")
+        .expect("the example settings have an admin section after the budgets");
     let settings_path = write_config(
         &stack.project,
         "companion",
-        &format!("{before}{}", budget_settings()),
+        &format!("{before}{}\n[admin]{admin}", budget_settings()),
     );
     let pinned = std::fs::read_to_string(repository().join("deploy/agentgateway.image"))
         .expect("deploy/agentgateway.image");
