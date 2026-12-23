@@ -184,9 +184,10 @@ its one address.
   server, and every call that a policy refuses, is recorded with the person or key that made it,
   without arguments or results.
 - **Learn why a call was refused.** The agent is told
-  [the reason and what to do next](crates/companion/README.md#why-an-mcp-request-was-refused). It
-  also gets a request ID, by which an administrator finds the refusal in the audit log, unless the
-  log could not be written.
+  [the reason and what to do next](crates/companion/README.md#why-an-mcp-request-was-refused), and
+  gets a request ID by which an administrator finds the refusal in the audit log. If the log cannot
+  be written, there is no ID. If the companion service does not answer, the agent gets only a
+  general error.
 - **Keep working when a server fails.** It is left out, the others stay, and it is back when it
   recovers. An error names the server.
 - **Add a server** with one gateway entry and one policy. When a server's release changes a tool,
