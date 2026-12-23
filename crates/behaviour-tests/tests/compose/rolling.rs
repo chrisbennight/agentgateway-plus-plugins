@@ -8,6 +8,9 @@
 //! answer a check twice), that every chat was charged once, and that the cost agentgateway
 //! counted at the same example prices equals the cost charged, so the relay's own requests
 //! reached neither side.
+//!
+//! With Keycloak it also lists and calls tools through the MCP demo's gateway, which has the same
+//! relay, and checks that those are answered and checked once too.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +19,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::json;
 
+use crate::mcp_client::McpClient;
 use crate::slow_writes::Watch;
 use crate::{
     API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
@@ -30,7 +34,13 @@ const CLIENTS: usize = 4;
 /// whose connection failed have passed (see "Restarting and upgrading").
 const BACK_IN_ROTATION: Duration = Duration::from_secs(10);
 
-/// Steady traffic through the gateway until stopped.
+/// The MCP demo's published API key (examples/mcp/README.md).
+const MCP_DEMO_KEY: &str = "agw-plus-demo-tools-key";
+
+/// A tool of the demo's memory server that only reads.
+const TOOL: &str = "demo-memory_read_graph";
+
+/// Steady traffic through the gateways until stopped.
 struct Traffic {
     running: Arc<AtomicBool>,
     clients: Vec<tokio::task::JoinHandle<Outcome>>,
@@ -41,13 +51,17 @@ struct Traffic {
 struct Outcome {
     chats: u64,
     lists: u64,
+    tool_lists: u64,
+    tool_calls: u64,
     refused: Vec<String>,
 }
 
 impl Traffic {
-    fn start(gateway: &str, key: &str) -> Self {
+    /// Model requests through `gateway`, and tool lists and calls through `tools`, the MCP
+    /// gateway, if there is one.
+    fn start(gateway: &str, key: &str, tools: Option<&str>) -> Self {
         let running = Arc::new(AtomicBool::new(true));
-        let clients = (0..CLIENTS)
+        let mut clients: Vec<_> = (0..CLIENTS)
             .map(|client_index| {
                 let running = running.clone();
                 let gateway = gateway.to_owned();
@@ -95,6 +109,9 @@ impl Traffic {
                 })
             })
             .collect();
+        if let Some(tools) = tools {
+            clients.push(tokio::spawn(use_tools(tools.to_owned(), running.clone())));
+        }
         Self { running, clients }
     }
 
@@ -105,10 +122,54 @@ impl Traffic {
             let outcome = client.await.expect("client");
             total.chats += outcome.chats;
             total.lists += outcome.lists;
+            total.tool_lists += outcome.tool_lists;
+            total.tool_calls += outcome.tool_calls;
             total.refused.extend(outcome.refused);
         }
         total
     }
+}
+
+/// Lists the tools of the MCP gateway at `gateway` and calls one, over and over, until `running`
+/// is false.
+async fn use_tools(gateway: String, running: Arc<AtomicBool>) -> Outcome {
+    let mut tools = McpClient::at(client(), format!("http://{gateway}/mcp"), None);
+    tools.api_key = Some(MCP_DEMO_KEY.to_owned());
+    let mut outcome = Outcome::default();
+    while running.load(Ordering::Relaxed) {
+        let list = tools.list_tools().await;
+        let listed = list.message.as_ref().is_some_and(|message| {
+            message["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == TOOL))
+        });
+        if list.status == StatusCode::OK && listed {
+            outcome.tool_lists += 1;
+        } else {
+            outcome.refused.push(format!(
+                "{} tool list {}: {}",
+                now(),
+                list.status,
+                list.body
+            ));
+        }
+        let call = tools.call_tool(TOOL, json!({})).await;
+        let answered = call.message.as_ref().is_some_and(|message| {
+            message["result"].is_object() && message["result"]["isError"] != true
+        });
+        if call.status == StatusCode::OK && answered {
+            outcome.tool_calls += 1;
+        } else {
+            outcome.refused.push(format!(
+                "{} tool call {}: {}",
+                now(),
+                call.status,
+                call.body
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    outcome
 }
 
 /// The time of day, in UTC, as the services' logs write it, to match a refusal with them.
@@ -129,6 +190,23 @@ pub fn now() -> String {
 /// Says what the test is doing, with the time, in its output.
 fn step(what: &str) {
     eprintln!("{} {what}", now());
+}
+
+/// Starts the MCP demo's gateway and its memory server beside the stack, and returns the
+/// gateway's address. None with the Navikt provider, whose stack has no MCP demo.
+fn start_tools(stack: &Stack) -> Option<String> {
+    if provider::use_navikt() {
+        return None;
+    }
+    stack.compose_ok(&[
+        "up",
+        "--wait",
+        "--wait-timeout",
+        "600",
+        "agentgateway-mcp",
+        "memory-mcp",
+    ]);
+    Some(stack.published("agentgateway-mcp", "3000"))
 }
 
 /// Starts the stack with a made-up API key in the team `support`, which has no budget, and
@@ -205,12 +283,18 @@ async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outco
         {
             eprintln!("{line}");
         }
+        if outcome.refused.iter().any(|line| line.contains("tool ")) {
+            eprintln!(
+                "{}",
+                stack.compose_ok(&["logs", "--no-color", "--tail", "200", "agentgateway-mcp"])
+            );
+        }
     }
     assert!(
         outcome.refused.is_empty(),
         "{} requests were refused, of {} answered: {:?}",
         outcome.refused.len(),
-        outcome.chats + outcome.lists,
+        outcome.chats + outcome.lists + outcome.tool_lists + outcome.tool_calls,
         &outcome.refused[..outcome.refused.len().min(10)]
     );
     assert!(
@@ -278,7 +362,8 @@ async fn a_rolling_restart_refuses_no_request() {
     let mut stack = Stack::new("restart");
     let (gateway, key) = start(&mut stack);
     let _watch = Watch::start(&stack);
-    let traffic = Traffic::start(&gateway, &key);
+    let tools = start_tools(&stack);
+    let traffic = Traffic::start(&gateway, &key, tools.as_deref());
     tokio::time::sleep(Duration::from_secs(5)).await;
     for instance in COMPANIONS {
         step(&format!("restarting {instance}"));
@@ -295,4 +380,25 @@ async fn a_rolling_restart_refuses_no_request() {
     }
     let outcome = traffic.stop().await;
     assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
+    if tools.is_some() {
+        assert_tools_were_used_and_checked_once(&stack, &outcome);
+    }
+}
+
+/// One audit record for each tool list and each tool call, as for the model requests.
+fn assert_tools_were_used_and_checked_once(stack: &Stack, outcome: &Outcome) {
+    assert!(
+        outcome.tool_lists > 20 && outcome.tool_calls > 20,
+        "too little traffic to show anything: {} tool lists, {} tool calls",
+        outcome.tool_lists,
+        outcome.tool_calls
+    );
+    // Records of the handshakes agentgateway makes name no tool.
+    for (of, answered) in [
+        ("point = 'mcp_list'", outcome.tool_lists),
+        ("point = 'mcp' AND tool IS NOT NULL", outcome.tool_calls),
+    ] {
+        let checked = stack.sql(&format!("SELECT count(*) FROM audit_log WHERE {of}"));
+        assert_eq!(checked.trim(), answered.to_string(), "audit records: {of}");
+    }
 }

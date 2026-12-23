@@ -418,7 +418,7 @@ Each test's name says what it checks, and the comment at the top of most files s
 | The stack from a clean start: chat, embeddings and KServe, a policy refusal, charges and a used-up budget, wrong and mixed credentials, token exchange, the model list, no credential in any log or table, and nothing left behind by `docker compose down -v`. | `the_stack_starts_healthy_serves_the_first_slice_and_is_removed` |
 | No [path around the checks](../../docs/design.md#paths-around-the-checks) reaches a model, a private service or an admin port. | `skip_paths`, called by the test above |
 | Who may use which model and server under the example policies, and a policy change by SIGHUP. | `cedar_policies_decide_who_uses_which_model_and_server` |
-| Restarting each companion instance and each copy of the policy service in turn refuses no request under steady traffic. | `rolling::` |
+| Restarting each companion instance and each copy of the policy service in turn refuses no request under steady traffic, and with Keycloak no MCP tool list or tool call either. | `rolling::` |
 | Budgets of users, teams and organizations, overlapping periods, time zones, two gateways, and the spending metrics. | `budgets::` |
 | The admin API and the dashboard in a real browser, signed in through Keycloak. | `admin::`, with `sign_in` and `operations_ui` |
 | An agent that administers the gateway with its own client credentials. | `agents::` |
@@ -426,7 +426,7 @@ Each test's name says what it checks, and the comment at the top of most files s
 | A price change while the stack runs, and usage reports delivered twice. | `prices::` |
 | KServe: checks, failover, token exchange and a charge per call. | `kserve::` |
 | MCP: people and programs sign in, thousands of tools arrive in one list, and tools keep working while a copy of the policy service is stopped. | `mcp::` |
-| The MCP demo's gateway file agrees with the example's. | `mcp_demo::` |
+| The MCP demo's gateway file agrees with the example's, and both have the model gateway's check relay. | `mcp_demo::` |
 | A signing key rotated at Keycloak is picked up without a restart. Takes up to half an hour. | `rotation::` |
 
 [CONTRIBUTING.md](../../CONTRIBUTING.md#end-to-end-tests) has the commands. The tests that start

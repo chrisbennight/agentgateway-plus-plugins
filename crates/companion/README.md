@@ -1156,8 +1156,10 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
    A rolling restart is meant to refuse no model request except an upload larger than the relay's
    retry buffer that lands on the instance being stopped
    (`compose::rolling::a_rolling_restart_refuses_no_request` tests this under steady traffic).
-   MCP requests can be refused for a moment: agentgateway sends those checks to one address
-   (`companion:9000`), not through the relay.
+   The MCP gateway sends its checks through the same relay, so a restart is meant to refuse no
+   tool call or tool list either. An instance that crashes while it holds a check may already have
+   recorded it; the check is then tried on the other instance, and the audit log can hold two
+   records for one request.
 2. **Migrations only add tables or columns.** An older instance still running keeps working, and
    a restarted older instance refuses to start against the newer schema, so finish the roll.
 3. **A release whose migration changes or removes something says "stop all instances" in its

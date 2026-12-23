@@ -1162,8 +1162,8 @@ async fn a_list_fails_when_every_server_is_down() {
     }
 }
 
-/// The example's four routes, and the four the README adds for a second path, each have the same
-/// rules, checks and limits as the others of their kind.
+/// The example's four MCP routes, and the four the README adds for a second path, each have the
+/// same rules, checks and limits as the others of their kind. The ninth route is the check relay.
 #[test]
 fn the_routes_stay_in_step() {
     let example = include_str!("../../../../../examples/agentgateway/mcp.yaml");
@@ -1176,7 +1176,7 @@ fn the_routes_stay_in_step() {
             .find(|route| route["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("no route {name}"))
     };
-    assert_eq!(routes.len(), 8);
+    assert_eq!(routes.len(), 9);
     let (first_list, first_call) = (named("tools"), named("tool-calls"));
     for (list, call, sign_in) in [
         ("tools", "tool-calls", "mcpAuthentication"),

@@ -15,6 +15,7 @@ use behaviour_tests::{
     gateway::Gateway,
     issuer::{ACCESS_TOKEN_TYPE, TokenIssuer},
     mcp_server::{McpServer, Transport},
+    with_check_instances_at,
 };
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
@@ -292,8 +293,8 @@ async fn checked_gateway(
             "file: /etc/agentgateway/jwks.json",
         )
         .replace("https://identity.example.test", issuer)
-        .replace("companion:9000", check)
         .replace("https://tickets.example.test/mcp", &server.url);
+    let config = with_check_instances_at(&config, check);
     let key = random();
     Gateway::start_with_text(
         &config,

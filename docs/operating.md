@@ -206,8 +206,9 @@ each check to one that answers. Restart or upgrade them one at a time, waiting u
 healthy and then about 10 seconds more before the next. This is meant to refuse no model request,
 except an upload larger than the check relay's retry buffer that lands on the instance being
 stopped. In one automated test run, 3 requests of about 9,800 were refused all the same, for a
-reason not found. MCP requests can be refused meanwhile, because an MCP gateway sends its checks to
-one address and not through the relay.
+reason not found. Restarting an instance is meant to refuse no MCP tool call or tool list either:
+an MCP gateway sends its checks through the same relay. A check that an instance holds when it
+crashes is tried again on the other, so the audit log can then hold two records for one request.
 
 The loop below keeps released images. Set `AGW_PLUS_COMPANION_IMAGE` and `AGW_PLUS_CEDAR_PDP_IMAGE`
 first, as when you started the stack, or to the new release's images for an upgrade. If you build

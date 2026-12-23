@@ -729,7 +729,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   server check goes through it, and no model route leads to it. Its own requests are left out of
   the access log export, so they never reach the companion service as cost reports
   (`compose::rolling`; behaviour test
-  `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`).
+  `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`). The MCP gateway
+  files have the same relay for their checks.
 - **Optional voice backend.** Only when live voice is enabled, bind a private gateway to the
   companion-only interface. Permit only the realtime route to one configured TLS backend.
   No public route may reach that gateway. See [live voice](../crates/companion/README.md#live-voice).

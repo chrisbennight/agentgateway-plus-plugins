@@ -7,7 +7,37 @@ frontendPolicies:
     # The largest request, tool result or tool list that the gateway holds in memory, in bytes.
     # `mcp.max_message_bytes` of the companion must be a little larger.
     maxBufferSize: 16777216
+# The companion instances, for the check relay below, by host name. List each instance a
+# deployment runs. If none of these names can be resolved, every request is refused.
+workloads:
+- uid: companion-1
+  name: companion-1
+  namespace: default
+  hostname: companion-1
+  workloadIps: []
+  services:
+    default/companion.local: {9000: 9000}
+- uid: companion-2
+  name: companion-2
+  namespace: default
+  hostname: companion-2
+  workloadIps: []
+  services:
+    default/companion.local: {9000: 9000}
+services:
+- name: companion
+  namespace: default
+  hostname: companion.local
+  vips: []
+  ports:
+    9000: 9000
 gateways:
+  # The check relay: reachable only from inside agentgateway's container, carrying only the route
+  # `check-relay` below, without sign-in or checks of its own, because every request on it is a
+  # check the gateway itself sends.
+  checks:
+    port: 9001
+    bindAddress: 127.0.0.1
   default:
     port: 3000
     # Names the method in the body, for the routes below to match. It replaces any value the
@@ -20,6 +50,27 @@ gateways:
 # with an API key, and for each of them a second route that takes only the tool calls. The second
 # takes its sign-in, checks and servers from the first by reference, so change them in the first.
 routes:
+# The check relay's only route: every check to a companion instance that answers. A check is tried
+# again on another instance, after 25 milliseconds, when the connection to one fails (refused, not
+# made within 50 milliseconds, or broken before an answer), never after an instance has answered.
+# An instance killed while it holds a check may have saved its audit record already, so one request
+# can then have two records. A connection that fails leaves its instance out for 2 seconds. Each
+# processor's `requestTimeout` still bounds all of it. See "The check relay" in README.md.
+- name: check-relay
+  gateways: checks
+  matches:
+  - path: {pathPrefix: /}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+  backends:
+  - service: {name: default/companion.local, port: 9000}
+    policies:
+      http: {version: HTTP/2.0}
+      tcp: {connectTimeout: 50ms}
+      health: {eviction: {duration: 2s}}
 # People and programs that sign in with the identity provider and send an access token.
 - name: tools
   matches:
@@ -162,7 +213,7 @@ routes:
       processors:
       # Every method that `directResponse` does not answer must be in one of these two entries.
       - kind: remote
-        host: companion:9000
+        host: 127.0.0.1:9001
         # When the companion cannot answer, refuse the request. This is not the backend's
         # `failureMode` below, which only decides what happens when an MCP server fails.
         failureMode: failClosed
@@ -181,7 +232,7 @@ routes:
           http: {requestTimeout: 2s}
       # Checking a list of thousands of tools takes longer than checking a call.
       - kind: remote
-        host: companion:9000
+        host: 127.0.0.1:9001
         failureMode: failClosed
         methods: {initialize: request, server/discover: request, tools/list: full}
         metadata: *metadata

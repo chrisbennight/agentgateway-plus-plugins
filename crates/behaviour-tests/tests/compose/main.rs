@@ -299,7 +299,8 @@ impl Stack {
             // Free ports on 127.0.0.1, so a stack a person is running is not in the way.
             .env("AGW_PLUS_GATEWAY_PORT", "0")
             .env("AGW_PLUS_KEYCLOAK_PORT", "0")
-            .env("AGW_PLUS_ADMIN_PORT", "0");
+            .env("AGW_PLUS_ADMIN_PORT", "0")
+            .env("AGW_PLUS_MCP_PORT", "0");
         for variable in CLEARED_VARIABLES {
             command.env_remove(variable);
         }

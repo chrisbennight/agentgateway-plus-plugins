@@ -11,11 +11,11 @@ mod refusals;
 mod tls;
 mod tool_names;
 
-use behaviour_tests::address_from_gateway;
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, REGISTERED_CLIENT_ID, TokenIssuer};
 use behaviour_tests::mcp_server::{McpServer, SESSION_HEADER, STATELESS_VERSION, Transport};
 use behaviour_tests::recording::RecordedRequest;
+use behaviour_tests::{address_from_gateway, with_check_instances_at};
 use companion::admin::store::{
     Actor, Records, ReviewFilter, decide_tool, set_blocked, tool_reviews,
 };
@@ -219,8 +219,8 @@ impl Slice {
             )
             .replace("https://identity.example.test", &issuer.issuer())
             .replace("identity.example.test:443", &issuer.address_from_gateway())
-            .replace("policies: {backendTLS: {}}", "")
-            .replace("companion:9000", &check)
+            .replace("policies: {backendTLS: {}}", "");
+        let config = with_check_instances_at(&config, &check)
             .replace("http://docs:8080/mcp", &docs.url_from_gateway())
             .replace("https://tickets.example.test/mcp", &tls.url);
         let config = edit(&config);
