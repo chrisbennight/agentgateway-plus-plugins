@@ -47,7 +47,8 @@ pub async fn explain(
     drop(client);
 
     let standing = crate::callers::standing(pool, &identity).await?;
-    let blocked = standing.refusal().map(|refusal| refusal.reason).or(refusal);
+    // The key itself is checked before blocks are, so its own refusal is the one the caller gets.
+    let blocked = refusal.or_else(|| standing.refusal().map(|refusal| refusal.reason));
     let listings = policy
         .list_tools(&identity, &[(server.to_owned(), tool.to_owned())])
         .await
@@ -69,8 +70,9 @@ pub async fn explain(
             "The policy allows it, but the tool waits for approval in review.".to_owned()
         }
         (None, true, None) => {
-            "Nothing hides the tool. The caller sees it if the server offers it on the address \
-             that the caller uses. The client may have to ask for the tool list again."
+            "Neither the policy nor review hides the tool. The caller sees it if the server offers \
+             it and the gateway's file offers the server to this caller: a server's `condition` \
+             can leave out callers with a key. The client may have to ask for the tool list again."
                 .to_owned()
         }
     };

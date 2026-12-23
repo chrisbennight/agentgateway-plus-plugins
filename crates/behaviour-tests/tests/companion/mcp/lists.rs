@@ -256,6 +256,12 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
         slice.database.execute(&change).await;
         explained(digest, "tickets", "read", record, why).await;
     }
+    // Unblocking the team would not help a revoked key, so the key's own refusal is named.
+    slice
+        .database
+        .execute("UPDATE teams SET blocked = true WHERE id = 'moved'")
+        .await;
+    explained(digest, "tickets", "read", record, "the API key is revoked").await;
     let waits = "waits for approval";
     explained(dave, "tickets", "read", ReviewMode::Require, waits).await;
     slice

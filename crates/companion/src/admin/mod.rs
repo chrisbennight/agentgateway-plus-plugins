@@ -2241,6 +2241,7 @@ async fn tool_access(State(state): State<AdminState>, RawQuery(raw): RawQuery) -
             "name the user, the server, and the tool without the server's name before it",
         );
     };
+    let user = answer!(store::checked_id(user).map_err(failed));
     let (pool, settings) = (&state.pool, &state.tool_reviews);
     match tool_access::explain(pool, &state.policy, settings, user, server, tool).await {
         Ok(answer) => ok(answer),
