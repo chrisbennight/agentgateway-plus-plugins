@@ -7372,7 +7372,7 @@
           },
           "caller": {
             "type": "object",
-            "description": "Who the answer is about: the team, organization and roles of the caller's latest recorded MCP request, made at seen_at.",
+            "description": "Who the answer is about. The team, organization and roles of a person are those of their latest recorded MCP request, made at seen_at. Those of an API key are what its record says now, and seen_at is null.",
             "properties": {
               "caller_kind": {
                 "enum": [
@@ -7405,7 +7405,10 @@
                 }
               },
               "seen_at": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           },

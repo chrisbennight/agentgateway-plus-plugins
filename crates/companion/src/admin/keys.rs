@@ -32,7 +32,7 @@ use super::{AdminState, Answer, Once, agents, body, change, failed, now, number,
 use crate::budgets::{ADD_BUDGET_UNLESS_SAME_PERIODS, budget_parameters};
 use crate::check::identity::{MAX_IDENTITY_BYTES, MAX_ROLES};
 use crate::config::{AdminRole, BudgetEntry};
-use crate::keys::{KEY_PREFIX, hash, hint, key_id, valid_name};
+use crate::keys::{KEY_PREFIX, hash, hint, holds_secret, key_id, valid_name};
 use crate::ledger::OwnerKind;
 use crate::period::Zone;
 use crate::revisions::{Area, bump};
@@ -150,8 +150,19 @@ fn invalid(message: impl Into<String>) -> StoreError {
 }
 
 fn owner_id(id: Option<String>) -> Result<Option<String>> {
-    id.map(|id| store::checked_id(&id).map(str::to_owned))
+    id.map(|id| checked_owner(&id).map(str::to_owned))
         .transpose()
+}
+
+/// A team or organization id that a request names. It is kept for good, so it must not be a
+/// key's secret; the refusal does not repeat it.
+fn checked_owner(id: &str) -> Result<&str> {
+    if holds_secret(id) {
+        return Err(invalid(
+            "a team or organization id must not hold a key's secret",
+        ));
+    }
+    store::checked_id(id)
 }
 
 fn checked_roles(roles: Vec<String>) -> Result<Vec<String>> {
@@ -164,6 +175,10 @@ fn checked_roles(roles: Vec<String>) -> Result<Vec<String>> {
             "roles must be at most {MAX_ROLES} names of 1 to {MAX_IDENTITY_BYTES} bytes without \
              NUL characters"
         )));
+    }
+    // A role is kept for good too.
+    if roles.iter().any(|role| holds_secret(role)) {
+        return Err(invalid("a role name must not hold a key's secret"));
     }
     Ok(roles)
 }
@@ -734,7 +749,7 @@ pub async fn create_team(
     actor: &Actor,
     id: &str,
 ) -> Result<Value> {
-    let id = store::checked_id(id)?;
+    let id = checked_owner(id)?;
     store::lock_budgets(transaction).await?;
     if store::create_owner_seen_first(transaction, actor, OwnerKind::Team, id, zone)
         .await?
