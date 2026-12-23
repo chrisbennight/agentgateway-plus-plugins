@@ -77,8 +77,8 @@ They use the stack's ports on 127.0.0.1: `AGW_PLUS_GATEWAY_PORT` (3000), `AGW_PL
 changed them in `.env`, run `set -a; . ./.env; set +a` first.
 
 Each step prints the HTTP status and the important part of the answer. A script stops with exit
-status 1 at the first answer that differs from the table below, and leaves the stack as it found
-it, so it can run again. Neither script prints an access token: the curl script hands the token
+status 1 at the first answer that differs from the table below. It removes the budget it adds and
+leaves the models approved, so it can run again. Neither script prints an access token: the curl script hands the token
 to curl through a file descriptor, so it does not appear in the process list either.
 
 ## What each step does and should answer
@@ -100,10 +100,9 @@ and an `error.budget` object with the owner, period, limit, and reset time.
 
 ## The over-budget request
 
-The example settings give alice's team, ml-platform, $1.00 a day, and one chat with the mock
-model costs well under a cent, so running out for real would take many thousands of requests.
-Step 6 shows the same refusal at once: an admin gives alice a budget of her own with nothing to
-spend. A budget refuses requests once its spending reaches its limit, so with a limit of $0 the
+The example settings give alice's team, ml-platform, $1.00 a day. The stack starts without prices,
+so nothing is charged and that budget never runs out. Step 6 shows the refusal at once: an admin
+gives alice a budget of her own with nothing to spend. A budget refuses requests once its spending reaches its limit, so with a limit of $0 the
 next request is refused, exactly as when a real budget runs out. Step 7 removes the budget again.
 
 The scripts find the budget to remove by listing alice's budgets (`GET /api/v1/budgets` with

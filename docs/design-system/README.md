@@ -7,7 +7,9 @@ banknotes) marking the page as official.
 
 This document is the specification. The clickable prototype in [`prototype/`](../../prototype/)
 shows every screen of the [product specification](../spec/product.md#4-the-dashboard) built from
-these rules, and [`review.md`](review.md) maps each user task to the screen that serves it.
+these rules, and [`review.md`](review.md) maps each user task to the screen that serves it. The
+prototype is not the shipped [dashboard](../../crates/companion/README.md#dashboard), which has
+since gained screens such as Tool access.
 
 Where this document differs from the brand directions document (section C, kept outside the
 repository), this document wins. The changes, and why, are listed under
@@ -204,8 +206,8 @@ strand as a sampled curve (sums of sine waves in polar or straight coordinates) 
 **Where it may never appear:** behind or beside text, figures, table cells, chart plots or
 inputs; on bars in charts (they are plain fills); on hover or focus states.
 
-**Plain fills.** Every person can switch meter fills from "Engraved" to "Plain" (in the
-prototype, the "Meter fills" control). Forced-colours mode and print use plain fills
+**Plain fills.** In the prototype, the "Meter fills" control switches meter fills from "Engraved"
+to "Plain"; the shipped dashboard has no such control. Forced-colours mode and print use plain fills
 automatically. The meter value is always also written as a percentage and dollars, so hatching
 never has to be read precisely.
 

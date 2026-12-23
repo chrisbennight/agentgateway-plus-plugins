@@ -8,31 +8,17 @@ You need Git, Docker with Docker Compose, and Python 3.10 or later for the first
 
 ## 1. Start it
 
-Get v1.2.0, the first release that contains this demo:
-
-```sh
-git clone --branch v1.2.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
-cd agentgateway-plus-plugins
-```
+Get the release as in the [README quick start](../../README.md#quick-start): clone it, copy `.env.example` to `.env`, and set the names of the two published images. v1.2.0 is the first release that contains this demo.
 
 The demo and the model gateway are one stack. If the model gateway already runs on this computer, also from another copy of this repository, starting the demo replaces its Keycloak container, and changes that you made in Keycloak's console are lost. The demo users get new IDs, so budgets and blocks that you set for one of them no longer apply. Starting the demo also upgrades the stack's database, with your budgets and audit log, and an older release, such as v1.1.0, does not start with the upgraded database.
 
 Then start it:
 
 ```sh
-test -e .env || cp .env.example .env
-docker compose --profile mcp up --wait
-```
-
-The command returns when everything is ready. **The first start is slow:** it took six and a half minutes on a GitHub test machine with four processor cores. Five of those minutes went into compiling this project's own services. Later starts reuse what was built.
-
-The release's published images save the compiling. Copy the two image names with their digests from the [v1.2.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.2.0):
-
-```sh
-export AGW_PLUS_COMPANION_IMAGE=<companion image>@<digest>
-export AGW_PLUS_CEDAR_PDP_IMAGE=<Cedar policy service image>@<digest>
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml --profile mcp up --wait
 ```
+
+The command returns when everything is ready. To build the project's services from source instead, leave out the image names and run `docker compose --profile mcp up --wait`. The first start then took six and a half minutes on a GitHub test machine with four processor cores, five of them for compiling.
 
 | Server | What it does | Contacts the internet |
 |---|---|---|

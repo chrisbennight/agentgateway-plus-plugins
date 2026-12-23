@@ -1,8 +1,9 @@
 # Ledger prototype
 
-**This is a prototype for measurement, not the companion service.** It exists to check, before the
-companion service is built, that the budget design in [the design](../../docs/design.md#budgets)
-works in Postgres, and how fast. The setup, how to rerun it, the results, and the verdict
+**This is the prototype of an early experiment, not the service that ships**, which is
+[`crates/companion`](../companion/README.md). It checked, before the
+companion service was built, that the budget design in [the design](../../docs/design.md#budgets)
+works in Postgres, and how fast. The companion's benchmark still uses its load generator. The setup, how to rerun it, the results, and the verdict
 are in [docs/ledger-prototype.md](../../docs/ledger-prototype.md).
 
 ## What it does

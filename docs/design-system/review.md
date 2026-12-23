@@ -1,5 +1,7 @@
 # Design review: user tasks to screens
 
+This reviews the design prototype, not the shipped dashboard.
+
 Each user task in the [product specification](../spec/product.md#2-user-tasks) and the screen and
 element in the [prototype](../../prototype/index.html) that serves it. Screenshot names refer to
 [`prototype/screenshots/`](../../prototype/screenshots/) (each exists as `-light.png` and

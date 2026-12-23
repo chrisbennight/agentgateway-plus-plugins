@@ -3,8 +3,8 @@
 **Not for production.** It answers every request with a fixed reply and has no authentication.
 
 It stands in for chat and embedding model servers, so the examples need no model provider account
-and no GPU. Every reply reports the same token usage, 11 input tokens and 7 output tokens
-(embeddings: 11 input tokens), so cost reports and budget tests give the same numbers on every run.
+and no GPU. Every chat, Responses and Anthropic messages reply reports the same token usage, 11 input
+tokens and 7 output tokens (embeddings: 11 input tokens), so charges are the same on every run.
 
 The server is the workspace crate [`crates/mock-model-server`](../../crates/mock-model-server); the
 behaviour tests use the same replies.

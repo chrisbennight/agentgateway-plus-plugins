@@ -58,7 +58,8 @@ server group"), and every setting the project relies on is explained by a commen
   `config.standardAttributes.user`; `config.modelCatalog`, agentgateway's own prices for its
   cost metric, which the companion service does not read;
   the admin port bound to the container's loopback address; `config.session.key:
-  disabled`. MCP and A2A are not configured. [Paths around the checks](../../docs/design.md#paths-around-the-checks)
+  disabled`. This file configures no MCP or A2A (agent-to-agent) route; tools have [a file of their
+  own](#mcp-listener). [Paths around the checks](../../docs/design.md#paths-around-the-checks)
   lists every way into the deployment and what stops it.
 
 The model groups match the example Cedar policies in [`examples/cedar`](../cedar/README.md).
@@ -517,10 +518,6 @@ companion instances, and checks that stopping and restarting each instance in tu
 traffic refuses no request and checks each request once. The Compose stack test
 `rolling::a_rolling_restart_refuses_no_request` does the same with the whole stack.
 
-It was also run by hand on 2026-12-09 next to the example Keycloak image on one Docker network:
-the gateway became ready with no warnings; a real token for alice passed sign-in and was refused
-with 403 on the chat and KServe paths because the companion service was not running; an unknown
-key got 401.
 
 ## Token exchange destinations
 

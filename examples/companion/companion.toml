@@ -1,6 +1,6 @@
-# Companion service settings for the first working slice. NOT FOR PRODUCTION as it stands: host
+# Companion service settings for the example stack. NOT FOR PRODUCTION as it stands: host
 # names are the placeholders of the other examples, and every connection is plain HTTP on the
-# examples' private network. See crates/companion/README.md ("The first slice").
+# examples' private network. See crates/companion/README.md ("The example settings").
 #
 # It matches examples/agentgateway/config.yaml (the "general" chat and embedding group, the
 # "premium" chat group, and the "kserve-fraud" KServe group), the example Cedar rules in
@@ -20,8 +20,8 @@ http = "0.0.0.0:9100"
 url = "postgres://companion@postgres:5432/companion"
 # The stack runs two instances against one Postgres, whose default limit is 100 connections.
 # Each instance opens up to pool_size + 2 x audit_writers + charge_pool_size + 4 for the admin
-# interface + 6 for realtime sessions: 16 + 8 + 4 + 4 + 6 = 38 here, so two instances need 76 and
-# leave room for administration (see "Connections" in crates/companion/README.md).
+# interface + 2 for spending jobs: 16 + 8 + 4 + 4 + 2 = 34 here, so two instances need 68 (80 with
+# live voice) and leave room for administration (see "Connections" in crates/companion/README.md).
 pool_size = 16
 audit_writers = 4
 charge_pool_size = 4
@@ -37,7 +37,8 @@ premium = ["frontier-large"]
 kserve-fraud = ["fraud-detector"]
 
 # Every check asks the Cedar policy service (crates/cedar-pdp, loaded with examples/cedar), and
-# refuses the request if it does not answer clearly within 150 ms.
+# refuses the request if it does not answer clearly in time: within 150 ms for a model, and within
+# tool_call_timeout_ms (1500) and tool_list_timeout_ms (5000) for MCP.
 [policy]
 kind = "cedar"
 url = "http://cedar-pdp:8180"
@@ -125,8 +126,8 @@ id = "ml-platform"
 period = "day"
 limit = "1.00"
 
-# The admin interface: a JSON API and a web page for budgets, users, teams, and organizations
-# (and an API for refused models), on a port of its own. Admins sign in with separate Keycloak admin tokens, which the
+# The admin interface: a dashboard, a JSON API and an MCP interface, on a port of its own. Programs
+# sign in with separate Keycloak admin tokens, which the
 # service verifies against Keycloak's published signing keys. On all interfaces of the container;
 # the example publishes only the shared listener on 127.0.0.1 of the host.
 [admin]
@@ -158,7 +159,8 @@ max_hours = 12
 
 # The claim values that grant a role, written once at the first start; after that the database
 # holds them, and the admin API changes them (/api/v1/role-mappings). erin (gateway-admin) may
-# make changes, and frank (gateway-viewer) may only read. Every other token is refused with 403.
+# make changes, frank (gateway-viewer) may only read, and gateway-agent marks a program's token as
+# an agent's. A token with none of these values is refused with 403.
 [[sign_in.admin_claims]]
 issuer = "http://keycloak:8080/realms/agw-plus"
 claim = "roles"

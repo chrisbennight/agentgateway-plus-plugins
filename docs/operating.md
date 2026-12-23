@@ -10,7 +10,7 @@ Keycloak and [9200 for administration](http://127.0.0.1:9200/dashboard). The adm
 forwards requests to both companion instances. If one stops, sign-in and existing sessions
 continue at the same address. To use other ports, set `AGW_PLUS_GATEWAY_PORT`,
 `AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export them before
-running the client examples.
+running the client examples. Signing in to the admin page works only while Keycloak's port is 8080.
 
 With `--profile mcp`, the stack also runs [three MCP servers for agents](../examples/mcp/README.md)
 at `http://127.0.0.1:3100/mcp`. Set `AGW_PLUS_MCP_PORT` for another port. Its guide names the
@@ -36,7 +36,8 @@ grant it permissions, see
 ## Data and secrets
 
 PostgreSQL keeps budgets, audit records and charges in the `postgres-data` volume. The collector
-uses `collector-queue` for pending reports. `docker compose down -v` deletes both. Keycloak keeps
+uses `collector-queue` for pending reports. `docker compose down -v` deletes both; add
+`--profile mcp` before `down` if the MCP servers run too. Keycloak keeps
 no volume: recreating its container, for example after changing its port, resets the demo realm
 and loses any edits made in its console.
 
@@ -46,11 +47,8 @@ companion instance; `docker compose down -v` ends them.
 Keep real credentials out of the checkout. Replace demo credentials and configure encrypted
 connections before using real accounts.
 
-If you have a Compose `.env` file from an earlier checkout, rename
-`KEYCLOAK_GATEWAY_CLIENT_SECRET` to `TOKEN_EXCHANGE_CLIENT_SECRET` and keep its existing value,
-and copy the `DASHBOARD_CLIENT_SECRET` line from `.env.example`.
-Before restarting the stack, update any custom mounts and gateway file references from
-`keycloak-client-secret` to `token-exchange-client-secret`.
+If your `.env` file is from v0.2.1 or earlier, copy the `DASHBOARD_CLIENT_SECRET` line from
+`.env.example`.
 
 ## Monitoring spending
 
@@ -58,7 +56,7 @@ Use the companion's internal [`/metrics` endpoint](../crates/companion/README.md
 monitor spending. The companion charges every request from its usage counts at the prices in its
 own [price catalog](../crates/companion/README.md#the-price-catalog), KServe inference calls
 included, at their price per call. Watch `companion_unpriced_usage_total`: it counts usage that
-had no route, price or rate, which is served but not charged (see
+had no route, price or rate, or whose counts contradict each other, which is served but not charged (see
 [Usage without a price](../crates/companion/README.md#usage-without-a-price)); give the route a
 price to charge its later requests. To find usage reports that were lost or recorded twice, set
 the companion's `[reconciliation]`, listing every agentgateway instance's metrics address: it
@@ -70,7 +68,7 @@ every companion instance, how late usage reports arrive, and each instance's rec
 
 ## MCP servers that fail
 
-This applies if you serve tools with the [MCP example](../examples/agentgateway/README.md#when-a-server-fails), which describes what callers see.
+This applies if you serve tools with the [MCP example](../examples/agentgateway/README.md#when-a-server-fails), which describes what callers see, or with the [MCP demo](../examples/mcp/README.md).
 
 A failed server is left out of tool lists, and people see only that its tools are gone. These show you which server it is and since when:
 
@@ -205,10 +203,11 @@ agentgateway's file. Prices are saved through the same
 
 The stack runs two companion instances, `companion-1` and `companion-2`, and agentgateway sends
 each check to one that answers. Restart or upgrade them one at a time, waiting until each is
-healthy and then about 10 seconds more before the next. No model request is refused, except an
-upload larger than the check relay's retry buffer that lands on the instance being stopped (an
-MCP gateway set up from `examples/agentgateway/mcp.yaml`, which this stack does not run, sends
-its tool checks to one address and can refuse requests meanwhile):
+healthy and then about 10 seconds more before the next. This is meant to refuse no model request,
+except an upload larger than the check relay's retry buffer that lands on the instance being
+stopped. In one automated test run, 3 requests of about 9,800 were refused all the same, for a
+reason not found. MCP requests can be refused meanwhile, because an MCP gateway sends its checks to
+one address and not through the relay:
 
 ```sh
 for instance in companion-1 companion-2; do
