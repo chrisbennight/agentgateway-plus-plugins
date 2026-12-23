@@ -589,6 +589,7 @@ A program can rely on the codes. These are all of them, with their texts:
 | `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
 | `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
 | `credential_not_valid` | Says what is wrong with the credential, for example: This API key has expired. Ask an administrator for a new one. | The request has no credential or two, the API key is unknown, revoked or expired, or the gateway accepted the token and the companion does not, for example because of its type. |
+| `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway did not say who is calling, because its configuration lacks the check that finds out. |
 | `no_tool_access` | This API key may not use tools. Ask an administrator to allow it. | The key has no `tool_access`. |
 | `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer. |
 | `list_too_large` | The tool list is over a limit of the gateway. Do not retry; ask an administrator. | The list has more tools than [`mcp.max_tools_per_list`](#limits-for-mcp). |
