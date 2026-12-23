@@ -129,17 +129,18 @@ async fn key(client: &Client, id: &str) -> Result<Option<(Caller, Option<String>
     .transpose()
 }
 
-/// The caller `user` as in their latest recorded MCP request, and the time of that request. What
-/// a token says of a caller is known only from their requests.
+/// The person `user` as in their latest recorded MCP request, and the time of that request. What
+/// a token says of a caller is known only from their requests. A recorded key without a record of
+/// its own is one that an earlier release read from the gateway's file. It no longer works.
 async fn last_request(client: &Client, user: &str) -> Result<(Caller, String), StoreError> {
     // Only records of requests count: that of an answer to a slow list can come after a newer
     // request, and every list has a request.
     let last = client
         .query_opt(
-            "SELECT caller_kind, user_id, team_id, org_id, roles::text,
+            "SELECT user_id, team_id, org_id, roles::text,
                     to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
              FROM audit_log
-             WHERE user_id = $1 AND point = 'mcp' AND caller_kind IS NOT NULL
+             WHERE user_id = $1 AND point = 'mcp' AND caller_kind = 'token'
              ORDER BY id DESC LIMIT 1",
             &[&user],
         )
@@ -147,19 +148,16 @@ async fn last_request(client: &Client, user: &str) -> Result<(Caller, String), S
         .ok_or(StoreError::NotFound(
             "No MCP request of this caller is recorded, so its team and roles are not known.",
         ))?;
-    let roles: Option<String> = last.try_get(4)?;
+    let roles: Option<String> = last.try_get(3)?;
     let caller = Caller {
-        kind: match last.try_get(0)? {
-            "api_key" => CallerKind::ApiKey,
-            _ => CallerKind::Token,
-        },
-        user: last.try_get(1)?,
-        team: last.try_get(2)?,
-        org: last.try_get(3)?,
+        kind: CallerKind::Token,
+        user: last.try_get(0)?,
+        team: last.try_get(1)?,
+        org: last.try_get(2)?,
         roles: roles
             .map(|roles| serde_json::from_str(&roles))
             .transpose()?
             .unwrap_or_default(),
     };
-    Ok((caller, last.try_get(5)?))
+    Ok((caller, last.try_get(4)?))
 }
