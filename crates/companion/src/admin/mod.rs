@@ -1221,7 +1221,6 @@ fn failed(failure: StoreError) -> Response {
             json_answer(StatusCode::CONFLICT, &body)
         }
         StoreError::Invalid(message) => error(StatusCode::BAD_REQUEST, "invalid", &message),
-        StoreError::Refused(kind, message) => error(StatusCode::FORBIDDEN, kind, message),
         StoreError::TooLarge(message) => {
             error(StatusCode::UNPROCESSABLE_ENTITY, "too_large", &message)
         }

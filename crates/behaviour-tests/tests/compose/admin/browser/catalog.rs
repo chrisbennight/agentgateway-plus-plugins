@@ -69,10 +69,14 @@ async fn add_rate(page: &Browser, stack: &Stack, provider: &IdentityProvider) {
     save(page).await;
     page.screen("admin-manual-proposal", "proposals", "Price proposals")
         .await;
+    // The signed-in admin made this proposal and may decide it, also in a bulk approval.
+    page.find("//input[@type='checkbox'][contains(@aria-label,'general-chat · general-primary')]")
+        .await;
     page.click("//a[text()='general-chat · general-primary']")
         .await;
     page.contains("Revised supplier quote").await;
-    page.contains("Another administrator").await;
+    page.find("//button[text()='Approve']").await;
+    page.find("//button[text()='Reject']").await;
     page.contains("2026-01-01 12:00:00 UTC").await;
     page.find("//tr[td[text()='changed'] and td[text()='$2.50']]")
         .await;

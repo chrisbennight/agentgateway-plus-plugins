@@ -1,12 +1,12 @@
 //! Price proposals with two companion instances sharing one Postgres, behind the pinned
 //! agentgateway (the deployment of [`crate::registry`]):
 //!
-//! - a proposal is not in effect until someone other than its proposer approves it, and then
-//!   applies at both instances, recording who approved it and the proposal;
-//! - nobody approves or rejects their own proposal, neither a person nor an agent, also in a bulk
-//!   approval, which then approves none;
+//! - a proposal is not in effect until it is approved, and then applies at both instances,
+//!   recording who proposed it, who approved it and the proposal;
+//! - whoever proposed a price may approve or reject it, a person or an agent with
+//!   `approve_prices`, also in a bulk approval; an agent without that permission may not;
 //! - a proposal approved for a future time lists as scheduled at both instances until then;
-//! - an agent proposes through the MCP interface and a person approves;
+//! - an agent proposes through the MCP interface, and a person or the agent approves;
 //! - agentgateway's built-in price list and the deployment's own entries are imported as
 //!   proposals for the routes without a price.
 
@@ -99,15 +99,13 @@ async fn second_route(deployment: &Deployment) -> i64 {
 }
 
 /// A proposal stays out of effect, at both instances and in the model list callers get through
-/// the gateway, until another admin approves it. Its proposer cannot approve or reject it, even
-/// with SQL. Approved, it applies at both instances two seconds later, recording the proposer,
-/// the approver and the proposal.
+/// the gateway, until it is approved. Its proposer may reject or approve it. Approved, it applies
+/// at both instances two seconds later, recording the proposer, the approver and the proposal.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
+async fn a_proposal_is_not_in_effect_until_it_is_approved() {
     let (deployment, route) = priced_deployment().await;
     let ada = deployment.token("ada", &["gateway-admin"], None);
-    let bob = deployment.token(BOB, &["gateway-admin"], None);
-    let issuer = deployment.issuer();
+    let ada_id = format!("{}#ada", deployment.issuer());
 
     let proposal = propose(
         &deployment,
@@ -117,7 +115,7 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
                "evidence": "Input $1.00 / 1M tokens, output $4.00 / 1M tokens"}),
     )
     .await;
-    assert_eq!(proposal["proposed_by"], format!("{issuer}#ada"));
+    assert_eq!(proposal["proposed_by"], ada_id);
     assert_eq!(proposal["proposed_by_kind"], "person");
     assert_eq!(proposal["effective_at"], Value::Null);
 
@@ -176,36 +174,34 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Its proposer can neither approve nor reject it.
-    for decision in ["approve", "reject"] {
-        let (status, refused) = decide(
-            &deployment,
-            1,
-            &ada,
-            &proposal,
-            decision,
-            json!({"version": proposal["version"]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{decision}: {refused}");
-        assert_eq!(refused["error"]["type"], "own_proposal", "{refused}");
-    }
-    // Nor can the service's own code, or anyone with SQL, record it as decided by its proposer.
-    let client = deployment.database.pool.get().await.expect("connection");
-    let refused = client
-        .batch_execute(
-            "UPDATE price_proposals SET status = 'rejected', decided_by = proposed_by,
-                                        decided_by_kind = 'person', decided_at = now()",
-        )
-        .await;
-    assert!(refused.is_err(), "the database refuses self-decision");
-    assert_eq!(shown(&deployment, &proposal).await["status"], "pending");
+    // Its proposer turns another of their proposals down.
+    let turned_down = propose(
+        &deployment,
+        0,
+        &ada,
+        json!({"route_id": route, "rates": rates("2.00", "8.00")}),
+    )
+    .await;
+    let (status, rejected) = decide(
+        &deployment,
+        1,
+        &ada,
+        &turned_down,
+        "reject",
+        json!({"version": turned_down["version"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["proposal"]["status"], "rejected");
+    assert_eq!(rejected["proposal"]["proposed_by"], ada_id);
+    assert_eq!(rejected["proposal"]["decided_by"], ada_id);
+    assert_eq!(rejected["price_version"], Value::Null);
 
-    // Another admin approves it at the other instance; it applies at both.
+    // And approves this one at the other instance; it applies at both.
     let (status, approved) = decide(
         &deployment,
         1,
-        &bob,
+        &ada,
         &proposal,
         "approve",
         json!({"version": proposal["version"]}),
@@ -213,14 +209,12 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
     .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(approved["proposal"]["status"], "approved");
-    assert_eq!(
-        approved["proposal"]["decided_by"],
-        format!("{issuer}#{BOB}")
-    );
+    assert_eq!(approved["proposal"]["proposed_by"], ada_id);
+    assert_eq!(approved["proposal"]["decided_by"], ada_id);
     let version = &approved["price_version"];
     assert_eq!(version["standing"], "scheduled");
-    assert_eq!(version["set_by"], format!("{issuer}#ada"));
-    assert_eq!(version["approved_by"], format!("{issuer}#{BOB}"));
+    assert_eq!(version["set_by"], ada_id);
+    assert_eq!(version["approved_by"], ada_id);
     assert_eq!(version["proposal_id"], proposal["id"]);
     assert_eq!(version["source"]["kind"], "pricing_page");
     assert_eq!(approved["proposal"]["price_version_id"], version["id"]);
@@ -255,7 +249,7 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
     let (status, _) = decide(
         &deployment,
         0,
-        &bob,
+        &ada,
         &proposal,
         "reject",
         json!({"version": proposal["version"]}),
@@ -275,15 +269,17 @@ async fn a_proposal_is_not_in_effect_until_another_admin_approves_it() {
         actions,
         [
             "price_proposal.approve",
+            "price_proposal.reject",
+            "price_proposal.create",
             "price_proposal.create",
             "price_proposal.create"
         ]
     );
 }
 
-/// A bulk approval for a future time: both proposals list as scheduled at both instances until
-/// then, and then apply. A bulk approval holding the approver's own proposal approves none. A
-/// rejected proposal changes nothing, and approving one proposal supersedes the route's others.
+/// A bulk approval for a future time, holding one of the approver's own proposals: both list as
+/// scheduled at both instances until then, and then apply. One stale version approves none, and
+/// approving one proposal supersedes the route's others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
     let (deployment, first) = priced_deployment().await;
@@ -313,7 +309,7 @@ async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
     )
     .await;
 
-    // Bob's own proposal in the batch: refused, and nothing in it is approved.
+    // One proposal read at another version: nothing in the batch is approved.
     let read = |proposal: &Value| json!({"id": proposal["id"], "version": proposal["version"]});
     let (status, refused) = deployment
         .api_as(
@@ -321,28 +317,14 @@ async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
             &bob,
             "POST",
             "/price-proposal-approvals",
-            Some(json!({"proposals": [read(&one), read(&own)]})),
+            Some(json!({"proposals": [read(&one), {"id": own["id"], "version": 2}]})),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    assert_eq!(refused["error"]["type"], "own_proposal");
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(shown(&deployment, &one).await["status"], "pending");
 
-    // Ada rejects Bob's proposal: nothing changes.
-    let (status, rejected) = decide(
-        &deployment,
-        0,
-        &ada,
-        &own,
-        "reject",
-        json!({"version": own["version"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{rejected}");
-    assert_eq!(rejected["proposal"]["status"], "rejected");
-    assert_eq!(rejected["price_version"], Value::Null);
-
-    // Both of ada's, approved together for six seconds from now: scheduled at both instances.
+    // Ada's and Bob's own, approved by Bob together for six seconds from now: scheduled at both
+    // instances.
     let effective_at = database_time_in(&deployment, 6.0).await;
     let (status, approved) = deployment
         .api_as(
@@ -350,10 +332,33 @@ async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
             &bob,
             "POST",
             "/price-proposal-approvals",
-            Some(json!({"proposals": [read(&two), read(&one)], "effective_at": effective_at})),
+            Some(json!({"proposals": [read(&own), read(&one)], "effective_at": effective_at})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
+    let bob_id = format!("{}#{BOB}", deployment.issuer());
+    let by_himself = &approved["items"][1];
+    assert_eq!(by_himself["proposal"]["id"], own["id"], "{approved}");
+    assert_eq!(by_himself["price_version"]["set_by"], bob_id);
+    assert_eq!(by_himself["price_version"]["approved_by"], bob_id);
+    let (_, history) = deployment
+        .api(
+            0,
+            "GET",
+            &format!(
+                "/changes?target_kind=price_proposal&target_id={}",
+                own["id"]
+            ),
+            None,
+        )
+        .await;
+    let decided = &history["items"][0];
+    assert_eq!(decided["action"], "price_proposal.approve", "{history}");
+    assert_eq!(decided["admin"], bob_id);
+    assert_eq!(decided["after"]["proposed_by"], bob_id);
+    assert_eq!(decided["after"]["decided_by"], bob_id);
+    // The other proposal for the same route was compared with an older price.
+    assert_eq!(shown(&deployment, &two).await["status"], "superseded");
     let saved: Vec<i64> = approved["items"]
         .as_array()
         .expect("items")
@@ -387,7 +392,7 @@ async fn a_proposal_approved_for_a_future_time_lists_as_scheduled() {
         }
         assert_eq!(
             listed,
-            [(saved[0], one["id"].clone()), (saved[1], two["id"].clone())],
+            [(saved[0], one["id"].clone()), (saved[1], own["id"].clone())],
             "instance {at} lists both as scheduled"
         );
         assert_eq!(price_in_effect(&deployment, at, first, None).await, None);
@@ -486,10 +491,11 @@ fn outcome(answer: &Answer) -> (bool, Value) {
 }
 
 /// An agent with the default permission sets proposes a price through the MCP interface, for a
-/// model whose name holds `/`; the proposal is not in effect, and a person approves it. Granted
-/// approving prices, the agent is refused its own proposal and approves a person's.
+/// model whose name holds `/`; the proposal is not in effect, the agent may not decide it, and a
+/// person approves it. Granted approving prices, the agent approves its own proposal and a
+/// person's.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_proposes_through_mcp_and_a_person_approves() {
+async fn an_agent_proposes_through_mcp_and_approves_once_permitted() {
     let (deployment, _) = priced_deployment().await;
     let ada = deployment.token("ada", &["gateway-admin"], None);
     let agent = deployment.token("agent-7", &[AGENT_ROLE], Some("price-bot"));
@@ -571,7 +577,45 @@ async fn an_agent_proposes_through_mcp_and_a_person_approves() {
         .await;
     assert_eq!(prices["items"][0]["price"], Value::Null, "{prices}");
 
-    // Granted approving prices, the agent is refused its own proposal.
+    // Without approving prices, the agent can neither approve nor reject, its own included.
+    let decision =
+        |proposal: &Value| json!({"id": proposal["id"], "body": {"version": proposal["version"]}});
+    let (is_error, refused) = outcome(
+        &client
+            .call_tool("approve_price_proposal", decision(&proposal))
+            .await,
+    );
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["type"], "forbidden", "{refused}");
+    let version = json!({"version": proposal["version"]});
+    for decision in ["approve", "reject"] {
+        let (status, refused) =
+            decide(&deployment, 1, &agent, &proposal, decision, version.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{decision}: {refused}");
+    }
+    let (status, refused) = deployment
+        .api_as(
+            1,
+            &agent,
+            "POST",
+            "/price-proposal-approvals",
+            Some(json!({"proposals": [{"id": proposal["id"], "version": proposal["version"]}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(shown(&deployment, &proposal).await["status"], "pending");
+
+    // A person approves the agent's proposal.
+    let (status, approved) = decide(&deployment, 0, &ada, &proposal, "approve", version).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["price_version"]["set_by"], agent_id);
+    assert_eq!(approved["price_version"]["set_by_kind"], "agent");
+    assert_eq!(
+        approved["price_version"]["approved_by"],
+        format!("{}#ada", deployment.issuer())
+    );
+
+    // Granted approving prices, the agent approves its own proposal.
     let (_, agents) = deployment.api(0, "GET", "/agents", None).await;
     let record = agents["items"][0].clone();
     let (status, changed) = deployment
@@ -584,36 +628,26 @@ async fn an_agent_proposes_through_mcp_and_a_person_approves() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
-    let decision =
-        |proposal: &Value| json!({"id": proposal["id"], "body": {"version": proposal["version"]}});
-    let (is_error, refused) = outcome(
+    let arguments = json!({
+        "body": {"route_id": route, "based_on": approved["price_version"]["id"],
+                 "rates": rates("0.45", "1.50")},
+        "idempotency_key": "agent-proposal-2",
+    });
+    let (is_error, own) = outcome(&client.call_tool("propose_price", arguments).await);
+    assert!(!is_error, "{own}");
+    let (is_error, by_itself) = outcome(
         &client
-            .call_tool("approve_price_proposal", decision(&proposal))
+            .call_tool("approve_price_proposal", decision(&own))
             .await,
     );
-    assert!(is_error, "{refused}");
-    assert_eq!(refused["error"]["type"], "own_proposal", "{refused}");
-
-    // A person approves the agent's proposal.
-    let (status, approved) = decide(
-        &deployment,
-        0,
-        &ada,
-        &proposal,
-        "approve",
-        json!({"version": proposal["version"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    assert_eq!(approved["price_version"]["set_by"], agent_id);
-    assert_eq!(approved["price_version"]["set_by_kind"], "agent");
-    assert_eq!(
-        approved["price_version"]["approved_by"],
-        format!("{}#ada", deployment.issuer())
-    );
+    assert!(!is_error, "{by_itself}");
+    assert_eq!(by_itself["proposal"]["proposed_by"], agent_id);
+    assert_eq!(by_itself["proposal"]["decided_by"], agent_id);
+    assert_eq!(by_itself["price_version"]["set_by"], agent_id);
+    assert_eq!(by_itself["price_version"]["approved_by"], agent_id);
 
     // The agent approves a person's proposal, under its own identity.
-    let current = approved["price_version"]["id"].clone();
+    let current = by_itself["price_version"]["id"].clone();
     let person = propose(
         &deployment,
         0,
@@ -654,6 +688,8 @@ async fn an_agent_proposes_through_mcp_and_a_person_approves() {
         [
             ("propose_price".to_owned(), 201),
             ("approve_price_proposal".to_owned(), 403),
+            ("propose_price".to_owned(), 201),
+            ("approve_price_proposal".to_owned(), 200),
             ("approve_price_proposal".to_owned(), 200),
         ]
     );
@@ -661,8 +697,8 @@ async fn an_agent_proposes_through_mcp_and_a_person_approves() {
 
 /// agentgateway's built-in price list and the deployment's own entries become proposals for the
 /// routes with no price, matched by upstream provider and model, the deployment's entries laid over the built-in ones.
-/// A second import adds nothing. The built-in list's proposals may be approved by whoever
-/// imported them; the deployment's entries are the importer's own.
+/// A second import adds nothing. The importer may approve the built-in list's proposals and those
+/// of the deployment's entries, which are their own.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateway_price_lists_are_imported_as_proposals() {
     let (deployment, unmatched) = priced_deployment().await;
@@ -765,7 +801,7 @@ async fn the_gateway_price_lists_are_imported_as_proposals() {
     assert_eq!(again["created"], json!([]));
     assert_eq!(again["skipped"].as_array().map(Vec::len), Some(4));
 
-    // Ada may approve the built-in list's proposal, not her own entries'.
+    // Ada approves the built-in list's proposal, and her own entry's.
     let (status, approved) = decide(
         &deployment,
         0,
@@ -781,26 +817,20 @@ async fn the_gateway_price_lists_are_imported_as_proposals() {
         approved["price_version"]["source"]["kind"],
         "gateway_catalog"
     );
-    let (status, refused) = decide(
+    let (status, approved) = decide(
         &deployment,
-        0,
+        1,
         &ada,
         &house,
         "approve",
         json!({"version": house["version"]}),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    let (status, approved) = decide(
-        &deployment,
-        1,
-        &bob,
-        &house,
-        "approve",
-        json!({"version": house["version"]}),
-    )
-    .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(
+        approved["price_version"]["approved_by"],
+        approved["price_version"]["set_by"]
+    );
     applied_at(
         &deployment,
         1,

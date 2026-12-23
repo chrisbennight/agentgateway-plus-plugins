@@ -890,9 +890,9 @@ proposal is never in effect; only its approval saves it as a price version.
   with `{"proposals": [{"id": 1, "version": 1}, ...], "effective_at": "..."}` approves up to 100
   at once, all or none; a batch that takes so long that its first prices would apply before it
   commits is refused, so approve fewer or give a later `effective_at`.
-- **Nobody decides their own proposal,** neither a person nor an agent: the service refuses it
-  with 403 and the type `own_proposal` (a bulk approval holding one approves none), and a check in
-  the database refuses it too.
+- **Your own proposals:** a person or an agent with `approve_prices` may approve or reject a
+  proposal they made, alone or in a bulk approval. The version and the change history then name
+  them as both proposer and approver.
 - **Superseded:** any new version of a route, approved or saved directly, marks the route's other
   pending proposals `superseded`, since they were compared with an older price; propose again
   against the new one.
@@ -911,12 +911,12 @@ rates). A tier whose condition cannot be read skips the route as `unreadable_rat
 - the deployment's own entries, if given as `{"deployment_catalog": {"providers": ...}}`: the
   `inline` part of a `modelCatalog` in agentgateway's configuration, as JSON (for example
   `yq -o json '.config.modelCatalog[0].inline' config.yaml`); a proposal with any rate from these
-  is proposed by the caller, so someone else approves it;
+  is proposed by the caller;
 - the built-in price list of the pinned agentgateway release, kept compressed in
   [`catalog/agentgateway-model-catalog.json.gz`](catalog/agentgateway-model-catalog.json.gz), the
   checksum of the published file pinned in [`deploy/agentgateway-model-catalog.sha256`](../../deploy/agentgateway-model-catalog.sha256).
   Proposals from this list alone are proposed by the list itself (`agentgateway v1.8.1 built-in price list`, actor kind
-  `source`), so whoever imported them may approve them.
+  `source`).
 
 agentgateway's rates per million tokens become the rate kinds of the same meaning (`input` →
 `input_text`, `cacheRead` → `cache_read`, `cacheWrite` → `cache_write`, `inputAudio`,
@@ -1554,7 +1554,7 @@ and HTTP API access. The setting grants no permissions.
 | `propose_prices` | Submit price proposals, and import agentgateway's price lists as proposals | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
-| `approve_prices` | Approve or reject others' price proposals, never its own | No |
+| `approve_prices` | Approve or reject price proposals, its own included | No |
 | `block_callers` | Block and unblock users and teams | No |
 | `read_health` | Inspect system health, including host names and job results | No |
 | `read_access` | Read the role mappings and the agents with their permission sets | No |
@@ -1570,9 +1570,8 @@ grants nothing. Only two permissions are never available to agents: changing rol
 (`manage_role_mappings`) and changing agents' permission sets (`manage_agents`). The service
 refuses them to every agent in code, even if the `agents` table is edited to grant them, and the
 API refuses to grant them, so an agent can never widen its own access or another agent's. An
-agent with `set_prices` edits prices directly; one without it proposes them, and nobody, person
-or agent, approves their own proposal. An agent may also call the admin API directly with the
-same token and the same permissions.
+agent with `set_prices` edits prices directly; one without it proposes them. An agent may also
+call the admin API directly with the same token and the same permissions.
 
 **The MCP interface.**
 

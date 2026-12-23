@@ -529,16 +529,14 @@
       <div class="field section-gap"><label for="pp-url">Source address</label><input id="pp-url" class="input" type="url" placeholder="https://"></div>
       <div class="field section-gap"><label for="pp-ev">Evidence</label><textarea id="pp-ev" class="input" placeholder="Quote the line from the price list, or explain the estimate"></textarea><span class="hint">Stored as text with a fingerprint. Never run or rendered.</span></div>
       <fieldset class="field fieldset section-gap"><legend class="label"><strong>Start</strong></legend><label class="checkbox"><input type="radio" name="pp-when" checked> When approved</label><label class="checkbox"><input type="radio" name="pp-when"> At a date and time (UTC)</label></fieldset>
-      <p class="muted section-gap">Proposals wait for a platform admin or an agent with Approve prices. Nobody approves their own proposal.</p>`;
-    openDrawer('Propose a price', 'The new rate is not in effect until someone else approves it.', body, '<button class="btn" type="button" data-action="close-overlay">Cancel</button><button class="btn primary" type="button" data-action="submit-proposal">Submit proposal</button>');
+      <p class="muted section-gap">Proposals wait for a platform admin or an agent with Approve prices.</p>`;
+    openDrawer('Propose a price', 'The new rate is not in effect until it is approved.', body, '<button class="btn" type="button" data-action="close-overlay">Cancel</button><button class="btn primary" type="button" data-action="submit-proposal">Submit proposal</button>');
   }
 
   // Price proposals --------------------------------------------------------
   function proposals() {
-    const me = role().user;
     const cards = D.proposals.map((p) => {
       const r = routeById(p.route);
-      const own = p.by === me;
       const rows = p.changes.map((c) => {
         const delta = c.from === null ? 'New rate' : `${c.to < c.from ? 'Down' : 'Up'} ${Math.abs(((c.to - c.from) / c.from) * 100).toFixed(0)}%`;
         return `<tr><th scope="row"><span class="cell-stack"><span>${esc(kindLabel(c.kind))}</span><span class="muted">${esc(kindUnit(c.kind))}${c.note ? `. ${esc(c.note)}` : ''}</span></span></th><td class="n">${c.from === null ? status('warning', 'No rate') : rate(c.from)}</td><td class="n"><strong>${rate(c.to)}</strong></td><td class="n">${esc(delta)}</td></tr>`;
@@ -546,7 +544,7 @@
       const scheduled = p.effective !== 'When approved';
       return `<article class="proposal" aria-labelledby="${p.id}-h">
         <header class="proposal-head">
-          <label class="checkbox"><input type="checkbox" data-action="select-proposal" data-id="${p.id}" ${ui.selected.has(p.id) ? 'checked' : ''} ${own ? 'disabled' : ''} aria-label="Select ${p.id} for bulk approval"></label>
+          <label class="checkbox"><input type="checkbox" data-action="select-proposal" data-id="${p.id}" ${ui.selected.has(p.id) ? 'checked' : ''} aria-label="Select ${p.id} for bulk approval"></label>
           <div><h2 id="${p.id}-h">${esc(p.id)}: ${esc(r.model)}, ${esc(r.provider)}</h2><p class="meta">${actorIcon(p.byKind).replace('class="icon"', 'class="icon sm"')} Proposed by ${esc(p.by)}${p.byKind === 'agent' ? ' (agent)' : ''} through ${esc(p.via)}, ${esc(p.submitted)}</p></div>
           <span class="push">${status('pending', 'Pending approval')}</span>
         </header>
@@ -557,8 +555,8 @@
             <p class="untrusted section-gap">${icon('info', 'icon sm')} Evidence as submitted, shown as plain text</p><pre class="def">${esc(p.evidence)}</pre></div>
         </div>
         <footer class="proposal-foot">
-          <span class="why">${own ? `${glyph('neutral').replace('<svg', '<svg width="16" height="16"')} You proposed this, so someone else must approve it.` : 'Approving applies the new rates on every instance within about a second.'}</span>
-          ${canChange() ? `<button class="btn danger" type="button" data-action="reject" data-id="${p.id}" ${own ? 'disabled' : ''}>Reject</button><button class="btn" type="button" data-action="schedule" data-id="${p.id}" ${own ? 'disabled' : ''}>${icon('calendar-clock')}Approve for a later time</button><button class="btn primary" type="button" data-action="approve" data-id="${p.id}" ${own ? 'disabled' : ''}>${icon('check')}${scheduled ? 'Approve as scheduled' : 'Approve now'}</button>` : ''}
+          <span class="why">Approving applies the new rates on every instance within about a second.</span>
+          ${canChange() ? `<button class="btn danger" type="button" data-action="reject" data-id="${p.id}">Reject</button><button class="btn" type="button" data-action="schedule" data-id="${p.id}">${icon('calendar-clock')}Approve for a later time</button><button class="btn primary" type="button" data-action="approve" data-id="${p.id}">${icon('check')}${scheduled ? 'Approve as scheduled' : 'Approve now'}</button>` : ''}
         </footer></article>`;
     }).join('');
     const n = ui.selected.size;
@@ -932,11 +930,11 @@
       }
       case 'approve-model': openDialog(`Approve ${el.dataset.name}?`, 'Requests for this model are served from now on. Approving does not set a price; usage without a rate is recorded as unpriced.', 'Approve model', { onConfirm: () => toast(`${el.dataset.name} approved`) }); break;
       case 'propose': proposeDrawer(el.dataset.route, el.dataset.kind); break;
-      case 'submit-proposal': closeOverlay(); toast('Proposal submitted. It is not in effect until someone else approves it.'); break;
+      case 'submit-proposal': closeOverlay(); toast('Proposal submitted. It is not in effect until it is approved.'); break;
       case 'approve': openDialog(`Approve ${id}?`, 'The new rates apply on every instance within about a second. Requests already allowed keep the price they were allowed at.', 'Approve', { onConfirm: () => toast(`${id} approved`) }); break;
       case 'schedule': openDialog(`Approve ${id} for a later time`, 'The new rates start at this time on every instance. Until then they are listed as scheduled.', 'Approve and schedule', { field: '<div class="field section-gap"><label for="sch-at">Start (UTC)</label><input id="sch-at" class="input" type="datetime-local" value="2027-01-01T00:00"></div>', onConfirm: () => toast(`${id} approved and scheduled for 1 Jan 2027, 00:00 UTC`) }); break;
       case 'reject': openDialog(`Reject ${id}?`, 'The proposer sees your reason. Nothing changes in the prices.', 'Reject proposal', { danger: true, field: '<div class="field section-gap"><label for="rej-why">Reason</label><textarea id="rej-why" class="input"></textarea></div>', onConfirm: () => toast(`${id} rejected`) }); break;
-      case 'bulk-approve': openDialog(`Approve ${ui.selected.size} proposals?`, 'Each applies at its own start time. Your own proposals cannot be selected.', 'Approve selected', { onConfirm: () => toast(`${ui.selected.size} proposals approved`) }); break;
+      case 'bulk-approve': openDialog(`Approve ${ui.selected.size} proposals?`, 'Each applies at its own start time.', 'Approve selected', { onConfirm: () => toast(`${ui.selected.size} proposals approved`) }); break;
       case 'tool-decide': openDialog(el.dataset.decision === 'approve' ? 'Approve this exact definition?' : 'Reject this definition?', el.dataset.decision === 'approve' ? 'Callers can see and call the tool as defined here. Any later change needs a new review.' : 'The tool stays hidden from callers. The server owner sees the rejection in the change history.', el.dataset.decision === 'approve' ? 'Approve definition' : 'Reject definition', { danger: el.dataset.decision !== 'approve', onConfirm: () => toast(el.dataset.decision === 'approve' ? 'Definition approved' : 'Definition rejected') }); break;
       case 'price-now': ui.priceDate = ''; render({ focus: false }); break;
       default: break;

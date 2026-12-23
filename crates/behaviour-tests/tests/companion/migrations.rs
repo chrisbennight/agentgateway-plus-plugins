@@ -1,6 +1,7 @@
 //! Migrations run at startup, are safe to run more than once, and refuse a database they do not
 //! match.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use behaviour_tests::gateway::http_client;
@@ -287,6 +288,50 @@ async fn adding_tool_counts_waits_for_a_report_without_holding_up_requests() {
     assert!(!upgrade.is_finished());
     report.commit().await.unwrap();
     assert!(upgrade.await.unwrap().applied.contains(&36));
+}
+
+/// The upgrade that lets a proposer decide their own proposal drops the two checks that required
+/// someone else, and leaves every other check of the two tables as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn letting_a_proposer_decide_drops_only_the_checks_against_it() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 37);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    let mut expected = price_checks(&database).await;
+    for (check, column) in [
+        ("price_proposals_check", "proposed_by"),
+        ("price_versions_approved_by_another", "set_by"),
+    ] {
+        let dropped = expected
+            .remove(check)
+            .expect("the check before the upgrade");
+        assert!(dropped.contains(column), "{check}: {dropped}");
+    }
+    let applied = migrations::apply(&mut client, &MIGRATIONS[..=before])
+        .await
+        .unwrap();
+    assert_eq!(applied.applied, [37]);
+    assert_eq!(price_checks(&database).await, expected);
+}
+
+/// The check constraints of the proposal and price version tables, by name.
+async fn price_checks(database: &Database) -> BTreeMap<String, String> {
+    let client = database.pool.get().await.expect("connection");
+    client
+        .query(
+            "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE contype = 'c'
+               AND conrelid IN ('price_proposals'::regclass, 'price_versions'::regclass)",
+            &[],
+        )
+        .await
+        .expect("checks")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
 }
 
 async fn table_count(database: &Database) -> i64 {

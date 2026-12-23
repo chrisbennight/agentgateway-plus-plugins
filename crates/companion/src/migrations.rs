@@ -201,6 +201,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "mcp_tool_list_counts",
         sql: include_str!("migrations/0036_mcp_tool_list_counts.sql"),
     },
+    Migration {
+        version: 37,
+        name: "own_price_decisions",
+        sql: include_str!("migrations/0037_own_price_decisions.sql"),
+    },
 ];
 
 /// An index built after startup without blocking writes (see the module documentation).

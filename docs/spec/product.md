@@ -226,7 +226,7 @@ second" means every companion instance applies the change within two seconds, wi
   by a person or an agent), prices for self-hosted models, and manual corrections to a trusted
   route are submitted as proposals. A proposal shows the change rate by rate against the current
   price and waits for approval by a platform admin or an agent with the "approve prices"
-  permission. Nobody approves their own proposal. Approval applies now or at a scheduled time;
+  permission, who may be the one who proposed it. Approval applies now or at a scheduled time;
   bulk approval is supported.
 - **PRC-9** **A missing price never refuses a request.** When a request's usage includes a route
   with no price, or a usage kind with no rate, the companion charges what it can price, records
@@ -405,15 +405,14 @@ do, with the same permissions, refusals and history.
   | Propose prices | Submit price proposals with evidence | Yes |
   | Manage budgets | Create and change budgets and defaults | No |
   | Manage models | Propose models, change groups | No |
-  | Approve prices | Approve or reject others' price proposals | No |
+  | Approve prices | Approve or reject price proposals, its own included | No |
   | Block callers | Block and unblock users and teams | No |
   | Any other permission (approve models, set prices directly, approve MCP tool definitions, change review modes, ...) | As for people | No |
   | Never available to agents | Change role mappings or agent permissions | — |
 
   A platform admin may grant an agent any permission but those two, so work an agent is trusted
   with needs no human approval; changing access stays with people, so an agent can never widen
-  its own access. An agent with "set prices" edits prices directly; one without it proposes them,
-  and nobody approves their own proposal.
+  its own access. An agent with "set prices" edits prices directly; one without it proposes them.
 - **AGT-5** Changes are safe to repeat and state the version they read, as in API-2.
 
 ## 4. The dashboard
@@ -429,7 +428,7 @@ Screens and the tasks each serves.
 | **People and teams** | Users, teams and organizations; each with budgets, spending, recent requests and block control. | PA-12, TL-2, TL-3 |
 | **Models** | Registry, routes and groups, approval status, completeness warnings, models requested but not registered. | PA-4, PA-13 |
 | **Prices** | Prices per route in effect now, scheduled changes, and per route its rates, tiers, history and source; a date picker shows prices on a past date. | PA-4, PA-7, FV-2, FV-3, DV-1 |
-| **Price proposals** | Pending proposals with rate-by-rate differences, source and evidence; approve, schedule or reject; bulk approval. | PA-6, AG-2 |
+| **Price proposals** | Pending proposals with rate-by-rate differences, source and evidence; approve, schedule or reject, also one's own proposals; bulk approval. | PA-6, AG-2 |
 | **Price sources** | Each trusted list, the routes it covers, when it last ran, what it changed, and failures. | PA-8 |
 | **Unpriced usage** | Unpriced-usage events by route and usage kind, with a link to add the price. | PA-5 |
 | **Audit log** | Search decisions with filters; one request's full trail; refusals grouped by reason. | PA-10, TL-3, DV-3 |
@@ -555,8 +554,11 @@ The owner's answers to the review questions, 2026-12-20.
    handle some traffic (such as live voice) and a cross-check would only produce exceptions
    explaining why the two differ. Verifying which usage kinds the gateway exports is a build task
    (CHG-2), not an open question.
-2. **Who approves prices.** Platform admins and agents with the "approve prices" permission;
-   nobody approves their own proposal.
+2. **Who approves prices.** Platform admins and agents with the "approve prices" permission,
+   including on proposals they made. Changed on 2026-12-23
+   ([#248](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/248)): the answer
+   of 2026-12-20 also said that nobody approves their own proposal. The owner has since decided
+   that no rule needs a second person.
 3. **Trusted sources.** A price list tied to an upstream is trusted for that upstream's routes only
    and applies automatically. OpenRouter's listing is trusted for OpenRouter routes only; the same
    model from other vendors has its own price.
