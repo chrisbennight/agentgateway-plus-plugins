@@ -1,14 +1,16 @@
 #!/bin/sh
-# Verifies one published image of a release. It passes only when all of these hold:
+# Verifies one image published from main. It passes only when all of these hold:
 #
-#   1. The image has a signed SLSA build provenance attestation from this repository's release
-#      workflow, run for the given tag. The commit the image was built from is read from it.
-#   2. That commit is on main. A tag can point to any commit, and the release workflow runs as it
-#      is written in the tagged commit, so this check does not trust the workflow's own check.
-#   3. The image carries a keyless cosign signature from the same workflow, tag, and commit.
-#   4. The image has a signed SBOM attestation from the same workflow, tag, and commit.
+#   1. The image has a signed SLSA build provenance attestation from this repository's publish
+#      workflow, run on main. The commit the image was built from is read from it.
+#   2. That commit is on main, and is the one the given release tag or commit ID names.
+#   3. The image carries a keyless cosign signature from the same workflow and commit.
+#   4. The image has a signed SBOM attestation from the same workflow and commit.
 #
-# Usage: deploy/verify-release-image.sh IMAGE@sha256:DIGEST TAG
+# Releases up to v1.2.0 were signed by the release workflow: verify them with this script as it is
+# in their own tag.
+#
+# Usage: deploy/verify-release-image.sh IMAGE@sha256:DIGEST TAG_OR_COMMIT
 #   for example ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:... v0.2.0
 #
 # Needs cosign 3 or later, the GitHub CLI (signed in, or GH_TOKEN set), git, Docker Buildx, and jq. Exits 0 only
@@ -16,22 +18,27 @@
 set -eu
 
 if [ "$#" -ne 2 ]; then
-  echo "usage: $0 IMAGE@sha256:DIGEST TAG" >&2
+  echo "usage: $0 IMAGE@sha256:DIGEST TAG_OR_COMMIT" >&2
   exit 2
 fi
 image="$1"
-tag="$2"
+revision="$2"
 case "$image" in
   *@sha256:*) ;;
   *) echo "give the image by digest, such as ...companion@sha256:..." >&2; exit 2 ;;
 esac
-case "$tag" in
-  v[0-9]*) ;;
-  *) echo "give the release tag, such as v0.2.0" >&2; exit 2 ;;
+case "$revision" in
+  v[0-9]*) revision="refs/tags/$revision" ;;
+  *)
+    if ! "$(dirname "$0")/is-commit-id.sh" "$revision"; then
+      echo "give the release tag, such as v0.2.0, or a full commit ID" >&2
+      exit 2
+    fi
+    ;;
 esac
 
 repository="${RELEASE_REPOSITORY:-chrisbennight/agentgateway-plus-plugins}"
-workflow="${repository}/.github/workflows/release.yml"
+workflow="${repository}/.github/workflows/publish.yml"
 issuer=https://token.actions.githubusercontent.com
 
 # 1. Provenance, and the commit the image was built from. Every attestation found must name the
@@ -39,7 +46,7 @@ issuer=https://token.actions.githubusercontent.com
 commit="$(gh attestation verify "oci://${image}" \
   --repo "$repository" \
   --signer-workflow "$workflow" \
-  --source-ref "refs/tags/${tag}" \
+  --source-ref refs/heads/main \
   --predicate-type https://slsa.dev/provenance/v1 \
   --format json \
   | jq --raw-output '
@@ -51,7 +58,7 @@ if ! "$(dirname "$0")/is-commit-id.sh" "$commit"; then
   exit 1
 fi
 
-# 2. The commit is on main, checked in a throwaway copy of the repository's history.
+# 2. The commit is on main and is the named one, checked in a throwaway copy of the history.
 history="$(mktemp -d)"
 trap 'rm -rf "$history"' EXIT
 git clone --quiet --bare --filter=blob:none "https://github.com/${repository}.git" "$history"
@@ -59,10 +66,14 @@ if ! git -C "$history" merge-base --is-ancestor "$commit" refs/heads/main; then
   echo "${image} was built from ${commit}, which is not on main" >&2
   exit 1
 fi
+if [ "$(git -C "$history" rev-parse --verify "${revision}^{commit}")" != "$commit" ]; then
+  echo "${image} was built from ${commit}, not from $2" >&2
+  exit 1
+fi
 
-# 3. The signature, from the same workflow, tag, and commit.
+# 3. The signature, from the same workflow and commit.
 cosign verify "$image" \
-  --certificate-identity "https://github.com/${workflow}@refs/tags/${tag}" \
+  --certificate-identity "https://github.com/${workflow}@refs/heads/main" \
   --certificate-oidc-issuer "$issuer" \
   --certificate-github-workflow-sha "$commit" > /dev/null
 
@@ -73,7 +84,7 @@ while read -r arch digest; do
   gh attestation verify "oci://${image%@*}@$digest" \
     --repo "$repository" \
     --signer-workflow "$workflow" \
-    --source-ref "refs/tags/${tag}" \
+    --source-ref refs/heads/main \
     --source-digest "$commit" \
     --predicate-type https://cyclonedx.org/bom </dev/null > /dev/null
 done < "$history/platforms"
