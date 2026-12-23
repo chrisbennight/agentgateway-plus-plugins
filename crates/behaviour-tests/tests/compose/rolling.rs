@@ -342,12 +342,14 @@ async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outco
         (charged - counted).abs() < 1e-9,
         "charged {charged} dollars, agentgateway counted {counted}"
     );
-    // Both instances answered checks after the roll.
+    // Both instances answered the model gateway's checks after the roll. MCP checks are left out,
+    // so that they cannot hide a model relay that stopped using an instance.
     for instance in COMPANIONS {
         let metrics = stack.companion_metrics_of(instance);
         let answered: f64 = metrics
             .lines()
             .filter(|line| line.starts_with("companion_checks_total{"))
+            .filter(|line| !line.contains("point=\"mcp\""))
             .filter_map(|line| line.rsplit_once(' '))
             .map(|(_, value)| value.parse::<f64>().expect("a number"))
             .sum();
@@ -385,7 +387,8 @@ async fn a_rolling_restart_refuses_no_request() {
     }
 }
 
-/// One audit record for each tool list and each tool call, as for the model requests.
+/// Each tool list was checked once as a request and once as an answer, and each tool call once,
+/// so the check relay never had an instance answer a check twice.
 fn assert_tools_were_used_and_checked_once(stack: &Stack, outcome: &Outcome) {
     assert!(
         outcome.tool_lists > 20 && outcome.tool_calls > 20,
@@ -395,6 +398,10 @@ fn assert_tools_were_used_and_checked_once(stack: &Stack, outcome: &Outcome) {
     );
     // Records of the handshakes agentgateway makes name no tool.
     for (of, answered) in [
+        (
+            "point = 'mcp' AND action = 'tools/list'",
+            outcome.tool_lists,
+        ),
         ("point = 'mcp_list'", outcome.tool_lists),
         ("point = 'mcp' AND tool IS NOT NULL", outcome.tool_calls),
     ] {
