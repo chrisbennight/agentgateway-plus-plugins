@@ -196,7 +196,7 @@ Point clients at the one address, `/mcp`. A client chooses the protocol version 
 **Check your servers before you upgrade an existing deployment to this file.** With the file of v1.2.0, one server that supported only older versions made clients of 2026-07-28 fall back for every server, or fail to connect if they could not. Now these clients stay on 2026-07-28 and lose that server's tools. Ask each server which versions it supports, at its own address and with its credential if it needs one:
 
 ```sh
-curl -s https://tickets.example.test/mcp \
+curl -si https://tickets.example.test/mcp \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: server/discover' \
   -d '{"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {
@@ -205,7 +205,7 @@ curl -s https://tickets.example.test/mcp \
         "io.modelcontextprotocol/clientCapabilities": {}}}}'
 ```
 
-A server that supports 2026-07-28 names it under `supportedVersions`. Upgrade a server that answers with an error other than 401 or 403, which mean that it refused the credential. If you added the path `/mcp/current` that v1.2.0 described, move its servers to `targets` of `/mcp`, remove its routes and point its clients at `/mcp`.
+A server that supports 2026-07-28 names it under `supportedVersions`. For any other answer, first make sure that the server is running and accepts the credential: 401 and 403 mean that it refused it, and a proxy may answer 404 for a stopped app. If it runs and accepts the credential, upgrade it. If you added the path `/mcp/current` that v1.2.0 described, move its servers to `targets` of `/mcp`, remove its routes and point its clients at `/mcp`.
 
 Older clients use the oldest version that any of the servers answers with. A server that knows only 2025-06-18, for example, sets that version for all of them. A server that refuses requests of that version, because it knows only a newer one, is then left out for older clients until you upgrade the other server.
 
@@ -246,7 +246,7 @@ The other servers keep working, and the failed one is back on the first request 
 | Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)), unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Works |
 | Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds, unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Waits until the client gives up |
 
-- **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
+- **An old server can need a new connection to come back.** If it knows only an older version than a client from 2025 agreed on while the server was down, that client sees its tools again after it reconnects.
 - **To find a server with a tool that breaks the protocol,** ask each server for its tool list directly, or take servers out of `targets` one at a time. agentgateway 1.8.1 does not name the server: its log says only that an upstream returned a result incompatible with `tools/list`. Everyone else's lists work again as soon as that server is out, or has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble). Unusual definitions that keep to the protocol cost nobody the other tools.
 - **Only the answer in progress is lost.** When a server fails partway through one call, or goes silent in it, tool lists and all other calls go on.
 - **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
