@@ -197,8 +197,6 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
         users.push(user.expect("a user"));
     }
     let [dave, alice] = [&users[0], &users[1]];
-    let mut client = slice.with_key(&named, None);
-    client.list_tools().await.result();
     let digest = "key:ticket-digest";
     let ask = async |caller: &str, server: &str, tool: &str, mode: ReviewMode| {
         let settings = ToolReviewSettings {
@@ -232,10 +230,24 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
     explained(alice, "tickets", "read", record, policy_says).await;
     explained(dave, "tickets", "delete", record, policy_says).await;
     explained(dave, "nowhere", "read", record, policy_says).await;
-    // A key is a caller of its own.
+    // A key is a caller of its own. What its record says counts, before it is ever used and after
+    // it moves.
     let seen = ask(digest, "tickets", "read", record).await;
     assert_eq!(seen["visible"], true, "{seen}");
+    assert_eq!(seen["caller"]["seen_at"], Value::Null);
     explained(digest, "tickets", "close", record, policy_says).await;
+    let mut client = slice.with_key(&named, None);
+    client.list_tools().await.result();
+    slice
+        .database
+        .execute("INSERT INTO teams (id) VALUES ('moved')")
+        .await;
+    slice
+        .database
+        .execute("UPDATE users SET team_id = 'moved' WHERE id = 'key:ticket-digest'")
+        .await;
+    let seen = ask(digest, "tickets", "read", record).await;
+    assert_eq!(seen["caller"]["team"], "moved", "{seen}");
     for (change, why) in [
         ("tool_access = false", "the API key may not use tools"),
         ("revoked_at = now()", "the API key is revoked"),

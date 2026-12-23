@@ -109,7 +109,7 @@
         const c = r.caller;
         answer = `<section class="panel"><p>${r.visible ? status('good','Not hidden') : status('critical','Hidden')} ${text(r.explanation)}</p></section>` +
           table('What each check says',['Check','Answer'],[
-            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, as in the latest MCP request at ${time(c.seen_at)}`],
+            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, ${c.seen_at ? 'as in the latest MCP request at '+time(c.seen_at) : 'as the key\'s record says now'}`],
             ['Blocked',text(r.blocked||'No')],
             ['Policy',(r.policy.allowed?'Allows it':'Does not allow it')+' · '+text(r.policy.reason)+' · Version '+text(r.policy.version)],
             ['Tool review',text(r.review||'Does not hide it')]

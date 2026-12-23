@@ -717,6 +717,12 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
     let key = new_key();
     let setup = generations::with_support_key(&key);
     let slice = Slice::configured(Transport::Dual, setup).await;
+    // A refused message would arrive as a POST. The gateway's DELETE, which ends the session of an
+    // answered call, can come at any time after that answer.
+    let messages = || {
+        let requests = slice.tickets.requests();
+        requests.iter().filter(|r| r.method == "POST").count()
+    };
     let set = |change: &str| {
         let change = format!("UPDATE users SET {change} WHERE id = 'key:ticket-bot'");
         async { slice.database.execute(&{ change }).await }
@@ -749,7 +755,7 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
             bot.api_key = Some(key.clone());
             let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
             assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-            let reached = slice.tickets.requests().len();
+            let reached = messages();
             set(change).await;
             for answer in [
                 bot.list_tools().await,
@@ -778,7 +784,7 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
                 assert!(!record.allowed);
                 assert_eq!(record.reason, reason);
             }
-            assert_eq!(slice.tickets.requests().len(), reached, "{change}");
+            assert_eq!(messages(), reached, "{change}");
             set(undo).await;
         }
     }
