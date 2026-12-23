@@ -7364,7 +7364,7 @@
         "properties": {
           "visible": {
             "type": "boolean",
-            "description": "Whether a tool list shows the caller this tool now, if the server offers it."
+            "description": "Whether blocking, the policy and tool review let the caller see this tool now. The server must also offer it, and the gateway's file must offer the server to the caller."
           },
           "explanation": {
             "type": "string",

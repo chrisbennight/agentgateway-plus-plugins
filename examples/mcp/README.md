@@ -8,7 +8,7 @@ You need Git, Docker with Docker Compose, and Python 3.10 or later for the first
 
 ## 1. Start it
 
-Get the release as in the [README quick start](../../README.md#quick-start): clone it, copy `.env.example` to `.env`, and set the names of the two published images. v1.2.0 is the first release that contains this demo.
+Get the release as in the [README quick start](../../README.md#quick-start): clone it, copy `.env.example` to `.env`, and set the names of the two published images. v1.2.0 is the first release that contains this demo. The commands below that create an API key need a later release or the services built from source; with v1.2.0, follow the copy of this page in that release.
 
 The demo and the model gateway are one stack. If the model gateway already runs on this computer, also from another copy of this repository, starting the demo replaces its Keycloak container, and changes that you made in Keycloak's console are lost. The demo users get new IDs, so budgets and blocks that you set for one of them no longer apply. Starting the demo also upgrades the stack's database, with your budgets and audit log, and an older release, such as v1.1.0, does not start with the upgraded database.
 

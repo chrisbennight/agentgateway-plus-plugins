@@ -771,6 +771,14 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
                 assert_eq!(recorded, broken == "policy service", "{text}");
             }
         }
+        if broken == "database" {
+            // Nobody can tell then whether a key is valid.
+            let list = slice.with_key(&new_key(), None).list_tools().await;
+            assert_eq!(list.status, StatusCode::SERVICE_UNAVAILABLE);
+            let refused: Value = serde_json::from_str(&list.body).expect("JSON");
+            assert_eq!(refused["error"]["code"], -32603);
+            assert_eq!(refused["error"]["data"]["code"], "temporarily_unavailable");
+        }
         assert_eq!(reached().0, before.0, "{broken}");
         if broken == "companion" {
             // The other checks record or decide a list once the servers have answered.
